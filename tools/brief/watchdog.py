@@ -2,26 +2,35 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import logging
 import math
 import os
 import re
+import sqlite3
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 from tools.brief.config import (
     DEFAULT_CHANNEL_ID,
     DEFAULT_SECRETS_PATH,
     DEFAULT_STATE_DIR,
+    VALID_RUNTIME_MODES,
     BriefConfig,
     is_kill_switch_active,
 )
@@ -38,6 +47,7 @@ _KNOWN_COMPONENTS = ("gmail_watcher", "calendar_watcher", "router")
 
 __all__ = [
     "check_brief_health",
+    "main",
     "post_brief_alert",
     "run_watchdog",
 ]
@@ -153,13 +163,74 @@ def _parse_heartbeat_file(path: Path) -> tuple[float | None, str | None]:
     return ts, None
 
 
-def _list_failed_safely(queue: BriefQueue) -> list[dict[str, Any]]:
-    if isinstance(queue, BriefQueue) and not queue.db_path.exists():
+def _open_readonly_sqlite(db_path: Path, timeout: float = 1.5) -> sqlite3.Connection:
+    resolved = Path(db_path).resolve()
+    uri = f"{resolved.as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+    conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout={max(100, int(timeout * 1000))};")
+    return conn
+
+
+def _count_pending_spool_files(pending_dir: Path) -> int:
+    if not pending_dir.is_dir():
+        return 0
+    try:
+        return sum(
+            1
+            for entry in pending_dir.iterdir()
+            if entry.is_file()
+            and not entry.name.startswith(".")
+            and not entry.name.endswith(".tmp")
+            and entry.suffix.lower() == ".json"
+        )
+    except OSError:
+        return 0
+
+
+def _list_failed_safely(
+    queue: BriefQueue | None,
+    db_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    if queue is not None:
+        if isinstance(queue, BriefQueue) and not queue.db_path.exists():
+            return []
+        return list(queue.list_failed_events())
+
+    if db_path is None or not db_path.is_file():
         return []
-    return list(queue.list_failed_events())
+    try:
+        conn = _open_readonly_sqlite(db_path)
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+    try:
+        rows = conn.execute(
+            """
+            SELECT * FROM events
+            WHERE status = 'failed'
+            ORDER BY updated_at DESC, id DESC
+            LIMIT 50
+            """
+        ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            if "trusted" in item:
+                item["trusted"] = bool(item.get("trusted"))
+            results.append(item)
+        return results
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+    finally:
+        conn.close()
 
 
-def _is_router_expected(queue: BriefQueue, now_ts: float, router_interval: float) -> bool:
+def _is_router_expected(
+    queue: BriefQueue | None,
+    now_ts: float,
+    router_interval: float,
+    db_path: Path | None = None,
+) -> bool:
     if isinstance(queue, BriefQueue):
         if not queue.db_path.exists():
             return False
@@ -176,35 +247,72 @@ def _is_router_expected(queue: BriefQueue, now_ts: float, router_interval: float
                 return (now_ts - float(row["oldest_ts"])) > (3.0 * router_interval)
         except Exception:  # noqa: BLE001
             return False
+        return False
+
+    if queue is None and db_path is not None and db_path.is_file():
+        try:
+            conn = _open_readonly_sqlite(db_path)
+        except (sqlite3.Error, OSError, ValueError):
+            return False
+        try:
+            row = conn.execute(
+                """
+                SELECT MIN(received_at) AS oldest_ts
+                FROM events
+                WHERE status IN ('pending', 'delivering')
+                """
+            ).fetchone()
+            if row is not None and row["oldest_ts"] is not None:
+                return (now_ts - float(row["oldest_ts"])) > (3.0 * router_interval)
+        except (sqlite3.Error, OSError, ValueError):
+            return False
+        finally:
+            conn.close()
     return False
 
 
 def check_brief_health(
     config: BriefConfig,
-    queue: BriefQueue,
+    queue: BriefQueue | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Inspect heartbeats (`*.hb` / `*.ts`) and failed inbox rows without calling any LLM."""
     now_ts = time.time() if now is None else float(now)
+    runtime_mode = str(getattr(config, "runtime_mode", "all") or "all").strip().lower()
+    router_interval = max(float(config.router_interval_seconds), 60.0)
 
     component_intervals: dict[str, float] = {
         "gmail_watcher": float(config.gmail_interval_seconds),
         "calendar_watcher": float(config.calendar_interval_seconds),
-        "router": max(float(config.router_interval_seconds), 60.0),
+        "router": router_interval,
+        "reader": router_interval,
+        "gate": router_interval,
     }
 
     discovered = _discover_heartbeat_files(config.heartbeats_dir)
+    if runtime_mode == "reader":
+        discovered.pop("gate", None)
+
     cursors = _load_cursors_safely(config.cursors_path)
     expected_components: set[str] = set()
     if str(cursors.get("gmail_history_id") or "").strip():
         expected_components.add("gmail_watcher")
     if str(cursors.get("calendar_sync_token") or "").strip():
         expected_components.add("calendar_watcher")
-    if _is_router_expected(queue, now_ts, component_intervals["router"]):
+    if _is_router_expected(queue, now_ts, router_interval, db_path=config.db_path):
         expected_components.add("router")
+    if runtime_mode in {"reader", "gate"} and (
+        "gmail_watcher" in expected_components
+        or "calendar_watcher" in expected_components
+        or "router" in expected_components
+    ):
+        expected_components.add("reader")
 
-    all_names = list(_KNOWN_COMPONENTS) + sorted(
-        name for name in discovered if name not in _KNOWN_COMPONENTS
+    base_components = list(_KNOWN_COMPONENTS)
+    if runtime_mode in {"reader", "gate"} and "reader" not in base_components:
+        base_components.append("reader")
+    all_names = base_components + sorted(
+        name for name in discovered if name not in base_components
     )
 
     heartbeats: dict[str, dict[str, Any]] = {}
@@ -281,7 +389,7 @@ def check_brief_health(
             "path": str(chosen_path),
         }
 
-    failed_events = _list_failed_safely(queue)
+    failed_events = _list_failed_safely(queue, db_path=config.db_path)
     if failed_events:
         issues.append(f"{len(failed_events)} failed event(s) in BRIEF inbox queue.")
 
@@ -292,8 +400,9 @@ def check_brief_health(
         and not failed_events
     )
 
-    return {
+    report: dict[str, Any] = {
         "healthy": healthy,
+        "runtime_mode": runtime_mode,
         "checked_at": now_ts,
         "checked_at_pt": _format_pt_timestamp(now_ts, tz_name=config.timezone),
         "kill_switch_active": is_kill_switch_active(config),
@@ -305,6 +414,11 @@ def check_brief_health(
         "failed_count": len(failed_events),
         "issues": issues,
     }
+    if config.outbox_pending_dir.is_dir():
+        report["outbox_pending_count"] = _count_pending_spool_files(config.outbox_pending_dir)
+    if config.receipts_pending_dir.is_dir():
+        report["receipts_pending_count"] = _count_pending_spool_files(config.receipts_pending_dir)
+    return report
 
 
 def _load_alert_state(state_path: Path) -> dict[str, dict[str, Any]]:
@@ -456,7 +570,7 @@ def _build_watchdog_alert(health: Mapping[str, Any], tz_name: str) -> tuple[str,
 
 def run_watchdog(
     config: BriefConfig,
-    queue: BriefQueue,
+    queue: BriefQueue | None = None,
     dry_run: bool = False,
     now: float | None = None,
     *,
@@ -499,3 +613,75 @@ def run_watchdog(
         "alert_suppressed": not dispatched,
         "alert_message": alert_message,
     }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the BRIEF watchdog and Docker healthcheck CLI parser."""
+    parser = argparse.ArgumentParser(
+        prog="tools.brief.watchdog",
+        description="Pure-Python BRIEF heartbeat and healthcheck CLI.",
+    )
+    parser.add_argument(
+        "--healthcheck",
+        action="store_true",
+        help="Run healthcheck (exit 0 when healthy or kill-switch paused; exit 1 on issues).",
+    )
+    parser.add_argument("--config", type=Path, default=None, help="Optional BriefConfig TOML path.")
+    parser.add_argument("--state-dir", type=Path, default=None, help="Override BRIEF state directory.")
+    parser.add_argument("--memory-dir", type=Path, default=None, help="Override BRIEF memory directory.")
+    parser.add_argument(
+        "--mode",
+        choices=sorted(VALID_RUNTIME_MODES),
+        default=None,
+        help="Override runtime_mode ('all', 'reader', or 'gate').",
+    )
+    parser.add_argument("--json", action="store_true", help="Output JSON.")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for Docker HEALTHCHECK and operator health inspection."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    config_opt = args.config or os.environ.get("BRIEF_CONFIG")
+    state_opt = args.state_dir or os.environ.get("BRIEF_STATE_DIR")
+    memory_opt = args.memory_dir or os.environ.get("BRIEF_MEMORY_DIR")
+
+    try:
+        cfg = BriefConfig.load(
+            config_path=config_opt,
+            state_dir=state_opt,
+            memory_dir=memory_opt,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if args.json:
+            print(json.dumps({"ok": False, "healthy": False, "error": str(exc)}, indent=2, sort_keys=True))
+        else:
+            print(f"BRIEF Healthcheck ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.mode is not None:
+        cfg = replace(cfg, runtime_mode=str(args.mode).strip().lower())
+
+    health = check_brief_health(cfg, None)
+    kill_switch = bool(health.get("kill_switch_active"))
+    ok = bool(health.get("healthy")) or kill_switch
+
+    if args.json:
+        print(json.dumps({"ok": ok, **health}, indent=2, sort_keys=True))
+    elif kill_switch and not health.get("healthy"):
+        print(f"BRIEF HEALTHCHECK: PAUSED (kill_switch active, mode={cfg.runtime_mode})")
+    elif ok:
+        print(
+            f"BRIEF HEALTHCHECK: OK (mode={cfg.runtime_mode}, checked_at={health['checked_at_pt']})"
+        )
+    else:
+        issues = "; ".join(str(item) for item in (health.get("issues") or ()))
+        print(f"BRIEF HEALTHCHECK: UNHEALTHY (mode={cfg.runtime_mode}): {issues}")
+
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

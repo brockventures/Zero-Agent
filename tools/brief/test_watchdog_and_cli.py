@@ -14,11 +14,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.brief import cli
+from tools.brief import cli, watchdog
 from tools.brief.config import (
     DEFAULT_CHANNEL_ID,
     BriefConfig,
     is_kill_switch_active,
+    set_kill_switch,
     touch_heartbeat,
 )
 from tools.brief.queue import BriefQueue
@@ -690,3 +691,303 @@ def test_cli_gate_status_mint_oauth_urls_and_exchange_oauth_code(
     assert "--output" in captured_ro.err
     assert "read-only" in captured_ro.err.lower()
     assert "CLI_TEST_CLIENT_SECRET_DO_NOT_LEAK" not in captured_ro.err
+
+
+def test_check_brief_health_without_queue_reads_ro_sqlite_and_spool_counts(
+    tmp_path: Path,
+) -> None:
+    now = 1795500000.0
+    cfg = BriefConfig(
+        runtime_mode="gate",
+        allowlisted_emails=["owner@example.com"],
+        gmail_interval_seconds=120,
+        calendar_interval_seconds=300,
+        router_interval_seconds=15,
+        dry_run=True,
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        prompts_dir=REPO_ROOT / "prompts" / "brief",
+    )
+
+    # Without spool dirs or inbox.db, counts are omitted and failed_count defaults to 0.
+    touch_heartbeat(cfg.heartbeats_dir, "reader", now=now - 20.0)
+    touch_heartbeat(cfg.heartbeats_dir, "gate", now=now - 10.0)
+    clean_health = check_brief_health(cfg, None, now=now)
+    assert clean_health["healthy"] is True
+    assert clean_health["runtime_mode"] == "gate"
+    assert clean_health["failed_count"] == 0
+    assert clean_health["heartbeats"]["reader"]["status"] == "ok"
+    assert "outbox_pending_count" not in clean_health
+    assert "receipts_pending_count" not in clean_health
+
+    # Create spool dirs (including ignored hidden/.tmp files) + inbox.db with 1 failed event.
+    cfg.outbox_pending_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.outbox_pending_dir / "001.json").write_text("{}", encoding="utf-8")
+    (cfg.outbox_pending_dir / ".002.json.tmp").write_text("{}", encoding="utf-8")
+    cfg.receipts_pending_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.receipts_pending_dir / "r1.json").write_text("{}", encoding="utf-8")
+    (cfg.receipts_pending_dir / "r2.json").write_text("{}", encoding="utf-8")
+
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+    ev_id = queue.enqueue_event(
+        source="gmail",
+        key="thread-ro-fail",
+        target_tag="intake/gmail/thread-ro-fail",
+        external_id="msg-ro-fail-1",
+        sender="someone@example.com",
+        body="ro check failure",
+        received_at=now - 100.0,
+    )
+    assert ev_id is not None
+    assert queue.claim_next_event(now=now - 90.0) is not None
+    assert queue.mark_failed_or_retry(ev_id, "ro-err", max_retries=1, now=now - 80.0) == "failed"
+
+    # Stale external reader heartbeat must also be flagged in gate mode.
+    touch_heartbeat(cfg.heartbeats_dir, "reader", now=now - 500.0)
+    gate_health = check_brief_health(cfg, None, now=now)
+    assert gate_health["healthy"] is False
+    assert gate_health["failed_count"] == 1
+    assert gate_health["failed_events"][0]["id"] == ev_id
+    assert "reader" in gate_health["stale_heartbeats"]
+    assert gate_health["outbox_pending_count"] == 1
+    assert gate_health["receipts_pending_count"] == 2
+
+    # In reader mode, stale gate.hb is ignored while fresh reader.hb stays healthy;
+    # corrupt inbox.db falls back safely to failed_count == 0 without raising.
+    corrupt_cfg = BriefConfig(
+        runtime_mode="reader",
+        allowlisted_emails=["owner@example.com"],
+        state_dir=tmp_path / "corrupt_state",
+        memory_dir=tmp_path / "corrupt_memory",
+        prompts_dir=REPO_ROOT / "prompts" / "brief",
+    )
+    corrupt_cfg.db_path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_cfg.db_path.write_bytes(b"not-a-sqlite-db")
+    touch_heartbeat(corrupt_cfg.heartbeats_dir, "reader", now=now - 10.0)
+    touch_heartbeat(corrupt_cfg.heartbeats_dir, "gate", now=now - 999.0)
+    reader_health = check_brief_health(corrupt_cfg, None, now=now)
+    assert reader_health["healthy"] is True
+    assert reader_health["failed_count"] == 0
+    assert "gate" not in reader_health["heartbeats"]
+    assert reader_health["heartbeats"]["reader"]["status"] == "ok"
+
+
+def test_watchdog_cli_healthcheck_exit_codes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_dir = tmp_path / "state"
+    memory_dir = tmp_path / "memory"
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = memory_dir / "config.toml"
+    cfg_path.write_text(
+        "[runtime]\nmode = \"reader\"\n[safety]\ndry_run = true\n",
+        encoding="utf-8",
+    )
+    cfg = BriefConfig.load(config_path=cfg_path, state_dir=state_dir, memory_dir=memory_dir)
+
+    now = 1795500000.0
+    monkeypatch.setattr(watchdog.time, "time", lambda: now)
+
+    # 1. Healthy reader heartbeat -> exit 0
+    touch_heartbeat(cfg.heartbeats_dir, "reader", now=now - 10.0)
+    rc_ok = watchdog.main(
+        [
+            "--healthcheck",
+            "--config",
+            str(cfg_path),
+            "--state-dir",
+            str(state_dir),
+            "--memory-dir",
+            str(memory_dir),
+            "--mode",
+            "reader",
+            "--json",
+        ]
+    )
+    assert rc_ok == 0
+    ok_payload = json.loads(capsys.readouterr().out)
+    assert ok_payload["ok"] is True
+    assert ok_payload["healthy"] is True
+    assert ok_payload["runtime_mode"] == "reader"
+
+    # 2. Stale reader heartbeat -> exit 1
+    touch_heartbeat(cfg.heartbeats_dir, "reader", now=now - 500.0)
+    rc_stale = watchdog.main(
+        [
+            "--healthcheck",
+            "--config",
+            str(cfg_path),
+            "--state-dir",
+            str(state_dir),
+            "--memory-dir",
+            str(memory_dir),
+            "--json",
+        ]
+    )
+    assert rc_stale == 1
+    stale_payload = json.loads(capsys.readouterr().out)
+    assert stale_payload["ok"] is False
+    assert stale_payload["healthy"] is False
+    assert "reader" in stale_payload["stale_heartbeats"]
+
+    # 3. Kill-switch active -> exit 0 even when heartbeat is stale
+    set_kill_switch(cfg, True, reason="maintenance")
+    rc_ks = watchdog.main(
+        [
+            "--healthcheck",
+            "--config",
+            str(cfg_path),
+            "--state-dir",
+            str(state_dir),
+            "--memory-dir",
+            str(memory_dir),
+        ]
+    )
+    assert rc_ks == 0
+    ks_out = capsys.readouterr().out
+    assert "PAUSED" in ks_out
+
+    # 4. Missing explicit config -> exit 1
+    rc_missing = watchdog.main(
+        [
+            "--healthcheck",
+            "--config",
+            str(tmp_path / "does_not_exist.toml"),
+            "--json",
+        ]
+    )
+    assert rc_missing == 1
+    err_payload = json.loads(capsys.readouterr().out)
+    assert err_payload["ok"] is False
+
+
+def test_check_brief_daemon_supervision_across_runtime_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools import bridge_watchdog
+    from tools.brief import daemon as brief_daemon
+    from tools.brief import queue as brief_queue
+    from tools.brief import watchdog as brief_watchdog
+
+    monkeypatch.setattr(bridge_watchdog, "is_vulcan_agent", lambda: False)
+
+    # 1. runtime_mode = "all": supervises local default daemon + opens BriefQueue
+    all_mem = tmp_path / "all_mem"
+    all_state = tmp_path / "all_state"
+    all_mem.mkdir(parents=True, exist_ok=True)
+    all_cfg = all_mem / "config.toml"
+    all_cfg.write_text('[runtime]\nmode = "all"\n[safety]\ndry_run = true\n', encoding="utf-8")
+
+    all_calls: list[tuple[str, Any]] = []
+
+    def _fake_get_pid_all(cfg: BriefConfig, **kwargs: Any) -> int | None:
+        all_calls.append(("get_daemon_pid", kwargs))
+        return 1111
+
+    def _fake_ensure_all(cfg: BriefConfig, **kwargs: Any) -> bool:
+        all_calls.append(("ensure", kwargs))
+        return True
+
+    def _fake_wd_all(cfg: BriefConfig, queue: Any, **kwargs: Any) -> dict[str, Any]:
+        all_calls.append(("watchdog", (type(queue).__name__, kwargs)))
+        return {"healthy": True, "alert_dispatched": False}
+
+    monkeypatch.setattr(brief_daemon, "get_daemon_pid", _fake_get_pid_all)
+    monkeypatch.setattr(brief_daemon, "ensure_brief_daemon_running", _fake_ensure_all)
+    monkeypatch.setattr(brief_watchdog, "run_watchdog", _fake_wd_all)
+
+    res_all = bridge_watchdog.check_brief_daemon_supervision(
+        auto_heal=True,
+        config_path=all_cfg,
+        state_dir=all_state,
+        memory_dir=all_mem,
+    )
+    assert res_all["checked"] is True
+    assert res_all["status"] == "running"
+    assert res_all["runtime_mode"] == "all"
+    assert res_all["pid"] == 1111
+    assert ("get_daemon_pid", {}) in all_calls
+    assert ("watchdog", ("BriefQueue", {"dry_run": False})) in all_calls
+
+    # 2. runtime_mode = "gate": supervises ONLY mode="gate", never opens BriefQueue/inbox.db
+    gate_mem = tmp_path / "gate_mem"
+    gate_state = tmp_path / "gate_state"
+    gate_mem.mkdir(parents=True, exist_ok=True)
+    gate_cfg = gate_mem / "config.toml"
+    gate_cfg.write_text('[runtime]\nmode = "gate"\n[safety]\ndry_run = true\n', encoding="utf-8")
+
+    gate_pid_seq = iter([None, 2222])
+    gate_calls: list[tuple[str, Any]] = []
+
+    def _forbid_queue(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("BriefQueue must not be instantiated in gate/reader supervision mode")
+
+    def _fake_get_pid_gate(cfg: BriefConfig, **kwargs: Any) -> int | None:
+        gate_calls.append(("get_daemon_pid", kwargs))
+        return next(gate_pid_seq)
+
+    def _fake_ensure_gate(cfg: BriefConfig, **kwargs: Any) -> bool:
+        gate_calls.append(("ensure", kwargs))
+        return True
+
+    def _fake_wd_gate(cfg: BriefConfig, queue: Any, **kwargs: Any) -> dict[str, Any]:
+        gate_calls.append(("watchdog", (queue, kwargs)))
+        return {"healthy": True, "alert_dispatched": False}
+
+    monkeypatch.setattr(brief_queue, "BriefQueue", _forbid_queue)
+    monkeypatch.setattr(brief_daemon, "get_daemon_pid", _fake_get_pid_gate)
+    monkeypatch.setattr(brief_daemon, "ensure_brief_daemon_running", _fake_ensure_gate)
+    monkeypatch.setattr(brief_watchdog, "run_watchdog", _fake_wd_gate)
+
+    res_gate = bridge_watchdog.check_brief_daemon_supervision(
+        auto_heal=True,
+        config_path=gate_cfg,
+        state_dir=gate_state,
+        memory_dir=gate_mem,
+    )
+    assert res_gate["checked"] is True
+    assert res_gate["status"] == "restarted"
+    assert res_gate["runtime_mode"] == "gate"
+    assert res_gate["pid"] == 2222
+    assert res_gate["restarted"] is True
+    assert ("get_daemon_pid", {"mode": "gate"}) in gate_calls
+    assert ("ensure", {"mode": "gate"}) in gate_calls
+    assert ("watchdog", (None, {"dry_run": False})) in gate_calls
+    assert not (gate_state / "inbox.db").exists()
+
+    # 3. runtime_mode = "reader": skips local auto-start inside Zero, reports external_reader
+    reader_mem = tmp_path / "reader_mem"
+    reader_state = tmp_path / "reader_state"
+    reader_mem.mkdir(parents=True, exist_ok=True)
+    reader_cfg = reader_mem / "config.toml"
+    reader_cfg.write_text('[runtime]\nmode = "reader"\n[safety]\ndry_run = true\n', encoding="utf-8")
+
+    def _forbid_daemon(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Local daemon must not be queried/started in external reader mode")
+
+    reader_wd_calls: list[tuple[Any, dict[str, Any]]] = []
+
+    def _fake_wd_reader(cfg: BriefConfig, queue: Any, **kwargs: Any) -> dict[str, Any]:
+        reader_wd_calls.append((queue, kwargs))
+        return {"healthy": True, "alert_dispatched": False}
+
+    monkeypatch.setattr(brief_daemon, "get_daemon_pid", _forbid_daemon)
+    monkeypatch.setattr(brief_daemon, "ensure_brief_daemon_running", _forbid_daemon)
+    monkeypatch.setattr(brief_watchdog, "run_watchdog", _fake_wd_reader)
+
+    res_reader = bridge_watchdog.check_brief_daemon_supervision(
+        auto_heal=True,
+        config_path=reader_cfg,
+        state_dir=reader_state,
+        memory_dir=reader_mem,
+    )
+    assert res_reader["checked"] is True
+    assert res_reader["status"] == "external_reader"
+    assert res_reader["runtime_mode"] == "reader"
+    assert res_reader["pid"] is None
+    assert res_reader["restarted"] is False
+    assert reader_wd_calls == [(None, {"dry_run": False})]

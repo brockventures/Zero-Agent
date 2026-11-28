@@ -872,6 +872,12 @@ async def handle_on_ready(
                 )
                 if is_kill_switch_active(brief_cfg.kill_switch_path):
                     print("[Antigravity] BRIEF daemon paused via kill_switch.flag; skipping boot auto-start.")
+                elif brief_cfg.runtime_mode == "reader":
+                    print("[Antigravity] BRIEF configured in external reader mode; skipping local daemon auto-start.")
+                elif brief_cfg.runtime_mode == "gate":
+                    started = await asyncio.to_thread(ensure_brief_daemon_running, brief_cfg, mode="gate")
+                    brief_pid = await asyncio.to_thread(get_daemon_pid, brief_cfg, mode="gate")
+                    print(f"[Antigravity] BRIEF gate daemon active (started={started}, PID: {brief_pid}).")
                 else:
                     started = await asyncio.to_thread(ensure_brief_daemon_running, brief_cfg)
                     brief_pid = await asyncio.to_thread(get_daemon_pid, brief_cfg)

@@ -24,8 +24,13 @@ WORKSPACE = Path("/workspace")
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 
-from tools.process_probe import reap_stale_agy_processes, is_process_making_progress
-from tools.bridge_state import DATA_DIR, BEACON_FILE, get_all_active_pids, is_vulcan_agent
+from tools.bridge_state import (
+    BEACON_FILE,
+    DATA_DIR,
+    get_all_active_pids,
+    is_vulcan_agent,
+)
+from tools.process_probe import is_process_making_progress, reap_stale_agy_processes
 
 PT_TZ = ZoneInfo("America/Los_Angeles")
 LOG_FILE = DATA_DIR / "bridge_watchdog.log"
@@ -42,7 +47,7 @@ def log(msg: str):
         LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line + "\n")
-    except Exception:
+    except Exception:  # noqa: S110, BLE001
         pass
 
 
@@ -72,7 +77,7 @@ def check_brief_daemon_supervision(
             state_dir=state_dir,
             memory_dir=memory_dir,
         )
-    except Exception as cfg_err:
+    except Exception as cfg_err:  # noqa: BLE001
         log(f"⚠️ BRIEF supervision config load failed: {cfg_err}")
         return {
             "checked": True,
@@ -88,42 +93,54 @@ def check_brief_daemon_supervision(
             "restarted": False,
         }
 
-    pid = get_daemon_pid(cfg)
+    runtime_mode = getattr(cfg, "runtime_mode", "all")
+    pid: int | None = None
     restarted = False
-    status = "running" if pid is not None else "stopped"
-    if pid is None:
-        if auto_heal:
-            try:
-                started = ensure_brief_daemon_running(cfg)
-                pid = get_daemon_pid(cfg)
-                if started:
-                    restarted = True
-                    status = "restarted"
-                    log(f"🔄 BRIEF daemon was not running; auto-restarted cleanly (PID: {pid}).")
-                else:
+
+    if runtime_mode == "reader":
+        status = "external_reader"
+    else:
+        mode_kwargs = {"mode": "gate"} if runtime_mode == "gate" else {}
+        label = "BRIEF gate daemon" if runtime_mode == "gate" else "BRIEF daemon"
+        pid = get_daemon_pid(cfg, **mode_kwargs)
+        status = "running" if pid is not None else "stopped"
+        if pid is None:
+            if auto_heal:
+                try:
+                    started = ensure_brief_daemon_running(cfg, **mode_kwargs)
+                    pid = get_daemon_pid(cfg, **mode_kwargs)
+                    if started:
+                        restarted = True
+                        status = "restarted"
+                        log(f"🔄 {label} was not running; auto-restarted cleanly (PID: {pid}).")
+                    else:
+                        status = "restart_failed"
+                        log(f"⚠️ {label} was not running and auto-restart returned False.")
+                except Exception as start_err:  # noqa: BLE001
                     status = "restart_failed"
-                    log("⚠️ BRIEF daemon was not running and auto-restart returned False.")
-            except Exception as start_err:
-                status = "restart_failed"
-                log(f"⚠️ BRIEF daemon auto-restart failed: {start_err}")
-        else:
-            status = "stopped"
+                    log(f"⚠️ {label} auto-restart failed: {start_err}")
+            else:
+                status = "stopped"
 
     watchdog_result = None
     watchdog_error = None
     try:
-        queue = BriefQueue(
-            cfg.db_path,
-            allowlisted_senders=cfg.allowlisted_emails,
-        )
-        watchdog_result = run_watchdog(cfg, queue, dry_run=not auto_heal)
-    except Exception as wd_err:
+        if runtime_mode in ("gate", "reader"):
+            watchdog_result = run_watchdog(cfg, None, dry_run=not auto_heal)
+        else:
+            queue = BriefQueue(
+                cfg.db_path,
+                allowlisted_senders=cfg.allowlisted_emails,
+            )
+            watchdog_result = run_watchdog(cfg, queue, dry_run=not auto_heal)
+    except Exception as wd_err:  # noqa: BLE001
         watchdog_error = str(wd_err)
         log(f"⚠️ BRIEF external watchdog check failed: {wd_err}")
 
     result = {
         "checked": True,
         "status": status,
+        "runtime_mode": runtime_mode,
         "pid": pid,
         "restarted": restarted,
     }
@@ -211,7 +228,7 @@ def check_subdaemons_supervision(auto_heal: bool = True) -> dict:
                     "restarted": False,
                 }
                 log(f"⚠️ Sub-daemon '{name}' was not running and auto-restart failed.")
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001
             daemons[name] = {
                 "status": "error",
                 "restarted": False,
@@ -258,7 +275,7 @@ def check_bridge_health(auto_heal: bool = True) -> tuple[bool, str, dict]:
         try:
             with open(BEACON_FILE) as f:
                 beacon_data = json.load(f)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             issues.append(f"Corrupt liveness_beacon.json: {e}")
 
     gw_heartbeat = beacon_data.get("gateway_heartbeat")
@@ -302,7 +319,7 @@ def check_bridge_health(auto_heal: bool = True) -> tuple[bool, str, dict]:
         if reaped:
             details["reaped_processes"] = reaped
             actions_taken.append(f"Reaped {len(reaped)} stale/wedged agy CLI subprocess(es)")
-    except Exception as re_err:
+    except Exception as re_err:  # noqa: BLE001
         issues.append(f"Process reaper check failed: {re_err}")
 
     # 4. Supervise BRIEF daemon independently (never triggers RELOAD_FLAG)
@@ -313,7 +330,7 @@ def check_bridge_health(auto_heal: bool = True) -> tuple[bool, str, dict]:
             brief_pid = brief_sup.get("pid")
             pid_suffix = f" (PID {brief_pid})" if brief_pid else ""
             actions_taken.append(f"Restarted BRIEF daemon independently{pid_suffix}")
-    except Exception as brief_err:
+    except Exception as brief_err:  # noqa: BLE001
         details["brief_supervision"] = {
             "checked": True,
             "status": "error",
@@ -330,7 +347,7 @@ def check_bridge_health(auto_heal: bool = True) -> tuple[bool, str, dict]:
             daemon_pid = sub_daemons.get(daemon_name, {}).get("pid")
             pid_suffix = f" (PID {daemon_pid})" if daemon_pid else ""
             actions_taken.append(f"Restarted sub-daemon '{daemon_name}' independently{pid_suffix}")
-    except Exception as sub_err:
+    except Exception as sub_err:  # noqa: BLE001
         details["subdaemon_supervision"] = {
             "checked": True,
             "status": "error",
@@ -347,7 +364,7 @@ def check_bridge_health(auto_heal: bool = True) -> tuple[bool, str, dict]:
             RELOAD_FLAG.touch()
             actions_taken.append("Armed /workspace/data/reload_bridge.flag for in-place reload")
             details["self_healed"] = True
-        except Exception as fe:
+        except Exception as fe:  # noqa: BLE001
             issues.append(f"Failed to touch reload flag: {fe}")
 
     summary_parts = []
@@ -367,7 +384,7 @@ def check_bridge_health(auto_heal: bool = True) -> tuple[bool, str, dict]:
 
 def main():
     auto_heal = "--no-heal" not in sys.argv
-    healthy, summary, details = check_bridge_health(auto_heal=auto_heal)
+    healthy, summary, _details = check_bridge_health(auto_heal=auto_heal)
     print(summary)
     sys.exit(0 if healthy else 1)
 
