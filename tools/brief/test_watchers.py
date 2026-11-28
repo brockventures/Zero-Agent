@@ -961,3 +961,122 @@ def test_calendar_watcher_startup_incremental_cancelled_filtering_and_410_recove
     assert len(alerts) == 1
     assert "410" in alerts[0]
     assert "PT" in alerts[0]
+
+
+def test_reader_mode_alerts_spool_to_outbox_pending_without_touching_outbox(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    from tools.brief.harness import DryRunHarness
+    from tools.brief.router import BriefRouter
+
+    called_outbox: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def _forbidden_outbox(*args: Any, **kwargs: Any) -> None:
+        called_outbox.append((args, kwargs))
+        raise AssertionError("tools.outbox.queue_outbox_message must not be called in reader mode")
+
+    fake_outbox_mod = types.ModuleType("tools.outbox")
+    fake_outbox_mod.queue_outbox_message = _forbidden_outbox  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tools.outbox", fake_outbox_mod)
+
+    reader_cfg = BriefConfig(
+        runtime_mode="reader",
+        allowlisted_emails=["owner@example.com"],
+        dry_run=False,
+        state_dir=tmp_path / "reader" / "state",
+        memory_dir=tmp_path / "reader" / "memory",
+        prompts_dir=REPO_ROOT / "prompts" / "brief",
+    )
+    queue = BriefQueue(reader_cfg.db_path, allowlisted_senders=reader_cfg.allowlisted_emails)
+    queue.init_db()
+    cursors = CursorStore(reader_cfg.cursors_path)
+    cursors.save({"gmail_history_id": "100"})
+
+    def _handler(url: str, params: dict[str, Any]) -> dict[str, Any]:
+        if url.endswith("/users/me/history"):
+            raise MockHttpError(404, "historyId expired")
+        if url.endswith("/users/me/profile"):
+            return {"historyId": "900", "emailAddress": "brief@example.com"}
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    watcher = GmailWatcher(
+        queue,
+        cursors,
+        reader_cfg,
+        api_client=FakeApiClient(_handler),
+        notify_fn=None,
+        now_fn=lambda: 1795490200.0,
+        sleep_fn=lambda _: None,
+    )
+    res = watcher.poll_once()
+    assert res["status"] == "rewatermarked"
+    assert called_outbox == []
+
+    router = BriefRouter(
+        reader_cfg,
+        queue=queue,
+        harness=DryRunHarness(),
+        alert_fn=None,
+        now_fn=lambda: 1795490250.0,
+    )
+    router._send_alert("[BRIEF] Router rate limit test alert")
+    assert called_outbox == []
+
+    assert list(reader_cfg.outbox_pending_dir.glob("*.tmp*")) == []
+    spooled_files = sorted(reader_cfg.outbox_pending_dir.glob("*.json"))
+    assert len(spooled_files) == 2
+
+    records = [json.loads(p.read_text(encoding="utf-8")) for p in spooled_files]
+    assert all(rec["kind"] == "alert" for rec in records)
+    assert all(rec["urgent"] is True for rec in records)
+    assert all(rec["event"] is None for rec in records)
+    texts = "\n".join(rec["text"] for rec in records)
+    assert "Gmail history cursor expired" in texts
+    assert "[BRIEF] Router rate limit test alert" in texts
+
+    # Verify 'all' mode continues to call tools.outbox.queue_outbox_message directly
+    all_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    all_outbox_mod = types.ModuleType("tools.outbox")
+    all_outbox_mod.queue_outbox_message = (  # type: ignore[attr-defined]
+        lambda *args, **kwargs: all_calls.append((args, kwargs))
+    )
+    monkeypatch.setitem(sys.modules, "tools.outbox", all_outbox_mod)
+
+    all_cfg = BriefConfig(
+        runtime_mode="all",
+        allowlisted_emails=["owner@example.com"],
+        dry_run=False,
+        state_dir=tmp_path / "all" / "state",
+        memory_dir=tmp_path / "all" / "memory",
+        prompts_dir=REPO_ROOT / "prompts" / "brief",
+    )
+    all_queue = BriefQueue(all_cfg.db_path, allowlisted_senders=all_cfg.allowlisted_emails)
+    all_queue.init_db()
+    all_watcher = GmailWatcher(
+        all_queue,
+        CursorStore(all_cfg.cursors_path),
+        all_cfg,
+        api_client=FakeApiClient(_handler),
+        notify_fn=None,
+        now_fn=lambda: 1795490300.0,
+        sleep_fn=lambda _: None,
+    )
+    all_watcher._notify("[BRIEF] All-mode watcher alert")
+    all_router = BriefRouter(
+        all_cfg,
+        queue=all_queue,
+        harness=DryRunHarness(),
+        alert_fn=None,
+        now_fn=lambda: 1795490350.0,
+    )
+    all_router._send_alert("[BRIEF] All-mode router alert")
+
+    assert len(all_calls) == 2
+    assert all_calls[0][0] == (str(all_cfg.channel_id), "[BRIEF] All-mode watcher alert")
+    assert all_calls[0][1] == {"source_turn": "brief-watcher"}
+    assert all_calls[1][0] == (str(all_cfg.channel_id), "[BRIEF] All-mode router alert")
+    assert all_calls[1][1] == {"source_turn": "brief-router"}
+    assert not all_cfg.outbox_pending_dir.exists()

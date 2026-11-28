@@ -1184,6 +1184,9 @@ def test_gmail_create_draft_dismissal_keys_and_gate_status(tmp_path: Path) -> No
         }
     ) == ("partner@agency.example.org", "gmail.create_draft")
 
+    cfg.readonly_token_path = tmp_path / "missing_ro_token.json"
+    cfg.gate_write_token_path = tmp_path / "missing_wr_token.json"
+
     gate = BriefApprovalGate(
         cfg,
         stage_card_fn=lambda **kw: {"decision_id": f"dec-{kw['payload']['proposal_id']}"},
@@ -1195,7 +1198,8 @@ def test_gmail_create_draft_dismissal_keys_and_gate_status(tmp_path: Path) -> No
     assert pre_status["readonly_token_path"] == str(cfg.readonly_token_path)
     assert pre_status["write_token_configured"] is False
     assert pre_status["write_token_path"] == str(cfg.gate_write_token_path)
-    assert pre_status["allow_shared_readonly_fallback"] is True
+    assert pre_status["allow_shared_readonly_fallback"] is False
+    assert pre_status["allow_shared_oauth_fallback"] is False
 
     ro_tok = tmp_path / "ro_token.json"
     wr_tok = tmp_path / "wr_token.json"
@@ -1203,14 +1207,14 @@ def test_gmail_create_draft_dismissal_keys_and_gate_status(tmp_path: Path) -> No
     wr_tok.write_text("{}", encoding="utf-8")
     cfg.readonly_token_path = ro_tok
     cfg.gate_write_token_path = wr_tok
-    cfg.allow_shared_readonly_fallback = False
+    cfg.allow_shared_readonly_fallback = True
 
     post_status = gate.get_gate_status(now=now_ts)
     assert post_status["readonly_token_configured"] is True
     assert post_status["readonly_token_path"] == str(ro_tok)
     assert post_status["write_token_configured"] is True
     assert post_status["write_token_path"] == str(wr_tok)
-    assert post_status["allow_shared_readonly_fallback"] is False
+    assert post_status["allow_shared_readonly_fallback"] is True
 
     for idx in (1, 2, 3):
         write_proposal_atomic(
@@ -1230,4 +1234,144 @@ def test_gmail_create_draft_dismissal_keys_and_gate_status(tmp_path: Path) -> No
     assert cands[0]["sender_key"] == "sales@vendor.example.com"
     assert cands[0]["category_key"] == "gmail.create_draft"
     assert cands[0]["strike_count"] == 3
+
+
+def test_gate_runtime_mode_skips_inbox_db_and_spools_atomic_receipts(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    memory_dir = tmp_path / "memory"
+    cfg = BriefConfig(
+        state_dir=state_dir,
+        memory_dir=memory_dir,
+        runtime_mode="gate",
+        allowlisted_emails=["owner@example.com"],
+        dry_run=False,
+        quiet_hours_start="22:00",
+        quiet_hours_end="07:00",
+        timezone="America/Los_Angeles",
+    )
+    now_ts = _ts_pt(2026, 11, 24, 10, 0)
+    cal_api = _FakeCalendarApi()
+    staged_calls: list[dict[str, Any]] = []
+
+    gate = BriefApprovalGate(
+        cfg,
+        stage_card_fn=lambda **kw: staged_calls.append(kw)
+        or {"decision_id": f"dec-{kw['payload']['proposal_id']}"},
+        api_client=cal_api,
+        now_fn=lambda: now_ts,
+        alert_fn=lambda _: True,
+    )
+
+    # Gate mode must NOT open or create inbox.db when queue=None
+    assert gate.queue is None
+    assert not cfg.db_path.exists()
+
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        _sample_create_proposal(
+            "prop-gate-approve",
+            expires_at="2026-11-26T18:00:00-08:00",
+            from_session="intake/gmail/thread-approve",
+        ),
+    )
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        _sample_create_proposal(
+            "prop-gate-dismiss",
+            expires_at="2026-11-26T18:00:00-08:00",
+            from_session="intake/gmail/thread-dismiss",
+        ),
+    )
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        _sample_create_proposal(
+            "prop-gate-expire",
+            expires_at="2026-11-24T12:00:00-08:00",
+            from_session="intake/calendar/ev-expire",
+        ),
+    )
+
+    scan_res = gate.scan_pending_proposals(now=now_ts)
+    assert scan_res["staged"] == 3
+    assert not cfg.db_path.exists()
+
+    # Quiet-hours bypass context check with gate.queue is None must not fail
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        _sample_create_proposal(
+            "prop-gate-quiet",
+            expires_at="2026-11-26T18:00:00-08:00",
+            from_session="intake/calendar/ev-quiet",
+            urgent=True,
+        ),
+    )
+    quiet_res = gate.scan_pending_proposals(now=_ts_pt(2026, 11, 24, 23, 30))
+    assert quiet_res["deferred_quiet_hours"] == 1
+
+    # 1. Approve -> executed receipt spooled atomically
+    app_res = gate.approve_proposal("prop-gate-approve", now=now_ts + 10)
+    assert app_res["ok"] is True
+    assert app_res["status"] == "executed"
+    assert app_res["receipt_event_id"] is None
+
+    # 2. Dismiss -> dismissed receipt spooled atomically
+    dis_res = gate.dismiss_proposal("prop-gate-dismiss", note="not needed", now=now_ts + 20)
+    assert dis_res["ok"] is True
+    assert dis_res["status"] == "dismissed"
+    assert dis_res["receipt_event_id"] is None
+
+    # 3. Expire -> expired receipt spooled atomically
+    expire_ts = _ts_pt(2026, 11, 24, 13, 0)
+    expired_ids = gate.expire_stale_proposals(now=expire_ts)
+    assert expired_ids == ["prop-gate-expire"]
+
+    # inbox.db still must not exist
+    assert not cfg.db_path.exists()
+
+    # Verify atomic receipt JSON files in receipts/pending/ with no .tmp leftovers
+    assert cfg.receipts_pending_dir.is_dir()
+    assert list(cfg.receipts_pending_dir.glob("*.tmp*")) == []
+    receipt_files = sorted(cfg.receipts_pending_dir.glob("*.json"))
+    assert len(receipt_files) == 3
+
+    by_pid: dict[str, dict[str, Any]] = {}
+    for rf in receipt_files:
+        rec = json.loads(rf.read_text(encoding="utf-8"))
+        by_pid[rec["proposal_id"]] = rec
+
+    assert set(by_pid) == {"prop-gate-approve", "prop-gate-dismiss", "prop-gate-expire"}
+
+    exec_rec = by_pid["prop-gate-approve"]
+    assert exec_rec["type"] == "gate_receipt"
+    assert exec_rec["status"] == "executed"
+    assert exec_rec["action"] == "calendar.create"
+    assert exec_rec["source"] == "internal"
+    assert exec_rec["key"] == "gate-receipt:prop-gate-approve"
+    assert exec_rec["target_tag"] == "intake/gmail/thread-approve"
+    assert exec_rec["external_id"] == "gate-receipt:prop-gate-approve:executed"
+    assert exec_rec["sender"] == "brief-gate"
+    assert "[GATE RECEIPT]" in exec_rec["body"]
+    assert exec_rec["payload"]["receipt"]["event_id"] == "evt-created-100"
+
+    dis_rec = by_pid["prop-gate-dismiss"]
+    assert dis_rec["status"] == "dismissed"
+    assert dis_rec["target_tag"] == "intake/gmail/thread-dismiss"
+    assert dis_rec["external_id"] == "gate-receipt:prop-gate-dismiss:dismissed"
+    assert dis_rec["payload"]["note"] == "not needed"
+
+    exp_rec = by_pid["prop-gate-expire"]
+    assert exp_rec["status"] == "expired"
+    assert exp_rec["target_tag"] == "intake/calendar/ev-expire"
+    assert exp_rec["external_id"] == "gate-receipt:prop-gate-expire:expired"
+    assert "expired" in exp_rec["payload"]["error"].lower()
+
+    # Preserve default 'all' mode behavior: auto-initializes BriefQueue and inbox.db
+    all_cfg = _make_config(tmp_path / "all-mode", dry_run=True)
+    all_gate = BriefApprovalGate(
+        all_cfg,
+        stage_card_fn=lambda **kw: {"decision_id": "dec-all"},
+        now_fn=lambda: now_ts,
+    )
+    assert all_gate.queue is not None
+    assert all_cfg.db_path.is_file()
 

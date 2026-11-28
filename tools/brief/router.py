@@ -18,6 +18,7 @@ from tools.brief.config import (
     ensure_memory_scaffold,
     is_kill_switch_active,
     touch_heartbeat,
+    write_outbox_spool_atomic,
 )
 from tools.brief.harness import AgyCliHarness, BriefHarness, DryRunHarness
 from tools.brief.queue import BriefQueue, _normalize_sender
@@ -234,13 +235,21 @@ class BriefRouter:
         print(message, file=sys.stderr)
         if not self.config.dry_run:
             try:
-                from tools.outbox import queue_outbox_message
+                if self.config.runtime_mode == "reader":
+                    write_outbox_spool_atomic(
+                        self.config.outbox_pending_dir,
+                        text=message,
+                        kind="alert",
+                        urgent=True,
+                    )
+                else:
+                    from tools.outbox import queue_outbox_message
 
-                queue_outbox_message(
-                    str(self.config.channel_id),
-                    message,
-                    source_turn="brief-router",
-                )
+                    queue_outbox_message(
+                        str(self.config.channel_id),
+                        message,
+                        source_turn="brief-router",
+                    )
             except Exception as exc:  # noqa: BLE001 - outbox failure must not drop routing state
                 logger.warning("Failed to queue BRIEF outbox alert: %s", exc)
 

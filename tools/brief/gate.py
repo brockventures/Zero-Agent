@@ -22,7 +22,7 @@ from tools.brief.actions import (
     execute_action,
     validate_action_args,
 )
-from tools.brief.config import BriefConfig
+from tools.brief.config import BriefConfig, write_receipt_spool_atomic
 from tools.brief.daemon import (
     BriefDeliveryGate,
     is_quiet_hours,
@@ -1075,11 +1075,18 @@ class BriefApprovalGate:
     ) -> None:
         self.config = config
         self._now_fn = now_fn or time.time
-        self.queue = queue or BriefQueue(
-            config.db_path,
-            allowlisted_senders=config.allowlisted_emails,
-        )
-        self.queue.init_db()
+        self.queue: BriefQueue | None
+        if queue is not None:
+            self.queue = queue
+            self.queue.init_db()
+        elif config.runtime_mode == "gate":
+            self.queue = None
+        else:
+            self.queue = BriefQueue(
+                config.db_path,
+                allowlisted_senders=config.allowlisted_emails,
+            )
+            self.queue.init_db()
         self.gate_store = gate_store or BriefGateStore(config.gate_db_path)
         self.gate_store.init_db()
         self._stage_card_fn = stage_card_fn or _default_stage_card
@@ -1134,6 +1141,20 @@ class BriefApprovalGate:
             f"[GATE RECEIPT] proposal_id={proposal_id} status={status} action={action} at {pt_str}\n"
             + json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
         )
+        if self.config.runtime_mode == "gate" or self.queue is None:
+            write_receipt_spool_atomic(
+                self.config.receipts_pending_dir,
+                proposal_id=proposal_id,
+                status=status,
+                action=action,
+                target_tag=target_tag,
+                external_id=f"gate-receipt:{proposal_id}:{status}",
+                sender="brief-gate",
+                body=body,
+                received_at=now_ts,
+                payload=payload,
+            )
+            return None
         return self.queue.enqueue_event(
             source="internal",
             key=f"gate-receipt:{proposal_id}",
