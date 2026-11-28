@@ -377,15 +377,19 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     cfg = _load_runtime_config(args)
     if getattr(args, "dry_run", False):
         cfg.dry_run = True
+    if getattr(args, "mode", None) is not None:
+        cfg.runtime_mode = args.mode
+    mode = cfg.runtime_mode
 
     action = args.action
     if action == "status":
-        st = get_daemon_status(cfg)
+        st = get_daemon_status(cfg, mode=mode)
         if args.json:
             print(json.dumps(st, indent=2, sort_keys=True))
         else:
             state_label = f"RUNNING (PID {st['pid']})" if st["running"] else "STOPPED"
             print(f"BRIEF Daemon : {state_label}")
+            print(f"  Mode       : {st['mode']}")
             print(f"  State Dir  : {st['state_dir']}")
             print(f"  Lock Held  : {st['lock_held']}")
             print(f"  Log File   : {st['log_file']}")
@@ -393,31 +397,35 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             print(f"  Kill Switch: {'ACTIVE' if st['kill_switch_active'] else 'inactive'}")
         return 0
     if action == "start":
-        ok = start_daemon_background(cfg)
-        st = get_daemon_status(cfg)
+        ok = start_daemon_background(cfg, mode=mode)
+        st = get_daemon_status(cfg, mode=mode)
         print(
-            f"BRIEF daemon started (PID {st['pid']})."
+            f"BRIEF daemon ({mode}) started (PID {st['pid']})."
             if ok
-            else "Failed to start BRIEF daemon."
+            else f"Failed to start BRIEF daemon ({mode})."
         )
         return 0 if ok else 1
     if action == "stop":
-        ok = stop_daemon(cfg)
-        print("BRIEF daemon stopped." if ok else "Failed to stop BRIEF daemon.")
+        ok = stop_daemon(cfg, mode=mode)
+        print(
+            f"BRIEF daemon ({mode}) stopped."
+            if ok
+            else f"Failed to stop BRIEF daemon ({mode})."
+        )
         return 0 if ok else 1
     if action == "restart":
-        stop_daemon(cfg)
+        stop_daemon(cfg, mode=mode)
         time.sleep(0.5)
-        ok = start_daemon_background(cfg)
-        st = get_daemon_status(cfg)
+        ok = start_daemon_background(cfg, mode=mode)
+        st = get_daemon_status(cfg, mode=mode)
         print(
-            f"BRIEF daemon restarted (PID {st['pid']})."
+            f"BRIEF daemon ({mode}) restarted (PID {st['pid']})."
             if ok
-            else "Failed to restart BRIEF daemon."
+            else f"Failed to restart BRIEF daemon ({mode})."
         )
         return 0 if ok else 1
     if action == "run":
-        ok = run_daemon_loop(cfg, max_ticks=args.max_ticks)
+        ok = run_daemon_loop(cfg, max_ticks=args.max_ticks, mode=mode)
         return 0 if ok else 1
     return 1
 
@@ -779,6 +787,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Daemon lifecycle action (default: status).",
     )
     p_daemon.add_argument("--json", action="store_true", help="Output JSON (for status).")
+    p_daemon.add_argument(
+        "--mode",
+        choices=("all", "reader", "gate"),
+        default=None,
+        help="Runtime privilege mode ('all', 'reader', or 'gate'; defaults to config.runtime_mode).",
+    )
     p_daemon.add_argument(
         "--dry-run",
         action="store_true",

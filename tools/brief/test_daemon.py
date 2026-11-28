@@ -17,20 +17,30 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools.brief import cli, daemon
-from tools.brief.config import DEFAULT_CHANNEL_ID, BriefConfig, set_kill_switch
+from tools.brief.config import (
+    DEFAULT_CHANNEL_ID,
+    BriefConfig,
+    set_kill_switch,
+    write_outbox_spool_atomic,
+    write_receipt_spool_atomic,
+)
 from tools.brief.daemon import (
     BriefDaemonRunner,
     BriefDeliveryGate,
     deferred_deliveries_path,
     delivery_budget_path,
+    drain_outbox_spool,
     get_daemon_pid,
     get_daemon_status,
+    ingest_pending_receipts,
     is_quiet_hours,
     is_quiet_hours_bypass_eligible,
     lock_file_path,
+    log_file_path,
     pid_file_path,
     run_daemon_loop,
     should_deliver_response,
+    start_daemon_background,
 )
 from tools.brief.harness import DryRunHarness
 from tools.brief.queue import BriefQueue
@@ -44,12 +54,14 @@ _PT = ZoneInfo("America/Los_Angeles")
 def _make_cfg(
     tmp_path: Path,
     *,
+    runtime_mode: str = "all",
     dry_run: bool = True,
     max_proactive: int = 0,
     quiet_start: str = "22:00",
     quiet_end: str = "07:00",
 ) -> BriefConfig:
     return BriefConfig(
+        runtime_mode=runtime_mode,
         allowlisted_emails=["owner@example.com"],
         gmail_interval_seconds=120,
         calendar_interval_seconds=300,
@@ -1083,4 +1095,530 @@ def test_delivery_gate_unlimited_when_default_or_non_positive_and_flush_caps_whe
     assert flushed_pos["remaining"] == 1
     assert flushed_pos["skipped"] == "budget_exhausted"
     assert len(sent_pos) == 2
+
+
+def test_split_mode_isolated_pid_lock_log_paths_and_cli_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = _make_cfg(tmp_path)
+
+    assert pid_file_path(cfg) == cfg.state_dir / "brief_daemon.pid"
+    assert lock_file_path(cfg) == cfg.state_dir / "brief_daemon.lock"
+    assert log_file_path(cfg) == cfg.state_dir / "brief_daemon.log"
+
+    assert pid_file_path(cfg, mode="reader") == cfg.state_dir / "brief_daemon_reader.pid"
+    assert lock_file_path(cfg, mode="reader") == cfg.state_dir / "brief_daemon_reader.lock"
+    assert log_file_path(cfg, mode="reader") == cfg.state_dir / "brief_daemon_reader.log"
+
+    assert pid_file_path(cfg, mode="gate") == cfg.state_dir / "brief_daemon_gate.pid"
+    assert lock_file_path(cfg, mode="gate") == cfg.state_dir / "brief_daemon_gate.lock"
+    assert log_file_path(cfg, mode="gate") == cfg.state_dir / "brief_daemon_gate.log"
+
+    with pytest.raises(ValueError, match="Invalid daemon mode"):
+        pid_file_path(cfg, mode="invalid")
+    with pytest.raises(ValueError, match="Invalid daemon mode"):
+        BriefDaemonRunner(cfg, mode="invalid")
+
+    # Fake /proc entries verify mode-scoped singleton PID matching.
+    fake_proc = tmp_path / "proc"
+    for proc_pid, argv_tokens in (
+        (201, [sys.executable, "/workspace/tools/brief/daemon.py", "run", "--mode", "reader"]),
+        (202, [sys.executable, "/workspace/tools/brief/daemon.py", "run", "--mode", "gate"]),
+        (203, [sys.executable, "/workspace/tools/brief/daemon.py", "run"]),
+    ):
+        pdir = fake_proc / str(proc_pid)
+        pdir.mkdir(parents=True)
+        (pdir / "status").write_text(f"Name:\tpython3\nTgid:\t{proc_pid}\n", encoding="utf-8")
+        (pdir / "cmdline").write_bytes(b"\x00".join(t.encode("utf-8") for t in argv_tokens) + b"\x00")
+
+    assert get_daemon_pid(cfg, mode="reader", proc_root=fake_proc) == 201
+    assert get_daemon_pid(cfg, mode="gate", proc_root=fake_proc) == 202
+    assert get_daemon_pid(cfg, mode="all", proc_root=fake_proc) == 203
+    assert get_daemon_status(cfg, mode="reader", proc_root=fake_proc)["mode"] == "reader"
+    assert get_daemon_status(cfg, mode="gate", proc_root=fake_proc)["mode"] == "gate"
+
+    # Both reader and gate locks can coexist in the same state_dir.
+    reader_lock = acquire_singleton_lock(lock_file_path(cfg, mode="reader"))
+    gate_lock = acquire_singleton_lock(lock_file_path(cfg, mode="gate"))
+    assert reader_lock is not None
+    assert gate_lock is not None
+    try:
+        assert get_daemon_status(cfg, mode="reader")["lock_held"] is True
+        assert get_daemon_status(cfg, mode="gate")["lock_held"] is True
+        assert get_daemon_status(cfg, mode="all")["lock_held"] is False
+    finally:
+        release_singleton_lock(reader_lock)
+        release_singleton_lock(gate_lock)
+
+    # start_daemon_background passes --mode <mode> only when mode != 'all'.
+    launched_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.returncode = 0
+
+        def poll(self) -> int | None:
+            return None
+
+    def _fake_popen(cmd: list[str], **_kw: Any) -> _FakeProc:
+        launched_cmds.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr(daemon.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(daemon, "_find_mode_daemon_pids", lambda *_a, **_kw: [])
+    monkeypatch.setattr(daemon, "_terminate_pids", lambda *_a, **_kw: [])
+    monkeypatch.setattr(daemon, "get_daemon_pid", lambda _c, **_kw: 999)
+    # First check in start_daemon_background must see no running pid, then poll sees 999.
+    pid_calls = {"n": 0}
+
+    def _staged_get_pid(_c: BriefConfig, **_kw: Any) -> int | None:
+        pid_calls["n"] += 1
+        return None if pid_calls["n"] % 2 == 1 else 999
+
+    monkeypatch.setattr(daemon, "get_daemon_pid", _staged_get_pid)
+    assert start_daemon_background(cfg, mode="reader") is True
+    assert start_daemon_background(cfg, mode="gate") is True
+    assert start_daemon_background(cfg, mode="all") is True
+
+    assert "--mode" in launched_cmds[0]
+    assert launched_cmds[0][launched_cmds[0].index("--mode") + 1] == "reader"
+    assert "--mode" in launched_cmds[1]
+    assert launched_cmds[1][launched_cmds[1].index("--mode") + 1] == "gate"
+    assert "--mode" not in launched_cmds[2]
+
+    # Restore real get_daemon_pid for CLI tests.
+    monkeypatch.undo()
+
+    assert (
+        cli.main(
+            [
+                "--state-dir",
+                str(cfg.state_dir),
+                "--memory-dir",
+                str(cfg.memory_dir),
+                "daemon",
+                "status",
+                "--mode",
+                "reader",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    cli_st = json.loads(capsys.readouterr().out)
+    assert cli_st["mode"] == "reader"
+    assert cli_st["pid_file"].endswith("brief_daemon_reader.pid")
+
+    assert (
+        daemon.main(
+            [
+                "json",
+                "--state-dir",
+                str(cfg.state_dir),
+                "--memory-dir",
+                str(cfg.memory_dir),
+                "--mode",
+                "gate",
+            ]
+        )
+        == 0
+    )
+    daemon_st = json.loads(capsys.readouterr().out)
+    assert daemon_st["mode"] == "gate"
+    assert daemon_st["lock_file"].endswith("brief_daemon_gate.lock")
+
+
+def test_daemon_runner_reader_mode_no_gate_db_or_discord(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Reader mode must never make Discord HTTP calls")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_urlopen)
+
+    cfg = _make_cfg(
+        tmp_path,
+        runtime_mode="reader",
+        dry_run=False,
+        quiet_start="00:00",
+        quiet_end="00:00",
+    )
+    t0 = _pt_ts(2026, 11, 24, 10, 0)
+
+    class _NoopWatcher:
+        def poll_once(self) -> dict[str, Any]:
+            return {"status": "ok", "enqueued": 0}
+
+    class _SplitRouter:
+        def __init__(self, queue: BriefQueue) -> None:
+            self._queue = queue
+            self._idx = 0
+
+        def process_one(self, *, now: float | None = None) -> dict[str, Any] | None:
+            del now
+            self._idx += 1
+            if self._idx == 1:
+                ev_id = self._queue.enqueue_event(
+                    source="gmail",
+                    key="thread-inform",
+                    target_tag="intake/gmail/thread-inform",
+                    external_id="msg-inform",
+                    sender="owner@example.com",
+                    body="Update on project",
+                    received_at=t0 - 10,
+                )
+                return {
+                    "status": "done",
+                    "event_id": ev_id,
+                    "source": "gmail",
+                    "tag": "intake/gmail/thread-inform",
+                    "response": "INFORM: Project update ready.",
+                }
+            if self._idx == 2:
+                ev_id = self._queue.enqueue_event(
+                    source="gmail",
+                    key="thread-ignore",
+                    target_tag="intake/gmail/thread-ignore",
+                    external_id="msg-ignore",
+                    sender="promo@example.net",
+                    body="Sale",
+                    received_at=t0 - 5,
+                )
+                return {
+                    "status": "done",
+                    "event_id": ev_id,
+                    "source": "gmail",
+                    "tag": "intake/gmail/thread-ignore",
+                    "response": "IGNORE",
+                }
+            return None
+
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+    runner = BriefDaemonRunner(
+        cfg,
+        queue=queue,
+        gmail_watcher=_NoopWatcher(),  # type: ignore[arg-type]
+        calendar_watcher=_NoopWatcher(),  # type: ignore[arg-type]
+        router=_SplitRouter(queue),  # type: ignore[arg-type]
+        now_fn=lambda: t0,
+    )
+    runner._last_morning_brief_date = "2026-11-24"
+    runner._last_daily_review_date = "2026-11-24"
+
+    assert runner.delivery_gate is None
+    assert runner.approval_gate is None
+    assert runner._watchdog_fn is None
+    assert not cfg.gate_db_path.exists()
+
+    # Stage a pending receipt for reader to ingest on tick.
+    write_receipt_spool_atomic(
+        cfg.receipts_pending_dir,
+        proposal_id="prop-reader-test",
+        status="executed",
+        action="calendar.create",
+        target_tag="intake/gmail/thread-inform",
+        external_id="gate-receipt:prop-reader-test:executed",
+        sender="brief-gate",
+        body="[GATE RECEIPT] executed",
+        received_at=t0 - 1,
+        payload={"proposal_id": "prop-reader-test", "status": "executed"},
+    )
+
+    tick = runner.run_tick(now=t0)
+    assert tick["mode"] == "reader"
+    assert tick["errors"] == {}
+    assert tick["routed"] == 2
+    assert tick["delivered"] == 0
+    assert tick["spooled"] == 1
+    assert tick["receipts"]["enqueued"] == 1
+    assert tick["receipts"]["archived"] == 1
+
+    # Only non-IGNORE response was spooled to outbox/pending/.
+    spooled_files = list(cfg.outbox_pending_dir.glob("*.json"))
+    assert len(spooled_files) == 1
+    spooled_payload = json.loads(spooled_files[0].read_text(encoding="utf-8"))
+    assert spooled_payload["kind"] == "delivery"
+    assert spooled_payload["text"] == "INFORM: Project update ready."
+    assert spooled_payload["event"]["sender"] == "owner@example.com"
+    assert spooled_payload["event"]["trusted"] is True
+
+    # Reader touched reader.hb and NEVER touched gate.db, gate.hb, or delivery files.
+    reader_hb = cfg.heartbeats_dir / "reader.hb"
+    assert reader_hb.is_file()
+    assert float(reader_hb.read_text(encoding="utf-8").strip()) == pytest.approx(t0)
+    assert not (cfg.heartbeats_dir / "gate.hb").exists()
+    assert not cfg.gate_db_path.exists()
+    assert not delivery_budget_path(cfg).exists()
+    assert not deferred_deliveries_path(cfg).exists()
+
+
+def test_daemon_runner_gate_mode_no_inbox_db_or_watchers(tmp_path: Path) -> None:
+    cfg = _make_cfg(
+        tmp_path,
+        runtime_mode="gate",
+        dry_run=True,
+        max_proactive=5,
+        quiet_start="22:00",
+        quiet_end="07:00",
+    )
+    t0 = _pt_ts(2026, 11, 24, 10, 0)
+
+    sent: list[tuple[int, str]] = []
+    fail_send = False
+
+    def _post(ch: int, msg: str) -> bool:
+        if fail_send:
+            return False
+        sent.append((ch, msg))
+        return True
+
+    watchdog_calls: list[tuple[Any, Any, dict[str, Any]]] = []
+
+    def _fake_watchdog(c: BriefConfig, q: Any, **kw: Any) -> dict[str, Any]:
+        watchdog_calls.append((c, q, kw))
+        return {"healthy": True}
+
+    delivery_gate = BriefDeliveryGate(cfg, post_fn=_post, now_fn=lambda: t0)
+    runner = BriefDaemonRunner(
+        cfg,
+        delivery_gate=delivery_gate,
+        watchdog_fn=_fake_watchdog,
+        now_fn=lambda: t0,
+    )
+
+    assert runner.queue is None
+    assert runner.cursors is None
+    assert runner.gmail_watcher is None
+    assert runner.calendar_watcher is None
+    assert runner.router is None
+    assert runner.approval_gate is not None
+    assert runner.approval_gate.queue is None
+    assert not cfg.db_path.exists()
+    assert not cfg.cursors_path.exists()
+
+    # Spool one delivery, one alert, and one malformed JSON into outbox/pending/.
+    write_outbox_spool_atomic(
+        cfg.outbox_pending_dir,
+        text="INFORM: Package arrived",
+        kind="delivery",
+        tag="intake/gmail/pkg",
+        event={"id": 1, "source": "gmail", "sender": "notify@example.com"},
+        now=t0 - 10,
+    )
+    write_outbox_spool_atomic(
+        cfg.outbox_pending_dir,
+        text="[BRIEF Alert] Token refresh failed",
+        kind="alert",
+        urgent=True,
+        now=t0 - 5,
+    )
+    (cfg.outbox_pending_dir / "9999999999999-bad.json").write_text("{not json", encoding="utf-8")
+
+    tick = runner.run_tick(now=t0)
+    assert tick["mode"] == "gate"
+    assert tick["errors"] == {}
+    assert tick["delivered"] == 2
+    assert tick["outbox"]["scanned"] == 3
+    assert tick["outbox"]["delivered"] == 2
+    assert tick["outbox"]["archived"] == 3
+    assert len(tick["outbox"]["errors"]) == 1
+    assert len(sent) == 2
+    assert sent[0][1] == "INFORM: Package arrived"
+    assert sent[1][1] == "[BRIEF Alert] Token refresh failed"
+    assert list(cfg.outbox_pending_dir.glob("*.json")) == []
+    assert (cfg.outbox_archive_dir / "9999999999999-bad.invalid.json").is_file()
+
+    # Transient send failure retains outbox file for retry.
+    fail_send = True
+    failed_path = write_outbox_spool_atomic(
+        cfg.outbox_pending_dir,
+        text="INFORM: Retry me",
+        kind="delivery",
+        event={"id": 2, "source": "gmail"},
+        now=t0 + 1,
+    )
+    retry_res = drain_outbox_spool(
+        cfg.outbox_pending_dir,
+        cfg.outbox_archive_dir,
+        delivery_gate,
+        now=t0 + 2,
+    )
+    assert retry_res["delivered"] == 0
+    assert retry_res["archived"] == 0
+    assert len(retry_res["errors"]) == 1
+    assert failed_path.is_file()
+
+    # Watchdog received queue=None, gate.hb was touched, inbox.db & cursors.json remain absent.
+    assert len(watchdog_calls) == 1
+    assert watchdog_calls[0][1] is None
+    gate_hb = cfg.heartbeats_dir / "gate.hb"
+    assert gate_hb.is_file()
+    assert float(gate_hb.read_text(encoding="utf-8").strip()) == pytest.approx(t0)
+    assert not (cfg.heartbeats_dir / "reader.hb").exists()
+    assert not cfg.db_path.exists()
+    assert not cfg.cursors_path.exists()
+
+
+def test_split_mode_end_to_end_handoff(tmp_path: Path) -> None:
+    from tools.brief.gate import BriefApprovalGate, write_proposal_atomic
+
+    reader_cfg = _make_cfg(
+        tmp_path,
+        runtime_mode="reader",
+        dry_run=True,
+        quiet_start="22:00",
+        quiet_end="07:00",
+    )
+    gate_cfg = _make_cfg(
+        tmp_path,
+        runtime_mode="gate",
+        dry_run=True,
+        quiet_start="22:00",
+        quiet_end="07:00",
+    )
+    t0 = _pt_ts(2026, 11, 24, 11, 0)
+
+    class _NoopWatcher:
+        def poll_once(self) -> dict[str, Any]:
+            return {"status": "ok", "enqueued": 0}
+
+    class _ProposalRouter:
+        def __init__(self, queue: BriefQueue) -> None:
+            self._queue = queue
+            self._done = False
+
+        def process_one(self, *, now: float | None = None) -> dict[str, Any] | None:
+            del now
+            if self._done:
+                return None
+            self._done = True
+            ev = self._queue.claim_next_event(now=t0)
+            if ev is None:
+                return None
+            write_proposal_atomic(
+                reader_cfg.proposals_pending_dir,
+                {
+                    "id": "prop-e2e-1",
+                    "action": "calendar.create",
+                    "args": {
+                        "summary": "Dentist Checkup",
+                        "start": "2026-11-26T09:00:00-08:00",
+                        "end": "2026-11-26T10:00:00-08:00",
+                    },
+                    "reason": "Requested in email.",
+                    "expires_at": "2026-11-27T18:00:00-08:00",
+                    "from_session": ev["target_tag"],
+                    "urgent": False,
+                },
+            )
+            self._queue.mark_done(int(ev["id"]), now=t0)
+            return {
+                "status": "done",
+                "event_id": ev["id"],
+                "source": ev["source"],
+                "tag": ev["target_tag"],
+                "response": "PROPOSE: Staged Dentist Checkup for Thu Nov 26.",
+            }
+
+    reader_queue = BriefQueue(reader_cfg.db_path, allowlisted_senders=reader_cfg.allowlisted_emails)
+    reader_queue.init_db()
+    reader_queue.enqueue_event(
+        source="gmail",
+        key="thread-dentist",
+        target_tag="intake/gmail/thread-dentist",
+        external_id="msg-dentist-1",
+        sender="owner@example.com",
+        body="Book dentist checkup for Nov 26 9am",
+        received_at=t0 - 10,
+    )
+
+    reader_runner = BriefDaemonRunner(
+        reader_cfg,
+        queue=reader_queue,
+        gmail_watcher=_NoopWatcher(),  # type: ignore[arg-type]
+        calendar_watcher=_NoopWatcher(),  # type: ignore[arg-type]
+        router=_ProposalRouter(reader_queue),  # type: ignore[arg-type]
+        now_fn=lambda: t0,
+    )
+    reader_runner._last_morning_brief_date = "2026-11-24"
+    reader_runner._last_daily_review_date = "2026-11-24"
+
+    # 1. Reader tick routes email -> spools outbox delivery + proposal JSON.
+    r_tick1 = reader_runner.run_tick(now=t0)
+    assert r_tick1["errors"] == {}
+    assert r_tick1["spooled"] == 1
+    assert len(list(reader_cfg.outbox_pending_dir.glob("*.json"))) == 1
+    assert len(list(reader_cfg.proposals_pending_dir.glob("*.json"))) == 1
+    assert not gate_cfg.gate_db_path.exists()
+
+    sent: list[tuple[int, str]] = []
+    staged_cards: list[dict[str, Any]] = []
+    gate = BriefApprovalGate(
+        gate_cfg,
+        stage_card_fn=lambda **kw: staged_cards.append(kw)
+        or {"decision_id": f"dec-{kw['payload']['proposal_id']}"},
+        now_fn=lambda: t0 + 2.0,
+    )
+    gate_runner = BriefDaemonRunner(
+        gate_cfg,
+        delivery_gate=BriefDeliveryGate(
+            gate_cfg,
+            post_fn=lambda ch, msg: sent.append((ch, msg)) or True,
+            now_fn=lambda: t0 + 2.0,
+        ),
+        approval_gate=gate,
+        watchdog_fn=lambda _c, _q, **_kw: {"healthy": True},
+        now_fn=lambda: t0 + 2.0,
+    )
+
+    # 2. Gate tick drains outbox to Discord and stages proposal in gate.db.
+    g_tick1 = gate_runner.run_tick(now=t0 + 2.0)
+    assert g_tick1["errors"] == {}
+    assert g_tick1["delivered"] == 1
+    assert g_tick1["gate"]["staged"] == 1
+    assert g_tick1["gate"]["staged_ids"] == ["prop-e2e-1"]
+    assert len(sent) == 1
+    assert "Dentist Checkup" in sent[0][1]
+    assert len(staged_cards) == 1
+    assert list(gate_cfg.outbox_pending_dir.glob("*.json")) == []
+    assert len(list(gate_cfg.outbox_archive_dir.glob("*.json"))) == 1
+
+    # 3. Gate approves proposal -> writes receipt spool to receipts/pending/.
+    approve_res = gate.approve_proposal("prop-e2e-1")
+    assert approve_res["ok"] is True
+    assert len(list(gate_cfg.receipts_pending_dir.glob("*.json"))) == 1
+
+    # 4. Reader tick ingests receipt into inbox.db and archives receipt file.
+    r_tick2 = reader_runner.run_tick(now=t0 + 5.0)
+    assert r_tick2["errors"] == {}
+    assert r_tick2["receipts"]["enqueued"] == 1
+    assert r_tick2["receipts"]["archived"] == 1
+    assert list(reader_cfg.receipts_pending_dir.glob("*.json")) == []
+    assert len(list(reader_cfg.receipts_archive_dir.glob("*.json"))) == 1
+
+    with reader_queue._tx() as conn:
+        receipt_row = conn.execute(
+            "SELECT source, key, target_tag, sender, trusted, body FROM events WHERE key = ?",
+            ("gate-receipt:prop-e2e-1",),
+        ).fetchone()
+    assert receipt_row is not None
+    assert receipt_row["source"] == "internal"
+    assert receipt_row["target_tag"] == "intake/gmail/thread-dentist"
+    assert receipt_row["sender"] == "brief-gate"
+    assert bool(receipt_row["trusted"]) is True
+    assert "prop-e2e-1" in receipt_row["body"]
+
+    # Re-ingesting duplicate receipt is idempotent.
+    dup_res = ingest_pending_receipts(
+        reader_cfg.receipts_pending_dir,
+        reader_cfg.receipts_archive_dir,
+        reader_queue,
+    )
+    assert dup_res["scanned"] == 0
+    assert dup_res["enqueued"] == 0
+
 

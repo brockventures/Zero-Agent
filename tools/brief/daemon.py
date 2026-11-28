@@ -16,7 +16,8 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -28,11 +29,13 @@ if str(_REPO_ROOT) not in sys.path:
 
 from tools.brief.config import (
     DEFAULT_SECRETS_PATH,
+    VALID_RUNTIME_MODES,
     BriefConfig,
     _normalize_email,
     ensure_memory_scaffold,
     is_kill_switch_active,
     touch_heartbeat,
+    write_outbox_spool_atomic,
 )
 
 if TYPE_CHECKING:
@@ -51,10 +54,9 @@ from tools.brief.watchdog import (
 from tools.brief.watchers import CalendarWatcher, CursorStore, GmailWatcher
 from tools.daemon_singleton import (
     acquire_singleton_lock,
+    find_live_daemon_pids,
     is_lock_held,
-    reconcile_live_daemon_pid,
     release_singleton_lock,
-    terminate_duplicate_daemons,
 )
 
 logger = logging.getLogger(__name__)
@@ -66,6 +68,7 @@ _WATCHDOG_INTERVAL_SECONDS = 900.0
 _MAX_ROUTER_DRAIN_PER_TICK = 50
 _MORNING_BRIEF_HOUR_PT = 7
 _DAILY_REVIEW_HOUR_PT = 18
+_NO_GATE_STORE = object()
 
 _IGNORE_PREFIX_RE = re.compile(
     r"^(?:\*{0,2})(?:IGNORE|\[NO_REPLY\]|NO_REPLY)(?:\*{0,2})(?:[:\s\-!.]|$)",
@@ -106,16 +109,31 @@ def _resolve_cfg(
     )
 
 
-def pid_file_path(cfg: BriefConfig) -> Path:
-    return cfg.state_dir / "brief_daemon.pid"
+def _resolve_mode(cfg: BriefConfig, mode: str | None = None) -> str:
+    raw = cfg.runtime_mode if mode is None else mode
+    normalized = str(raw or "").strip().lower()
+    if normalized not in VALID_RUNTIME_MODES:
+        raise ValueError(
+            f"Invalid daemon mode {raw!r}; expected one of {sorted(VALID_RUNTIME_MODES)}"
+        )
+    return normalized
 
 
-def lock_file_path(cfg: BriefConfig) -> Path:
-    return cfg.state_dir / "brief_daemon.lock"
+def _daemon_file_stem(cfg: BriefConfig, mode: str | None = None) -> str:
+    resolved_mode = _resolve_mode(cfg, mode)
+    return "brief_daemon" if resolved_mode == "all" else f"brief_daemon_{resolved_mode}"
 
 
-def log_file_path(cfg: BriefConfig) -> Path:
-    return cfg.state_dir / "brief_daemon.log"
+def pid_file_path(cfg: BriefConfig, mode: str | None = None) -> Path:
+    return cfg.state_dir / f"{_daemon_file_stem(cfg, mode)}.pid"
+
+
+def lock_file_path(cfg: BriefConfig, mode: str | None = None) -> Path:
+    return cfg.state_dir / f"{_daemon_file_stem(cfg, mode)}.lock"
+
+
+def log_file_path(cfg: BriefConfig, mode: str | None = None) -> Path:
+    return cfg.state_dir / f"{_daemon_file_stem(cfg, mode)}.log"
 
 
 def delivery_budget_path(cfg: BriefConfig) -> Path:
@@ -712,13 +730,237 @@ class BriefDeliveryGate:
         }
 
 
+def _archive_spool_file(
+    src_path: Path,
+    archive_dir: Path,
+    *,
+    suffix: str | None = None,
+) -> Path:
+    """Atomically move a processed spool file into `archive_dir` without overwriting."""
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    target_name = f"{src_path.stem}{suffix}" if suffix else src_path.name
+    dst_path = archive_dir / target_name
+    if dst_path.exists():
+        stem = dst_path.stem
+        ext = dst_path.suffix
+        dst_path = archive_dir / f"{stem}.{int(time.time() * 1000)}.{uuid.uuid4().hex[:6]}{ext}"
+    os.replace(src_path, dst_path)
+    return dst_path
+
+
+def _iter_pending_spool_files(pending_dir: Path) -> list[Path]:
+    if not pending_dir.is_dir():
+        return []
+    return [
+        entry
+        for entry in sorted(pending_dir.iterdir(), key=lambda p: p.name)
+        if entry.is_file()
+        and not entry.name.startswith(".")
+        and not entry.name.endswith(".tmp")
+        and entry.suffix.lower() == ".json"
+    ]
+
+
+def drain_outbox_spool(
+    outbox_pending_dir: Path | str,
+    outbox_archive_dir: Path | str,
+    delivery_gate: BriefDeliveryGate,
+    *,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Drain `outbox/pending/*.json` via `BriefDeliveryGate` and archive processed files."""
+    pending_dir = Path(outbox_pending_dir)
+    archive_dir = Path(outbox_archive_dir)
+    summary: dict[str, Any] = {
+        "scanned": 0,
+        "delivered": 0,
+        "deferred": 0,
+        "skipped": 0,
+        "archived": 0,
+        "errors": [],
+    }
+    for entry in _iter_pending_spool_files(pending_dir):
+        summary["scanned"] += 1
+        try:
+            data = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            summary["errors"].append(f"{entry.name}: malformed outbox JSON: {exc}")
+            try:
+                _archive_spool_file(entry, archive_dir, suffix=".invalid.json")
+                summary["archived"] += 1
+            except OSError as arch_exc:
+                summary["errors"].append(f"{entry.name}: archive failed: {arch_exc}")
+            continue
+
+        if not isinstance(data, Mapping):
+            summary["errors"].append(f"{entry.name}: outbox JSON root must be an object")
+            try:
+                _archive_spool_file(entry, archive_dir, suffix=".invalid.json")
+                summary["archived"] += 1
+            except OSError as arch_exc:
+                summary["errors"].append(f"{entry.name}: archive failed: {arch_exc}")
+            continue
+
+        kind = str(data.get("kind") or "delivery").strip().lower() or "delivery"
+        text = str(data.get("text") or "")
+        tag = str(data.get("tag") or "").strip()
+        urgent = bool(data.get("urgent", False))
+        raw_event = data.get("event")
+        event = dict(raw_event) if isinstance(raw_event, Mapping) else None
+
+        if not text.strip():
+            summary["skipped"] += 1
+            try:
+                _archive_spool_file(entry, archive_dir)
+                summary["archived"] += 1
+            except OSError as arch_exc:
+                summary["errors"].append(f"{entry.name}: archive failed: {arch_exc}")
+            continue
+
+        try:
+            if kind == "alert":
+                formatted = _format_discord_message(text)
+                if not formatted:
+                    summary["skipped"] += 1
+                    _archive_spool_file(entry, archive_dir)
+                    summary["archived"] += 1
+                    continue
+                if not delivery_gate._dispatch_discord(formatted):
+                    summary["errors"].append(f"{entry.name}: alert dispatch failed")
+                    continue
+                summary["delivered"] += 1
+                _archive_spool_file(entry, archive_dir)
+                summary["archived"] += 1
+            elif kind == "delivery":
+                res = delivery_gate.deliver(
+                    text,
+                    tag=tag,
+                    event=event,
+                    urgent=urgent,
+                    now=now,
+                )
+                status = str(res.get("status") or "")
+                if res.get("delivered"):
+                    summary["delivered"] += 1
+                    _archive_spool_file(entry, archive_dir)
+                    summary["archived"] += 1
+                elif status == "deferred_quiet_hours":
+                    summary["deferred"] += 1
+                    _archive_spool_file(entry, archive_dir)
+                    summary["archived"] += 1
+                elif status in {"suppressed_ignore", "suppressed_budget"}:
+                    summary["skipped"] += 1
+                    _archive_spool_file(entry, archive_dir)
+                    summary["archived"] += 1
+                else:
+                    summary["errors"].append(f"{entry.name}: {status or 'delivery_failed'}")
+            else:
+                summary["errors"].append(f"{entry.name}: unknown outbox kind {kind!r}")
+                summary["skipped"] += 1
+                _archive_spool_file(entry, archive_dir, suffix=".invalid.json")
+                summary["archived"] += 1
+        except Exception as exc:
+            logger.exception("Failed draining outbox spool %s", entry.name)
+            summary["errors"].append(f"{entry.name}: {exc}")
+
+    return summary
+
+
+def ingest_pending_receipts(
+    receipts_pending_dir: Path | str,
+    receipts_archive_dir: Path | str,
+    queue: BriefQueue,
+) -> dict[str, Any]:
+    """Ingest `receipts/pending/*.json` into `BriefQueue` idempotently and archive."""
+    pending_dir = Path(receipts_pending_dir)
+    archive_dir = Path(receipts_archive_dir)
+    summary: dict[str, Any] = {
+        "scanned": 0,
+        "enqueued": 0,
+        "duplicates": 0,
+        "archived": 0,
+        "errors": [],
+    }
+    for entry in _iter_pending_spool_files(pending_dir):
+        summary["scanned"] += 1
+        try:
+            data = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            summary["errors"].append(f"{entry.name}: malformed receipt JSON: {exc}")
+            try:
+                _archive_spool_file(entry, archive_dir, suffix=".invalid.json")
+                summary["archived"] += 1
+            except OSError as arch_exc:
+                summary["errors"].append(f"{entry.name}: archive failed: {arch_exc}")
+            continue
+
+        if not isinstance(data, Mapping):
+            summary["errors"].append(f"{entry.name}: receipt JSON root must be an object")
+            try:
+                _archive_spool_file(entry, archive_dir, suffix=".invalid.json")
+                summary["archived"] += 1
+            except OSError as arch_exc:
+                summary["errors"].append(f"{entry.name}: archive failed: {arch_exc}")
+            continue
+
+        proposal_id = str(data.get("proposal_id") or "").strip()
+        status = str(data.get("status") or "").strip()
+        source = str(data.get("source") or "internal").strip() or "internal"
+        key = str(
+            data.get("key")
+            or (f"gate-receipt:{proposal_id}" if proposal_id else entry.stem)
+        ).strip()
+        target_tag = str(data.get("target_tag") or "").strip() or "internal/gate-receipt"
+        external_id = str(data.get("external_id") or "").strip()
+        if not external_id:
+            external_id = (
+                f"gate-receipt:{proposal_id}:{status}"
+                if proposal_id
+                else f"gate-receipt:{entry.stem}"
+            )
+        sender = str(data.get("sender") or "brief-gate").strip() or "brief-gate"
+        body = str(data.get("body") or "")
+        if not body and data.get("payload") is not None:
+            body = json.dumps(data.get("payload"), indent=2, sort_keys=True, ensure_ascii=False)
+        raw_received_at = data.get("received_at")
+        received_at = (
+            float(raw_received_at)
+            if isinstance(raw_received_at, (int, float))
+            and not isinstance(raw_received_at, bool)
+            else None
+        )
+
+        try:
+            ev_id = queue.enqueue_event(
+                source=source,
+                key=key,
+                target_tag=target_tag,
+                external_id=external_id,
+                sender=sender,
+                body=body,
+                received_at=received_at,
+            )
+            if ev_id is not None:
+                summary["enqueued"] += 1
+            else:
+                summary["duplicates"] += 1
+            _archive_spool_file(entry, archive_dir)
+            summary["archived"] += 1
+        except Exception as exc:
+            logger.exception("Failed ingesting receipt spool %s", entry.name)
+            summary["errors"].append(f"{entry.name}: {exc}")
+
+    return summary
+
+
 class BriefDaemonRunner:
-    """Single-process coordinator running BRIEF watchers, timers, router, and watchdog."""
+    """Single-process or split-privilege coordinator running BRIEF ticks."""
 
     def __init__(
         self,
         config: BriefConfig,
         *,
+        mode: str | None = None,
         queue: BriefQueue | None = None,
         cursors: CursorStore | None = None,
         gmail_watcher: GmailWatcher | None = None,
@@ -730,58 +972,76 @@ class BriefDaemonRunner:
         now_fn: Callable[[], float] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
-        self.config = config
+        self.mode = _resolve_mode(config, mode)
+        effective_config = (
+            config
+            if config.runtime_mode == self.mode
+            else replace(config, runtime_mode=self.mode)
+        )
+        self.config = effective_config
         self._now_fn = now_fn or time.time
         self._sleep_fn = sleep_fn or time.sleep
 
-        self.queue = queue or BriefQueue(
-            config.db_path,
-            allowlisted_senders=config.allowlisted_emails,
-        )
-        self.queue.init_db()
-        ensure_memory_scaffold(config.memory_dir)
+        self.queue: BriefQueue | None = None
+        self.cursors: CursorStore | None = None
+        self.gmail_watcher: GmailWatcher | None = None
+        self.calendar_watcher: CalendarWatcher | None = None
+        self.router: BriefRouter | None = None
+        self.delivery_gate: BriefDeliveryGate | None = None
+        self.approval_gate: BriefApprovalGate | None = None
+        self._watchdog_fn: Callable[..., dict[str, Any]] | None = None
 
-        self.cursors = cursors or CursorStore(config.cursors_path)
-        self.gmail_watcher = gmail_watcher or GmailWatcher(
-            self.queue,
-            self.cursors,
-            config,
-            now_fn=self._now_fn,
-            sleep_fn=self._sleep_fn,
-        )
-        self.calendar_watcher = calendar_watcher or CalendarWatcher(
-            self.queue,
-            self.cursors,
-            config,
-            now_fn=self._now_fn,
-            sleep_fn=self._sleep_fn,
-        )
-        if router is not None:
-            self.router = router
-        else:
-            harness = DryRunHarness() if config.dry_run else None
-            self.router = BriefRouter(
-                config,
-                queue=self.queue,
-                harness=harness,
+        if self.mode in {"all", "reader"}:
+            self.queue = queue or BriefQueue(
+                effective_config.db_path,
+                allowlisted_senders=effective_config.allowlisted_emails,
+            )
+            self.queue.init_db()
+            ensure_memory_scaffold(effective_config.memory_dir)
+
+            self.cursors = cursors or CursorStore(effective_config.cursors_path)
+            self.gmail_watcher = gmail_watcher or GmailWatcher(
+                self.queue,
+                self.cursors,
+                effective_config,
+                now_fn=self._now_fn,
+                sleep_fn=self._sleep_fn,
+            )
+            self.calendar_watcher = calendar_watcher or CalendarWatcher(
+                self.queue,
+                self.cursors,
+                effective_config,
+                now_fn=self._now_fn,
+                sleep_fn=self._sleep_fn,
+            )
+            if router is not None:
+                self.router = router
+            else:
+                harness = DryRunHarness() if effective_config.dry_run else None
+                self.router = BriefRouter(
+                    effective_config,
+                    queue=self.queue,
+                    harness=harness,
+                    now_fn=self._now_fn,
+                )
+
+        if self.mode in {"all", "gate"}:
+            self.delivery_gate = delivery_gate or BriefDeliveryGate(
+                effective_config,
                 now_fn=self._now_fn,
             )
+            if approval_gate is not None:
+                self.approval_gate = approval_gate
+            else:
+                from tools.brief.gate import BriefApprovalGate
 
-        self.delivery_gate = delivery_gate or BriefDeliveryGate(
-            config,
-            now_fn=self._now_fn,
-        )
-        if approval_gate is not None:
-            self.approval_gate = approval_gate
-        else:
-            from tools.brief.gate import BriefApprovalGate
-
-            self.approval_gate = BriefApprovalGate(
-                config,
-                queue=self.queue,
-                now_fn=self._now_fn,
-            )
-        self._watchdog_fn = watchdog_fn or run_watchdog
+                gate_queue = self.queue if self.mode == "all" else None
+                self.approval_gate = BriefApprovalGate(
+                    effective_config,
+                    queue=gate_queue,
+                    now_fn=self._now_fn,
+                )
+            self._watchdog_fn = watchdog_fn or run_watchdog
 
         self._last_gmail_at: float | None = None
         self._last_calendar_at: float | None = None
@@ -818,13 +1078,18 @@ class BriefDaemonRunner:
 
         if dt.hour >= _DAILY_REVIEW_HOUR_PT and self._last_daily_review_date != date_str:
             try:
+                gate_store_arg = (
+                    _NO_GATE_STORE
+                    if self.mode == "reader"
+                    else getattr(self.approval_gate, "gate_store", None)
+                )
                 ev_id = enqueue_daily_review(
                     self.queue,
                     now=now_ts,
                     tz_name=self.config.timezone,
                     task_dir=self.config.task_dir,
                     personal_tasks_path=self.config.personal_tasks_path,
-                    gate_store=getattr(self.approval_gate, "gate_store", None),
+                    gate_store=gate_store_arg,
                     config=self.config,
                     skip_if_empty=self.config.skip_empty_daily_review,
                 )
@@ -914,14 +1179,231 @@ class BriefDaemonRunner:
                         event_dict[key] = row.get(key)
         return event_dict
 
+    def _run_reader_tick(self, now_ts: float) -> dict[str, Any]:
+        assert self.queue is not None
+        assert self.gmail_watcher is not None
+        assert self.calendar_watcher is not None
+        assert self.router is not None
+
+        errors: dict[str, str] = {}
+        summary: dict[str, Any] = {
+            "timestamp": now_ts,
+            "timestamp_pt": _format_pt_timestamp(now_ts, tz_name=self.config.timezone),
+            "mode": self.mode,
+            "paused": False,
+            "receipts": None,
+            "timers": None,
+            "gmail": None,
+            "calendar": None,
+            "flushed": None,
+            "outbox": None,
+            "gate": None,
+            "routed": 0,
+            "delivered": 0,
+            "spooled": 0,
+            "outcomes": [],
+            "watchdog": None,
+            "errors": errors,
+        }
+
+        try:
+            summary["receipts"] = ingest_pending_receipts(
+                self.config.receipts_pending_dir,
+                self.config.receipts_archive_dir,
+                self.queue,
+            )
+        except Exception as exc:
+            logger.exception("ingest_pending_receipts failed")
+            errors["receipts"] = str(exc)
+
+        summary["timers"] = self._run_timers(now_ts)
+
+        if self._is_due(self._last_gmail_at, self.config.gmail_interval_seconds, now_ts):
+            self._last_gmail_at = now_ts
+            try:
+                summary["gmail"] = self.gmail_watcher.poll_once()
+            except Exception as exc:
+                logger.exception("GmailWatcher.poll_once failed")
+                errors["gmail"] = str(exc)
+
+        if self._is_due(self._last_calendar_at, self.config.calendar_interval_seconds, now_ts):
+            self._last_calendar_at = now_ts
+            try:
+                summary["calendar"] = self.calendar_watcher.poll_once()
+            except Exception as exc:
+                logger.exception("CalendarWatcher.poll_once failed")
+                errors["calendar"] = str(exc)
+
+        if self._is_due(self._last_router_at, self.config.router_interval_seconds, now_ts):
+            self._last_router_at = now_ts
+            outcomes: list[dict[str, Any]] = []
+            spooled_count = 0
+            for _ in range(_MAX_ROUTER_DRAIN_PER_TICK):
+                try:
+                    outcome = self.router.process_one(now=now_ts)
+                except Exception as exc:
+                    logger.exception("BriefRouter.process_one failed")
+                    errors["router"] = str(exc)
+                    break
+
+                if outcome is None:
+                    break
+
+                spool_res: dict[str, Any] | None = None
+                if outcome.get("status") == "done":
+                    response_text = str(outcome.get("response") or "")
+                    should_send, kind = should_deliver_response(response_text)
+                    if should_send:
+                        try:
+                            event_ctx = self._resolve_outcome_event(outcome)
+                            spool_path = write_outbox_spool_atomic(
+                                self.config.outbox_pending_dir,
+                                text=response_text,
+                                kind="delivery",
+                                tag=str(outcome.get("tag") or ""),
+                                event=event_ctx,
+                                now=now_ts,
+                            )
+                            spooled_count += 1
+                            spool_res = {
+                                "spooled": True,
+                                "kind": kind,
+                                "path": str(spool_path),
+                            }
+                        except Exception as exc:
+                            logger.exception("Failed to spool BRIEF outbox delivery")
+                            errors["outbox_spool"] = str(exc)
+                            spool_res = {
+                                "spooled": False,
+                                "kind": kind,
+                                "error": str(exc),
+                            }
+                    else:
+                        spool_res = {"spooled": False, "kind": kind}
+
+                outcomes.append(
+                    {
+                        **outcome,
+                        "delivery": None,
+                        "outbox_spool": spool_res,
+                    }
+                )
+
+            summary["routed"] = len(outcomes)
+            summary["spooled"] = spooled_count
+            summary["outcomes"] = outcomes
+
+        try:
+            touch_heartbeat(self.config.heartbeats_dir, "reader", now=now_ts)
+        except Exception as exc:
+            logger.exception("touch_heartbeat('reader') failed")
+            errors["heartbeat"] = str(exc)
+
+        return summary
+
+    def _run_gate_tick(self, now_ts: float, now: float | None) -> dict[str, Any]:
+        assert self.delivery_gate is not None
+        assert self.approval_gate is not None
+        assert self._watchdog_fn is not None
+
+        errors: dict[str, str] = {}
+        summary: dict[str, Any] = {
+            "timestamp": now_ts,
+            "timestamp_pt": _format_pt_timestamp(now_ts, tz_name=self.config.timezone),
+            "mode": self.mode,
+            "paused": False,
+            "timers": None,
+            "gmail": None,
+            "calendar": None,
+            "flushed": None,
+            "outbox": None,
+            "gate": None,
+            "routed": 0,
+            "delivered": 0,
+            "outcomes": [],
+            "watchdog": None,
+            "errors": errors,
+        }
+
+        try:
+            summary["flushed"] = self.delivery_gate.flush_deferred(now=now_ts)
+        except Exception as exc:
+            logger.exception("DeliveryGate.flush_deferred failed")
+            errors["flush_deferred"] = str(exc)
+
+        try:
+            outbox_res = drain_outbox_spool(
+                self.config.outbox_pending_dir,
+                self.config.outbox_archive_dir,
+                self.delivery_gate,
+                now=now_ts,
+            )
+            summary["outbox"] = outbox_res
+            summary["delivered"] = int(outbox_res.get("delivered", 0))
+        except Exception as exc:
+            logger.exception("drain_outbox_spool failed")
+            errors["outbox"] = str(exc)
+
+        gate_scan_accum: dict[str, Any] = {
+            "scanned": 0,
+            "staged": 0,
+            "skipped_existing": 0,
+            "rejected": 0,
+            "expired": 0,
+            "deferred_quiet_hours": 0,
+            "deferred_budget": 0,
+            "staged_ids": [],
+            "rejected_ids": [],
+            "expired_ids": [],
+            "errors": [],
+        }
+        try:
+            expired_ids = self.approval_gate.expire_stale_proposals(now=now_ts)
+            scan_res = self.approval_gate.scan_pending_proposals(now=now_ts)
+            self._merge_gate_scan_results(gate_scan_accum, scan_res)
+            summary["gate"] = {
+                **gate_scan_accum,
+                "expired_staged_ids": expired_ids,
+                "expired_ids": list(
+                    dict.fromkeys([*expired_ids, *gate_scan_accum.get("expired_ids", [])])
+                ),
+                "expired": len(expired_ids) + int(gate_scan_accum.get("expired", 0)),
+            }
+        except Exception as exc:
+            logger.exception("BriefApprovalGate tick failed")
+            errors["gate"] = str(exc)
+
+        try:
+            touch_heartbeat(self.config.heartbeats_dir, "gate", now=now_ts)
+        except Exception as exc:
+            logger.exception("touch_heartbeat('gate') failed")
+            errors["heartbeat"] = str(exc)
+
+        if self._is_due(self._last_watchdog_at, _WATCHDOG_INTERVAL_SECONDS, now_ts):
+            watchdog_now_ts = float(self._now_fn()) if now is None else now_ts
+            self._last_watchdog_at = watchdog_now_ts
+            try:
+                summary["watchdog"] = self._watchdog_fn(
+                    self.config,
+                    None,
+                    dry_run=self.config.dry_run,
+                    now=watchdog_now_ts,
+                )
+            except Exception as exc:
+                logger.exception("Watchdog check failed")
+                errors["watchdog"] = str(exc)
+
+        return summary
+
     def run_tick(self, now: float | None = None) -> dict[str, Any]:
-        """Execute one scheduled daemon tick across timers, watchers, router, and watchdog."""
+        """Execute one scheduled daemon tick according to `self.mode` ('all' | 'reader' | 'gate')."""
         now_ts = float(self._now_fn() if now is None else now)
 
         if is_kill_switch_active(self.config):
             return {
                 "timestamp": now_ts,
                 "timestamp_pt": _format_pt_timestamp(now_ts, tz_name=self.config.timezone),
+                "mode": self.mode,
                 "paused": True,
                 "reason": "kill_switch_active",
                 "routed": 0,
@@ -929,10 +1411,23 @@ class BriefDaemonRunner:
                 "errors": {},
             }
 
+        if self.mode == "reader":
+            return self._run_reader_tick(now_ts)
+        if self.mode == "gate":
+            return self._run_gate_tick(now_ts, now)
+
+        assert self.gmail_watcher is not None
+        assert self.calendar_watcher is not None
+        assert self.delivery_gate is not None
+        assert self.router is not None
+        assert self.approval_gate is not None
+        assert self._watchdog_fn is not None
+
         errors: dict[str, str] = {}
         summary: dict[str, Any] = {
             "timestamp": now_ts,
             "timestamp_pt": _format_pt_timestamp(now_ts, tz_name=self.config.timezone),
+            "mode": self.mode,
             "paused": False,
             "timers": self._run_timers(now_ts),
             "gmail": None,
@@ -1087,36 +1582,176 @@ def _is_daemon_pid_alive(pid: int) -> bool:
         return False
 
 
+def _extract_cli_mode(tokens: Sequence[str]) -> str | None:
+    for idx, tok in enumerate(tokens):
+        if tok == "--mode" and idx + 1 < len(tokens):
+            candidate = str(tokens[idx + 1]).strip().lower()
+            return candidate if candidate in VALID_RUNTIME_MODES else None
+        if tok.startswith("--mode="):
+            candidate = tok.split("=", 1)[1].strip().lower()
+            return candidate if candidate in VALID_RUNTIME_MODES else None
+    return None
+
+
+def _read_pid_file_int(path: Path) -> int | None:
+    if not path.exists():
+        return None
+    try:
+        content = path.read_text(encoding="utf-8").strip()
+        return int(content) if content.isdigit() else None
+    except OSError:
+        return None
+
+
+def _find_mode_daemon_pids(
+    cfg: BriefConfig,
+    mode: str,
+    *,
+    proc_root: str | Path = "/proc",
+) -> list[int]:
+    live_pids = find_live_daemon_pids(
+        script_name="daemon.py",
+        subcommands=("run",),
+        proc_root=proc_root,
+    )
+    if not live_pids:
+        return []
+
+    proc_path = Path(proc_root)
+    other_mode_lock_pids: set[int] = set()
+    for other_mode in VALID_RUNTIME_MODES:
+        if other_mode == mode:
+            continue
+        other_lock = lock_file_path(cfg, mode=other_mode)
+        if is_lock_held(other_lock):
+            other_pid = _read_pid_file_int(other_lock)
+            if other_pid is not None:
+                other_mode_lock_pids.add(other_pid)
+
+    this_known_pids = {
+        pid
+        for pid in (
+            _read_pid_file_int(pid_file_path(cfg, mode=mode)),
+            _read_pid_file_int(lock_file_path(cfg, mode=mode)),
+        )
+        if pid is not None
+    }
+
+    matched: list[int] = []
+    for pid in live_pids:
+        cmdline_file = proc_path / str(pid) / "cmdline"
+        try:
+            raw = cmdline_file.read_bytes()
+        except OSError:
+            continue
+        tokens = [t.decode("utf-8", errors="replace") for t in raw.split(b"\x00") if t]
+        cli_mode = _extract_cli_mode(tokens)
+        if cli_mode is not None:
+            if cli_mode == mode:
+                matched.append(pid)
+        elif mode == "all":
+            if pid not in other_mode_lock_pids:
+                matched.append(pid)
+        elif pid in this_known_pids:
+            matched.append(pid)
+    return matched
+
+
+def _terminate_pids(
+    pids: Sequence[int],
+    *,
+    keep_pid: int | None = None,
+    proc_root: str | Path = "/proc",
+) -> list[int]:
+    my_pid = os.getpid()
+    to_kill = [p for p in pids if p != keep_pid and p != my_pid]
+    if not to_kill:
+        return []
+
+    is_real_proc = str(proc_root) == "/proc"
+    terminated: list[int] = []
+    for pid in to_kill:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            terminated.append(pid)
+        except ProcessLookupError:
+            if not is_real_proc:
+                terminated.append(pid)
+        except OSError:
+            pass
+
+    if not is_real_proc:
+        return terminated
+
+    remaining = set(terminated)
+    for _ in range(10):
+        if not remaining:
+            break
+        time.sleep(0.05)
+        for pid in list(remaining):
+            try:
+                os.kill(pid, 0)
+            except (ProcessLookupError, OSError):
+                remaining.discard(pid)
+
+    for pid in remaining:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            pass
+
+    return terminated
+
+
 def get_daemon_pid(
     cfg: BriefConfig | None = None,
     *,
+    mode: str | None = None,
     state_dir: Path | str | None = None,
     proc_root: str | Path = "/proc",
 ) -> int | None:
     """Return the live BRIEF daemon PID if running, reconciling or cleaning stale PID files."""
     resolved = _resolve_cfg(cfg, state_dir=state_dir)
-    return reconcile_live_daemon_pid(
-        pid_file=pid_file_path(resolved),
-        lock_path=lock_file_path(resolved),
-        script_name="daemon.py",
-        subcommands=("run",),
-        proc_root=proc_root,
-    )
+    resolved_mode = _resolve_mode(resolved, mode)
+    pid_file = pid_file_path(resolved, mode=resolved_mode)
+    lock_path = lock_file_path(resolved, mode=resolved_mode)
+    live_pids = _find_mode_daemon_pids(resolved, resolved_mode, proc_root=proc_root)
+
+    recorded_pid = _read_pid_file_int(pid_file)
+    if recorded_pid is not None and recorded_pid in live_pids:
+        return recorded_pid
+
+    if live_pids:
+        lock_pid = _read_pid_file_int(lock_path)
+        chosen_pid = lock_pid if lock_pid is not None and lock_pid in live_pids else live_pids[0]
+        try:
+            pid_file.parent.mkdir(parents=True, exist_ok=True)
+            pid_file.write_text(f"{chosen_pid}\n", encoding="utf-8")
+        except OSError:
+            pass
+        return chosen_pid
+
+    with contextlib.suppress(OSError):
+        pid_file.unlink(missing_ok=True)
+    return None
 
 
 def get_daemon_status(
     cfg: BriefConfig | None = None,
     *,
+    mode: str | None = None,
     state_dir: Path | str | None = None,
     proc_root: str | Path = "/proc",
 ) -> dict[str, Any]:
     """Return status metadata for the BRIEF background daemon."""
     resolved = _resolve_cfg(cfg, state_dir=state_dir)
-    pid = get_daemon_pid(resolved, proc_root=proc_root)
-    lock_path = lock_file_path(resolved)
-    pid_path = pid_file_path(resolved)
-    log_path = log_file_path(resolved)
+    resolved_mode = _resolve_mode(resolved, mode)
+    pid = get_daemon_pid(resolved, mode=resolved_mode, proc_root=proc_root)
+    lock_path = lock_file_path(resolved, mode=resolved_mode)
+    pid_path = pid_file_path(resolved, mode=resolved_mode)
+    log_path = log_file_path(resolved, mode=resolved_mode)
     return {
+        "mode": resolved_mode,
         "running": pid is not None,
         "pid": pid,
         "lock_held": is_lock_held(lock_path),
@@ -1133,6 +1768,7 @@ def get_daemon_status(
 def start_daemon_background(
     cfg: BriefConfig | None = None,
     *,
+    mode: str | None = None,
     config_path: Path | str | None = None,
     state_dir: Path | str | None = None,
     memory_dir: Path | str | None = None,
@@ -1144,16 +1780,17 @@ def start_daemon_background(
         state_dir=state_dir,
         memory_dir=memory_dir,
     )
-    lock_path = lock_file_path(resolved)
-    pid = get_daemon_pid(resolved)
+    resolved_mode = _resolve_mode(resolved, mode)
+    lock_path = lock_file_path(resolved, mode=resolved_mode)
+    pid = get_daemon_pid(resolved, mode=resolved_mode)
     if pid or is_lock_held(lock_path):
-        terminate_duplicate_daemons("daemon.py", ("run",), keep_pid=pid)
-        logger.info("BRIEF daemon already running (PID %s).", pid)
+        _terminate_pids(_find_mode_daemon_pids(resolved, resolved_mode), keep_pid=pid)
+        logger.info("BRIEF daemon (%s) already running (PID %s).", resolved_mode, pid)
         return True
 
-    terminate_duplicate_daemons("daemon.py", ("run",))
+    _terminate_pids(_find_mode_daemon_pids(resolved, resolved_mode))
     resolved.state_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_file_path(resolved)
+    log_path = log_file_path(resolved, mode=resolved_mode)
 
     cmd = [
         sys.executable,
@@ -1166,6 +1803,8 @@ def start_daemon_background(
     ]
     if resolved.config_path is not None:
         cmd.extend(["--config", str(resolved.config_path)])
+    if resolved_mode != "all":
+        cmd.extend(["--mode", resolved_mode])
 
     with log_path.open("a", encoding="utf-8") as log_fp:
         proc = subprocess.Popen(
@@ -1182,7 +1821,7 @@ def start_daemon_background(
         if proc.poll() is not None:
             logger.error("BRIEF daemon exited prematurely with code %s.", proc.returncode)
             return False
-        if get_daemon_pid(resolved) is not None:
+        if get_daemon_pid(resolved, mode=resolved_mode) is not None:
             return True
         time.sleep(0.1)
 
@@ -1192,14 +1831,16 @@ def start_daemon_background(
 def stop_daemon(
     cfg: BriefConfig | None = None,
     *,
+    mode: str | None = None,
     state_dir: Path | str | None = None,
 ) -> bool:
     """Stop the running BRIEF daemon gracefully (SIGTERM with SIGKILL fallback)."""
     resolved = _resolve_cfg(cfg, state_dir=state_dir)
-    pid_path = pid_file_path(resolved)
-    pid = get_daemon_pid(resolved)
+    resolved_mode = _resolve_mode(resolved, mode)
+    pid_path = pid_file_path(resolved, mode=resolved_mode)
+    pid = get_daemon_pid(resolved, mode=resolved_mode)
     if not pid:
-        terminate_duplicate_daemons("daemon.py", ("run",))
+        _terminate_pids(_find_mode_daemon_pids(resolved, resolved_mode))
         pid_path.unlink(missing_ok=True)
         return True
 
@@ -1215,7 +1856,7 @@ def stop_daemon(
     except OSError as exc:
         logger.warning("Error while stopping BRIEF daemon PID %s: %s", pid, exc)
 
-    terminate_duplicate_daemons("daemon.py", ("run",), keep_pid=None)
+    _terminate_pids(_find_mode_daemon_pids(resolved, resolved_mode), keep_pid=None)
     pid_path.unlink(missing_ok=True)
     return True
 
@@ -1223,6 +1864,7 @@ def stop_daemon(
 def ensure_brief_daemon_running(
     cfg: BriefConfig | None = None,
     *,
+    mode: str | None = None,
     config_path: Path | str | None = None,
     state_dir: Path | str | None = None,
     memory_dir: Path | str | None = None,
@@ -1234,15 +1876,17 @@ def ensure_brief_daemon_running(
         state_dir=state_dir,
         memory_dir=memory_dir,
     )
-    if get_daemon_pid(resolved) is not None:
+    resolved_mode = _resolve_mode(resolved, mode)
+    if get_daemon_pid(resolved, mode=resolved_mode) is not None:
         return True
-    return start_daemon_background(resolved)
+    return start_daemon_background(resolved, mode=resolved_mode)
 
 
 def run_daemon_loop(
     cfg: BriefConfig | None = None,
     max_ticks: int | None = None,
     *,
+    mode: str | None = None,
     runner: BriefDaemonRunner | None = None,
     stop_event: threading.Event | None = None,
     acquire_lock: bool = True,
@@ -1250,14 +1894,15 @@ def run_daemon_loop(
 ) -> bool:
     """Acquire singleton lock and run the BRIEF daemon loop until signaled or `max_ticks`."""
     resolved = _resolve_cfg(cfg)
+    resolved_mode = _resolve_mode(resolved, mode)
     lock_handle = None
-    pid_path = pid_file_path(resolved)
-    lock_path = lock_file_path(resolved)
+    pid_path = pid_file_path(resolved, mode=resolved_mode)
+    lock_path = lock_file_path(resolved, mode=resolved_mode)
 
     if acquire_lock:
         lock_handle = acquire_singleton_lock(lock_path)
         if lock_handle is None:
-            logger.info("BRIEF daemon already running (lock held). Exiting.")
+            logger.info("BRIEF daemon (%s) already running (lock held). Exiting.", resolved_mode)
             return False
         pid_path.parent.mkdir(parents=True, exist_ok=True)
         pid_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
@@ -1278,7 +1923,13 @@ def run_daemon_loop(
         signal.signal(signal.SIGINT, _handle_signal)
         installed_signals = True
 
-    active_runner = runner or BriefDaemonRunner(resolved)
+    if runner is not None:
+        active_runner = runner
+    elif resolved_mode == resolved.runtime_mode:
+        active_runner = BriefDaemonRunner(resolved)
+    else:
+        active_runner = BriefDaemonRunner(resolved, mode=resolved_mode)
+
     sleep_step = (
         max(0.05, float(tick_sleep_seconds))
         if tick_sleep_seconds is not None
@@ -1328,6 +1979,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", type=Path, default=None, help="Optional BriefConfig TOML path.")
     parser.add_argument("--state-dir", type=Path, default=None, help="Override state directory.")
     parser.add_argument("--memory-dir", type=Path, default=None, help="Override memory directory.")
+    parser.add_argument(
+        "--mode",
+        choices=("all", "reader", "gate"),
+        default=None,
+        help="Runtime privilege mode (defaults to BriefConfig.runtime_mode).",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Force dry-run mode.")
     parser.add_argument("--max-ticks", type=int, default=None, help="Optional max ticks for run.")
     args = parser.parse_args(argv)
@@ -1339,25 +1996,29 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.dry_run:
         cfg.dry_run = True
+    if args.mode is not None:
+        cfg.runtime_mode = _resolve_mode(cfg, args.mode)
+    mode = cfg.runtime_mode
 
     if args.action == "run":
-        ok = run_daemon_loop(cfg, max_ticks=args.max_ticks)
+        ok = run_daemon_loop(cfg, max_ticks=args.max_ticks, mode=mode)
         return 0 if ok else 1
     if args.action == "start":
-        return 0 if start_daemon_background(cfg) else 1
+        return 0 if start_daemon_background(cfg, mode=mode) else 1
     if args.action == "stop":
-        return 0 if stop_daemon(cfg) else 1
+        return 0 if stop_daemon(cfg, mode=mode) else 1
     if args.action == "restart":
-        stop_daemon(cfg)
+        stop_daemon(cfg, mode=mode)
         time.sleep(0.5)
-        return 0 if start_daemon_background(cfg) else 1
+        return 0 if start_daemon_background(cfg, mode=mode) else 1
     if args.action == "json":
-        print(json.dumps(get_daemon_status(cfg), indent=2, sort_keys=True))
+        print(json.dumps(get_daemon_status(cfg, mode=mode), indent=2, sort_keys=True))
         return 0
 
-    st = get_daemon_status(cfg)
+    st = get_daemon_status(cfg, mode=mode)
     status_label = "RUNNING" if st["running"] else "STOPPED"
     print(f"BRIEF Daemon: {status_label}")
+    print(f"  Mode        : {st['mode']}")
     if st["pid"] is not None:
         print(f"  PID         : {st['pid']}")
     print(f"  State Dir   : {st['state_dir']}")
