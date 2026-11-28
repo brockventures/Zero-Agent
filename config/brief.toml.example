@@ -2,6 +2,9 @@
 # Copy to /workspace/memory/private/brief/config.toml (or /workspace/data/brief/config.toml)
 # and customize owner allowlists and thresholds.
 
+[runtime]
+mode = "all"
+
 [channel]
 channel_id = 1574655816236269569
 
@@ -41,7 +44,7 @@ stuck_delivery_seconds = 300
 
 [oauth]
 readonly_token_path = "/secrets/brief_readonly_token.json"
-allow_shared_readonly_fallback = true
+allow_shared_readonly_fallback = false
 
 [gate]
 write_token_path = "/secrets/brief_write_token.json"

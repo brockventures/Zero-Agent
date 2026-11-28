@@ -18,11 +18,14 @@ from tools.brief.config import (
     DEFAULT_CHANNEL_ID,
     DEFAULT_GATE_WRITE_TOKEN_PATH,
     DEFAULT_READONLY_TOKEN_PATH,
+    VALID_RUNTIME_MODES,
     BriefConfig,
     ensure_memory_scaffold,
     is_kill_switch_active,
     set_kill_switch,
     touch_heartbeat,
+    write_outbox_spool_atomic,
+    write_receipt_spool_atomic,
 )
 from tools.brief.queue import BriefQueue, list_sessions
 
@@ -40,6 +43,7 @@ def test_brief_toml_example_is_valid_and_pii_free() -> None:
     example_path = REPO_ROOT / "config" / "brief.toml.example"
     raw = example_path.read_text(encoding="utf-8")
     parsed = tomllib.loads(raw)
+    assert parsed["runtime"]["mode"] == "all"
     assert parsed["channel"]["channel_id"] == 1574655816236269569
     assert parsed["owner"]["allowlisted_emails"] == ["owner@example.com"]
     assert parsed["owner"]["vip_senders"] == ["partner@example.com"]
@@ -51,7 +55,7 @@ def test_brief_toml_example_is_valid_and_pii_free() -> None:
     assert parsed["sessions"]["email_grain"] == "thread"
     assert parsed["safety"]["dry_run"] is True
     assert parsed["oauth"]["readonly_token_path"] == "/secrets/brief_readonly_token.json"
-    assert parsed["oauth"]["allow_shared_readonly_fallback"] is True
+    assert parsed["oauth"]["allow_shared_readonly_fallback"] is False
     assert parsed["gate"]["write_token_path"] == "/secrets/brief_write_token.json"
     assert parsed["gate"]["allow_shared_oauth_fallback"] is False
     assert parsed["tasks"]["open_stale_days"] == 3
@@ -176,11 +180,23 @@ def test_config_split_oauth_section_and_polling_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("BRIEF_OWNER_EMAILS", raising=False)
+    monkeypatch.delenv("BRIEF_RUNTIME_MODE", raising=False)
     defaults_cfg = BriefConfig()
     assert defaults_cfg.readonly_token_path == DEFAULT_READONLY_TOKEN_PATH
-    assert defaults_cfg.allow_shared_readonly_fallback is True
+    assert defaults_cfg.allow_shared_readonly_fallback is False
     assert defaults_cfg.gate_write_token_path == DEFAULT_GATE_WRITE_TOKEN_PATH
     assert defaults_cfg.gate_allow_shared_oauth_fallback is False
+
+    # Omitted flag fails closed (False)
+    empty_toml = tmp_path / "empty.toml"
+    empty_toml.write_text("[oauth]\n", encoding="utf-8")
+    empty_cfg = BriefConfig.load(
+        config_path=empty_toml,
+        state_dir=tmp_path / "s_empty",
+        memory_dir=tmp_path / "m_empty",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert empty_cfg.allow_shared_readonly_fallback is False
 
     # [oauth] takes precedence over [polling] fallback
     oauth_toml = tmp_path / "oauth.toml"
@@ -202,12 +218,27 @@ def test_config_split_oauth_section_and_polling_fallback(
     assert oauth_cfg.readonly_token_path == Path("/tmp/custom_ro.json")
     assert oauth_cfg.allow_shared_readonly_fallback is False
 
-    # [polling] acts as fallback when [oauth] is absent
+    # Explicit opt-in via [oauth] allow_shared_readonly_fallback = true
+    optin_oauth_toml = tmp_path / "optin_oauth.toml"
+    optin_oauth_toml.write_text(
+        "[oauth]\n"
+        "allow_shared_readonly_fallback = true\n",
+        encoding="utf-8",
+    )
+    optin_oauth_cfg = BriefConfig.load(
+        config_path=optin_oauth_toml,
+        state_dir=tmp_path / "s_optin",
+        memory_dir=tmp_path / "m_optin",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert optin_oauth_cfg.allow_shared_readonly_fallback is True
+
+    # [polling] acts as fallback when [oauth] is absent (supports explicit opt-in too)
     polling_toml = tmp_path / "polling.toml"
     polling_toml.write_text(
         "[polling]\n"
         'readonly_token_path = "/tmp/polling_ro.json"\n'
-        "allow_shared_readonly_fallback = false\n",
+        "allow_shared_readonly_fallback = true\n",
         encoding="utf-8",
     )
     polling_cfg = BriefConfig.load(
@@ -217,7 +248,7 @@ def test_config_split_oauth_section_and_polling_fallback(
         secrets_path=tmp_path / "no-secrets.json",
     )
     assert polling_cfg.readonly_token_path == Path("/tmp/polling_ro.json")
-    assert polling_cfg.allow_shared_readonly_fallback is False
+    assert polling_cfg.allow_shared_readonly_fallback is True
 
     # __post_init__ coerces string paths and bool flags
     coerced = BriefConfig(
@@ -226,6 +257,146 @@ def test_config_split_oauth_section_and_polling_fallback(
     )
     assert coerced.readonly_token_path == Path("/tmp/coerced_ro.json")
     assert coerced.allow_shared_readonly_fallback is False
+
+
+def test_config_runtime_mode_parsing_env_override_and_handoff_dirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("BRIEF_OWNER_EMAILS", raising=False)
+    monkeypatch.delenv("BRIEF_RUNTIME_MODE", raising=False)
+
+    assert VALID_RUNTIME_MODES == frozenset({"all", "reader", "gate"})
+    defaults_cfg = BriefConfig(state_dir=tmp_path / "state")
+    assert defaults_cfg.runtime_mode == "all"
+    assert defaults_cfg.proposals_pending_dir == tmp_path / "state" / "proposals" / "pending"
+    assert defaults_cfg.proposals_archive_dir == tmp_path / "state" / "proposals" / "archive"
+    assert defaults_cfg.outbox_pending_dir == tmp_path / "state" / "outbox" / "pending"
+    assert defaults_cfg.outbox_archive_dir == tmp_path / "state" / "outbox" / "archive"
+    assert defaults_cfg.receipts_pending_dir == tmp_path / "state" / "receipts" / "pending"
+    assert defaults_cfg.receipts_archive_dir == tmp_path / "state" / "receipts" / "archive"
+
+    normalized = BriefConfig(runtime_mode="  ReAdEr ")
+    assert normalized.runtime_mode == "reader"
+
+    with pytest.raises(ValueError, match="Invalid runtime_mode"):
+        BriefConfig(runtime_mode="worker")
+    with pytest.raises(ValueError, match="Invalid runtime_mode"):
+        BriefConfig(runtime_mode="")
+
+    reader_toml = tmp_path / "reader.toml"
+    reader_toml.write_text('[runtime]\nmode = "reader"\n', encoding="utf-8")
+    loaded_reader = BriefConfig.load(
+        config_path=reader_toml,
+        state_dir=tmp_path / "s_r",
+        memory_dir=tmp_path / "m_r",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert loaded_reader.runtime_mode == "reader"
+
+    # Blank BRIEF_RUNTIME_MODE does not override TOML
+    monkeypatch.setenv("BRIEF_RUNTIME_MODE", "   ")
+    still_reader = BriefConfig.load(
+        config_path=reader_toml,
+        state_dir=tmp_path / "s_r2",
+        memory_dir=tmp_path / "m_r2",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert still_reader.runtime_mode == "reader"
+
+    # Non-empty BRIEF_RUNTIME_MODE overrides TOML
+    monkeypatch.setenv("BRIEF_RUNTIME_MODE", "GATE")
+    overridden_gate = BriefConfig.load(
+        config_path=reader_toml,
+        state_dir=tmp_path / "s_g",
+        memory_dir=tmp_path / "m_g",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert overridden_gate.runtime_mode == "gate"
+
+    monkeypatch.setenv("BRIEF_RUNTIME_MODE", "invalid_mode")
+    with pytest.raises(ValueError, match="Invalid runtime_mode"):
+        BriefConfig.load(
+            config_path=reader_toml,
+            state_dir=tmp_path / "s_bad",
+            memory_dir=tmp_path / "m_bad",
+            secrets_path=tmp_path / "no-secrets.json",
+        )
+
+
+def test_atomic_outbox_and_receipt_spool_writers(tmp_path: Path) -> None:
+    outbox_dir = tmp_path / "outbox" / "pending"
+    outbox_path = write_outbox_spool_atomic(
+        outbox_dir,
+        text="Watchdog alert: stale cursor",
+        kind="alert",
+        tag="intake/gmail/thread-1",
+        event={"id": 42, "source": "gmail"},
+        urgent=True,
+        now=1700000123.5,
+    )
+    assert outbox_path.is_file()
+    assert outbox_path.parent == outbox_dir
+    assert outbox_path.suffix == ".json"
+    assert [p.name for p in outbox_dir.iterdir()] == [outbox_path.name]
+
+    outbox_data = json.loads(outbox_path.read_text(encoding="utf-8"))
+    assert outbox_data["kind"] == "alert"
+    assert outbox_data["text"] == "Watchdog alert: stale cursor"
+    assert outbox_data["tag"] == "intake/gmail/thread-1"
+    assert outbox_data["urgent"] is True
+    assert outbox_data["created_at"] == pytest.approx(1700000123.5)
+    assert outbox_data["event"] == {"id": 42, "source": "gmail"}
+    assert outbox_data["id"]
+
+    with pytest.raises(TypeError, match="event must be a mapping"):
+        write_outbox_spool_atomic(outbox_dir, text="bad", event="not-a-dict")  # type: ignore[arg-type]
+
+    receipts_dir = tmp_path / "receipts" / "pending"
+    receipt_path = write_receipt_spool_atomic(
+        receipts_dir,
+        proposal_id="prop/123",
+        status="executed",
+        action="calendar.create_event",
+        target_tag="intake/gmail/thread-1",
+        external_id="gate-receipt:prop/123:executed",
+        sender="brief-gate",
+        body="[GATE RECEIPT] proposal_id=prop/123 status=executed",
+        received_at=1700000200.25,
+        payload={"type": "gate_receipt", "proposal_id": "prop/123"},
+    )
+    assert receipt_path.is_file()
+    assert receipt_path.parent == receipts_dir
+    assert receipt_path.suffix == ".json"
+    assert [p.name for p in receipts_dir.iterdir()] == [receipt_path.name]
+
+    receipt_data = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt_data["type"] == "gate_receipt"
+    assert receipt_data["proposal_id"] == "prop/123"
+    assert receipt_data["status"] == "executed"
+    assert receipt_data["action"] == "calendar.create_event"
+    assert receipt_data["source"] == "internal"
+    assert receipt_data["key"] == "gate-receipt:prop/123"
+    assert receipt_data["target_tag"] == "intake/gmail/thread-1"
+    assert receipt_data["external_id"] == "gate-receipt:prop/123:executed"
+    assert receipt_data["sender"] == "brief-gate"
+    assert receipt_data["body"] == "[GATE RECEIPT] proposal_id=prop/123 status=executed"
+    assert receipt_data["received_at"] == pytest.approx(1700000200.25)
+    assert receipt_data["payload"] == {"type": "gate_receipt", "proposal_id": "prop/123"}
+
+    with pytest.raises(TypeError, match="payload must be a mapping"):
+        write_receipt_spool_atomic(
+            receipts_dir,
+            proposal_id="p1",
+            status="executed",
+            action="calendar.create_event",
+            target_tag="intake/discord/brief",
+            external_id="ext-1",
+            sender="brief-gate",
+            body="ok",
+            received_at=1.0,
+            payload=["invalid"],  # type: ignore[arg-type]
+        )
 
 
 def test_layered_prompts_exist_and_cover_core_contracts() -> None:

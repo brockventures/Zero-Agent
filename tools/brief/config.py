@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import tomllib
+import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from email.utils import parseaddr
 from pathlib import Path
@@ -19,6 +22,8 @@ DEFAULT_READONLY_TOKEN_PATH = Path("/secrets/brief_readonly_token.json")
 DEFAULT_GATE_WRITE_TOKEN_PATH = Path("/secrets/brief_write_token.json")
 DEFAULT_PERSONAL_TASKS_PATH = Path("/workspace/data/tasks.json")
 DEFAULT_PROMPTS_DIR = Path(__file__).resolve().parents[2] / "prompts" / "brief"
+VALID_RUNTIME_MODES = frozenset({"all", "reader", "gate"})
+_SAFE_SPOOL_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def _normalize_email(value: str) -> str:
@@ -148,6 +153,9 @@ def _load_secrets_owner_emails(secrets_path: Path | None) -> list[str]:
 class BriefConfig:
     """Runtime configuration for BRIEF."""
 
+    # [runtime]
+    runtime_mode: str = "all"
+
     # [channel]
     channel_id: int = DEFAULT_CHANNEL_ID
 
@@ -187,7 +195,7 @@ class BriefConfig:
 
     # [oauth]
     readonly_token_path: Path = DEFAULT_READONLY_TOKEN_PATH
-    allow_shared_readonly_fallback: bool = True
+    allow_shared_readonly_fallback: bool = False
 
     # [gate]
     gate_write_token_path: Path = DEFAULT_GATE_WRITE_TOKEN_PATH
@@ -213,6 +221,13 @@ class BriefConfig:
     config_path: Path | None = None
 
     def __post_init__(self) -> None:
+        normalized_mode = str(self.runtime_mode or "").strip().lower()
+        if normalized_mode not in VALID_RUNTIME_MODES:
+            raise ValueError(
+                f"Invalid runtime_mode {self.runtime_mode!r}; "
+                f"expected one of {sorted(VALID_RUNTIME_MODES)}"
+            )
+        self.runtime_mode = normalized_mode
         self.state_dir = Path(self.state_dir)
         self.memory_dir = Path(self.memory_dir)
         self.prompts_dir = Path(self.prompts_dir)
@@ -268,6 +283,22 @@ class BriefConfig:
     @property
     def proposals_archive_dir(self) -> Path:
         return self.state_dir / "proposals" / "archive"
+
+    @property
+    def outbox_pending_dir(self) -> Path:
+        return self.state_dir / "outbox" / "pending"
+
+    @property
+    def outbox_archive_dir(self) -> Path:
+        return self.state_dir / "outbox" / "archive"
+
+    @property
+    def receipts_pending_dir(self) -> Path:
+        return self.state_dir / "receipts" / "pending"
+
+    @property
+    def receipts_archive_dir(self) -> Path:
+        return self.state_dir / "receipts" / "archive"
 
     @property
     def preferences_path(self) -> Path:
@@ -341,6 +372,7 @@ class BriefConfig:
             if isinstance(loaded, dict):
                 data = loaded
 
+        runtime = data.get("runtime", {})
         channel = data.get("channel", {})
         owner = data.get("owner", {})
         polling = data.get("polling", {})
@@ -352,6 +384,8 @@ class BriefConfig:
         gate = data.get("gate", {})
         tasks = data.get("tasks", {})
         dismissals = data.get("dismissals", {})
+        if not isinstance(runtime, dict):
+            runtime = {}
         if not isinstance(polling, dict):
             polling = {}
         if not isinstance(filtering, dict):
@@ -379,7 +413,13 @@ class BriefConfig:
             raw_readonly_token_path = DEFAULT_READONLY_TOKEN_PATH
         raw_allow_readonly_fallback = oauth.get(
             "allow_shared_readonly_fallback",
-            polling.get("allow_shared_readonly_fallback", True),
+            polling.get("allow_shared_readonly_fallback", False),
+        )
+        env_runtime_mode = os.environ.get("BRIEF_RUNTIME_MODE", "").strip()
+        raw_runtime_mode = (
+            env_runtime_mode
+            if env_runtime_mode
+            else runtime.get("mode", "all")
         )
 
         raw_write_token_path = gate.get(
@@ -409,6 +449,7 @@ class BriefConfig:
             personal_tasks_path = None
 
         return cls(
+            runtime_mode=str(raw_runtime_mode),
             channel_id=int(channel.get("channel_id", DEFAULT_CHANNEL_ID)),
             allowlisted_emails=_merge_unique_emails(toml_emails, env_emails, secret_emails),
             vip_senders=vip_emails,
@@ -489,6 +530,96 @@ def set_kill_switch(
     else:
         flag_path.unlink(missing_ok=True)
     return flag_path
+
+
+def _sanitize_spool_token(value: str, fallback: str) -> str:
+    cleaned = _SAFE_SPOOL_TOKEN_RE.sub("_", str(value or "").strip()).strip("._-")
+    return cleaned or fallback
+
+
+def _atomic_write_json(target_path: Path, payload: Mapping[str, Any]) -> Path:
+    """Atomically write a JSON payload via `.tmp` -> fsync -> os.replace."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f".{target_path.name}.tmp.{os.getpid()}")
+    serialized = json.dumps(dict(payload), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    try:
+        with tmp_path.open("w", encoding="utf-8") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return target_path
+
+
+def write_outbox_spool_atomic(
+    outbox_pending_dir: Path | str,
+    *,
+    text: str,
+    kind: str = "delivery",
+    tag: str = "",
+    event: Mapping[str, Any] | None = None,
+    urgent: bool = False,
+    now: float | None = None,
+) -> Path:
+    """Atomically spool a Discord outbox payload into `outbox/pending/*.json`."""
+    if event is not None and not isinstance(event, Mapping):
+        raise TypeError("event must be a mapping or None")
+    ts = time.time() if now is None else float(now)
+    ts_ms = max(0, int(ts * 1000))
+    spool_id = f"{ts_ms:013d}-{uuid.uuid4().hex[:12]}"
+    payload: dict[str, Any] = {
+        "id": spool_id,
+        "kind": str(kind or "delivery").strip() or "delivery",
+        "text": str(text),
+        "tag": str(tag or "").strip(),
+        "urgent": bool(urgent),
+        "created_at": ts,
+        "event": dict(event) if event is not None else None,
+    }
+    target_path = Path(outbox_pending_dir) / f"{spool_id}.json"
+    return _atomic_write_json(target_path, payload)
+
+
+def write_receipt_spool_atomic(
+    receipts_pending_dir: Path | str,
+    *,
+    proposal_id: str,
+    status: str,
+    action: str,
+    target_tag: str,
+    external_id: str,
+    sender: str,
+    body: str,
+    received_at: float,
+    payload: Mapping[str, Any] | None = None,
+) -> Path:
+    """Atomically spool a gate execution receipt into `receipts/pending/*.json`."""
+    if payload is not None and not isinstance(payload, Mapping):
+        raise TypeError("payload must be a mapping or None")
+    received_ts = float(received_at)
+    ts_ms = max(0, int(received_ts * 1000))
+    safe_pid = _sanitize_spool_token(proposal_id, "proposal")
+    safe_status = _sanitize_spool_token(status, "status")
+    filename = f"{ts_ms:013d}-{safe_pid}-{safe_status}-{uuid.uuid4().hex[:8]}.json"
+    record: dict[str, Any] = {
+        "type": "gate_receipt",
+        "proposal_id": str(proposal_id),
+        "status": str(status),
+        "action": str(action),
+        "source": "internal",
+        "key": f"gate-receipt:{proposal_id}",
+        "target_tag": str(target_tag),
+        "external_id": str(external_id),
+        "sender": str(sender),
+        "body": str(body),
+        "received_at": received_ts,
+        "payload": dict(payload) if payload is not None else None,
+    }
+    target_path = Path(receipts_pending_dir) / filename
+    return _atomic_write_json(target_path, record)
 
 
 def touch_heartbeat(
