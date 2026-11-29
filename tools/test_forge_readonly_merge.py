@@ -62,30 +62,53 @@ class TestDetectReadonlyTargetPaths:
         (sub / "app.py").write_text("print('ok')\n", encoding="utf-8")
         assert forge._detect_readonly_target_paths(tmp_path, ["src/app.py", "src/new_file.py"]) == []
 
-    def test_detects_chmod_0555_directory_even_as_root(self, tmp_path: Path) -> None:
+    def test_allows_writable_0555_synoacl_directory(self, tmp_path: Path) -> None:
+        """Synology synoacl Btrfs directories report POSIX 0o555 even when writable."""
+        acl_dir = tmp_path / "synoacl_repo"
+        acl_dir.mkdir()
+        existing_file = acl_dir / "existing.py"
+        existing_file.write_text("x = 1\n", encoding="utf-8")
+        os.chmod(acl_dir, 0o555)
+        try:
+            with mock.patch("os.access", return_value=True):
+                if os.geteuid() == 0:
+                    detected = forge._detect_readonly_target_paths(
+                        tmp_path,
+                        ["synoacl_repo", "synoacl_repo/existing.py", "synoacl_repo/nested/missing.py"],
+                    )
+                    assert detected == []
+                    # Ensure probe file was cleaned up
+                    assert not list(acl_dir.glob(".forge_ro_probe_*"))
+        finally:
+            os.chmod(acl_dir, 0o755)
+
+    def test_detects_0555_directory_when_write_probe_fails_erofs_or_eacces(self, tmp_path: Path) -> None:
+        import errno
+
         ro_dir = tmp_path / "ro_sub"
         ro_dir.mkdir()
         existing_file = ro_dir / "existing.py"
         existing_file.write_text("x = 1\n", encoding="utf-8")
         os.chmod(ro_dir, 0o555)
         try:
-            detected = forge._detect_readonly_target_paths(
-                tmp_path,
-                ["ro_sub", "ro_sub/existing.py", "ro_sub/nested/missing.py"],
-            )
-            assert detected == ["ro_sub", "ro_sub/existing.py", "ro_sub/nested/missing.py"]
+            with (
+                mock.patch("os.access", return_value=True),
+                mock.patch("tempfile.mkstemp", side_effect=OSError(errno.EROFS, "Read-only file system")),
+            ):
+                detected = forge._detect_readonly_target_paths(
+                    tmp_path,
+                    ["ro_sub", "ro_sub/existing.py", "ro_sub/nested/missing.py"],
+                )
+                assert detected == ["ro_sub", "ro_sub/existing.py", "ro_sub/nested/missing.py"]
         finally:
             os.chmod(ro_dir, 0o755)
 
-    def test_detects_chmod_0444_file(self, tmp_path: Path) -> None:
+    def test_detects_non_writable_access_denial(self, tmp_path: Path) -> None:
         ro_file = tmp_path / "locked.txt"
         ro_file.write_text("locked\n", encoding="utf-8")
-        os.chmod(ro_file, 0o444)
-        try:
+        with mock.patch("os.access", side_effect=lambda path, mode: str(path) != str(ro_file)):
             detected = forge._detect_readonly_target_paths(tmp_path, ["locked.txt"])
             assert detected == ["locked.txt"]
-        finally:
-            os.chmod(ro_file, 0o644)
 
     def test_detects_mocked_statvfs_st_rdonly(self, tmp_path: Path) -> None:
         target = tmp_path / "mounted" / "file.py"
@@ -292,13 +315,18 @@ class TestDetectBlockingReadonlyMergePaths:
         ).stdout.strip()
         subprocess.run(["git", "checkout", "main"], cwd=str(repo_dir), check=True, capture_output=True)
 
-        # Make ro_overlay dirty and read-only (simulating container bind-mount overlay)
+        # Simulate ro_overlay mounted read-only via ST_RDONLY
         (ro_dir / "rule.md").write_text("overlay\n", encoding="utf-8")
-        os.chmod(ro_dir, 0o555)
-        try:
+        st_rdonly = getattr(os, "ST_RDONLY", 1)
+        real_statvfs = os.statvfs
+
+        def fake_statvfs(path_str: str):
+            if "ro_overlay" in str(path_str):
+                return types.SimpleNamespace(f_flag=st_rdonly)
+            return real_statvfs(path_str)
+
+        with mock.patch("os.statvfs", side_effect=fake_statvfs):
             assert forge._detect_blocking_readonly_merge_paths(repo_dir, "main", wt_head) == []
-        finally:
-            os.chmod(ro_dir, 0o755)
 
     def test_blocks_when_commit_modifies_readonly_path(self, tmp_path: Path) -> None:
         repo_dir = tmp_path / "repo_ro_target"
@@ -318,8 +346,13 @@ class TestDetectBlockingReadonlyMergePaths:
         ).stdout.strip()
         subprocess.run(["git", "checkout", "main"], cwd=str(repo_dir), check=True, capture_output=True)
 
-        os.chmod(ro_dir, 0o555)
-        try:
+        st_rdonly = getattr(os, "ST_RDONLY", 1)
+        real_statvfs = os.statvfs
+
+        def fake_statvfs(path_str: str):
+            if "ro_overlay" in str(path_str):
+                return types.SimpleNamespace(f_flag=st_rdonly)
+            return real_statvfs(path_str)
+
+        with mock.patch("os.statvfs", side_effect=fake_statvfs):
             assert forge._detect_blocking_readonly_merge_paths(repo_dir, "main", wt_head) == ["ro_overlay/rule.md"]
-        finally:
-            os.chmod(ro_dir, 0o755)

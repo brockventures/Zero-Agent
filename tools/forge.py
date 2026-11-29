@@ -8261,7 +8261,14 @@ def _is_readonly_fs_git_error(err_text: str) -> bool:
 
 
 def _is_path_readonly(p: Path) -> bool:
-    """Check whether an existing path is on a read-only mount or lacks write permission (safe under UID 0)."""
+    """Check whether an existing path is on a read-only mount or genuinely non-writable.
+
+    Avoids falsely flagging Synology ``synoacl`` Btrfs paths that report legacy POSIX mode
+    ``0o555``/``0o444`` even when ``ST_RDONLY`` is unset, ``os.access(..., os.W_OK)`` is
+    True, and real writes/merges succeed.
+    """
+    import errno as _errno
+
     st_rdonly = getattr(os, "ST_RDONLY", 1)
     try:
         if hasattr(os, "statvfs"):
@@ -8271,16 +8278,37 @@ def _is_path_readonly(p: Path) -> bool:
     except OSError:
         pass
     try:
-        st = os.stat(str(p))
-        if (stat.S_IMODE(st.st_mode) & 0o222) == 0:
-            return True
-    except OSError:
-        pass
-    try:
         if not os.access(str(p), os.W_OK):
             return True
     except OSError:
         pass
+    if p.is_dir():
+        try:
+            st = os.stat(str(p))
+            if (stat.S_IMODE(st.st_mode) & 0o222) == 0:
+                probe_fd = None
+                probe_path = ""
+                try:
+                    probe_fd, probe_path = tempfile.mkstemp(
+                        prefix=".forge_ro_probe_",
+                        dir=str(p),
+                    )
+                except OSError as exc:
+                    if exc.errno in (_errno.EROFS, _errno.EACCES, _errno.EPERM):
+                        return True
+                finally:
+                    if probe_fd is not None:
+                        try:
+                            os.close(probe_fd)
+                        except OSError:
+                            pass
+                    if probe_path:
+                        try:
+                            os.unlink(probe_path)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
     return False
 
 
