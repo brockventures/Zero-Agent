@@ -11637,11 +11637,15 @@ def list_jobs(limit: int = 15, db_path: Path | str = FORGE_DB_PATH) -> list[dict
 
 def _validate_decision_shell_payload(handler_type: str, payload: dict) -> tuple[bool, str]:
     """Pre-flight validate `shell` Decision Card payloads so malformed bash/python quoting fails at stage time rather than on Approve click."""
-    if handler_type not in ("shell", "shell_cmd", "cmd", "bash"):
+    handler_norm = (handler_type or "").strip().lower()
+    if handler_norm not in ("shell", "shell_cmd", "cmd", "bash"):
         return True, ""
-    cmd = str(payload.get("command") or "").strip()
-    if not cmd:
+    if not isinstance(payload, dict):
+        return False, "Decision Card with handler 'shell' requires a dict payload."
+    raw_cmd = payload.get("command")
+    if not isinstance(raw_cmd, str) or not raw_cmd.strip():
         return False, "Decision Card with handler 'shell' requires a non-empty 'command' in payload."
+    cmd = raw_cmd.strip()
 
     # 1. Bash syntax pre-flight (`bash -n`)
     try:
@@ -11844,15 +11848,25 @@ def stage_decision(
     token: Optional[str] = None,
 ) -> dict:
     """Stage a deterministic Decision Card in SQLite (and optionally post directly to Discord)."""
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError("Decision Card 'title' must be a non-empty string.")
+    if not isinstance(summary, str) or not summary.strip():
+        raise ValueError("Decision Card 'summary' must be a non-empty string.")
+
     handler_norm = (handler_type or "").strip().lower()
+    if not handler_norm:
+        raise ValueError("Decision Card 'handler_type' must be a non-empty string.")
     if handler_norm in ("noop", "approval"):
         raise ValueError(
             "No-op Decision Cards ('noop', 'approval') are prohibited: every Decision Card must wire a real executable handler."
         )
-    ok_val, val_err = _validate_decision_shell_payload(handler_type.strip(), payload)
+    if not isinstance(payload, dict):
+        raise ValueError("Decision Card 'payload' must be a dictionary.")
+
+    ok_val, val_err = _validate_decision_shell_payload(handler_norm, payload)
     if not ok_val:
         raise ValueError(val_err)
-    summary = _ensure_decision_action_clarity(summary, handler_type, payload, card_title=title)
+    summary = _ensure_decision_action_clarity(summary, handler_norm, payload, card_title=title)
     now = time.time()
     slug = re.sub(r"[^a-z0-9]+", "", category.lower())[:8] or "act"
     decision_id = f"dec-{secrets.token_hex(6)}-{slug}"
@@ -12086,6 +12100,43 @@ def _post_decision_card_rest(
         if not row:
             return None
 
+    try:
+        raw_title = row["title"]
+    except Exception:
+        raw_title = ""
+    if not isinstance(raw_title, str) or not raw_title.strip():
+        raise ValueError(f"Decision Card {decision_id} has invalid or blank 'title'.")
+
+    try:
+        raw_summary = row["summary"]
+    except Exception:
+        raw_summary = ""
+    if not isinstance(raw_summary, str) or not raw_summary.strip():
+        raise ValueError(f"Decision Card {decision_id} has invalid or blank 'summary'.")
+
+    try:
+        raw_handler = row["handler_type"]
+    except Exception:
+        raw_handler = ""
+    handler_type = str(raw_handler or "").strip().lower()
+    if handler_type in ("shell", "shell_cmd", "cmd", "bash"):
+        try:
+            payload_raw = row["payload_json"]
+        except Exception:
+            payload_raw = {}
+        if isinstance(payload_raw, str):
+            try:
+                payload = json.loads(payload_raw)
+            except Exception:
+                payload = {}
+        elif isinstance(payload_raw, dict):
+            payload = payload_raw
+        else:
+            payload = {}
+        ok_val, val_err = _validate_decision_shell_payload(handler_type, payload)
+        if not ok_val:
+            raise ValueError(f"Decision Card {decision_id} has invalid shell payload: {val_err}")
+
     token = token or _get_discord_token(
         for_forge_channel=(int(row["channel_id"]) == FORGE_CHANNEL_ID),
         for_channel_id=int(row["channel_id"]),
@@ -12094,6 +12145,13 @@ def _post_decision_card_rest(
         return None
 
     embed_data = render_decision_card_embed(row)
+    embed_title = str(embed_data.get("title") or "").strip()
+    embed_desc = str(embed_data.get("description") or "").strip()
+    if not embed_title:
+        raise ValueError(f"Decision Card {decision_id} rendered an empty embed title.")
+    if not embed_desc:
+        raise ValueError(f"Decision Card {decision_id} rendered an empty embed description.")
+
     components = [
         {
             "type": 1,
@@ -12117,6 +12175,29 @@ def _post_decision_card_rest(
             msg_id = int(resp.json()["id"])
             with get_db_connection(db_path) as conn:
                 conn.execute("UPDATE forge_decisions SET message_id = ? WHERE id = ?", (msg_id, decision_id))
+            try:
+                from tools.channel_history import record_message
+
+                card_title = raw_title.strip()
+                card_summary = raw_summary.strip()
+                embed_summary_text = f"🛡️ **{card_title}**\n{card_summary}"
+                channel_id_int = int(row["channel_id"])
+                ch_name = (
+                    "zero-chat"
+                    if channel_id_int == ZERO_CHAT_CHANNEL_ID
+                    else ("forge" if channel_id_int == FORGE_CHANNEL_ID else f"channel-{channel_id_int}")
+                )
+                record_message(
+                    channel_id=channel_id_int,
+                    channel_name=ch_name,
+                    author_name="Zero",
+                    is_bot=True,
+                    content="",
+                    msg_id=msg_id,
+                    embed_summary=embed_summary_text,
+                )
+            except Exception as hist_err:
+                print(f"[FORGE] Warning: Failed to record decision card in channel history: {hist_err}")
             return msg_id
     except Exception as e:
         print(f"[FORGE] Warning posting decision card {decision_id}: {e}")

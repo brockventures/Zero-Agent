@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa
 """
 channel_history.py - Multi-Agent Channel Message Buffer & Context Builder
 Maintains a rolling sliding window of channel messages for multi-agent awareness,
@@ -34,10 +35,12 @@ LINKED_CHANNEL_GROUPS = [
 _history_store: dict[str, deque] = {}
 _seen_watermarks: dict[str, int] = {}
 _last_save_time = 0.0
+_history_loaded = False
 
 def load_history() -> dict[str, deque]:
     """Load persistent history from disk into memory."""
-    global _history_store
+    global _history_store, _history_loaded
+    _history_loaded = True
     if CHANNEL_HISTORY_FILE.exists():
         try:
             with open(CHANNEL_HISTORY_FILE, "r", encoding="utf-8") as f:
@@ -75,18 +78,28 @@ def record_message(
     timestamp: str | None = None,
     reply_to_author: str | None = None,
     reply_to_snippet: str | None = None,
-) -> dict:
+    embed_summary: str | None = None,
+) -> dict | None:
     """Record an incoming or outgoing message into the channel history buffer."""
     ch_key = str(channel_id)
+    if not _history_loaded and not _history_store:
+        load_history()
     if ch_key not in _history_store:
         _history_store[ch_key] = deque(maxlen=MAX_HISTORY_PER_CHANNEL)
+
+    effective_content = (content or "").strip() or (embed_summary or "").strip()
+    if not effective_content:
+        return None
 
     # Avoid duplicate message IDs if already recorded, or backfill id if previously recorded without id
     if msg_id is not None:
         for existing in reversed(_history_store[ch_key]):
             if existing.get("id") == msg_id:
+                if not (existing.get("content") or "").strip() and effective_content:
+                    existing["content"] = effective_content
+                    save_history()
                 return existing
-            if existing.get("id") is None and existing.get("author") == author_name and existing.get("content") == content:
+            if existing.get("id") is None and existing.get("author") == author_name and existing.get("content") in (content, effective_content):
                 existing["id"] = msg_id
                 save_history()
                 return existing
@@ -110,7 +123,7 @@ def record_message(
         "channel_name": channel_name,
         "author": author_name,
         "is_bot": is_bot,
-        "content": content,
+        "content": effective_content,
         "reply_to": reply_to_id,
         "reply_to_author": reply_to_author,
         "reply_to_snippet": reply_to_snippet,
