@@ -2050,6 +2050,16 @@ def run_seerr_card_sync(limit: int = 100) -> tuple[bool, str]:
                 )
         return False, f"⚠️ Seerr card sync failed: {e}"
 
+
+def run_seerr_request_watchdog(force: bool = False, dry_run: bool = False) -> tuple[bool, str]:
+    """Audit Seerr requests for failed, stuck, unreleased, and not-found items."""
+    try:
+        from tools.seerr_request_watchdog import run_watchdog
+        ok, summary, _ = run_watchdog(force=force, dry_run=dry_run)
+        return ok, summary
+    except Exception as e:
+        return False, f"⚠️ Seerr request watchdog failed: {e}"
+
 def run_ha_reauth_watchdog(force: bool = False) -> tuple[bool, str]:
     """Audit Home Assistant integrations for re-auth and setup failures."""
     try:
@@ -3052,6 +3062,18 @@ if __name__ == "__main__":
             if arg == "--limit" and i + 1 < len(sys.argv) and sys.argv[i + 1].isdigit():
                 limit = int(sys.argv[i + 1])
         ok, rep, _ = run_sidecar_job("seerr_card_sync", "Seerr Media Request Card Sync", run_seerr_card_sync, limit=limit)
+        if rep:
+            print(rep)
+    elif action in ("seerr_requests", "seerr_request_watchdog", "seerr_watchdog"):
+        force = "--force" in sys.argv or "-f" in sys.argv
+        dry_run = "--dry-run" in sys.argv
+        ok, rep, _ = run_sidecar_job(
+            "seerr_request_watchdog",
+            "Seerr Request Watchdog",
+            run_seerr_request_watchdog,
+            force=force,
+            dry_run=dry_run,
+        )
         if rep:
             print(rep)
     elif action in ("ha_reauth", "reauth"):

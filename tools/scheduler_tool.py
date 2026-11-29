@@ -549,6 +549,16 @@ DEFAULT_JOBS = [
         "catchup_if_missed": False
     },
     {
+        "id": "seerr_request_watchdog",
+        "name": "Seerr Request Watchdog",
+        "enabled": True,
+        "schedule_type": "interval",
+        "interval_seconds": 900,
+        "channel_id": 1544955535722545253,
+        "prompt": "Run the Seerr request watchdog using /workspace/tools/sidecars.py seerr_requests. Silent background execution unless failed or stuck admin-actionable requests are reported (emit [NO_REPLY] when nominal).",
+        "catchup_if_missed": False
+    },
+    {
         "id": "prowlarr_watchdog",
         "name": "Prowlarr Indexer Watchdog",
         "enabled": True,
@@ -827,6 +837,7 @@ SIDECAR_ALIASES = {
     "weekly_grocery_staging": ["weekly_grocery_staging", "grocery_staging", "groceries"],
     "token_budget_watchdog": ["token_budget_watchdog", "token_budget"],
     "arr_queue_watchdog": ["arr_queue_watchdog", "arr_queue", "arr"],
+    "seerr_request_watchdog": ["seerr_request_watchdog", "seerr_requests", "seerr_watchdog"],
     "prowlarr_watchdog": ["prowlarr_watchdog", "prowlarr", "indexers"],
     "sabnzbd_watchdog": ["sabnzbd_watchdog", "sabnzbd", "sab"],
     "nest_lock_watchdog": ["nest_lock_watchdog", "nest_lock", "lock_watchdog", "lock_heal"],
