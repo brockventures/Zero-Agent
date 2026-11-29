@@ -269,3 +269,57 @@ class TestPreserveReadonlyMergeCommit:
         assert msg.startswith("[NON_RETRYABLE_READONLY_MOUNT]")
         assert "forge/ro-preserved-chunk-xyz" in msg
         assert "best-effort push to origin failed" in msg
+
+
+class TestDetectBlockingReadonlyMergePaths:
+    def test_ignores_unrelated_readonly_overlay_when_commit_touches_writable_files(self, tmp_path: Path) -> None:
+        repo_dir = tmp_path / "repo_overlay"
+        _init_git_repo(repo_dir)
+        ro_dir = repo_dir / "ro_overlay"
+        ro_dir.mkdir()
+        (ro_dir / "rule.md").write_text("base\n", encoding="utf-8")
+        (repo_dir / "writable.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add files"], cwd=str(repo_dir), check=True, capture_output=True)
+
+        # Create a feature commit touching ONLY writable.py
+        subprocess.run(["git", "checkout", "-b", "chunk-writable"], cwd=str(repo_dir), check=True, capture_output=True)
+        (repo_dir / "writable.py").write_text("x = 2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "writable.py"], cwd=str(repo_dir), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "edit writable"], cwd=str(repo_dir), check=True, capture_output=True)
+        wt_head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=str(repo_dir), check=True, capture_output=True, text=True
+        ).stdout.strip()
+        subprocess.run(["git", "checkout", "main"], cwd=str(repo_dir), check=True, capture_output=True)
+
+        # Make ro_overlay dirty and read-only (simulating container bind-mount overlay)
+        (ro_dir / "rule.md").write_text("overlay\n", encoding="utf-8")
+        os.chmod(ro_dir, 0o555)
+        try:
+            assert forge._detect_blocking_readonly_merge_paths(repo_dir, "main", wt_head) == []
+        finally:
+            os.chmod(ro_dir, 0o755)
+
+    def test_blocks_when_commit_modifies_readonly_path(self, tmp_path: Path) -> None:
+        repo_dir = tmp_path / "repo_ro_target"
+        _init_git_repo(repo_dir)
+        ro_dir = repo_dir / "ro_overlay"
+        ro_dir.mkdir()
+        (ro_dir / "rule.md").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add rule"], cwd=str(repo_dir), check=True, capture_output=True)
+
+        subprocess.run(["git", "checkout", "-b", "chunk-ro"], cwd=str(repo_dir), check=True, capture_output=True)
+        (ro_dir / "rule.md").write_text("updated\n", encoding="utf-8")
+        subprocess.run(["git", "add", "ro_overlay/rule.md"], cwd=str(repo_dir), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "edit ro rule"], cwd=str(repo_dir), check=True, capture_output=True)
+        wt_head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=str(repo_dir), check=True, capture_output=True, text=True
+        ).stdout.strip()
+        subprocess.run(["git", "checkout", "main"], cwd=str(repo_dir), check=True, capture_output=True)
+
+        os.chmod(ro_dir, 0o555)
+        try:
+            assert forge._detect_blocking_readonly_merge_paths(repo_dir, "main", wt_head) == ["ro_overlay/rule.md"]
+        finally:
+            os.chmod(ro_dir, 0o755)

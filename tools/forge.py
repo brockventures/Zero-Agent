@@ -8346,6 +8346,44 @@ def _get_dirty_tracked_paths(repo_dir: Path | str) -> list[str]:
     return paths
 
 
+def _detect_blocking_readonly_merge_paths(
+    repo_dir: Path | str,
+    default_branch: str,
+    wt_head_ref: str,
+) -> list[str]:
+    """Return read-only paths that actually block merging `wt_head_ref` into `default_branch`.
+
+    Unrelated read-only bind-mount overlays (e.g. container-mounted `.agents/rules/` or
+    `AGY.md` in Vulcan's workspace) do not prevent `git merge --ff-only` when the commit
+    only modifies writable paths. Only paths touched by the commit itself (or all dirty
+    tracked paths if `git diff` fails) are treated as merge-blocking.
+    """
+    rp = Path(repo_dir)
+    commit_paths: Optional[list[str]] = None
+    try:
+        diff_proc = subprocess.run(
+            ["git", "diff", "--name-only", f"{default_branch}...{wt_head_ref}"],
+            cwd=str(rp),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if diff_proc.returncode == 0:
+            commit_paths = [
+                ln.strip().strip('"')
+                for ln in (diff_proc.stdout or "").splitlines()
+                if ln.strip()
+            ]
+    except Exception:
+        commit_paths = None
+
+    if commit_paths is not None:
+        return _detect_readonly_target_paths(rp, commit_paths)
+
+    dirty_tracked = _get_dirty_tracked_paths(rp)
+    return _detect_readonly_target_paths(rp, dirty_tracked) if dirty_tracked else []
+
+
 def _preserve_readonly_merge_commit(
     repo_dir: Path | str,
     chunk_id: str,
@@ -10250,16 +10288,14 @@ class ForgeSupervisor:
 
                             sync_err = ""
                             ro_merge_err = ""
-                            ro_paths_detected: list[str] = []
-
-                            dirty_tracked = _get_dirty_tracked_paths(repo_dir)
-                            if dirty_tracked:
-                                ro_paths_detected = _detect_readonly_target_paths(repo_dir, dirty_tracked)
-                                if ro_paths_detected:
-                                    ro_merge_err = (
-                                        "Dirty tracked files in target repo could not be auto-stashed because "
-                                        f"they are on a read-only mount/path: {', '.join(ro_paths_detected[:10])}"
-                                    )
+                            ro_paths_detected = _detect_blocking_readonly_merge_paths(
+                                repo_dir, default_branch, wt_head_ref
+                            )
+                            if ro_paths_detected:
+                                ro_merge_err = (
+                                    "Target commit modifies read-only mount/path(s) in target repo: "
+                                    f"{', '.join(ro_paths_detected[:10])}"
+                                )
 
                             if not ro_merge_err:
                                 try:
