@@ -1505,6 +1505,7 @@ def _is_transient_pixel_poll_error(err: Exception | str) -> bool:
         "connect_over_cdp",
         "target closed",
         "websocket",
+        "execution context was destroyed",
     )
     return any(m in msg for m in transient_markers)
 
