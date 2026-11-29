@@ -10565,6 +10565,257 @@ def _check_recent_repeated_job_failures(
     return True, ""
 
 
+MAX_DETACHED_JOB_CMD_BYTES: int = 110_000
+
+_PYTHON_NO_ARG_FLAGS = frozenset("uBOEsSivqdbP")
+_PYTHON_TAKES_ARG_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_SHELL_SEPARATORS = frozenset({"&&", "||", ";", "|", "&", "\n"})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+_MODAL_CMD_FALLBACK_RE = re.compile(r"(?:^|[\s;&|])(?:\S*\.venv/(?:bin/)?modal\b|modal\s+run\b)")
+
+
+def _parse_dotenv_value(raw_val: str) -> str:
+    """Parse a dotenv value, stripping matching surrounding quotes or unquoted inline comments."""
+    val = raw_val.strip()
+    if not val:
+        return ""
+    if val[0] in ("'", '"'):
+        quote = val[0]
+        if quote == "'":
+            end_idx = val.find("'", 1)
+            if end_idx != -1:
+                return val[1:end_idx]
+            return val
+        # Double-quoted value: scan for unescaped closing quote
+        i = 1
+        chars: list[str] = []
+        while i < len(val):
+            ch = val[i]
+            if ch == "\\" and i + 1 < len(val) and val[i + 1] in ('"', "\\"):
+                chars.append(val[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                return "".join(chars)
+            chars.append(ch)
+            i += 1
+        return val
+    # Unquoted value: strip inline `#` comment preceded by start-of-value or whitespace
+    return re.sub(r"(?:^|\s+)#.*$", "", val).strip()
+
+
+def _load_dotenv_defaults(
+    env: dict[str, str],
+    dotenv_paths: tuple[Path, ...] = (WORKSPACE_DIR / ".env",),
+) -> dict[str, str]:
+    """Load KEY=VALUE defaults from dotenv files into `env` without overwriting existing non-empty values."""
+    for raw_path in dotenv_paths:
+        path = Path(raw_path)
+        try:
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export ") or line.startswith("export\t"):
+                line = line[6:].strip()
+            if "=" not in line:
+                continue
+            key, raw_val = line.split("=", 1)
+            key = key.strip()
+            if not key or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+                continue
+            if env.get(key):
+                continue
+            env[key] = _parse_dotenv_value(raw_val)
+    return env
+
+
+def _script_imports_modal(source: str, filename: str) -> bool:
+    """Return True if parsed Python AST imports `modal` (ignoring comments and strings)."""
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "modal" or alias.name.startswith("modal."):
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "modal" or mod.startswith("modal."):
+                return True
+    return False
+
+
+def _tokenize_shell_segments(command: str) -> list[list[str]] | None:
+    """Tokenize a shell command into separator-delimited segments, returning None on shlex parse error."""
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in _SHELL_SEPARATORS:
+            if cur:
+                segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+    return segments
+
+
+def preflight_validate_detached_job(
+    command: str,
+    cwd: str | Path = "/workspace",
+    env: dict[str, str] | None = None,
+    dotenv_paths: tuple[Path, ...] | None = None,
+    modal_config_path: Path | None = None,
+) -> tuple[bool, str]:
+    """Run fast deterministic pre-flight checks before spawning a detached background job."""
+    if not isinstance(command, str) or not command.strip():
+        return False, "Detached job pre-flight failed: command is empty or whitespace-only."
+
+    cmd_bytes = len(command.encode("utf-8"))
+    if cmd_bytes > MAX_DETACHED_JOB_CMD_BYTES:
+        return False, (
+            f"Detached job pre-flight failed: command size ({cmd_bytes:,} bytes) exceeds "
+            f"{MAX_DETACHED_JOB_CMD_BYTES:,}-byte Linux MAX_ARG_STRLEN safety limit "
+            "(risks 'Argument list too long'). Write the payload/logic to a script file on disk "
+            "or pass input via file/stdin instead of an oversized inline shell command."
+        )
+
+    uses_modal = bool(_MODAL_CMD_FALLBACK_RE.search(command))
+    effective_cwd = Path(cwd)
+    segments = _tokenize_shell_segments(command)
+
+    if segments is not None:
+        for seg in segments:
+            idx = 0
+            # Skip leading KEY=VAL env assignments (and optional leading `env` wrapper)
+            while idx < len(seg):
+                tok = seg[idx]
+                if tok == "env" and idx == 0:
+                    idx += 1
+                    continue
+                if _ENV_ASSIGN_RE.match(tok):
+                    idx += 1
+                    continue
+                break
+            if idx >= len(seg):
+                continue
+
+            cmd_tok = seg[idx]
+            rest = seg[idx + 1 :]
+
+            # Track `cd <dir>` prefix for resolving subsequent relative script paths
+            if cmd_tok == "cd" and rest:
+                target_dir = rest[0]
+                if not any(ch in target_dir for ch in ("$", "*", "?", "[", "]")):
+                    expanded = Path(os.path.expanduser(target_dir))
+                    effective_cwd = expanded if expanded.is_absolute() else (effective_cwd / expanded)
+                continue
+
+            base_cmd = os.path.basename(cmd_tok)
+            if ".venv/modal" in cmd_tok or base_cmd == "modal":
+                uses_modal = True
+                continue
+
+            if not _PYTHON_BIN_RE.match(base_cmd):
+                continue
+
+            # Scan Python interpreter flags to locate target `.py` script (skipping `-c` and `-m`)
+            script_tok: str | None = None
+            j = 0
+            while j < len(rest):
+                tok = rest[j]
+                if tok == "-c" or tok.startswith("-c"):
+                    break
+                if tok == "-m":
+                    if j + 1 < len(rest) and (rest[j + 1] == "modal" or rest[j + 1].startswith("modal.")):
+                        uses_modal = True
+                    break
+                if tok.startswith("-m"):
+                    mod_name = tok[2:]
+                    if mod_name == "modal" or mod_name.startswith("modal."):
+                        uses_modal = True
+                    break
+                if tok in _PYTHON_TAKES_ARG_FLAGS:
+                    j += 2
+                    continue
+                if tok.startswith(("-W", "-X", "--check-hash-based-pycs=")):
+                    j += 1
+                    continue
+                if tok == "-":
+                    break
+                if tok.startswith("-"):
+                    # Known short flags like -u, -B, -O, -E, -s (or combined -uB), or unknown flags
+                    j += 1
+                    continue
+                script_tok = tok
+                break
+
+            if not script_tok or not script_tok.endswith(".py"):
+                continue
+            if any(ch in script_tok for ch in ("$", "*", "?", "[", "]")):
+                continue
+
+            raw_script_path = Path(script_tok)
+            script_path = raw_script_path if raw_script_path.is_absolute() else (effective_cwd / raw_script_path)
+            if not script_path.is_file():
+                return False, f"Detached job pre-flight failed: Python script not found: {script_path}"
+
+            try:
+                source = script_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                return False, f"Detached job pre-flight failed: Unable to read Python script {script_path}: {exc}"
+
+            try:
+                compile(source, str(script_path), "exec")
+            except SyntaxError as exc:
+                lineno = exc.lineno if exc.lineno is not None else "?"
+                return False, (
+                    f"Detached job pre-flight failed: SyntaxError in {script_path} "
+                    f"at line {lineno}: {exc.msg}"
+                )
+
+            if not uses_modal and _script_imports_modal(source, str(script_path)):
+                uses_modal = True
+
+    if uses_modal:
+        check_env = dict(os.environ if env is None else env)
+        effective_dotenv_paths = (WORKSPACE_DIR / ".env",) if dotenv_paths is None else dotenv_paths
+        _load_dotenv_defaults(check_env, dotenv_paths=effective_dotenv_paths)
+
+        if modal_config_path is not None:
+            effective_modal_cfg = Path(modal_config_path)
+        elif check_env.get("MODAL_CONFIG_PATH"):
+            effective_modal_cfg = Path(check_env["MODAL_CONFIG_PATH"])
+        else:
+            effective_modal_cfg = Path.home() / ".modal.toml"
+
+        has_tokens = bool(check_env.get("MODAL_TOKEN_ID", "").strip() and check_env.get("MODAL_TOKEN_SECRET", "").strip())
+        if not has_tokens and not effective_modal_cfg.is_file():
+            return False, (
+                "Detached job pre-flight failed: Modal usage detected, but Modal credentials are missing. "
+                "Set MODAL_TOKEN_ID and MODAL_TOKEN_SECRET (in environment or /workspace/.env) "
+                f"or configure {effective_modal_cfg} before starting this job."
+            )
+
+    return True, ""
+
+
 def start_job(
     command: str,
     channel: str = "",
@@ -10576,9 +10827,14 @@ def start_job(
     allow_duplicate: bool = False,
     db_path: Path | str = FORGE_DB_PATH,
     batch_state_path: Path | str = "/tmp/batch_guard_state.json",
+    skip_preflight: bool = False,
 ) -> dict:
     """Spawn a detached background shell job backed by `forge_jobs` and return its metadata immediately."""
     try:
+        if not skip_preflight:
+            ok_preflight, preflight_reason = preflight_validate_detached_job(command, cwd=cwd)
+            if not ok_preflight:
+                raise ValueError(preflight_reason)
         channel = channel or get_default_origin_channel()
         TASKS_DIR.mkdir(parents=True, exist_ok=True)
         enqueue_lock_path = TASKS_DIR / ".enqueue.lock"
@@ -10737,6 +10993,7 @@ def _run_job_worker_locked(
 
         try:
             worker_env = os.environ.copy()
+            _load_dotenv_defaults(worker_env)
             if "/workspace" not in worker_env.get("PYTHONPATH", ""):
                 worker_env["PYTHONPATH"] = f"/workspace:{worker_env.get('PYTHONPATH', '')}".strip(":")
             child_proc = subprocess.Popen(
@@ -13125,6 +13382,7 @@ def main():
     j_start.add_argument("--silent-on-success", dest="notify_on_success", action="store_false")
     j_start.add_argument("--no-synthesize", dest="synthesize", action="store_false", default=True)
     j_start.add_argument("--allow-duplicate", action="store_true", default=False)
+    j_start.add_argument("--skip-preflight", action="store_true", default=False, help="Skip detached job pre-flight validation")
 
     j_status = job_sub.add_parser("status", help="Check status of a detached job")
     j_status.add_argument("task_id", help="Job ID")
@@ -13198,6 +13456,7 @@ def main():
                     notify_on_success=args.notify_on_success,
                     synthesize=args.synthesize,
                     allow_duplicate=args.allow_duplicate,
+                    skip_preflight=args.skip_preflight,
                 )
                 print(json.dumps(res, indent=2))
             except BaseException:
