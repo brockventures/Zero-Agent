@@ -166,7 +166,8 @@ class TestForgeEngine(unittest.TestCase):
         self.assertIn("Upgrade Telemetry & Queue Engine", widget)
         self.assertIn("Eliminate turn-0 discovery reads", widget)
         self.assertIn("0/2 chunk(s) merged", widget)
-        self.assertIn("gemini-3.8-flash-high", widget)
+        self.assertIn("gemini-4-hydrogen-high", widget)
+        self.assertNotIn("gemini-3.8-flash-high", widget)
 
         embed = render_build_widget_embed(build_id, db_path=self.db_path)
         self.assertEqual(embed["color"], 0xF59E0B)
@@ -4716,6 +4717,84 @@ def test_worker_model_attempt_escalation_and_fallback_ladder():
         )
         == "gemini-4-argon-high"
     )
+
+
+def test_normalize_worker_model_and_enqueue_upgrade(tmp_path):
+    """Verify legacy 3.x Flash worker models normalize to Hydrogen High at resolution and enqueue time."""
+    import tools.forge as forge_mod
+
+    for legacy in (
+        None,
+        "",
+        "   ",
+        3.8,
+        "3.8",
+        "flash",
+        "FLASH",
+        "flash-low",
+        "3.8-flash",
+        "3.7-flash-high",
+        "gemini-3.8-flash",
+        "gemini-3.8-flash-low",
+        "gemini-3.8-flash-medium",
+        "gemini-3.8-flash-high",
+        "GEMINI-3.8-FLASH-HIGH",
+        "gemini-3.7-flash-high",
+        "gemini-3.6-flash-medium",
+        "gemini-3.5-flash-low",
+    ):
+        assert forge_mod.normalize_worker_model(legacy) == "gemini-4-hydrogen-high"
+
+    assert forge_mod.normalize_worker_model("gemini-4-neon-medium") == "gemini-4-neon-medium"
+    assert forge_mod.normalize_worker_model("gemini-4-neon-high") == "gemini-4-neon-high"
+    assert forge_mod.normalize_worker_model("gemini-4-carbon-high") == "gemini-4-carbon-high"
+
+    assert forge_mod.resolve_worker_model_for_attempt("gemini-3.8-flash-high", attempt=1, max_attempts=3) == "gemini-4-hydrogen-high"
+    assert forge_mod.resolve_worker_model_for_attempt("gemini-3.8-flash-high", attempt=2, max_attempts=3) == "gemini-4-neon-medium"
+    assert forge_mod.resolve_worker_model_for_attempt("gemini-3.8-flash-high", attempt=3, max_attempts=3) == "gemini-4-neon-high"
+
+    db_path = tmp_path / "forge_worker_model_upgrade.db"
+    forge_mod.init_forge_db(db_path)
+
+    plan = {
+        "title": "Upgrade Legacy Worker Model Plan",
+        "origin_channel_id": 1544953279664889888,
+        "repo": "/workspace",
+        "context_fact_sheet": ["Normalize legacy 3.8 flash worker models on enqueue."],
+        "chunks": [
+            {
+                "title": "Chunk With Legacy Flash",
+                "worker_model": "gemini-3.8-flash-high",
+                "target_files": ["tools/forge.py"],
+                "instructions": "Verify legacy worker_model normalizes to Hydrogen High.",
+                "verification_cmd": "pytest tools/test_forge.py -k worker_model",
+            },
+            {
+                "title": "Chunk With Neon Medium",
+                "worker_model": "gemini-4-neon-medium",
+                "target_files": ["tools/test_forge.py"],
+                "instructions": "Verify explicit Gemini 4 model is preserved.",
+                "verification_cmd": "pytest tools/test_forge.py -k worker_model",
+            },
+        ],
+    }
+    res = forge_mod.enqueue_build(plan, db_path=db_path, post_widget=False)
+    assert res["ok"] is True
+
+    with forge_mod.get_db_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT chunk_index, worker_model FROM forge_chunks WHERE build_id = ? ORDER BY chunk_index",
+            (res["build_id"],),
+        ).fetchall()
+        build_row = conn.execute(
+            "SELECT plan_json FROM forge_builds WHERE id = ?",
+            (res["build_id"],),
+        ).fetchone()
+
+    assert [r["worker_model"] for r in rows] == ["gemini-4-hydrogen-high", "gemini-4-neon-medium"]
+    persisted_plan = json.loads(build_row["plan_json"])
+    assert persisted_plan["chunks"][0]["worker_model"] == "gemini-4-hydrogen-high"
+    assert persisted_plan["chunks"][1]["worker_model"] == "gemini-4-neon-medium"
 
 
 def test_should_run_carbon_preflight_gate():

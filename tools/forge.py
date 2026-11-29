@@ -154,13 +154,37 @@ WORKER_MODEL_FALLBACK_MAP: dict[str, str] = {
 }
 
 
+_LEGACY_FLASH_PREFIXES = (
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "3.8-flash",
+    "3.7-flash",
+    "3.6-flash",
+    "3.5-flash",
+    "flash-",
+)
+
+
+def normalize_worker_model(model: Optional[str]) -> str:
+    """Normalize blank or legacy 3.x Flash worker_model values to DEFAULT_WORKER_MODEL."""
+    raw = str(model or "").strip()
+    if not raw:
+        return DEFAULT_WORKER_MODEL
+    lower = raw.lower()
+    if lower in ("flash", "3.8") or lower.startswith(_LEGACY_FLASH_PREFIXES):
+        return DEFAULT_WORKER_MODEL
+    return raw
+
+
 def resolve_worker_model_for_attempt(
     base_model: Optional[str] = None,
     attempt: int = 1,
     max_attempts: int = 3,
 ) -> str:
     """Resolve the tiered worker model ladder (Attempt 1: Hydrogen High -> Attempt 2: Neon Medium -> Attempt 3: Neon High)."""
-    clean_base = (base_model or "").strip() or DEFAULT_WORKER_MODEL
+    clean_base = normalize_worker_model(base_model)
     if attempt >= max_attempts:
         return FINAL_ESCALATION_WORKER_MODEL
     if attempt >= 2 and clean_base in (
@@ -2557,6 +2581,10 @@ def _normalize_chunk_dict_in_place(ch: dict, idx: int, all_chunks: list) -> None
     tb = ch.get("target_branch") or ch.get("branch")
     if tb is not None:
         ch["target_branch"] = str(tb).strip()
+
+    # 5. Normalize legacy 3.x Flash worker_model values to DEFAULT_WORKER_MODEL
+    if ch.get("worker_model") is not None:
+        ch["worker_model"] = normalize_worker_model(ch.get("worker_model"))
 
 
 def _resolve_child_git_repo_for_targets(base_repo: Path, target_files: list[str]) -> Optional[Path]:
@@ -6075,7 +6103,7 @@ def _enqueue_build_impl(
                     idx,
                     ch["title"].strip(),
                     ch_repo,
-                    ch.get("worker_model") or DEFAULT_WORKER_MODEL,
+                    normalize_worker_model(ch.get("worker_model")),
                     json.dumps(t_files),
                     json.dumps(t_symbols),
                     json.dumps(ch_shared_ctx),

@@ -79,7 +79,7 @@ task_id = res["task_id"]
 
 ## ⚠️ Distinction from Related Systems
 
-* **`forge-orchestrator` (`forge.py enqueue`):** Used for Tier 2/3 multi-file or multi-PR code builds executed by isolated `git worktree` agent workers (`gemini-3.8-flash-high`).
+* **`forge-orchestrator` (`forge.py enqueue`):** Used for Tier 2/3 multi-file or multi-PR code builds executed by isolated `git worktree` agent workers (`gemini-4-hydrogen-high`).
 * **`crontab-verify` (`schedule.json`):** Used for **recurring** cron/interval maintenance (e.g. daily backups, hourly watchdogs).
 * **`remote-transfer`:** Specialized for multi-megabyte/gigabyte SSH/rsync file migrations with hardware bandwidth governors (`--bwlimit`) and `systemd-inhibit`.
 * **`detached-task` (`forge.py job`):** Used for **one-off, ad-hoc shell commands** that take `>90s` (e.g. database migrations, media transcoding, large data exports).

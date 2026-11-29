@@ -47,7 +47,7 @@ Gated strictly on **Execution Loop & Verification Cost** (never raw file count) 
       "chunk_index": 0,
       "title": "Atomic Chunk Title",
       "repo": "/workspace",
-      "worker_model": "gemini-3.8-flash-high",
+      "worker_model": "gemini-4-hydrogen-high",
       "target_files": ["tools/example.py", "tools/test_example.py"],
       "target_symbols": ["tools/example.py:ExampleRunner", "helper_fn"],
       "prohibited_files": ["tools/bridge.py"],
@@ -58,7 +58,7 @@ Gated strictly on **Execution Loop & Verification Cost** (never raw file count) 
   ]
 }
 ```
-- **Turn-0 Symbol Pre-Hydration (`target_symbols`):** `forge.py` extracts exact AST/line-slice code blocks for listed classes/functions and embeds them directly into the worker prompt so Flash skips file-discovery roundtrips.
+- **Turn-0 Symbol Pre-Hydration (`target_symbols`):** `forge.py` extracts exact AST/line-slice code blocks for listed classes/functions and embeds them directly into the worker prompt so workers skip file-discovery roundtrips.
   - **150-Line Whole-Class Symbol Guard:** `run_goldfish_plan_preflight()` rejects whole-class `ast.ClassDef` targets exceeding 150 lines (e.g. `VoiceGatewayService`). Target symbols on large classes MUST be pinned to a specific dotted method (`ClassName.method_name`) or explicit line range (`ClassName:start-end`) to prevent workers dropping at class headers and timing out during file scans.
 - **Retry Auto-Start & Approval Gate Bypass:** Scoped retries of failed builds (flagged via `is_retry: true`, `retry_of_build_id`, an in-flight prompt containing `[FORGE BUILD FAILURE ENVELOPE]`, or a recent failed build in `forge_builds` for the same channel and repo within 7200s) automatically bypass the interactive Decision Card approval gate and auto-start immediately.
 - **Silent Failure-Retry Self-Healing (`[NO_REPLY]`):** When woken by a `[FORGE BUILD FAILURE ENVELOPE]` in an originating channel, the orchestrator diagnoses the error, re-enqueues a corrected `ForgePlan` (`is_retry: true`), and emits strictly `[NO_REPLY]`. Internal `#forge` worker timeout or retry commentary must never be posted into the channel; communicate only when the final substantive deliverable is complete or an external roadblock requires human input.
