@@ -36,6 +36,7 @@ import shlex
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -6638,6 +6639,8 @@ def is_non_retryable_chunk_failure(
     msg = err_out or ""
     if "[NON_RETRYABLE_SPEC_ERROR]" in msg:
         return True, "non-retryable spec error in verification command"
+    if "[NON_RETRYABLE_READONLY_MOUNT]" in msg:
+        return True, "read-only filesystem or bind-mounted path blocked merge-back"
     if "Verification command timed out after" in msg:
         return True, "verification command timed out"
     if "Worktree directory does not exist:" in msg:
@@ -8215,6 +8218,185 @@ def _resolve_latest_branch_ref(repo_dir: Path | str, default_branch: str) -> str
     return "HEAD"
 
 
+def _is_readonly_fs_git_error(err_text: str) -> bool:
+    """Return True when git error output indicates a read-only filesystem (EROFS) failure."""
+    if not err_text:
+        return False
+    lower = str(err_text).lower()
+    if "read-only file system" in lower or "read-only filesystem" in lower:
+        return True
+    if re.search(r"\berofs\b", lower):
+        return True
+    if re.search(r"unable to (?:create|unlink|write|open)[^\n]*read-only", lower):
+        return True
+    return False
+
+
+def _is_path_readonly(p: Path) -> bool:
+    """Check whether an existing path is on a read-only mount or lacks write permission (safe under UID 0)."""
+    st_rdonly = getattr(os, "ST_RDONLY", 1)
+    try:
+        if hasattr(os, "statvfs"):
+            vfs = os.statvfs(str(p))
+            if getattr(vfs, "f_flag", 0) & st_rdonly:
+                return True
+    except OSError:
+        pass
+    try:
+        st = os.stat(str(p))
+        if (stat.S_IMODE(st.st_mode) & 0o222) == 0:
+            return True
+    except OSError:
+        pass
+    try:
+        if not os.access(str(p), os.W_OK):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _detect_readonly_target_paths(repo_dir: Path | str, rel_paths: list[str]) -> list[str]:
+    """Return relative target paths whose filesystem mount or permissions are read-only."""
+    base = Path(repo_dir)
+    readonly_paths: list[str] = []
+    for raw_rel in rel_paths or []:
+        rel = str(raw_rel or "").strip()
+        if not rel or rel in readonly_paths:
+            continue
+        target = Path(rel) if Path(rel).is_absolute() else (base / rel)
+        probes: list[Path] = []
+        if target.exists():
+            probes.append(target)
+            if not target.is_dir() and target.parent.exists():
+                probes.append(target.parent)
+        else:
+            cur = target.parent
+            while not cur.exists() and cur != cur.parent:
+                cur = cur.parent
+            if cur.exists():
+                probes.append(cur)
+
+        if any(_is_path_readonly(probe) for probe in probes):
+            readonly_paths.append(rel)
+    return readonly_paths
+
+
+def _get_dirty_tracked_paths(repo_dir: Path | str) -> list[str]:
+    """Return tracked modified/staged file paths from `git status --porcelain` (excluding untracked `??` entries)."""
+    rp = Path(repo_dir)
+    try:
+        st_proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(rp),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if st_proc.returncode != 0:
+            return []
+    except Exception:
+        return []
+
+    paths: list[str] = []
+    for raw_line in (st_proc.stdout or "").splitlines():
+        if len(raw_line) < 4:
+            continue
+        xy = raw_line[:2]
+        if xy in ("??", "!!"):
+            continue
+        path_part = raw_line[3:].strip()
+        if " -> " in path_part:
+            old_p, new_p = path_part.split(" -> ", 1)
+            for cand in (old_p.strip().strip('"'), new_p.strip().strip('"')):
+                if cand and cand not in paths:
+                    paths.append(cand)
+        else:
+            cand = path_part.strip('"')
+            if cand and cand not in paths:
+                paths.append(cand)
+    return paths
+
+
+def _preserve_readonly_merge_commit(
+    repo_dir: Path | str,
+    chunk_id: str,
+    wt_head_ref: str,
+    err_detail: str,
+    readonly_paths: Optional[list[str]] = None,
+) -> str:
+    """Preserve a verified commit on a recovery branch when merge-back hits a read-only mount."""
+    rp = Path(repo_dir)
+    recovery_branch = f"forge/ro-preserved-{chunk_id}"
+    short_sha = str(wt_head_ref)[:12]
+    try:
+        sha_proc = subprocess.run(
+            ["git", "rev-parse", "--short", str(wt_head_ref)],
+            cwd=str(rp),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if sha_proc.returncode == 0 and sha_proc.stdout.strip():
+            short_sha = sha_proc.stdout.strip()
+    except Exception:
+        pass
+
+    branch_note = f"preserved on local branch `{recovery_branch}`"
+    try:
+        br_proc = subprocess.run(
+            ["git", "branch", "-f", recovery_branch, str(wt_head_ref)],
+            cwd=str(rp),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if br_proc.returncode != 0:
+            br_err = f"{br_proc.stdout or ''}\n{br_proc.stderr or ''}".strip()
+            branch_note = f"failed to create recovery branch `{recovery_branch}` ({br_err[-200:]})"
+    except Exception as be:
+        branch_note = f"failed to create recovery branch `{recovery_branch}` ({be})"
+
+    push_note = ""
+    try:
+        has_origin = (
+            subprocess.run(
+                ["git", "remote", "get-url", "origin"],
+                cwd=str(rp),
+                capture_output=True,
+                timeout=10,
+            ).returncode
+            == 0
+        )
+        if has_origin:
+            push_cmd, push_env = _build_git_push_args_and_env(rp, remote="origin", branch=recovery_branch)
+            push_proc = subprocess.run(
+                push_cmd,
+                cwd=str(rp),
+                env=push_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if push_proc.returncode == 0:
+                push_note = f" and pushed to `origin/{recovery_branch}`"
+            else:
+                p_err = f"{push_proc.stdout or ''}\n{push_proc.stderr or ''}".strip()
+                push_note = f" (best-effort push to origin failed: {p_err[-200:]})"
+    except Exception as pe:
+        push_note = f" (best-effort push to origin failed: {pe})"
+
+    paths_note = ""
+    if readonly_paths:
+        paths_note = f" Read-only paths: {', '.join(readonly_paths[:10])}."
+
+    excerpt = (err_detail or "").strip()[-1200:]
+    return (
+        f"[NON_RETRYABLE_READONLY_MOUNT] Cannot merge verified commit {short_sha} into {rp} due to a "
+        f"read-only filesystem or mount; {branch_note}{push_note}.{paths_note}\n{excerpt}"
+    ).strip()
+
+
 def _prepare_clean_repo_and_sync_base(
     repo_dir: Path | str,
     default_branch: str,
@@ -8251,14 +8433,26 @@ def _prepare_clean_repo_and_sync_base(
             st_status = subprocess.run(["git", "status", "--porcelain"], cwd=str(rp), capture_output=True, text=True, timeout=15)
             if st_diff.returncode != 0 or st_cached.returncode != 0 or st_status.stdout.strip():
                 stash_msg = f"forge-autostash-{int(time.time())}"
-                subprocess.run(
+                stash_proc = subprocess.run(
                     ["git", "stash", "push", "-u", "-m", stash_msg],
                     cwd=str(rp),
                     capture_output=True,
+                    text=True,
                     timeout=15,
                 )
-        except Exception:
-            pass
+                if stash_proc.returncode != 0:
+                    stash_err = f"{stash_proc.stdout or ''}\n{stash_proc.stderr or ''}".strip()
+                    ro_hint = " (read-only filesystem detected)" if _is_readonly_fs_git_error(stash_err) else ""
+                    print(
+                        f"[FORGE] Warning: git stash push failed in {rp} (exit {stash_proc.returncode}){ro_hint}: "
+                        f"{stash_err[-600:]}",
+                        file=sys.stderr,
+                    )
+        except Exception as stash_exc:
+            print(
+                f"[FORGE] Warning: git stash push raised exception in {rp}: {stash_exc}",
+                file=sys.stderr,
+            )
 
     # 3. Resolve latest starting ref (fetch origin/<default_branch> and compare with local)
     latest_def_ref = _resolve_latest_branch_ref(rp, default_branch)
@@ -10027,30 +10221,93 @@ class ForgeSupervisor:
                             _prepare_clean_repo_and_sync_base(repo_dir, default_branch, before_merge=True)
 
                             sync_err = ""
-                            try:
-                                cur_b = subprocess.run(
-                                    ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                                    cwd=str(repo_dir),
-                                    capture_output=True,
-                                    text=True,
-                                    timeout=10,
-                                ).stdout.strip()
-                                anc_main = subprocess.run(
-                                    ["git", "merge-base", "--is-ancestor", default_branch, wt_head_ref],
-                                    cwd=str(repo_dir),
-                                    capture_output=True,
-                                    timeout=10,
-                                )
-                                if anc_main.returncode == 0:
-                                    if cur_b == default_branch:
-                                        ff_proc = subprocess.run(
-                                            ["git", "merge", "--ff-only", wt_head_ref],
-                                            cwd=str(repo_dir),
-                                            capture_output=True,
-                                            text=True,
-                                            timeout=20,
-                                        )
-                                        if ff_proc.returncode != 0:
+                            ro_merge_err = ""
+                            ro_paths_detected: list[str] = []
+
+                            dirty_tracked = _get_dirty_tracked_paths(repo_dir)
+                            if dirty_tracked:
+                                ro_paths_detected = _detect_readonly_target_paths(repo_dir, dirty_tracked)
+                                if ro_paths_detected:
+                                    ro_merge_err = (
+                                        "Dirty tracked files in target repo could not be auto-stashed because "
+                                        f"they are on a read-only mount/path: {', '.join(ro_paths_detected[:10])}"
+                                    )
+
+                            if not ro_merge_err:
+                                try:
+                                    cur_b = subprocess.run(
+                                        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                                        cwd=str(repo_dir),
+                                        capture_output=True,
+                                        text=True,
+                                        timeout=10,
+                                    ).stdout.strip()
+                                    anc_main = subprocess.run(
+                                        ["git", "merge-base", "--is-ancestor", default_branch, wt_head_ref],
+                                        cwd=str(repo_dir),
+                                        capture_output=True,
+                                        timeout=10,
+                                    )
+                                    if anc_main.returncode == 0:
+                                        if cur_b == default_branch:
+                                            ff_proc = subprocess.run(
+                                                ["git", "merge", "--ff-only", wt_head_ref],
+                                                cwd=str(repo_dir),
+                                                capture_output=True,
+                                                text=True,
+                                                timeout=20,
+                                            )
+                                            if ff_proc.returncode != 0:
+                                                ff_err = f"{ff_proc.stdout}\n{ff_proc.stderr}".strip()
+                                                if _is_readonly_fs_git_error(ff_err):
+                                                    ro_merge_err = f"git merge --ff-only {wt_head_ref} failed:\n{ff_err[-1400:]}"
+                                                else:
+                                                    cp_proc = subprocess.run(
+                                                        ["git", "cherry-pick", f"{default_branch}..{wt_head_ref}"],
+                                                        cwd=str(repo_dir),
+                                                        capture_output=True,
+                                                        text=True,
+                                                        timeout=30,
+                                                    )
+                                                    if cp_proc.returncode != 0:
+                                                        subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(repo_dir), capture_output=True, timeout=10)
+                                                        cp_err = f"{cp_proc.stdout}\n{cp_proc.stderr}".strip()
+                                                        if _is_readonly_fs_git_error(cp_err):
+                                                            ro_merge_err = f"git cherry-pick {default_branch}..{wt_head_ref} failed:\n{cp_err[-1400:]}"
+                                                        else:
+                                                            sync_err = (
+                                                                f"Git cherry-pick {default_branch}..{wt_head_ref} conflicted; "
+                                                                f"aborted cleanly without overwriting {default_branch}:\n{cp_err[-1400:]}"
+                                                            )
+                                                    else:
+                                                        new_head = subprocess.run(
+                                                            ["git", "rev-parse", "HEAD"],
+                                                            cwd=str(repo_dir),
+                                                            capture_output=True,
+                                                            text=True,
+                                                            timeout=10,
+                                                        )
+                                                        if new_head.returncode == 0 and new_head.stdout.strip():
+                                                            final_base_ref = new_head.stdout.strip()
+                                        else:
+                                            ff_fetch = subprocess.run(
+                                                ["git", "fetch", ".", f"{wt_head_ref}:refs/heads/{default_branch}"],
+                                                cwd=str(repo_dir),
+                                                capture_output=True,
+                                                text=True,
+                                                timeout=20,
+                                            )
+                                            if ff_fetch.returncode != 0:
+                                                ff_err = f"{ff_fetch.stdout}\n{ff_fetch.stderr}".strip()
+                                                if _is_readonly_fs_git_error(ff_err):
+                                                    ro_merge_err = f"git fetch fast-forward update of {default_branch} failed:\n{ff_err[-1400:]}"
+                                                else:
+                                                    sync_err = (
+                                                        f"Git fast-forward update of {default_branch} failed; "
+                                                        f"aborted cleanly without overwriting {default_branch}:\n{ff_err[-1400:]}"
+                                                    )
+                                    else:
+                                        if cur_b == default_branch:
                                             cp_proc = subprocess.run(
                                                 ["git", "cherry-pick", f"{default_branch}..{wt_head_ref}"],
                                                 cwd=str(repo_dir),
@@ -10061,10 +10318,13 @@ class ForgeSupervisor:
                                             if cp_proc.returncode != 0:
                                                 subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(repo_dir), capture_output=True, timeout=10)
                                                 cp_err = f"{cp_proc.stdout}\n{cp_proc.stderr}".strip()
-                                                sync_err = (
-                                                    f"Git cherry-pick {default_branch}..{wt_head_ref} conflicted; "
-                                                    f"aborted cleanly without overwriting {default_branch}:\n{cp_err[-1400:]}"
-                                                )
+                                                if _is_readonly_fs_git_error(cp_err):
+                                                    ro_merge_err = f"git cherry-pick {default_branch}..{wt_head_ref} onto diverged {default_branch} failed:\n{cp_err[-1400:]}"
+                                                else:
+                                                    sync_err = (
+                                                        f"Git cherry-pick {default_branch}..{wt_head_ref} onto diverged {default_branch} conflicted; "
+                                                        f"aborted cleanly without overwriting {default_branch}:\n{cp_err[-1400:]}"
+                                                    )
                                             else:
                                                 new_head = subprocess.run(
                                                     ["git", "rev-parse", "HEAD"],
@@ -10075,56 +10335,36 @@ class ForgeSupervisor:
                                                 )
                                                 if new_head.returncode == 0 and new_head.stdout.strip():
                                                     final_base_ref = new_head.stdout.strip()
-                                    else:
-                                        ff_fetch = subprocess.run(
-                                            ["git", "fetch", ".", f"{wt_head_ref}:refs/heads/{default_branch}"],
-                                            cwd=str(repo_dir),
-                                            capture_output=True,
-                                            text=True,
-                                            timeout=20,
-                                        )
-                                        if ff_fetch.returncode != 0:
-                                            ff_err = f"{ff_fetch.stdout}\n{ff_fetch.stderr}".strip()
-                                            sync_err = (
-                                                f"Git fast-forward update of {default_branch} failed; "
-                                                f"aborted cleanly without overwriting {default_branch}:\n{ff_err[-1400:]}"
-                                            )
-                                else:
-                                    if cur_b == default_branch:
-                                        cp_proc = subprocess.run(
-                                            ["git", "cherry-pick", f"{default_branch}..{wt_head_ref}"],
-                                            cwd=str(repo_dir),
-                                            capture_output=True,
-                                            text=True,
-                                            timeout=30,
-                                        )
-                                        if cp_proc.returncode != 0:
-                                            subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(repo_dir), capture_output=True, timeout=10)
-                                            cp_err = f"{cp_proc.stdout}\n{cp_proc.stderr}".strip()
-                                            sync_err = (
-                                                f"Git cherry-pick {default_branch}..{wt_head_ref} onto diverged {default_branch} conflicted; "
-                                                f"aborted cleanly without overwriting {default_branch}:\n{cp_err[-1400:]}"
-                                            )
                                         else:
-                                            new_head = subprocess.run(
-                                                ["git", "rev-parse", "HEAD"],
-                                                cwd=str(repo_dir),
-                                                capture_output=True,
-                                                text=True,
-                                                timeout=10,
+                                            sync_err = (
+                                                f"Cannot non-destructively cherry-pick diverged {base_ref} into {default_branch} "
+                                                f"while repo HEAD is on {cur_b}; aborted cleanly."
                                             )
-                                            if new_head.returncode == 0 and new_head.stdout.strip():
-                                                final_base_ref = new_head.stdout.strip()
+                                except Exception as e:
+                                    subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(repo_dir), capture_output=True, timeout=10)
+                                    exc_err = f"git merge/cherry-pick {base_ref} failed/timed out: {e}"
+                                    if _is_readonly_fs_git_error(exc_err):
+                                        ro_merge_err = exc_err
                                     else:
-                                        sync_err = (
-                                            f"Cannot non-destructively cherry-pick diverged {base_ref} into {default_branch} "
-                                            f"while repo HEAD is on {cur_b}; aborted cleanly."
-                                        )
-                            except Exception as e:
-                                subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(repo_dir), capture_output=True, timeout=10)
-                                sync_err = f"git merge/cherry-pick {base_ref} failed/timed out: {e}"
+                                        sync_err = exc_err
 
-                            if sync_err:
+                            if ro_merge_err:
+                                subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(repo_dir), capture_output=True, timeout=10)
+                                push_failed_err = _preserve_readonly_merge_commit(
+                                    repo_dir,
+                                    chunk_id,
+                                    wt_head_ref,
+                                    ro_merge_err,
+                                    readonly_paths=ro_paths_detected,
+                                )
+                                _log_build(f"[Attempt {attempt}/{max_attempts}] {push_failed_err}")
+                                with self._state_lock, get_db_connection(self.db_path) as conn:
+                                    conn.execute(
+                                        "UPDATE forge_chunks SET last_error = ? WHERE id = ?",
+                                        (push_failed_err, chunk_id),
+                                    )
+                                _unlock_and_remove_chunk_worktree(repo_dir, wt_dir)
+                            elif sync_err:
                                 _log_build(f"[Attempt {attempt}/{max_attempts}] {sync_err}")
                                 with self._state_lock, get_db_connection(self.db_path) as conn:
                                     conn.execute(
@@ -10134,7 +10374,7 @@ class ForgeSupervisor:
                                 _unlock_and_remove_chunk_worktree(repo_dir, wt_dir)
                                 conflict_retry = True
 
-                    if not conflict_retry:
+                    if not conflict_retry and not push_failed_err:
                         # Advance base_ref only after confirming no conflict (fast-forward or clean cherry-pick onto default_branch)
                         can_advance_base = (other_unmerged == 0 and not has_stacked_branches) or (
                             subprocess.run(
