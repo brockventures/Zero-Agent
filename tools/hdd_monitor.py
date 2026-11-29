@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Weekly Sunday Enterprise CMR HDD Market Monitor for Zero (#homelab).
 
 Tracks 16TB-24TB CMR enterprise/NAS hard drives (Seagate IronWolf Pro,
@@ -28,7 +27,13 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import matplotlib
+
+matplotlib.use("Agg")
+
 import requests
+from matplotlib.figure import Figure
+from matplotlib.ticker import FuncFormatter
 
 log = logging.getLogger("hdd_monitor")
 
@@ -41,6 +46,9 @@ if str(TOOLS_DIR.parent) not in sys.path:
 PT = ZoneInfo("America/Los_Angeles")
 
 DB_PATH = Path(os.environ.get("HDD_PRICES_DB", "/workspace/data/hdd_prices.db"))
+DEFAULT_CHART_PATH = Path(
+    os.environ.get("HDD_PRICE_CHART_PATH", "/workspace/data/hdd_price_chart.png")
+)
 HOMELAB_CHANNEL_ID = 1544955535722545253
 
 TARGET_CAPACITIES = (16,)
@@ -653,6 +661,242 @@ def get_price_history(
 
 
 # --------------------------------------------------------------------------
+# Matplotlib price chart rendering (New vs Recertified $/TB)
+# --------------------------------------------------------------------------
+
+
+def render_hdd_price_chart(
+    db_path: Path | str = DB_PATH,
+    output_path: Path | str = DEFAULT_CHART_PATH,
+) -> Path | None:
+    """Render a dark-mode matplotlib $/TB chart of New vs Recertified enterprise HDD prices."""
+    path = Path(db_path)
+    if not path.exists():
+        return None
+
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    try:
+        tbl = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='price_observations' LIMIT 1"
+        ).fetchone()
+        if not tbl:
+            return None
+
+        rows = conn.execute(
+            """
+            SELECT observed_date, condition, MIN(price_per_tb) AS min_price_per_tb, MIN(price) AS min_price
+            FROM price_observations
+            WHERE condition IN ('New', 'Recertified')
+            GROUP BY observed_date, condition
+            ORDER BY observed_date ASC, condition ASC
+            LIMIT 500
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+
+    if not rows:
+        return None
+
+    # Discord dark-mode aesthetic palette
+    bg_color = "#1e1f22"
+    card_color = "#2b2d31"
+    border_color = "#3f4147"
+    grid_color = "#35373c"
+    text_primary = "#f2f3f5"
+    text_muted = "#949ba4"
+
+    color_new = "#58a6ff"       # Electric Blue / Cyan
+    color_recert = "#d29922"    # Bright Amber / Gold
+    ref_target = "#3fb950"      # Emerald Green ($15/TB)
+    ref_good = "#a371f7"        # Amethyst Purple ($18/TB)
+
+    all_dates = sorted({r["observed_date"] for r in rows})
+    new_points = [
+        (r["observed_date"], float(r["min_price_per_tb"]), float(r["min_price"]))
+        for r in rows
+        if r["condition"] == "New"
+    ]
+    recert_points = [
+        (r["observed_date"], float(r["min_price_per_tb"]), float(r["min_price"]))
+        for r in rows
+        if r["condition"] == "Recertified"
+    ]
+
+    all_ptb = [float(r["min_price_per_tb"]) for r in rows]
+    y_min_val = min(all_ptb + [TARGET_BUY_PER_TB, GOOD_PRICE_PER_TB])
+    y_max_val = max(all_ptb + [TARGET_BUY_PER_TB, GOOD_PRICE_PER_TB])
+    y_span = max(y_max_val - y_min_val, 5.0)
+
+    fig = Figure(figsize=(10, 5.5), dpi=150)
+    fig.patch.set_facecolor(bg_color)
+    ax = fig.add_subplot(111)
+    ax.set_facecolor(card_color)
+
+    for spine in ax.spines.values():
+        spine.set_color(border_color)
+        spine.set_linewidth(1.1)
+
+    ax.grid(True, linestyle=":", alpha=0.6, color=grid_color)
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda x, pos: f"${x:.0f}"))
+
+    # Reference lines (Target Buy $15/TB, Good Value $18/TB)
+    ax.axhline(
+        GOOD_PRICE_PER_TB,
+        color=ref_good,
+        linestyle="--",
+        linewidth=1.2,
+        alpha=0.85,
+        label=f"Good Value (${GOOD_PRICE_PER_TB:.0f}/TB)",
+        zorder=2,
+    )
+    ax.axhline(
+        TARGET_BUY_PER_TB,
+        color=ref_target,
+        linestyle="--",
+        linewidth=1.2,
+        alpha=0.85,
+        label=f"Target Buy (${TARGET_BUY_PER_TB:.0f}/TB)",
+        zorder=2,
+    )
+
+    if len(all_dates) == 1:
+        # Single-date comparison bars for Day 1
+        d = all_dates[0]
+        ax.set_ylim(0, max(y_max_val + y_span * 0.35, 22.0))
+        bars_data = []
+        if new_points:
+            bars_data.append(("New", new_points[0][1], new_points[0][2], color_new))
+        if recert_points:
+            bars_data.append(("Recertified", recert_points[0][1], recert_points[0][2], color_recert))
+
+        x_coords = list(range(len(bars_data)))
+        for x, (cat, ptb, price, col) in zip(x_coords, bars_data):
+            ax.bar(
+                x,
+                ptb,
+                width=0.45,
+                color=col,
+                alpha=0.85,
+                edgecolor=col,
+                linewidth=1.5,
+                label=f"{cat} (Cheapest: ${ptb:.2f}/TB • ${price:.2f})",
+                zorder=3,
+            )
+            ax.text(
+                x,
+                ptb + 0.5,
+                f"${ptb:.2f}/TB\n(${price:.2f})",
+                ha="center",
+                va="bottom",
+                fontsize=11,
+                fontweight="bold",
+                color=text_primary,
+                zorder=4,
+            )
+
+        ax.set_xticks(x_coords)
+        ax.set_xticklabels([f"{cat}\n({d})" for cat, _, _, _ in bars_data], fontsize=10.5, color=text_primary)
+        ax.set_xlim(-0.6, len(bars_data) - 0.4)
+    else:
+        # Multi-date dual time series with markers and latest value callouts
+        y_low = max(0.0, y_min_val - y_span * 0.25)
+        y_high = y_max_val + y_span * 0.4
+        ax.set_ylim(y_low, y_high)
+
+        date_to_x = {d: i for i, d in enumerate(all_dates)}
+
+        if new_points:
+            x_vals = [date_to_x[p[0]] for p in new_points]
+            y_vals = [p[1] for p in new_points]
+            last_pt = new_points[-1]
+            ax.plot(
+                x_vals,
+                y_vals,
+                color=color_new,
+                marker="o",
+                markersize=7,
+                linewidth=2.2,
+                label=f"New (Latest: ${last_pt[1]:.2f}/TB • ${last_pt[2]:.2f})",
+                zorder=3,
+            )
+            ax.annotate(
+                f"${last_pt[1]:.2f}/TB\n(${last_pt[2]:.2f})",
+                xy=(x_vals[-1], y_vals[-1]),
+                xytext=(0, 10),
+                textcoords="offset points",
+                ha="center",
+                fontsize=9.5,
+                fontweight="bold",
+                color=color_new,
+                bbox={"boxstyle": "round,pad=0.3", "fc": card_color, "ec": color_new, "alpha": 0.9},
+                zorder=5,
+            )
+
+        if recert_points:
+            x_vals = [date_to_x[p[0]] for p in recert_points]
+            y_vals = [p[1] for p in recert_points]
+            last_pt = recert_points[-1]
+            ax.plot(
+                x_vals,
+                y_vals,
+                color=color_recert,
+                marker="s",
+                markersize=7,
+                linewidth=2.2,
+                label=f"Recertified (Latest: ${last_pt[1]:.2f}/TB • ${last_pt[2]:.2f})",
+                zorder=3,
+            )
+            ax.annotate(
+                f"${last_pt[1]:.2f}/TB\n(${last_pt[2]:.2f})",
+                xy=(x_vals[-1], y_vals[-1]),
+                xytext=(0, 10),
+                textcoords="offset points",
+                ha="center",
+                fontsize=9.5,
+                fontweight="bold",
+                color=color_recert,
+                bbox={"boxstyle": "round,pad=0.3", "fc": card_color, "ec": color_recert, "alpha": 0.9},
+                zorder=5,
+            )
+
+        ax.set_xticks(range(len(all_dates)))
+        rot = 25 if len(all_dates) > 5 else 0
+        align = "right" if len(all_dates) > 5 else "center"
+        ax.set_xticklabels(all_dates, rotation=rot, ha=align, fontsize=9.5, color=text_muted)
+        ax.set_xlim(-0.5, len(all_dates) - 0.5)
+
+    ax.set_title(
+        "16TB Enterprise CMR HDD Prices ($/TB) — New vs Recertified",
+        fontsize=13.5,
+        fontweight="bold",
+        color=text_primary,
+        pad=16,
+    )
+    ax.set_ylabel("Price ($ / TB)", fontsize=11, fontweight="bold", color=text_muted, labelpad=8)
+    ax.tick_params(axis="y", colors=text_muted, labelsize=9.5)
+    ax.tick_params(axis="x", colors=text_muted)
+
+    leg = ax.legend(
+        loc="upper right",
+        framealpha=0.9,
+        facecolor=card_color,
+        edgecolor=border_color,
+        fontsize=9.5,
+        labelcolor=text_primary,
+    )
+    if leg:
+        for text in leg.get_texts():
+            text.set_color(text_primary)
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, facecolor=fig.get_facecolor(), bbox_inches="tight")
+    return out_path
+
+
+# --------------------------------------------------------------------------
 # Digest formatting (Discord-mobile safe, <= 1900 chars, no pipe tables)
 # --------------------------------------------------------------------------
 
@@ -825,6 +1069,7 @@ def run_capture(
     db_path: Path | str = DB_PATH,
     now_pt: datetime | None = None,
     sources: tuple[tuple[str, Callable[[], list[dict[str, Any]]]], ...] | None = None,
+    chart_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run one HDD price capture pass, persist to SQLite if save=True, and render digest."""
     current_pt = now_pt or datetime.now(PT)
@@ -847,6 +1092,7 @@ def run_capture(
             "source_status": source_status,
             "listings": [],
             "saved": False,
+            "chart_path": None,
         }
 
     # Compare against prior historical lows before writing today's observations
@@ -861,6 +1107,16 @@ def run_capture(
             db_path=db_path,
             observed_ts=int(current_pt.timestamp()),
         )
+
+    # Render price chart (New vs Recertified)
+    rendered_chart_path: str | None = None
+    try:
+        target_chart = chart_path if chart_path is not None else DEFAULT_CHART_PATH
+        rendered = render_hdd_price_chart(db_path=db_path, output_path=target_chart)
+        if rendered:
+            rendered_chart_path = str(rendered)
+    except Exception as chart_err:  # noqa: BLE001
+        log.warning("Failed to render HDD price chart: %s", chart_err)
 
     digest = format_digest(
         listings=listings,
@@ -887,6 +1143,7 @@ def run_capture(
         "good_deal_count": len(good_deals),
         "listings": listings,
         "source_status": source_status,
+        "chart_path": rendered_chart_path,
     }
 
 

@@ -1685,6 +1685,34 @@ async def dispatch_scheduled_prompt(
             print(f"[Scheduler] Kalshi evening review execution error: {e}")
         return
 
+    # Weekly Enterprise CMR HDD Price Monitor (#homelab)
+    if (
+        job_id == "weekly_hdd_price_monitor"
+        or "sidecars.py hdd" in prompt
+        or job_name in ("Weekly Enterprise CMR HDD Price Monitor", "weekly_hdd_price_monitor")
+    ):
+        try:
+            from tools.sidecars import run_hdd_monitor
+            ok, rep, extra = await _run_sidecar_job_async(
+                "weekly_hdd_price_monitor",
+                "Weekly Enterprise CMR HDD Price Monitor",
+                lambda: run_hdd_monitor(
+                    force_digest=("--force" in prompt),
+                    sunday_only=("--force" not in prompt),
+                    post_discord=False,
+                    save=True,
+                ),
+            )
+            chart_path = extra.get("chart_path") if isinstance(extra, dict) else None
+            if rep and rep.strip() and bot:
+                ch = await get_dest_channel(default_cid=HOMELAB_CHANNEL_ID)
+                if ch:
+                    await _send_chunked_content(ch, rep, file_path=chart_path)
+            print(f"[Scheduler] HDD price monitor completed: ok={ok}")
+        except Exception as e:
+            print(f"[Scheduler] HDD price monitor execution error: {e}")
+        return
+
     # Kalshi Nightly Settlement & Quant Standup (silent background settlement & recalibration; alerts #vault only on error)
     if job_id == "kalshi_night_audit" or "sidecars.py kalshi_night" in prompt or "sidecars.py kalshi_audit" in prompt or job_name == "Kalshi Nightly Settlement & Quant Standup":
         try:

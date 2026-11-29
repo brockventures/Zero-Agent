@@ -1306,6 +1306,7 @@ def run_hdd_monitor(
     sunday_only: bool = False,
     post_discord: bool = False,
     save: bool = True,
+    chart_path: Path | str | None = None,
 ) -> tuple[bool, str, dict | None]:
     """Capture 16TB-24TB CMR enterprise HDD prices and format #homelab digest."""
     try:
@@ -1314,7 +1315,10 @@ def run_hdd_monitor(
         except ImportError:
             import hdd_monitor
 
-        res = hdd_monitor.run_capture(save=save)
+        if chart_path is not None:
+            res = hdd_monitor.run_capture(save=save, chart_path=chart_path)
+        else:
+            res = hdd_monitor.run_capture(save=save)
         if not res.get("ok"):
             return False, f"⚠️ **HDD Monitor Error**: {res.get('error', 'Unknown error')}", res
 

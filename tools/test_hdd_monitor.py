@@ -5,6 +5,7 @@ All network and SerpApi calls are strictly mocked; zero live HTTP requests.
 
 from __future__ import annotations
 
+import inspect
 import json
 import sys
 from datetime import datetime
@@ -22,9 +23,16 @@ sys.path.insert(0, str(WORKTREE_ROOT))
 
 import tools.hdd_monitor as hm
 import tools.sidecar_audit as sa
-from tools import sidecars
+from tools import bridge_scheduler, sidecars
 
 PT = ZoneInfo("America/Los_Angeles")
+
+
+@pytest.fixture(autouse=True)
+def isolate_hdd_chart_path(tmp_path, monkeypatch):
+    chart_file = tmp_path / "test_hdd_price_chart.png"
+    monkeypatch.setattr(hm, "DEFAULT_CHART_PATH", chart_file)
+    return chart_file
 
 
 # --------------------------------------------------------------------------
@@ -423,3 +431,176 @@ def test_sidecars_and_audit_registration(monkeypatch):
     assert "hdd_monitor" in actions
     registered_ids = sa.get_registered_sidecar_job_ids()
     assert "hdd" in registered_ids
+
+
+# --------------------------------------------------------------------------
+# Matplotlib $/TB chart rendering & scheduler integration
+# --------------------------------------------------------------------------
+
+
+def test_render_hdd_price_chart_empty_db(tmp_path):
+    """Empty or non-existent DB returns None gracefully without creating files."""
+    missing_db = tmp_path / "non_existent.db"
+    assert hm.render_hdd_price_chart(missing_db) is None
+    assert not missing_db.exists()
+
+    # DB exists but no price_observations table
+    empty_db = tmp_path / "empty.db"
+    conn = hm.sqlite3.connect(empty_db)
+    conn.execute("CREATE TABLE dummy (id INTEGER)")
+    conn.close()
+    assert hm.render_hdd_price_chart(empty_db) is None
+
+    # price_observations table exists but 0 rows
+    conn = hm.init_db(empty_db)
+    conn.close()
+    assert hm.render_hdd_price_chart(empty_db) is None
+
+
+def test_render_hdd_price_chart_single_date(tmp_path):
+    """Single-date data renders crisp comparison bars with $/TB and total price."""
+    db_path = tmp_path / "hdd_prices.db"
+    out_chart = tmp_path / "single_date_chart.png"
+
+    listings = [
+        hm.normalize_listing(
+            {
+                "title": "Seagate IronWolf Pro 16TB Enterprise NAS ST16000NT001",
+                "price": 279.99,
+                "url": "https://www.amazon.com/dp/B0B94MF4LP",
+            },
+            source="Amazon",
+        ),
+        hm.normalize_listing(
+            {
+                "title": "Seagate Exos X18 16TB ST16000NM000J Manufacturer Recertified",
+                "price": 207.99,
+                "url": "https://serverpartdeals.com/products/exos-16tb",
+            },
+            source="ServerPartDeals",
+        ),
+    ]
+    hm.record_observations(listings, observed_date="2026-11-29", db_path=db_path)
+
+    res = hm.render_hdd_price_chart(db_path=db_path, output_path=out_chart)
+    assert res is not None
+    assert res == out_chart
+    assert out_chart.exists()
+    assert out_chart.stat().st_size > 10_000
+    with open(out_chart, "rb") as f:
+        header = f.read(8)
+    assert header == b"\x89PNG\r\n\x1a\n"
+
+
+def test_render_hdd_price_chart_multi_date_history(tmp_path):
+    """Multi-date data renders dual time-series lines with markers and callouts."""
+    db_path = tmp_path / "hdd_prices.db"
+    out_chart = tmp_path / "multi_date_chart.png"
+
+    dates = ["2026-11-08", "2026-11-15", "2026-11-22", "2026-11-29"]
+    new_prices = [289.99, 284.99, 279.99, 279.99]
+    recert_prices = [219.99, 214.99, 209.99, 207.99]
+
+    for d, np_val, rp_val in zip(dates, new_prices, recert_prices):
+        items = [
+            hm.normalize_listing(
+                {
+                    "title": "Seagate IronWolf Pro 16TB ST16000NT001",
+                    "price": np_val,
+                    "url": "https://www.amazon.com/dp/B0B94MF4LP",
+                },
+                source="Amazon",
+            ),
+            hm.normalize_listing(
+                {
+                    "title": "Seagate Exos X18 16TB Manufacturer Recertified",
+                    "price": rp_val,
+                    "url": "https://serverpartdeals.com/products/exos-16tb",
+                },
+                source="ServerPartDeals",
+            ),
+        ]
+        hm.record_observations(items, observed_date=d, db_path=db_path)
+
+    res = hm.render_hdd_price_chart(db_path=db_path, output_path=out_chart)
+    assert res is not None
+    assert out_chart.exists()
+    assert out_chart.stat().st_size > 10_000
+    with open(out_chart, "rb") as f:
+        header = f.read(8)
+    assert header == b"\x89PNG\r\n\x1a\n"
+
+
+def test_render_hdd_price_chart_single_category_only(tmp_path):
+    """Gracefully renders when only New or only Recertified exists in DB."""
+    db_path = tmp_path / "hdd_prices.db"
+    out_chart = tmp_path / "single_category_chart.png"
+
+    items = [
+        hm.normalize_listing(
+            {
+                "title": "Seagate IronWolf Pro 16TB ST16000NT001",
+                "price": 279.99,
+                "url": "https://www.amazon.com/dp/B0B94MF4LP",
+            },
+            source="Amazon",
+        )
+    ]
+    hm.record_observations(items, observed_date="2026-11-29", db_path=db_path)
+
+    res = hm.render_hdd_price_chart(db_path=db_path, output_path=out_chart)
+    assert res is not None
+    assert out_chart.exists()
+    assert out_chart.stat().st_size > 5_000
+
+
+def test_run_capture_returns_chart_path(tmp_path):
+    """run_capture generates chart and returns chart_path in its result dict."""
+    db_path = tmp_path / "hdd_prices.db"
+    chart_file = tmp_path / "capture_chart.png"
+
+    sample_items = [
+        hm.normalize_listing(
+            {
+                "title": "Seagate IronWolf Pro 16TB ST16000NT001",
+                "price": 279.99,
+                "url": "https://www.amazon.com/dp/B0B94MF4LP",
+            },
+            source="Amazon",
+        )
+    ]
+    sources = (("Amazon", lambda: sample_items),)
+    res = hm.run_capture(save=True, db_path=db_path, sources=sources, chart_path=chart_file)
+    assert res["ok"] is True
+    assert res["chart_path"] == str(chart_file)
+    assert chart_file.exists()
+
+
+def test_sidecars_run_hdd_monitor_preserves_chart_path(monkeypatch, tmp_path):
+    """sidecars.run_hdd_monitor preserves chart_path in 3rd tuple element."""
+    fake_chart = str(tmp_path / "fake_chart.png")
+    fake_capture = {
+        "ok": True,
+        "date": "2026-11-29",
+        "digest": "💾 **Weekly Enterprise HDD Monitor** · Sun Nov 29, 2026",
+        "saved": True,
+        "count": 2,
+        "chart_path": fake_chart,
+    }
+    monkeypatch.setattr(hm, "run_capture", lambda **kw: fake_capture)
+
+    ok, rep, extra = sidecars.run_hdd_monitor(force_digest=True, post_discord=False, save=True)
+    assert ok is True
+    assert rep
+    assert isinstance(extra, dict)
+    assert extra.get("chart_path") == fake_chart
+
+
+def test_bridge_scheduler_hdd_price_monitor_job():
+    """Verify bridge_scheduler executes weekly_hdd_price_monitor handler."""
+    source = inspect.getsource(bridge_scheduler.dispatch_scheduled_prompt)
+    assert "weekly_hdd_price_monitor" in source
+    assert "sidecars.py hdd" in source
+    assert "run_hdd_monitor" in source
+    assert 'extra.get("chart_path")' in source
+    assert "_send_chunked_content(ch, rep, file_path=chart_path)" in source
