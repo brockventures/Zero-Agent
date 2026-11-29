@@ -7663,6 +7663,106 @@ def format_origin_failure_envelope(build_id: str, db_path: Path | str = FORGE_DB
     return "\n".join(lines)
 
 
+def format_origin_handoff_envelope(
+    build_id: str,
+    db_path: Path | str = FORGE_DB_PATH,
+) -> str:
+    """Format the structured FORGE Handoff Envelope when a verified build is preserved on a remote branch."""
+    with get_db_connection(db_path) as conn:
+        build = conn.execute("SELECT * FROM forge_builds WHERE id = ?", (build_id,)).fetchone()
+        if not build:
+            return ""
+        chunks = conn.execute(
+            "SELECT * FROM forge_chunks WHERE build_id = ? ORDER BY chunk_index ASC",
+            (build_id,),
+        ).fetchall()
+
+    plan_meta = _parse_json_value(_row_get(build, "plan_json"), {})
+    if not isinstance(plan_meta, dict):
+        plan_meta = {}
+
+    preserved_branch = str(plan_meta.get("ro_preserved_branch") or "").strip()
+    if not preserved_branch:
+        for c in reversed(chunks):
+            cand_br = str(c["branch_name"] or "").strip()
+            if cand_br.startswith("forge/ro-preserved-"):
+                preserved_branch = cand_br
+                break
+    preserved_sha = str(plan_meta.get("ro_preserved_sha") or "").strip()
+    repo_path = str(plan_meta.get("ro_preserved_repo") or build["repo"] or WORKSPACE_DIR).strip()
+    default_branch = str(plan_meta.get("default_branch") or "").strip() or _get_repo_default_branch(repo_path)
+    raw_ro_paths = plan_meta.get("ro_readonly_paths") or []
+    ro_paths = [str(p).strip() for p in raw_ro_paths if str(p).strip()] if isinstance(raw_ro_paths, list) else []
+
+    lines = [
+        f"[FORGE BUILD HANDOFF — `{build['id']}`]",
+        f"**Build Title:** {build['title']}",
+    ]
+    if "objective" in build.keys() and build["objective"] and build["objective"].strip() != build["title"].strip():
+        lines.append(f"**Objective:** {build['objective'].strip()}")
+    lines.extend([
+        f"**Repository:** `{repo_path}`",
+        f"**Default Branch:** `{default_branch}`",
+        f"**Preserved Branch:** `{preserved_branch}`",
+        f"**Verified Commit SHA:** `{preserved_sha or 'unknown'}`",
+    ])
+    if ro_paths:
+        lines.append(
+            f"**Read-Only Paths Blocking Vulcan Merge-Back:** {', '.join(f'`{p}`' for p in ro_paths[:10])}"
+        )
+    lines.extend([
+        f"**Status:** All {len(chunks)} chunk(s) passed deterministic Maker-Checker verification and were pushed to `origin/{preserved_branch}` because Vulcan's target repo mount is read-only.",
+        "",
+        "### Verified Chunks Ledger:",
+    ])
+    for c in chunks:
+        diff_tag = f" ({c['diff_stat']})" if c["diff_stat"] else ""
+        v_label = c["verification_cmd"] or "auto-baseline"
+        br_tag = f"`{c['branch_name']}`" if c["branch_name"] else "Verified"
+        lines.append(f"- **Chunk {c['chunk_index'] + 1}: {c['title']}** — {br_tag}{diff_tag} [verified via `{v_label}`]")
+
+    lines.extend([
+        "",
+        "### Required Landing Action (Zero Writable Workspace):",
+        "Run the landing helper in your writable workspace to open/merge the PR and fast-forward pull:",
+        "```bash",
+        f"python3 /workspace/tools/forge.py land {build['id']}",
+        "```",
+    ])
+    if build["touches_core_bridge"]:
+        lines.append(
+            f"\nNote: This build touches core bridge files (`touches_core_bridge=true`); stage/approve `bridge_reload` only AFTER landing onto `{default_branch}`."
+        )
+    lines.append(
+        "\nOnce landed, deliver a brief, single-message completion summary to Ryan focusing on WHAT changed and WHY."
+    )
+    return "\n".join(lines)
+
+
+def dispatch_build_handoff_to_origin(build_id: str, db_path: Path | str = FORGE_DB_PATH) -> bool:
+    """Wake the originating Orchestrator to land a verified read-only preserved FORGE branch."""
+    with get_db_connection(db_path) as conn:
+        build = conn.execute("SELECT * FROM forge_builds WHERE id = ?", (build_id,)).fetchone()
+        if not build:
+            return False
+
+    envelope = format_origin_handoff_envelope(build_id, db_path=db_path)
+    target_ch = build["origin_thread_id"] or build["origin_channel_id"]
+    try:
+        from tools.outbox import queue_outbox_message
+        queue_outbox_message(
+            channel=int(target_ch),
+            content=envelope,
+            source_turn=f"forge-handoff-{build_id}",
+            msg_type="agent_turn",
+            force=True,
+        )
+        return True
+    except Exception as e:
+        print(f"[FORGE] Failed dispatching build handoff to origin {target_ch}: {e}")
+        return False
+
+
 def dispatch_build_failure_to_origin(build_id: str, db_path: Path | str = FORGE_DB_PATH) -> bool:
     """Wake the Argon Orchestrator in the originating channel/thread when a FORGE build fails after 3 attempts."""
     with get_db_connection(db_path) as conn:
@@ -7798,6 +7898,10 @@ def dispatch_build_completion_to_origin(build_id: str, db_path: Path | str = FOR
         build = conn.execute("SELECT * FROM forge_builds WHERE id = ?", (build_id,)).fetchone()
         if not build:
             return False
+
+    plan_meta = _parse_json_value(_row_get(build, "plan_json"), {})
+    if isinstance(plan_meta, dict) and str(plan_meta.get("ro_preserved_branch") or "").strip():
+        return dispatch_build_handoff_to_origin(build_id, db_path=db_path)
 
     autodeploy_result = _maybe_trigger_post_merge_autodeploy(build_id, db_path=db_path)
     envelope = format_origin_completion_envelope(
@@ -8418,14 +8522,27 @@ def _preserve_readonly_merge_commit(
     wt_head_ref: str,
     err_detail: str,
     readonly_paths: Optional[list[str]] = None,
-) -> str:
-    """Preserve a verified commit on a recovery branch when merge-back hits a read-only mount."""
+) -> dict[str, Any]:
+    """Preserve a verified commit on `forge/ro-preserved-<chunk_id>` and push to origin when merge-back hits a read-only mount."""
     rp = Path(repo_dir)
     recovery_branch = f"forge/ro-preserved-{chunk_id}"
-    short_sha = str(wt_head_ref)[:12]
+    commit_sha = str(wt_head_ref).strip()
+    short_sha = commit_sha[:12]
+    try:
+        full_proc = subprocess.run(
+            ["git", "rev-parse", str(wt_head_ref)],
+            cwd=str(rp),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if full_proc.returncode == 0 and full_proc.stdout.strip():
+            commit_sha = full_proc.stdout.strip()
+    except Exception:
+        pass
     try:
         sha_proc = subprocess.run(
-            ["git", "rev-parse", "--short", str(wt_head_ref)],
+            ["git", "rev-parse", "--short", commit_sha],
             cwd=str(rp),
             capture_output=True,
             text=True,
@@ -8436,21 +8553,25 @@ def _preserve_readonly_merge_commit(
     except Exception:
         pass
 
+    local_branch_created = False
     branch_note = f"preserved on local branch `{recovery_branch}`"
     try:
         br_proc = subprocess.run(
-            ["git", "branch", "-f", recovery_branch, str(wt_head_ref)],
+            ["git", "branch", "-f", recovery_branch, commit_sha],
             cwd=str(rp),
             capture_output=True,
             text=True,
             timeout=15,
         )
-        if br_proc.returncode != 0:
+        if br_proc.returncode == 0:
+            local_branch_created = True
+        else:
             br_err = f"{br_proc.stdout or ''}\n{br_proc.stderr or ''}".strip()
             branch_note = f"failed to create recovery branch `{recovery_branch}` ({br_err[-200:]})"
     except Exception as be:
         branch_note = f"failed to create recovery branch `{recovery_branch}` ({be})"
 
+    pushed = False
     push_note = ""
     try:
         has_origin = (
@@ -8463,7 +8584,8 @@ def _preserve_readonly_merge_commit(
             == 0
         )
         if has_origin:
-            push_cmd, push_env = _build_git_push_args_and_env(rp, remote="origin", branch=recovery_branch)
+            push_target = recovery_branch if local_branch_created else f"{commit_sha}:refs/heads/{recovery_branch}"
+            push_cmd, push_env = _build_git_push_args_and_env(rp, remote="origin", branch=push_target)
             push_proc = subprocess.run(
                 push_cmd,
                 cwd=str(rp),
@@ -8473,22 +8595,215 @@ def _preserve_readonly_merge_commit(
                 timeout=30,
             )
             if push_proc.returncode == 0:
+                pushed = True
                 push_note = f" and pushed to `origin/{recovery_branch}`"
             else:
                 p_err = f"{push_proc.stdout or ''}\n{push_proc.stderr or ''}".strip()
                 push_note = f" (best-effort push to origin failed: {p_err[-200:]})"
+        else:
+            push_note = " (no `origin` remote configured to push preserved branch)"
     except Exception as pe:
         push_note = f" (best-effort push to origin failed: {pe})"
 
-    paths_note = ""
-    if readonly_paths:
-        paths_note = f" Read-only paths: {', '.join(readonly_paths[:10])}."
+    ro_list = [str(p) for p in (readonly_paths or []) if str(p).strip()]
+    error_msg = ""
+    if not pushed:
+        paths_note = f" Read-only paths: {', '.join(ro_list[:10])}." if ro_list else ""
+        excerpt = (err_detail or "").strip()[-1200:]
+        error_msg = (
+            f"[NON_RETRYABLE_READONLY_MOUNT] Cannot merge verified commit {short_sha} into {rp} due to a "
+            f"read-only filesystem or mount; {branch_note}{push_note}.{paths_note}\n{excerpt}"
+        ).strip()
 
-    excerpt = (err_detail or "").strip()[-1200:]
-    return (
-        f"[NON_RETRYABLE_READONLY_MOUNT] Cannot merge verified commit {short_sha} into {rp} due to a "
-        f"read-only filesystem or mount; {branch_note}{push_note}.{paths_note}\n{excerpt}"
-    ).strip()
+    return {
+        "pushed": pushed,
+        "branch": recovery_branch,
+        "commit_sha": commit_sha,
+        "short_sha": short_sha,
+        "local_branch_created": local_branch_created,
+        "readonly_paths": ro_list,
+        "error_msg": error_msg,
+    }
+
+
+def land_preserved_branch(
+    branch_or_build_id: str,
+    repo_dir: Optional[Path | str] = None,
+    default_branch: Optional[str] = None,
+    ff_only: bool = False,
+    db_path: Path | str = FORGE_DB_PATH,
+) -> dict[str, Any]:
+    """Fetch a read-only preserved FORGE branch, land it via PR or ff-only merge, and fast-forward pull."""
+    arg = str(branch_or_build_id or "").strip()
+    if not arg:
+        return {"ok": False, "error": "branch_or_build_id is required."}
+
+    build_id: Optional[str] = None
+    build_title = ""
+    resolved_branch = arg
+    resolved_repo = Path(repo_dir) if repo_dir else None
+    resolved_default_branch = str(default_branch).strip() if default_branch else ""
+
+    if arg.startswith("fg-"):
+        with get_db_connection(db_path) as conn:
+            build = conn.execute("SELECT * FROM forge_builds WHERE id = ?", (arg,)).fetchone()
+            if not build:
+                return {"ok": False, "build_id": arg, "error": f"FORGE build '{arg}' not found."}
+            chunks = conn.execute(
+                "SELECT * FROM forge_chunks WHERE build_id = ? ORDER BY chunk_index ASC",
+                (arg,),
+            ).fetchall()
+
+        plan_meta = _parse_json_value(_row_get(build, "plan_json"), {})
+        if not isinstance(plan_meta, dict):
+            plan_meta = {}
+        build_id = arg
+        build_title = str(build["title"] or "").strip()
+        resolved_branch = str(plan_meta.get("ro_preserved_branch") or "").strip()
+        if not resolved_branch:
+            for c in reversed(chunks):
+                cand_br = str(c["branch_name"] or "").strip()
+                if cand_br.startswith("forge/ro-preserved-"):
+                    resolved_branch = cand_br
+                    break
+        if not resolved_branch:
+            return {"ok": False, "build_id": arg, "error": f"Build '{arg}' has no preserved branch recorded."}
+
+        if resolved_repo is None:
+            raw_repo = str(plan_meta.get("ro_preserved_repo") or build["repo"] or WORKSPACE_DIR).strip()
+            resolved_repo = Path(raw_repo)
+        if not resolved_default_branch:
+            resolved_default_branch = str(plan_meta.get("default_branch") or "").strip()
+    elif resolved_repo is None:
+        resolved_repo = Path(WORKSPACE_DIR)
+
+    if resolved_branch.startswith("origin/"):
+        resolved_branch = resolved_branch[len("origin/"):]
+
+    if not resolved_default_branch:
+        resolved_default_branch = _get_repo_default_branch(resolved_repo)
+
+    def _run_cmd(cmd: list[str], timeout: int = 60) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            cmd,
+            cwd=str(resolved_repo),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def _err_result(msg: str, **extra: Any) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "ok": False,
+            "build_id": build_id,
+            "branch": resolved_branch,
+            "repo": str(resolved_repo),
+            "default_branch": resolved_default_branch,
+            "error": msg,
+        }
+        out.update(extra)
+        return out
+
+    fetch_proc = _run_cmd(["git", "fetch", "origin", resolved_branch], timeout=60)
+    if fetch_proc.returncode != 0:
+        f_err = f"{fetch_proc.stdout or ''}\n{fetch_proc.stderr or ''}".strip()
+        return _err_result(f"git fetch origin {resolved_branch} failed: {f_err[-800:]}")
+
+    pr_number: Optional[int] = None
+    pr_url: str = ""
+    gh_bin = None if ff_only else shutil.which("gh")
+
+    if gh_bin:
+        method = "gh_pr"
+        list_proc = _run_cmd(
+            [gh_bin, "pr", "list", "--head", resolved_branch, "--state", "open", "--json", "number,url"],
+            timeout=30,
+        )
+        if list_proc.returncode == 0 and (list_proc.stdout or "").strip():
+            try:
+                open_prs = json.loads(list_proc.stdout.strip())
+                if isinstance(open_prs, list) and open_prs:
+                    first_pr = open_prs[0]
+                    if isinstance(first_pr, dict):
+                        pr_number = int(first_pr["number"]) if first_pr.get("number") is not None else None
+                        pr_url = str(first_pr.get("url") or "").strip()
+            except Exception:
+                pass
+
+        if not pr_number and not pr_url:
+            pr_title = build_title or f"chore(forge): land {resolved_branch}"
+            pr_body = f"Land verified FORGE preserved branch `{resolved_branch}` onto `{resolved_default_branch}`."
+            if build_id:
+                pr_body = f"Build ID: `{build_id}`\n\n{pr_body}"
+            create_proc = _run_cmd(
+                [
+                    gh_bin,
+                    "pr",
+                    "create",
+                    "--base",
+                    resolved_default_branch,
+                    "--head",
+                    resolved_branch,
+                    "--title",
+                    pr_title,
+                    "--body",
+                    pr_body,
+                ],
+                timeout=60,
+            )
+            if create_proc.returncode != 0:
+                c_err = f"{create_proc.stdout or ''}\n{create_proc.stderr or ''}".strip()
+                return _err_result(f"gh pr create failed: {c_err[-800:]}")
+            out_lines = [ln.strip() for ln in (create_proc.stdout or "").splitlines() if ln.strip()]
+            if out_lines:
+                pr_url = out_lines[-1]
+                m_num = re.search(r"/pull/(\d+)$", pr_url)
+                if m_num:
+                    pr_number = int(m_num.group(1))
+
+        merge_target = str(pr_number) if pr_number else resolved_branch
+        merge_proc = _run_cmd(
+            [gh_bin, "pr", "merge", merge_target, "--merge", "--delete-branch"],
+            timeout=60,
+        )
+        if merge_proc.returncode != 0:
+            m_err = f"{merge_proc.stdout or ''}\n{merge_proc.stderr or ''}".strip()
+            return _err_result(
+                f"gh pr merge {merge_target} failed: {m_err[-800:]}",
+                method=method,
+                pr_number=pr_number,
+                pr_url=pr_url,
+            )
+    else:
+        method = "ff_only"
+        ff_proc = _run_cmd(["git", "merge", "--ff-only", f"origin/{resolved_branch}"], timeout=30)
+        if ff_proc.returncode != 0:
+            ff_err = f"{ff_proc.stdout or ''}\n{ff_proc.stderr or ''}".strip()
+            return _err_result(
+                f"git merge --ff-only origin/{resolved_branch} failed: {ff_err[-800:]}",
+                method=method,
+            )
+
+    pull_proc = _run_cmd(["git", "pull", "--ff-only", "origin", resolved_default_branch], timeout=60)
+    if pull_proc.returncode != 0:
+        p_err = f"{pull_proc.stdout or ''}\n{pull_proc.stderr or ''}".strip()
+        return _err_result(
+            f"git pull --ff-only origin {resolved_default_branch} failed: {p_err[-800:]}",
+            method=method,
+            pr_number=pr_number,
+            pr_url=pr_url,
+        )
+
+    return {
+        "ok": True,
+        "build_id": build_id,
+        "branch": resolved_branch,
+        "repo": str(resolved_repo),
+        "default_branch": resolved_default_branch,
+        "method": method,
+        "pr_number": pr_number,
+        "pr_url": pr_url,
+    }
 
 
 def _prepare_clean_repo_and_sync_base(
@@ -9648,6 +9963,11 @@ class ForgeSupervisor:
                                 "UPDATE forge_builds SET status = 'completed', updated_at = ? WHERE id = ?",
                                 (time.time(), build_id),
                             )
+                        plan_meta = _parse_json_value(_row_get(build, "plan_json"), {})
+                        if isinstance(plan_meta, dict) and str(plan_meta.get("ro_preserved_branch") or "").strip():
+                            post_or_update_build_widget(build_id, db_path=self.db_path)
+                            dispatch_build_handoff_to_origin(build_id, db_path=self.db_path)
+                            return True
                         eff_r = (chunks[0]["repo"] if chunks and "repo" in chunks[0].keys() and chunks[0]["repo"] else build["repo"]) or "/workspace"
                         _propagate_build_branches(eff_r, f"forge/release-{build_id}", build)
                         post_or_update_build_widget(build_id, db_path=self.db_path)
@@ -10197,6 +10517,8 @@ class ForgeSupervisor:
             if passed:
                 conflict_retry = False
                 push_failed_err: Optional[str] = None
+                ro_handoff = False
+                ro_preserved_branch = ""
                 remaining = 1
                 pending_finalize_multi_repo = False
                 other_repo_dirs: list[Path] = []
@@ -10442,20 +10764,67 @@ class ForgeSupervisor:
 
                             if ro_merge_err:
                                 subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(repo_dir), capture_output=True, timeout=10)
-                                push_failed_err = _preserve_readonly_merge_commit(
+                                preserve_res = _preserve_readonly_merge_commit(
                                     repo_dir,
                                     chunk_id,
                                     wt_head_ref,
                                     ro_merge_err,
                                     readonly_paths=ro_paths_detected,
                                 )
-                                _log_build(f"[Attempt {attempt}/{max_attempts}] {push_failed_err}")
-                                with self._state_lock, get_db_connection(self.db_path) as conn:
-                                    conn.execute(
-                                        "UPDATE forge_chunks SET last_error = ? WHERE id = ?",
-                                        (push_failed_err, chunk_id),
-                                    )
                                 _unlock_and_remove_chunk_worktree(repo_dir, wt_dir)
+                                if not preserve_res.get("pushed"):
+                                    push_failed_err = str(
+                                        preserve_res.get("error_msg")
+                                        or f"[NON_RETRYABLE_READONLY_MOUNT] Failed to preserve commit on origin for {chunk_id}"
+                                    )
+                                    _log_build(f"[Attempt {attempt}/{max_attempts}] {push_failed_err}")
+                                    with self._state_lock, get_db_connection(self.db_path) as conn:
+                                        conn.execute(
+                                            "UPDATE forge_chunks SET last_error = ? WHERE id = ?",
+                                            (push_failed_err, chunk_id),
+                                        )
+                                else:
+                                    ro_handoff = True
+                                    ro_preserved_branch = str(preserve_res["branch"])
+                                    preserved_sha = str(preserve_res["commit_sha"])
+                                    preserved_short = str(preserve_res["short_sha"])
+                                    preserved_ro_paths = list(preserve_res.get("readonly_paths") or ro_paths_detected or [])
+                                    _log_build(
+                                        f"[Attempt {attempt}/{max_attempts}] Read-only mount blocked merge into {default_branch}; "
+                                        f"preserved verified commit {preserved_short} on origin/{ro_preserved_branch} for Zero handoff."
+                                    )
+                                    with self._state_lock, get_db_connection(self.db_path) as conn:
+                                        conn.execute(
+                                            "UPDATE forge_chunks SET status = 'merged', branch_name = ?, diff_stat = ?, completed_at = ?, live_status = '', last_error = '' WHERE id = ?",
+                                            (ro_preserved_branch, diff_stat, time.time(), chunk_id),
+                                        )
+                                        remaining = conn.execute(
+                                            "SELECT COUNT(*) AS cnt FROM forge_chunks WHERE build_id = ? AND status != 'merged'",
+                                            (build_id,),
+                                        ).fetchone()["cnt"]
+                                        b_row = conn.execute(
+                                            "SELECT plan_json FROM forge_builds WHERE id = ?",
+                                            (build_id,),
+                                        ).fetchone()
+                                        plan_meta = _parse_json_value(_row_get(b_row, "plan_json"), {})
+                                        if not isinstance(plan_meta, dict):
+                                            plan_meta = {}
+                                        plan_meta["ro_preserved_branch"] = ro_preserved_branch
+                                        plan_meta["ro_preserved_sha"] = preserved_sha
+                                        plan_meta["ro_readonly_paths"] = preserved_ro_paths
+                                        plan_meta["default_branch"] = default_branch
+                                        plan_meta["ro_preserved_repo"] = str(repo_dir)
+                                        plan_meta["ro_preserved_chunk_id"] = chunk_id
+                                        if remaining == 0:
+                                            conn.execute(
+                                                "UPDATE forge_builds SET status = 'completed', plan_json = ?, updated_at = ? WHERE id = ?",
+                                                (json.dumps(plan_meta, default=str), time.time(), build_id),
+                                            )
+                                        else:
+                                            conn.execute(
+                                                "UPDATE forge_builds SET plan_json = ?, updated_at = ? WHERE id = ?",
+                                                (json.dumps(plan_meta, default=str), time.time(), build_id),
+                                            )
                             elif sync_err:
                                 _log_build(f"[Attempt {attempt}/{max_attempts}] {sync_err}")
                                 with self._state_lock, get_db_connection(self.db_path) as conn:
@@ -10466,7 +10835,7 @@ class ForgeSupervisor:
                                 _unlock_and_remove_chunk_worktree(repo_dir, wt_dir)
                                 conflict_retry = True
 
-                    if not conflict_retry and not push_failed_err:
+                    if not conflict_retry and not push_failed_err and not ro_handoff:
                         # Advance base_ref only after confirming no conflict (fast-forward or clean cherry-pick onto default_branch)
                         can_advance_base = (other_unmerged == 0 and not has_stacked_branches) or (
                             subprocess.run(
@@ -10620,11 +10989,19 @@ class ForgeSupervisor:
                         dispatch_build_failure_to_origin(build_id, db_path=self.db_path)
                     return False
 
-                _log_build(f"Chunk {chunk_id} successfully merged into {branch_name} (diff: {diff_stat})")
+                if ro_handoff:
+                    _log_build(
+                        f"Chunk {chunk_id} verified and preserved on origin/{ro_preserved_branch} for Zero handoff (diff: {diff_stat})"
+                    )
+                else:
+                    _log_build(f"Chunk {chunk_id} successfully merged into {branch_name} (diff: {diff_stat})")
                 post_or_update_build_widget(build_id, db_path=self.db_path)
                 sync_forge_channel_header(db_path=self.db_path)
                 if remaining == 0:
-                    dispatch_build_completion_to_origin(build_id, db_path=self.db_path)
+                    if ro_handoff:
+                        dispatch_build_handoff_to_origin(build_id, db_path=self.db_path)
+                    else:
+                        dispatch_build_completion_to_origin(build_id, db_path=self.db_path)
                 return True
             else:
                 with self._state_lock, get_db_connection(self.db_path) as conn:
@@ -13781,6 +14158,13 @@ def main():
 
     sub.add_parser("reconcile", help="Run boot reconciliation and worktree cleanup")
 
+    p_land = sub.add_parser("land", help="Land a read-only preserved FORGE branch onto the default branch")
+    p_land.add_argument("branch_or_build_id", help="Preserved branch name or FORGE build ID (fg-*)")
+    p_land.add_argument("--repo", default="", help="Target repository directory (optional for fg-* build IDs)")
+    p_land.add_argument("--default-branch", default="", help="Default branch name override")
+    p_land.add_argument("--ff-only", action="store_true", help="Fast-forward merge locally instead of opening/merging a GitHub PR")
+    p_land.add_argument("--db-path", default=str(FORGE_DB_PATH), help=argparse.SUPPRESS)
+
     # Native `forge.py job <action>` subcommands (absorbs detached_runner.py)
     p_job = sub.add_parser("job", help="Manage detached background shell jobs in forge_jobs")
     job_sub = p_job.add_subparsers(dest="job_action", required=True)
@@ -13852,6 +14236,17 @@ def main():
         print(json.dumps(res, indent=2))
     elif args.cmd == "reconcile":
         print(json.dumps(reconcile_forge_on_boot(), indent=2))
+    elif args.cmd == "land":
+        res = land_preserved_branch(
+            args.branch_or_build_id,
+            repo_dir=args.repo or None,
+            default_branch=args.default_branch or None,
+            ff_only=args.ff_only,
+            db_path=args.db_path,
+        )
+        print(json.dumps(res, indent=2))
+        if not res.get("ok"):
+            sys.exit(1)
     elif args.cmd == "_build_worker":
         sup = ForgeSupervisor(db_path=args.db_path)
         sup.run_build_pipeline(args.build_id)
