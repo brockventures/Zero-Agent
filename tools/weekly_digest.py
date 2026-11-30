@@ -326,7 +326,8 @@ def get_week_ahead_events(now_pt: datetime | None = None) -> list[str]:
     min_iso = start_dt.astimezone(timezone.utc).isoformat()
     max_iso = end_dt.astimezone(timezone.utc).isoformat()
 
-    lines = []
+    parsed_events: list[tuple[date, int, datetime | None, str, str, str]] = []
+    error_lines: list[str] = []
     try:
         res_raw = calendar_list_events("all", min_iso, max_iso, max_results=50)
         data = json.loads(res_raw)
@@ -349,6 +350,7 @@ def get_week_ahead_events(now_pt: datetime | None = None) -> list[str]:
             if "T" in start_str:
                 try:
                     s_dt = datetime.fromisoformat(start_str).astimezone(PT)
+                    ev_date = s_dt.date()
                     date_badge = s_dt.strftime("%a")
                     ampm = s_dt.strftime("%p").lower()
                     s_time = (
@@ -356,24 +358,47 @@ def get_week_ahead_events(now_pt: datetime | None = None) -> list[str]:
                         if s_dt.minute == 0
                         else f"{s_dt.strftime('%-I:%M')}{ampm}"
                     )
-                    time_part = f" @ {s_time}"
+                    parsed_events.append((ev_date, 1, s_dt, date_badge, s_time, summary))
                 except Exception:
-                    date_badge = start_str[:10]
-                    time_part = ""
+                    parsed_events.append((start_dt.date(), 1, None, start_str[:10], "", summary))
             else:
                 try:
-                    d = datetime.strptime(start_str, "%Y-%m-%d")
+                    d = datetime.strptime(start_str, "%Y-%m-%d").date()
                     date_badge = d.strftime("%a")
+                    parsed_events.append((d, 0, None, date_badge, "", summary))
                 except Exception:
-                    date_badge = start_str
-                time_part = ""
-
-            lines.append(f"• **{date_badge}**{time_part} — {summary}")
+                    parsed_events.append((start_dt.date(), 0, None, start_str, "", summary))
     except Exception as e:
         print(f"[WeeklyDigest] Error querying calendar: {e}", file=sys.stderr)
-        lines.append(f"• ⚠️ *Calendar events temporarily unavailable: {e}*")
+        error_lines.append(f"- ⚠️ *Calendar events temporarily unavailable: {e}*")
 
-    return lines[:15]
+    if error_lines:
+        return error_lines
+
+    parsed_events.sort(key=lambda item: (item[0], item[1], item[2] or datetime.min.replace(tzinfo=PT), item[5]))
+    parsed_events = parsed_events[:15]
+
+    grouped: list[tuple[str, list[tuple[str, str]]]] = []
+    by_day: dict[str, list[tuple[str, str]]] = {}
+    for _ev_date, _is_timed, _s_dt, date_badge, s_time, summary in parsed_events:
+        if date_badge not in by_day:
+            by_day[date_badge] = []
+            grouped.append((date_badge, by_day[date_badge]))
+        by_day[date_badge].append((s_time, summary))
+
+    lines: list[str] = []
+    for date_badge, day_items in grouped:
+        if len(day_items) == 1:
+            s_time, summary = day_items[0]
+            time_part = f" @ {s_time}" if s_time else ""
+            lines.append(f"- **{date_badge}**{time_part} — {summary}")
+        else:
+            lines.append(f"- **{date_badge}:**")
+            for s_time, summary in day_items:
+                prefix = f"{s_time} — " if s_time else ""
+                lines.append(f"  - {prefix}{summary}")
+
+    return lines
 
 
 def generate_weekly_digest(now_pt: datetime | None = None) -> str:
