@@ -177,6 +177,12 @@ def format_event_envelope(
     return "\n".join(lines)
 
 
+def _is_missing_conversation_error(exc: Exception) -> bool:
+    """Return True if an exception indicates the target conversation ID no longer exists."""
+    msg = str(exc).lower()
+    return "conversation" in msg and "not found" in msg
+
+
 class BriefRouter:
     """Routes queued BRIEF events into per-thread sessions with rate limits and rotation."""
 
@@ -404,10 +410,29 @@ class BriefRouter:
                     tz_name=self.config.timezone,
                 )
 
+                used_conv_id: str | None = None
+                response = ""
                 if conv_id and not tag.startswith(("timer/", "internal/")):
-                    response = self.harness.send_message(str(conv_id), envelope, model=model)
-                    used_conv_id = str(conv_id)
-                else:
+                    try:
+                        response = self.harness.send_message(str(conv_id), envelope, model=model)
+                        used_conv_id = str(conv_id)
+                    except Exception as exc:
+                        if not _is_missing_conversation_error(exc):
+                            raise
+                        logger.warning(
+                            "Session %s conversation %s not found (%s); clearing stale ID and starting fresh session",
+                            tag,
+                            conv_id,
+                            exc,
+                        )
+                        with self._db_lock:
+                            self.queue.clear_session_conversation(
+                                tag,
+                                reset_turn_count=True,
+                                now=now_ts,
+                            )
+
+                if used_conv_id is None:
                     system_prompt = self.build_system_prompt(tag)
                     used_conv_id, response = self.harness.start_session(
                         system_prompt,

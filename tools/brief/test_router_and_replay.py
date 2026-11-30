@@ -671,3 +671,99 @@ def test_brief_prompts_enforce_start_time_only_compact_schedule_format() -> None
         assert ":00" in text, f"{filename} must explain dropping :00 on the hour"
         for example in ("8am", "8:05am", "5pm", "5:30pm"):
             assert example in text, f"{filename} missing compact time shorthand example {example}"
+
+
+def test_router_recovers_missing_conversation_via_start_session(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = _make_config(tmp_path, max_retries=2)
+    q = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    q.init_db()
+    alerts: list[str] = []
+    now_ts = 1795490000.0
+    stale_cid = "conv-stale-missing"
+    tag = "intake/gmail/stale-thread"
+
+    # Pre-seed an existing session with a stale conversation ID and prior turns
+    q.upsert_session(tag, stale_cid, turn_count=3, now=now_ts - 60)
+
+    class MissingConvHarness(DryRunHarness):
+        def __init__(self) -> None:
+            super().__init__()
+            self.send_calls: list[str] = []
+            self.start_calls: list[tuple[str, str, str | None]] = []
+
+        def send_message(self, conv_id: str, message: str, model: str | None = None) -> str:
+            self.send_calls.append(conv_id)
+            if conv_id == stale_cid:
+                raise HarnessError(
+                    f"agy CLI exited with code 1: Conversation '{conv_id}' not found"
+                )
+            if conv_id == "conv-transient-err":
+                raise HarnessError("agy CLI timed out after 180.0s")
+            return super().send_message(conv_id, message, model=model)
+
+        def start_session(
+            self,
+            system_prompt: str,
+            message: str,
+            model: str | None = None,
+        ) -> tuple[str, str]:
+            self.start_calls.append((system_prompt, message, model))
+            return super().start_session(system_prompt, message, model=model)
+
+    harness = MissingConvHarness()
+    router = BriefRouter(cfg, queue=q, harness=harness, alert_fn=alerts.append, now_fn=lambda: now_ts)
+
+    q.enqueue_event(
+        source="gmail",
+        key="stale-thread",
+        target_tag=tag,
+        external_id="stale-msg-1",
+        sender="owner@example.com",
+        body="Follow-up after agy state reset",
+        received_at=now_ts,
+    )
+
+    with caplog.at_level("WARNING", logger="tools.brief.router"):
+        res = router.process_one(now=now_ts + 1)
+
+    assert res is not None
+    assert res["status"] == "done"
+    assert res["conversation_id"] != stale_cid
+    assert harness.send_calls == [stale_cid]
+    assert len(harness.start_calls) == 1
+    assert harness.start_calls[0][0] == router.build_system_prompt(tag)
+    assert harness.start_calls[0][2] == cfg.intake_model
+    assert alerts == []
+    assert any("not found" in rec.message.lower() for rec in caplog.records)
+
+    stats = q.get_queue_stats()
+    assert stats["done"] == 1
+    assert stats["pending"] == 0
+    assert stats["failed"] == 0
+
+    sess = q.get_session(tag)
+    assert sess is not None
+    assert sess["conversation_id"] == res["conversation_id"]
+    assert sess["turn_count"] == 1
+
+    # Non-missing errors (e.g. timeouts) still retry without falling back to start_session
+    other_tag = "intake/gmail/timeout-thread"
+    q.upsert_session(other_tag, "conv-transient-err", turn_count=2, now=now_ts)
+    q.enqueue_event(
+        source="gmail",
+        key="timeout-thread",
+        target_tag=other_tag,
+        external_id="timeout-msg-1",
+        sender="owner@example.com",
+        body="Timeout test",
+        received_at=now_ts + 2,
+    )
+    res_err = router.process_one(now=now_ts + 3)
+    assert res_err is not None
+    assert res_err["status"] == "pending"
+    assert len(harness.start_calls) == 1
+    other_sess = q.get_session(other_tag)
+    assert other_sess is not None and other_sess["conversation_id"] == "conv-transient-err"
