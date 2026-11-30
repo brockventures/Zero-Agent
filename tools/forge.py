@@ -4238,6 +4238,9 @@ def _extract_stream_json_assistant_text(raw_output: str) -> tuple[str, Optional[
 
 
 COMPLETED_WIDGET_TTL_SECONDS = 3600.0
+_WIDGET_CLAIM_SENTINEL = -1
+_WIDGET_CLAIM_TTL_SECONDS = 30.0
+_WIDGET_BACKFILL_GRACE_SECONDS = 15.0
 
 
 def _compact_diff_stat(diff_stat: str) -> str:
@@ -4777,8 +4780,8 @@ def post_or_update_build_widget(
 
     payload = {"content": "", "embeds": [embed]}
     try:
-        if msg_id:
-            ok_patch, _ = _patch_forge_channel_message(
+        if msg_id is not None and int(msg_id) > 0:
+            ok_patch, status_code = _patch_forge_channel_message(
                 int(msg_id),
                 payload=payload,
                 forge_channel_id=forge_channel_id,
@@ -4787,20 +4790,81 @@ def post_or_update_build_widget(
             )
             if ok_patch:
                 return int(msg_id)
-
-        new_msg_id = _post_forge_channel_message(
-            payload=payload,
-            forge_channel_id=forge_channel_id,
-            token=token,
-            db_path=db_path,
-        )
-        if new_msg_id:
+            if status_code != 404:
+                return None
             with get_db_connection(db_path) as conn:
                 conn.execute(
-                    "UPDATE forge_builds SET forge_message_id = ?, updated_at = ? WHERE id = ?",
-                    (new_msg_id, time.time(), build_id),
+                    "UPDATE forge_builds SET forge_message_id = NULL, updated_at = ? WHERE id = ? AND forge_message_id = ?",
+                    (time.time(), build_id, int(msg_id)),
                 )
-            return new_msg_id
+
+        now = time.time()
+        stale_cutoff = now - _WIDGET_CLAIM_TTL_SECONDS
+        claimed = False
+        existing_id: Optional[int] = None
+        with get_db_connection(db_path) as conn:
+            cur = conn.execute(
+                """
+                UPDATE forge_builds
+                SET forge_message_id = ?, updated_at = ?
+                WHERE id = ?
+                  AND (
+                      forge_message_id IS NULL
+                      OR forge_message_id = 0
+                      OR (forge_message_id = ? AND updated_at < ?)
+                  )
+                """,
+                (_WIDGET_CLAIM_SENTINEL, now, build_id, _WIDGET_CLAIM_SENTINEL, stale_cutoff),
+            )
+            claimed = cur.rowcount > 0
+            if not claimed:
+                re_row = conn.execute(
+                    "SELECT forge_message_id FROM forge_builds WHERE id = ?",
+                    (build_id,),
+                ).fetchone()
+                if re_row is None:
+                    return None
+                existing_id = re_row["forge_message_id"]
+
+        if not claimed:
+            if existing_id is not None and int(existing_id) > 0:
+                ok_patch, _ = _patch_forge_channel_message(
+                    int(existing_id),
+                    payload=payload,
+                    forge_channel_id=forge_channel_id,
+                    token=token,
+                    db_path=db_path,
+                )
+                return int(existing_id) if ok_patch else None
+            return None
+
+        posted_ok = False
+        try:
+            new_msg_id = _post_forge_channel_message(
+                payload=payload,
+                forge_channel_id=forge_channel_id,
+                token=token,
+                db_path=db_path,
+            )
+            if new_msg_id is not None and int(new_msg_id) > 0:
+                final_msg_id = int(new_msg_id)
+                with get_db_connection(db_path) as conn:
+                    conn.execute(
+                        "UPDATE forge_builds SET forge_message_id = ?, updated_at = ? WHERE id = ?",
+                        (final_msg_id, time.time(), build_id),
+                    )
+                posted_ok = True
+                return final_msg_id
+        finally:
+            if not posted_ok:
+                try:
+                    with get_db_connection(db_path) as conn:
+                        conn.execute(
+                            "UPDATE forge_builds SET forge_message_id = NULL, updated_at = ? WHERE id = ? AND forge_message_id = ?",
+                            (time.time(), build_id, _WIDGET_CLAIM_SENTINEL),
+                        )
+                except Exception as release_err:
+                    print(f"[FORGE] Warning releasing #forge widget claim for {build_id}: {release_err}")
     except Exception as e:
         print(f"[FORGE] Warning updating #forge widget for {build_id}: {e}")
     return None
@@ -5409,6 +5473,7 @@ def prune_completed_build_widgets(
                     SELECT id, status, forge_message_id FROM forge_builds
                     WHERE LOWER(status) IN ('completed', 'failed', 'cancelled')
                       AND forge_message_id IS NOT NULL
+                      AND forge_message_id > 0
                       AND (LOWER(status) = 'cancelled' OR updated_at <= ?)
                     """,
                     (cutoff,),
@@ -9607,9 +9672,11 @@ class ForgeSupervisor:
             return backfilled
 
         try:
+            grace_cutoff = time.time() - _WIDGET_BACKFILL_GRACE_SECONDS
             with get_db_connection(self.db_path) as conn:
                 missing_rows = conn.execute(
-                    "SELECT id FROM forge_builds WHERE status IN ('queued', 'running') AND (forge_message_id IS NULL OR forge_message_id = 0) ORDER BY created_at ASC"
+                    "SELECT id FROM forge_builds WHERE status IN ('queued', 'running') AND (forge_message_id IS NULL OR forge_message_id = 0) AND created_at <= ? ORDER BY created_at ASC",
+                    (grace_cutoff,),
                 ).fetchall()
             for r in missing_rows:
                 bid = r["id"]
