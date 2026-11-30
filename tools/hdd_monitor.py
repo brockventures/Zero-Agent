@@ -43,7 +43,30 @@ if str(TOOLS_DIR) not in sys.path:
 if str(TOOLS_DIR.parent) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR.parent))
 
+try:
+    from tools.price_tracker_core import (
+        ORDERABLE_STATES,
+        StockState,
+        extract_listings_with_llm_fallback,
+        is_orderable,
+        normalize_stock_state,
+    )
+except ImportError:
+    from price_tracker_core import (
+        ORDERABLE_STATES,
+        StockState,
+        extract_listings_with_llm_fallback,
+        is_orderable,
+        normalize_stock_state,
+    )
+
 PT = ZoneInfo("America/Los_Angeles")
+ORDERABLE_STOCK_VALUES: tuple[str, ...] = tuple(sorted(s.value for s in ORDERABLE_STATES))
+_STOCK_BADGE_MAP: dict[str, str] = {
+    StockState.BACKORDER.value: " [Backorder]",
+    StockState.PRE_ORDER.value: " [Pre-Order]",
+    StockState.RELISTED.value: " [Relisted]",
+}
 
 DB_PATH = Path(os.environ.get("HDD_PRICES_DB", "/workspace/data/hdd_prices.db"))
 DEFAULT_CHART_PATH = Path(
@@ -201,6 +224,28 @@ def classify_deal_tier(price_per_tb: float) -> str:
     return "watch"
 
 
+def _resolve_stock_state(
+    raw_state: Any = None,
+    available: bool | None = None,
+) -> StockState:
+    """Normalize raw stock_state/available values, defaulting omitted state to in_stock."""
+    avail_flag = available if isinstance(available, bool) else None
+    state = normalize_stock_state(raw_state, available=avail_flag)
+    if state == StockState.UNKNOWN and (
+        (raw_state is None or str(raw_state).strip() == "") and avail_flag is None
+    ):
+        return StockState.IN_STOCK
+    return state
+
+
+def _is_item_orderable(item: dict[str, Any]) -> bool:
+    """Return True when a listing has an orderable stock_state (defaults to in_stock)."""
+    raw_state = item.get("stock_state")
+    if raw_state is None or str(raw_state).strip() == "":
+        return True
+    return is_orderable(raw_state)
+
+
 def normalize_listing(raw: dict[str, Any], source: str) -> dict[str, Any] | None:
     """Normalize a raw retailer record into a canonical HDD listing dict."""
     title = str(raw.get("title") or "").strip()
@@ -224,6 +269,7 @@ def normalize_listing(raw: dict[str, Any], source: str) -> dict[str, Any] | None
     condition = str(raw.get("condition") or detect_condition(title)).strip()
     url = str(raw.get("url") or raw.get("link") or "").strip()
     tier = classify_deal_tier(price_per_tb)
+    stock_state = _resolve_stock_state(raw.get("stock_state"), raw.get("available")).value
 
     uid_seed = f"{source}|{family}|{capacity_tb}|{condition}|{model or title.lower()}|{url}"
     uid = hashlib.md5(uid_seed.encode("utf-8")).hexdigest()[:12]
@@ -240,6 +286,7 @@ def normalize_listing(raw: dict[str, Any], source: str) -> dict[str, Any] | None
         "price_per_tb": price_per_tb,
         "tier": tier,
         "url": url,
+        "stock_state": stock_state,
     }
 
 
@@ -327,12 +374,28 @@ def fetch_serverpartdeals_listings() -> list[dict[str, Any]]:
             for v in variants
             if isinstance(v, dict) and v.get("available", True)
         ]
-        valid_prices = [p for p in available_prices if p is not None]
-        if not valid_prices:
-            continue
-        best_price = min(valid_prices)
+        valid_avail_prices = [p for p in available_prices if p is not None]
+        if valid_avail_prices:
+            best_price = min(valid_avail_prices)
+            stock_state = StockState.IN_STOCK.value
+        else:
+            all_prices = [
+                parse_price(v.get("price"))
+                for v in variants
+                if isinstance(v, dict)
+            ]
+            valid_all_prices = [p for p in all_prices if p is not None]
+            if not valid_all_prices:
+                continue
+            best_price = min(valid_all_prices)
+            stock_state = StockState.OUT_OF_STOCK.value
         norm = normalize_listing(
-            {"title": title, "price": best_price, "url": prod_url},
+            {
+                "title": title,
+                "price": best_price,
+                "url": prod_url,
+                "stock_state": stock_state,
+            },
             source="ServerPartDeals",
         )
         if norm:
@@ -360,15 +423,45 @@ def _extract_json_ld_products(html_text: str, base_url: str, source: str) -> lis
         if ntype == "Product" or (isinstance(ntype, list) and "Product" in ntype):
             title = node.get("name") or ""
             offers = node.get("offers")
-            offer_list = offers if isinstance(offers, list) else ([offers] if isinstance(offers, dict) else [])
-            prices = [parse_price(o.get("price")) for o in offer_list if isinstance(o, dict)]
-            valid_prices = [p for p in prices if p is not None]
-            if valid_prices:
-                link = str(node.get("url") or (offer_list[0].get("url") if offer_list else "") or "").strip()
+            offer_list = (
+                offers
+                if isinstance(offers, list)
+                else ([offers] if isinstance(offers, dict) else [])
+            )
+            parsed_offers: list[tuple[float, StockState, str]] = []
+            for offer in offer_list:
+                if not isinstance(offer, dict):
+                    continue
+                raw_price = offer.get("price")
+                if raw_price is None:
+                    raw_price = offer.get("lowPrice")
+                price = parse_price(raw_price)
+                if price is None:
+                    continue
+                raw_avail = (
+                    offer.get("availability")
+                    if offer.get("availability") is not None
+                    else node.get("availability")
+                )
+                state = _resolve_stock_state(raw_avail)
+                offer_url = str(offer.get("url") or "").strip()
+                parsed_offers.append((price, state, offer_url))
+
+            if parsed_offers:
+                orderable_offers = [o for o in parsed_offers if is_orderable(o[1])]
+                pool = orderable_offers if orderable_offers else parsed_offers
+                chosen_price, chosen_state, chosen_offer_url = min(pool, key=lambda o: o[0])
+                fallback_url = offer_list[0].get("url") if offer_list and isinstance(offer_list[0], dict) else ""
+                link = str(node.get("url") or chosen_offer_url or fallback_url or "").strip()
                 if link and link.startswith("/"):
                     link = f"{base_url.rstrip('/')}{link}"
                 norm = normalize_listing(
-                    {"title": title, "price": min(valid_prices), "url": link},
+                    {
+                        "title": title,
+                        "price": chosen_price,
+                        "url": link,
+                        "stock_state": chosen_state.value,
+                    },
                     source=source,
                 )
                 if norm:
@@ -387,28 +480,84 @@ def _extract_json_ld_products(html_text: str, base_url: str, source: str) -> lis
     return listings
 
 
-def fetch_bh_listings() -> list[dict[str, Any]]:
+def _fetch_html_with_healing(
+    url: str,
+    base_url: str,
+    source: str,
+    llm_caller: Callable[[str], dict[str, Any] | list[Any] | None] | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch search HTML, parse JSON-LD, and self-heal via LLM when non-blocked HTML yields 0 items."""
+    resp = requests.get(
+        url,
+        headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
+        timeout=REQUEST_TIMEOUT,
+    )
+    resp.raise_for_status()
+
+    extracted, meta = extract_listings_with_llm_fallback(
+        html_text=resp.text,
+        source=source,
+        url=url,
+        domain_hint="enterprise 16TB CMR hard drives (Seagate IronWolf Pro, Seagate Exos, WD Red Pro)",
+        deterministic_parser=lambda html: _extract_json_ld_products(html, base_url, source),
+        llm_caller=llm_caller,
+    )
+    if meta.get("blocked"):
+        log.warning("Bot block or CAPTCHA detected from %s (%s)", source, url)
+        return []
+    if meta.get("suggested_selector"):
+        log.info(
+            "Self-heal suggested CSS selector for %s: %s",
+            source,
+            meta["suggested_selector"],
+        )
+    if not meta.get("healed"):
+        return extracted
+
+    healed_listings: list[dict[str, Any]] = []
+    for item in extracted:
+        item_url = str(item.get("url") or "").strip()
+        if item_url.startswith("/"):
+            item_url = f"{base_url.rstrip('/')}{item_url}"
+        norm = normalize_listing(
+            {
+                "title": item.get("title"),
+                "price": item.get("price"),
+                "url": item_url,
+                "stock_state": item.get("stock_state"),
+            },
+            source=source,
+        )
+        if norm:
+            norm["_healed"] = True
+            healed_listings.append(norm)
+    return healed_listings
+
+
+def fetch_bh_listings(
+    llm_caller: Callable[[str], dict[str, Any] | list[Any] | None] | None = None,
+) -> list[dict[str, Any]]:
     """Query B&H Photo search for 16TB-24TB IronWolf Pro / Exos / WD Red Pro."""
     url = "https://www.bhphotovideo.com/c/search?Ntt=Seagate+IronWolf+Pro+Exos+WD+Red+Pro+Hard+Drive"
-    resp = requests.get(
-        url,
-        headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
-        timeout=REQUEST_TIMEOUT,
+    return _fetch_html_with_healing(
+        url=url,
+        base_url="https://www.bhphotovideo.com",
+        source="B&H",
+        llm_caller=llm_caller,
     )
-    resp.raise_for_status()
-    return _extract_json_ld_products(resp.text, "https://www.bhphotovideo.com", "B&H")
 
 
-def fetch_newegg_listings() -> list[dict[str, Any]]:
+def fetch_newegg_listings(
+    llm_caller: Callable[[str], dict[str, Any] | list[Any] | None] | None = None,
+) -> list[dict[str, Any]]:
     """Query Newegg search for 16TB IronWolf Pro / Exos / WD Red Pro."""
     url = "https://www.newegg.com/p/pl?d=Seagate+IronWolf+Pro+Exos+WD+Red+Pro+16TB"
-    resp = requests.get(
-        url,
-        headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
-        timeout=REQUEST_TIMEOUT,
+    return _fetch_html_with_healing(
+        url=url,
+        base_url="https://www.newegg.com",
+        source="Newegg",
+        llm_caller=llm_caller,
     )
-    resp.raise_for_status()
-    return _extract_json_ld_products(resp.text, "https://www.newegg.com", "Newegg")
 
 
 DEFAULT_SOURCES: tuple[tuple[str, Callable[[], list[dict[str, Any]]]], ...] = (
@@ -430,6 +579,7 @@ def collect_all_listings(
     for name, fetcher in active_sources:
         try:
             items = fetcher() or []
+            healed = any(bool(item.get("_healed")) for item in items if isinstance(item, dict))
             deduped: dict[str, dict[str, Any]] = {}
             for item in items:
                 if not isinstance(item, dict):
@@ -439,12 +589,25 @@ def collect_all_listings(
                 if existing is None or item.get("price", float("inf")) < existing.get("price", float("inf")):
                     deduped[lid] = item
             clean_items = list(deduped.values())
+            oos_count = sum(1 for item in clean_items if not _is_item_orderable(item))
             all_listings.extend(clean_items)
-            source_status[name] = {"ok": True, "count": len(clean_items), "error": None}
+            source_status[name] = {
+                "ok": True,
+                "count": len(clean_items),
+                "oos_count": oos_count,
+                "healed": healed,
+                "error": None,
+            }
         except Exception as exc:  # noqa: BLE001
             err_msg = f"{type(exc).__name__}: {exc}"
             log.warning("HDD source %s failed gracefully: %s", name, err_msg)
-            source_status[name] = {"ok": False, "count": 0, "error": err_msg}
+            source_status[name] = {
+                "ok": False,
+                "count": 0,
+                "oos_count": 0,
+                "healed": False,
+                "error": err_msg,
+            }
 
     all_listings.sort(key=lambda x: (x["price_per_tb"], x["price"], x["capacity_tb"]))
     return all_listings, source_status
@@ -475,10 +638,18 @@ def init_db(db_path: Path | str = DB_PATH) -> sqlite3.Connection:
             title TEXT NOT NULL,
             price REAL NOT NULL,
             price_per_tb REAL NOT NULL,
-            url TEXT NOT NULL DEFAULT ''
+            url TEXT NOT NULL DEFAULT '',
+            stock_state TEXT NOT NULL DEFAULT 'in_stock'
         )
         """
     )
+    existing_cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(price_observations)")
+    }
+    if "stock_state" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE price_observations ADD COLUMN stock_state TEXT NOT NULL DEFAULT 'in_stock'"
+        )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_obs_date ON price_observations(observed_date)"
     )
@@ -521,6 +692,7 @@ def record_observations(
                     float(item["price"]),
                     float(item["price_per_tb"]),
                     item.get("url", ""),
+                    _resolve_stock_state(item.get("stock_state"), item.get("available")).value,
                 )
                 for item in listings
             ]
@@ -528,8 +700,8 @@ def record_observations(
                 """
                 INSERT INTO price_observations (
                     observed_date, observed_ts, source, family, capacity_tb,
-                    model, condition, title, price, price_per_tb, url
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    model, condition, title, price, price_per_tb, url, stock_state
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows,
             )
@@ -543,14 +715,15 @@ def get_historical_lows(
     exclude_date: str | None = None,
     condition: str | None = None,
 ) -> dict[tuple[str, int], dict[str, Any]]:
-    """Return lowest observed price & $/TB per (family, capacity_tb)."""
+    """Return lowest observed orderable price & $/TB per (family, capacity_tb)."""
     path = Path(db_path)
     if not path.exists():
         return {}
     conn = init_db(path)
     try:
-        clauses: list[str] = []
-        params: list[Any] = []
+        placeholders = ", ".join("?" for _ in ORDERABLE_STOCK_VALUES)
+        clauses: list[str] = [f"stock_state IN ({placeholders})"]
+        params: list[Any] = list(ORDERABLE_STOCK_VALUES)
         if exclude_date:
             clauses.append("observed_date != ?")
             params.append(exclude_date)
@@ -558,9 +731,9 @@ def get_historical_lows(
             clauses.append("condition = ?")
             params.append(condition)
 
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where = f"WHERE {' AND '.join(clauses)}"
         sql = f"""
-            SELECT family, capacity_tb, price, price_per_tb, source, observed_date, model, condition
+            SELECT family, capacity_tb, price, price_per_tb, source, observed_date, model, condition, stock_state
             FROM price_observations
             {where}
             ORDER BY price ASC, observed_date DESC
@@ -576,6 +749,7 @@ def get_historical_lows(
                     "observed_date": row["observed_date"],
                     "model": row["model"],
                     "condition": row["condition"],
+                    "stock_state": row["stock_state"],
                 }
         return lows
     finally:
@@ -586,20 +760,22 @@ def get_previous_best_prices(
     db_path: Path | str = DB_PATH,
     before_date: str | None = None,
 ) -> dict[tuple[str, int], float]:
-    """Return the most recent prior observation's minimum price per (family, capacity_tb)."""
+    """Return the most recent prior observation's minimum orderable price per (family, capacity_tb)."""
     path = Path(db_path)
     if not path.exists():
         return {}
     conn = init_db(path)
     try:
+        placeholders = ", ".join("?" for _ in ORDERABLE_STOCK_VALUES)
         if before_date:
             row = conn.execute(
-                "SELECT MAX(observed_date) AS prev_date FROM price_observations WHERE observed_date < ?",
-                (before_date,),
+                f"SELECT MAX(observed_date) AS prev_date FROM price_observations WHERE observed_date < ? AND stock_state IN ({placeholders})",
+                (before_date, *ORDERABLE_STOCK_VALUES),
             ).fetchone()
         else:
             row = conn.execute(
-                "SELECT MAX(observed_date) AS prev_date FROM price_observations"
+                f"SELECT MAX(observed_date) AS prev_date FROM price_observations WHERE stock_state IN ({placeholders})",
+                ORDERABLE_STOCK_VALUES,
             ).fetchone()
         prev_date = row["prev_date"] if row else None
         if not prev_date:
@@ -607,13 +783,13 @@ def get_previous_best_prices(
 
         out: dict[tuple[str, int], float] = {}
         for r in conn.execute(
-            """
+            f"""
             SELECT family, capacity_tb, MIN(price) AS min_price
             FROM price_observations
-            WHERE observed_date = ?
+            WHERE observed_date = ? AND stock_state IN ({placeholders})
             GROUP BY family, capacity_tb
             """,
-            (prev_date,),
+            (prev_date, *ORDERABLE_STOCK_VALUES),
         ):
             out[(r["family"], int(r["capacity_tb"]))] = float(r["min_price"])
         return out
@@ -627,14 +803,15 @@ def get_price_history(
     limit: int = 30,
     db_path: Path | str = DB_PATH,
 ) -> list[dict[str, Any]]:
-    """Query daily minimum price history from SQLite."""
+    """Query daily minimum orderable price history from SQLite."""
     path = Path(db_path)
     if not path.exists():
         return []
     conn = init_db(path)
     try:
-        clauses: list[str] = []
-        params: list[Any] = []
+        placeholders = ", ".join("?" for _ in ORDERABLE_STOCK_VALUES)
+        clauses: list[str] = [f"stock_state IN ({placeholders})"]
+        params: list[Any] = list(ORDERABLE_STOCK_VALUES)
         if family:
             clauses.append("family = ?")
             params.append(family)
@@ -642,7 +819,7 @@ def get_price_history(
             clauses.append("capacity_tb = ?")
             params.append(int(capacity_tb))
 
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where = f"WHERE {' AND '.join(clauses)}"
         sql = f"""
             SELECT observed_date, family, capacity_tb,
                    MIN(price) AS min_price,
@@ -683,16 +860,34 @@ def render_hdd_price_chart(
         if not tbl:
             return None
 
-        rows = conn.execute(
-            """
-            SELECT observed_date, condition, MIN(price_per_tb) AS min_price_per_tb, MIN(price) AS min_price
-            FROM price_observations
-            WHERE condition IN ('New', 'Recertified')
-            GROUP BY observed_date, condition
-            ORDER BY observed_date ASC, condition ASC
-            LIMIT 500
-            """
-        ).fetchall()
+        cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(price_observations)")
+        }
+        if "stock_state" in cols:
+            placeholders = ", ".join("?" for _ in ORDERABLE_STOCK_VALUES)
+            rows = conn.execute(
+                f"""
+                SELECT observed_date, condition, MIN(price_per_tb) AS min_price_per_tb, MIN(price) AS min_price
+                FROM price_observations
+                WHERE condition IN ('New', 'Recertified')
+                  AND stock_state IN ({placeholders})
+                GROUP BY observed_date, condition
+                ORDER BY observed_date ASC, condition ASC
+                LIMIT 500
+                """,
+                ORDERABLE_STOCK_VALUES,
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT observed_date, condition, MIN(price_per_tb) AS min_price_per_tb, MIN(price) AS min_price
+                FROM price_observations
+                WHERE condition IN ('New', 'Recertified')
+                GROUP BY observed_date, condition
+                ORDER BY observed_date ASC, condition ASC
+                LIMIT 500
+                """
+            ).fetchall()
     finally:
         conn.close()
 
@@ -914,6 +1109,8 @@ def _format_deal_line(
 
     badge = "🔥" if tier == "target_buy" else ("✅" if tier == "good" else "•")
     cond_tag = " (Recert)" if item.get("condition") == "Recertified" else ""
+    stock_state = _resolve_stock_state(item.get("stock_state"), item.get("available")).value
+    stock_tag = _STOCK_BADGE_MAP.get(stock_state, "")
 
     hist = historical_lows.get(key)
     atl_tag = ""
@@ -937,21 +1134,33 @@ def _format_deal_line(
     url = item.get("url", "")
     src_link = f"[{src}](<{url}>)" if url else src
     return (
-        f"{badge} **{item['capacity_tb']}TB {item['family']}**{cond_tag} — "
+        f"{badge} **{item['capacity_tb']}TB {item['family']}**{cond_tag}{stock_tag} — "
         f"**${price:,.2f}** (${pptb:.2f}/TB){delta_tag}{atl_tag} · {src_link}"
     )
 
 
 def _select_best_by_slot(listings: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Pick the cheapest listing per (capacity_tb, family), prioritizing sweet spot 16TB-20TB."""
+    """Pick the cheapest orderable listing per (capacity_tb, family), prioritizing sweet spot 16TB-20TB."""
     best: dict[tuple[int, str], dict[str, Any]] = {}
     for item in listings:
+        if not _is_item_orderable(item):
+            continue
         key = (int(item["capacity_tb"]), item["family"])
         current = best.get(key)
-        if current is None or (item["price_per_tb"], item["price"]) < (
-            current["price_per_tb"],
-            current["price"],
-        ):
+        item_rank = (
+            item["price_per_tb"],
+            item["price"],
+            0 if _resolve_stock_state(item.get("stock_state")) == StockState.IN_STOCK else 1,
+        )
+        if current is not None:
+            current_rank = (
+                current["price_per_tb"],
+                current["price"],
+                0 if _resolve_stock_state(current.get("stock_state")) == StockState.IN_STOCK else 1,
+            )
+        else:
+            current_rank = None
+        if current_rank is None or item_rank < current_rank:
             best[key] = item
 
     def _sort_key(x: dict[str, Any]) -> tuple[int, float, int, str]:
@@ -961,18 +1170,31 @@ def _select_best_by_slot(listings: list[dict[str, Any]]) -> list[dict[str, Any]]
     return sorted(best.values(), key=_sort_key)
 
 
-def _format_source_footer(source_status: dict[str, dict[str, Any]]) -> str:
+def _format_source_footer(
+    source_status: dict[str, dict[str, Any]],
+    total_oos_count: int = 0,
+) -> str:
     """Format compact retailer availability summary without pipe characters."""
     ok_parts = []
     err_parts = []
+    any_source_oos = False
     for name, st in source_status.items():
         if st.get("ok"):
-            ok_parts.append(f"{name} ({st.get('count', 0)})")
+            notes: list[str] = [str(st.get("count", 0))]
+            oos_cnt = int(st.get("oos_count") or 0)
+            if oos_cnt > 0:
+                any_source_oos = True
+                notes.append(f"{oos_cnt} OOS")
+            if st.get("healed"):
+                notes.append("healed")
+            ok_parts.append(f"{name} ({', '.join(notes)})")
         else:
             err_parts.append(name)
     parts = []
     if ok_parts:
         parts.append(f"Sources: {', '.join(ok_parts)}")
+    if total_oos_count > 0 and not any_source_oos:
+        parts.append(f"OOS excluded: {total_oos_count}")
     if err_parts:
         parts.append(f"Unavailable: {', '.join(err_parts)}")
     return " · ".join(parts) if parts else "Sources: none"
@@ -996,17 +1218,29 @@ def format_digest(
         f"DS1525+ SHR (2x16TB IronWolf Pro, 3 open bays) · "
         f"Good <= ${GOOD_PRICE_PER_TB:.0f}/TB · Target <= ${TARGET_BUY_PER_TB:.0f}/TB"
     )
-    footer = _format_source_footer(source_status)
 
     if not listings:
+        footer = _format_source_footer(source_status)
         msg = f"{header}\n\n⚠️ No matching 16TB CMR drives found this run.\n\n{footer}"
         return msg[:max_chars]
 
-    target_buys = [x for x in listings if x["price_per_tb"] <= TARGET_BUY_PER_TB]
+    orderable_listings = [x for x in listings if _is_item_orderable(x)]
+    oos_count = len(listings) - len(orderable_listings)
+    footer = _format_source_footer(source_status, total_oos_count=oos_count)
+
+    if not orderable_listings:
+        msg = (
+            f"{header}\n\n"
+            f"⚠️ All {oos_count} matching 16TB CMR drives are currently out of stock.\n\n"
+            f"{footer}"
+        )
+        return msg[:max_chars]
+
+    target_buys = [x for x in orderable_listings if x["price_per_tb"] <= TARGET_BUY_PER_TB]
     good_deals = [
-        x for x in listings if TARGET_BUY_PER_TB < x["price_per_tb"] <= GOOD_PRICE_PER_TB
+        x for x in orderable_listings if TARGET_BUY_PER_TB < x["price_per_tb"] <= GOOD_PRICE_PER_TB
     ]
-    best_slots = _select_best_by_slot(listings)
+    best_slots = _select_best_by_slot(orderable_listings)
 
     sections: list[str] = [header]
 
@@ -1126,9 +1360,10 @@ def run_capture(
         now_pt=current_pt,
     )
 
-    target_buys = [x for x in listings if x["price_per_tb"] <= TARGET_BUY_PER_TB]
+    orderable_listings = [x for x in listings if _is_item_orderable(x)]
+    target_buys = [x for x in orderable_listings if x["price_per_tb"] <= TARGET_BUY_PER_TB]
     good_deals = [
-        x for x in listings if TARGET_BUY_PER_TB < x["price_per_tb"] <= GOOD_PRICE_PER_TB
+        x for x in orderable_listings if TARGET_BUY_PER_TB < x["price_per_tb"] <= GOOD_PRICE_PER_TB
     ]
 
     return {
@@ -1139,6 +1374,8 @@ def run_capture(
         "saved": bool(save and listings),
         "saved_count": saved_count,
         "count": len(listings),
+        "orderable_count": len(orderable_listings),
+        "oos_count": len(listings) - len(orderable_listings),
         "target_buy_count": len(target_buys),
         "good_deal_count": len(good_deals),
         "listings": listings,

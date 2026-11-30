@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
+import sqlite3
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -604,3 +606,416 @@ def test_bridge_scheduler_hdd_price_monitor_job():
     assert "run_hdd_monitor" in source
     assert 'extra.get("chart_path")' in source
     assert "_send_chunked_content(ch, rep, file_path=chart_path)" in source
+
+
+# --------------------------------------------------------------------------
+# Stock states, legacy DB migration, OOS filtering, and LLM self-healing
+# --------------------------------------------------------------------------
+
+
+def test_normalize_listing_stock_states():
+    default_item = hm.normalize_listing(
+        {
+            "title": "Seagate IronWolf Pro 16TB ST16000NT001",
+            "price": 279.99,
+            "url": "https://www.amazon.com/dp/B0B94MF4LP",
+        },
+        source="Amazon",
+    )
+    assert default_item is not None
+    assert default_item["stock_state"] == "in_stock"
+
+    oos_bool = hm.normalize_listing(
+        {
+            "title": "Seagate IronWolf Pro 16TB ST16000NT001",
+            "price": 199.99,
+            "available": False,
+        },
+        source="ServerPartDeals",
+    )
+    assert oos_bool is not None
+    assert oos_bool["stock_state"] == "out_of_stock"
+
+    backorder_item = hm.normalize_listing(
+        {
+            "title": "WD Red Pro 16TB NAS Drive WD161KFGX",
+            "price": 289.0,
+            "stock_state": "https://schema.org/BackOrder",
+        },
+        source="B&H",
+    )
+    assert backorder_item is not None
+    assert backorder_item["stock_state"] == "backorder"
+
+    discontinued_item = hm.normalize_listing(
+        {
+            "title": "Seagate Exos X18 16TB ST16000NM000J",
+            "price": 210.0,
+            "stock_state": "Discontinued",
+        },
+        source="Newegg",
+    )
+    assert discontinued_item is not None
+    assert discontinued_item["stock_state"] == "discontinued"
+
+
+def test_sqlite_stock_state_migration_on_legacy_db(tmp_path):
+    """Legacy DBs without stock_state column migrate cleanly via ALTER TABLE."""
+    db_path = tmp_path / "legacy_hdd.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE price_observations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            observed_date TEXT NOT NULL,
+            observed_ts INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            family TEXT NOT NULL,
+            capacity_tb INTEGER NOT NULL,
+            model TEXT NOT NULL DEFAULT '',
+            condition TEXT NOT NULL DEFAULT 'New',
+            title TEXT NOT NULL,
+            price REAL NOT NULL,
+            price_per_tb REAL NOT NULL,
+            url TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO price_observations (
+            observed_date, observed_ts, source, family, capacity_tb,
+            model, condition, title, price, price_per_tb, url
+        ) VALUES (
+            '2026-11-01', 1793550000, 'Amazon', 'IronWolf Pro', 16,
+            'ST16000NT001', 'New', 'Seagate IronWolf Pro 16TB', 299.0, 18.69,
+            'https://www.amazon.com/dp/B0B94MF4LP'
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Chart rendering must also tolerate legacy DB before init_db migration
+    chart_out = tmp_path / "legacy_chart.png"
+    assert hm.render_hdd_price_chart(db_path=db_path, output_path=chart_out) == chart_out
+    assert chart_out.exists()
+
+    migrated = hm.init_db(db_path)
+    try:
+        cols = {
+            r["name"] for r in migrated.execute("PRAGMA table_info(price_observations)")
+        }
+        assert "stock_state" in cols
+        row = migrated.execute("SELECT stock_state FROM price_observations").fetchone()
+        assert row["stock_state"] == "in_stock"
+    finally:
+        migrated.close()
+
+    lows = hm.get_historical_lows(db_path=db_path)
+    assert lows[("IronWolf Pro", 16)]["min_price"] == 299.0
+
+
+def test_serverpartdeals_oos_capture_and_exclusion_from_top_deals(tmp_path):
+    """OOS ServerPartDeals products are recorded in DB but excluded from top deals & ATL."""
+    db_path = tmp_path / "spd_oos.db"
+    spd_payload = {
+        "products": [
+            {
+                "title": "Seagate Exos X18 16TB ST16000NM000J Manufacturer Recertified",
+                "handle": "seagate-exos-x18-16tb-oos",
+                "variants": [{"price": "159.99", "available": False}],
+            },
+            {
+                "title": "Seagate IronWolf Pro 16TB ST16000NT001 Enterprise NAS",
+                "handle": "seagate-ironwolf-pro-16tb",
+                "variants": [
+                    {"price": "189.99", "available": False},
+                    {"price": "269.99", "available": True},
+                ],
+            },
+        ]
+    }
+
+    resp = MagicMock()
+    resp.raise_for_status.return_value = None
+    resp.json.return_value = spd_payload
+
+    with patch.object(hm.requests, "get", return_value=resp):
+        items = hm.fetch_serverpartdeals_listings()
+
+    assert len(items) == 2
+    by_family = {item["family"]: item for item in items}
+    assert by_family["Exos"]["stock_state"] == "out_of_stock"
+    assert by_family["Exos"]["price"] == 159.99
+    assert by_family["IronWolf Pro"]["stock_state"] == "in_stock"
+    assert by_family["IronWolf Pro"]["price"] == 269.99
+
+    sources = (("ServerPartDeals", lambda: items),)
+    res = hm.run_capture(
+        save=True,
+        db_path=db_path,
+        now_pt=datetime(2026, 11, 29, 8, 30, tzinfo=PT),
+        sources=sources,
+    )
+    assert res["ok"] is True
+    assert res["count"] == 2
+    assert res["orderable_count"] == 1
+    assert res["oos_count"] == 1
+    assert res["target_buy_count"] == 0  # Cheap $159.99 OOS must NOT trigger target buy
+    assert res["good_deal_count"] == 1
+    assert "$159.99" not in res["digest"]
+    assert "TARGET BUY" not in res["digest"]
+    assert "16TB IronWolf Pro" in res["digest"]
+    assert "1 OOS" in res["digest"]
+    assert "|" not in res["digest"]
+    assert len(res["digest"]) <= 1900
+
+    # All-OOS capture renders cleanly without leaking OOS into deal slots
+    oos_only_sources = (("ServerPartDeals", lambda: [by_family["Exos"]]),)
+    oos_res = hm.run_capture(
+        save=False,
+        db_path=db_path,
+        now_pt=datetime(2026, 11, 29, 8, 30, tzinfo=PT),
+        sources=oos_only_sources,
+    )
+    assert oos_res["ok"] is True
+    assert "currently out of stock" in oos_res["digest"]
+    assert "$159.99" not in oos_res["digest"]
+    assert "1 OOS" in oos_res["digest"]
+
+
+def test_json_ld_backorder_preorder_oos_and_multi_offer_preference():
+    """JSON-LD parses schema.org availability and prefers cheapest orderable offer."""
+    html_doc = """
+    <html><head>
+    <script type="application/ld+json">
+    {"@type": "ItemList", "itemListElement": [
+      {"@type": "ListItem", "item": {
+        "@type": "Product",
+        "name": "WD Red Pro 16TB NAS Internal Hard Drive WD161KFGX",
+        "url": "/c/product/wd-backorder",
+        "offers": {
+          "@type": "Offer",
+          "price": "280.00",
+          "availability": "https://schema.org/BackOrder"
+        }
+      }},
+      {"@type": "ListItem", "item": {
+        "@type": "Product",
+        "name": "Seagate Exos X18 16TB ST16000NM000J",
+        "url": "/c/product/exos-oos",
+        "offers": {
+          "@type": "Offer",
+          "price": "149.00",
+          "availability": "https://schema.org/OutOfStock"
+        }
+      }},
+      {"@type": "ListItem", "item": {
+        "@type": "Product",
+        "name": "Seagate IronWolf Pro 16TB ST16000NT001",
+        "url": "/c/product/iw-multi",
+        "offers": [
+          {"@type": "Offer", "price": "140.00", "availability": "https://schema.org/OutOfStock"},
+          {"@type": "Offer", "price": "275.00", "availability": "https://schema.org/InStock"}
+        ]
+      }}
+    ]}
+    </script>
+    </head></html>
+    """
+    parsed = hm._extract_json_ld_products(html_doc, "https://www.bhphotovideo.com", "B&H")
+    assert len(parsed) == 3
+    by_fam = {x["family"]: x for x in parsed}
+
+    assert by_fam["WD Red Pro"]["stock_state"] == "backorder"
+    assert by_fam["WD Red Pro"]["price"] == 280.0
+    assert by_fam["Exos"]["stock_state"] == "out_of_stock"
+    assert by_fam["Exos"]["price"] == 149.0
+    assert by_fam["IronWolf Pro"]["stock_state"] == "in_stock"
+    assert by_fam["IronWolf Pro"]["price"] == 275.0
+
+    best = hm._select_best_by_slot(parsed)
+    assert [x["family"] for x in best] == ["IronWolf Pro", "WD Red Pro"]
+
+    digest = hm.format_digest(
+        listings=parsed,
+        source_status={"B&H": {"ok": True, "count": 3, "oos_count": 1, "healed": False, "error": None}},
+        now_pt=datetime(2026, 11, 29, 8, 30, tzinfo=PT),
+    )
+    assert "[Backorder]" in digest
+    assert "$149.00" not in digest
+    assert "1 OOS" in digest
+    assert "|" not in digest
+
+
+def test_oos_excluded_from_historical_lows_and_previous_best(tmp_path):
+    """Out-of-stock and discontinued prices never poison historical lows or deltas."""
+    db_path = tmp_path / "atl_oos.db"
+
+    day1 = [
+        hm.normalize_listing(
+            {
+                "title": "Seagate IronWolf Pro 16TB ST16000NT001",
+                "price": 140.0,
+                "stock_state": "out_of_stock",
+                "url": "https://www.bhphotovideo.com/c/product/1",
+            },
+            "B&H",
+        ),
+        hm.normalize_listing(
+            {
+                "title": "Seagate IronWolf Pro 16TB ST16000NT001",
+                "price": 130.0,
+                "stock_state": "discontinued",
+                "url": "https://www.newegg.com/p/1",
+            },
+            "Newegg",
+        ),
+        hm.normalize_listing(
+            {
+                "title": "Seagate IronWolf Pro 16TB ST16000NT001",
+                "price": 280.0,
+                "stock_state": "in_stock",
+                "url": "https://www.amazon.com/dp/B0TEST16",
+            },
+            "Amazon",
+        ),
+    ]
+    hm.record_observations(day1, "2026-11-22", db_path=db_path, observed_ts=1795365000)
+
+    lows = hm.get_historical_lows(db_path=db_path, exclude_date="2026-11-29")
+    assert lows[("IronWolf Pro", 16)]["min_price"] == 280.0
+
+    prev = hm.get_previous_best_prices(db_path=db_path, before_date="2026-11-29")
+    assert prev[("IronWolf Pro", 16)] == 280.0
+
+    day2 = [
+        hm.normalize_listing(
+            {
+                "title": "Seagate IronWolf Pro 16TB ST16000NT001",
+                "price": 272.0,
+                "stock_state": "in_stock",
+                "url": "https://www.amazon.com/dp/B0TEST16",
+            },
+            "Amazon",
+        )
+    ]
+    res = hm.run_capture(
+        save=True,
+        db_path=db_path,
+        now_pt=datetime(2026, 11, 29, 8, 30, tzinfo=PT),
+        sources=(("Amazon", lambda: day2),),
+    )
+    assert res["ok"] is True
+    assert "🆕 ATL" in res["digest"]
+    assert "🔻-$8" in res["digest"]
+
+
+def test_bh_and_newegg_llm_self_healing_fallback(caplog):
+    """When JSON-LD yields 0 items on valid HTML, B&H and Newegg fall back to LLM extraction."""
+    bh_html = """
+    <html><body>
+      <div class="product-card">
+        <span>Seagate IronWolf Pro 16TB NAS HDD ST16000NT001</span>
+        <span>$274.99</span>
+        <span>Backordered</span>
+      </div>
+    </body></html>
+    """
+    newegg_html = """
+    <html><body>
+      <div class="item-cell">
+        <a href="/p/N82E16822184999">WD Red Pro 16TB NAS Hard Drive WD161KFGX</a>
+        <li class="price-current">$268.00</li>
+      </div>
+    </body></html>
+    """
+    captcha_html = "<html><body><div>Verify you are human cf-turnstile</div></body></html>"
+
+    def fake_bh_llm(prompt: str) -> dict:
+        assert "B&H" in prompt
+        return {
+            "items": [
+                {
+                    "title": "Seagate IronWolf Pro 16TB NAS HDD ST16000NT001",
+                    "price": 274.99,
+                    "url": "/c/product/999001",
+                    "stock_state": "backorder",
+                },
+                {
+                    "title": "16TB IronWolf Pro USB Enclosure Case",
+                    "price": 150.0,
+                    "url": "/c/product/excluded",
+                    "stock_state": "in_stock",
+                },
+            ],
+            "suggested_selector": ".product-card",
+        }
+
+    def fake_newegg_llm(prompt: str) -> dict:
+        assert "Newegg" in prompt
+        return {
+            "items": [
+                {
+                    "title": "WD Red Pro 16TB NAS Hard Drive WD161KFGX",
+                    "price": 268.0,
+                    "url": "/p/N82E16822184999",
+                    "stock_state": "in_stock",
+                }
+            ],
+            "suggested_selector": ".item-cell",
+        }
+
+    def fake_requests_get(url: str, *args, **kwargs):
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        if "bhphotovideo.com" in url:
+            resp.text = bh_html
+        elif "newegg.com" in url:
+            resp.text = newegg_html
+        else:
+            raise AssertionError(f"Unexpected URL: {url}")
+        return resp
+
+    with (
+        caplog.at_level(logging.INFO, logger="hdd_monitor"),
+        patch.object(hm.requests, "get", side_effect=fake_requests_get),
+    ):
+        bh_items = hm.fetch_bh_listings(llm_caller=fake_bh_llm)
+        newegg_items = hm.fetch_newegg_listings(llm_caller=fake_newegg_llm)
+
+    assert len(bh_items) == 1
+    assert bh_items[0]["family"] == "IronWolf Pro"
+    assert bh_items[0]["stock_state"] == "backorder"
+    assert bh_items[0]["url"] == "https://www.bhphotovideo.com/c/product/999001"
+    assert bh_items[0]["_healed"] is True
+
+    assert len(newegg_items) == 1
+    assert newegg_items[0]["family"] == "WD Red Pro"
+    assert newegg_items[0]["stock_state"] == "in_stock"
+    assert newegg_items[0]["url"] == "https://www.newegg.com/p/N82E16822184999"
+    assert newegg_items[0]["_healed"] is True
+
+    assert ".product-card" in caplog.text
+    assert ".item-cell" in caplog.text
+
+    listings, source_status = hm.collect_all_listings(
+        sources=(("B&H", lambda: bh_items), ("Newegg", lambda: newegg_items))
+    )
+    assert len(listings) == 2
+    assert source_status["B&H"]["healed"] is True
+    assert source_status["Newegg"]["healed"] is True
+    footer = hm._format_source_footer(source_status)
+    assert "B&H (1, healed)" in footer
+    assert "Newegg (1, healed)" in footer
+
+    # CAPTCHA HTML must short-circuit without calling LLM
+    llm_spy = MagicMock()
+    captcha_resp = MagicMock()
+    captcha_resp.raise_for_status.return_value = None
+    captcha_resp.text = captcha_html
+    with patch.object(hm.requests, "get", return_value=captcha_resp):
+        blocked_items = hm.fetch_bh_listings(llm_caller=llm_spy)
+    assert blocked_items == []
+    llm_spy.assert_not_called()
