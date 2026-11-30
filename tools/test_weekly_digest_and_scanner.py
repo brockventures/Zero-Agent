@@ -163,6 +163,32 @@ class TestWeeklyDigestPersonalSync:
 
         assert len(lines) == 1
         assert "Rosie gymnastics - Ryan" in lines[0]
+        assert lines[0] == "• **Mon** @ 5:00 PM — Rosie gymnastics - Ryan"
+
+    def test_week_ahead_omits_end_times_and_month_day(self):
+        """Verify get_week_ahead_events uses weekday-only badges and omits event end times."""
+        fake_cal = {
+            "events": [
+                {
+                    "summary": "Work team dinner",
+                    "start": "2026-12-02T17:00:00-08:00",
+                    "end": "2026-12-02T18:00:00-08:00",
+                },
+                {
+                    "summary": "Reminder to fund 529's",
+                    "start": "2026-12-01",
+                    "end": "2026-12-02",
+                },
+            ]
+        }
+        now = datetime(2026, 11, 29, 20, 0, tzinfo=PT)
+        with patch("tools.weekly_digest.calendar_list_events", return_value=json.dumps(fake_cal)):
+            lines = get_week_ahead_events(now)
+
+        assert lines == [
+            "• **Wed** @ 5:00 PM — Work team dinner",
+            "• **Tue** — Reminder to fund 529's",
+        ]
 
 
 # ==============================================================================

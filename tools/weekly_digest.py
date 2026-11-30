@@ -343,28 +343,22 @@ def get_week_ahead_events(now_pt: datetime | None = None) -> list[str]:
             if not summary or any(p.search(summary) for p in FILTER_PATTERNS):
                 continue
             start_str = ev.get("start", "")
-            end_str = ev.get("end", "")
             if not start_str:
                 continue
 
             if "T" in start_str:
                 try:
                     s_dt = datetime.fromisoformat(start_str).astimezone(PT)
-                    date_badge = s_dt.strftime("%a %b %d")
+                    date_badge = s_dt.strftime("%a")
                     s_time = s_dt.strftime("%-I:%M %p")
-                    if end_str and "T" in end_str:
-                        e_dt = datetime.fromisoformat(end_str).astimezone(PT)
-                        e_time = e_dt.strftime("%-I:%M %p")
-                        time_part = f" @ {s_time} – {e_time}"
-                    else:
-                        time_part = f" @ {s_time}"
+                    time_part = f" @ {s_time}"
                 except Exception:
                     date_badge = start_str[:10]
                     time_part = ""
             else:
                 try:
                     d = datetime.strptime(start_str, "%Y-%m-%d")
-                    date_badge = d.strftime("%a %b %d")
+                    date_badge = d.strftime("%a")
                 except Exception:
                     date_badge = start_str
                 time_part = ""
