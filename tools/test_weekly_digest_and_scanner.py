@@ -163,16 +163,21 @@ class TestWeeklyDigestPersonalSync:
 
         assert len(lines) == 1
         assert "Rosie gymnastics - Ryan" in lines[0]
-        assert lines[0] == "• **Mon** @ 5:00 PM — Rosie gymnastics - Ryan"
+        assert lines[0] == "• **Mon** @ 5pm — Rosie gymnastics - Ryan"
 
     def test_week_ahead_omits_end_times_and_month_day(self):
-        """Verify get_week_ahead_events uses weekday-only badges and omits event end times."""
+        """Verify get_week_ahead_events uses weekday-only badges and compact start times."""
         fake_cal = {
             "events": [
                 {
                     "summary": "Work team dinner",
                     "start": "2026-12-02T17:00:00-08:00",
                     "end": "2026-12-02T18:00:00-08:00",
+                },
+                {
+                    "summary": "Work Meeting",
+                    "start": "2026-12-02T17:05:00-08:00",
+                    "end": "2026-12-02T17:45:00-08:00",
                 },
                 {
                     "summary": "Reminder to fund 529's",
@@ -186,7 +191,8 @@ class TestWeeklyDigestPersonalSync:
             lines = get_week_ahead_events(now)
 
         assert lines == [
-            "• **Wed** @ 5:00 PM — Work team dinner",
+            "• **Wed** @ 5pm — Work team dinner",
+            "• **Wed** @ 5:05pm — Work Meeting",
             "• **Tue** — Reminder to fund 529's",
         ]
 

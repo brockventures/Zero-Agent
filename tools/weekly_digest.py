@@ -350,7 +350,12 @@ def get_week_ahead_events(now_pt: datetime | None = None) -> list[str]:
                 try:
                     s_dt = datetime.fromisoformat(start_str).astimezone(PT)
                     date_badge = s_dt.strftime("%a")
-                    s_time = s_dt.strftime("%-I:%M %p")
+                    ampm = s_dt.strftime("%p").lower()
+                    s_time = (
+                        f"{s_dt.strftime('%-I')}{ampm}"
+                        if s_dt.minute == 0
+                        else f"{s_dt.strftime('%-I:%M')}{ampm}"
+                    )
                     time_part = f" @ {s_time}"
                 except Exception:
                     date_badge = start_str[:10]
