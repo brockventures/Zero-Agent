@@ -657,3 +657,17 @@ def test_enqueue_morning_brief_and_daily_review_include_personal_task_scan(
     assert "Zero open tasks" in intake_prompt
     assert "task_scan" in review_prompt
     assert "Zero open tasks" in review_prompt
+
+
+def test_brief_prompts_enforce_start_time_only_compact_schedule_format() -> None:
+    prompts_dir = REPO_ROOT / "prompts" / "brief"
+    for filename in ("base.md", "intake.md"):
+        text = (prompts_dir / filename).read_text(encoding="utf-8")
+        lowered = text.lower()
+        assert "morning brief" in lowered, f"{filename} must reference morning briefs"
+        assert "schedule summaries" in lowered, f"{filename} must reference schedule summaries"
+        assert "start times only" in lowered, f"{filename} must require start times only"
+        assert "5:00-6:00 pm pt" in lowered, f"{filename} must explicitly forbid end-time ranges"
+        assert ":00" in text, f"{filename} must explain dropping :00 on the hour"
+        for example in ("8am", "8:05am", "5pm", "5:30pm"):
+            assert example in text, f"{filename} missing compact time shorthand example {example}"
