@@ -12,7 +12,6 @@ Provides:
 
 from __future__ import annotations
 
-import html
 import json
 import logging
 import math
@@ -21,6 +20,7 @@ import sqlite3
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from enum import Enum
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -79,11 +79,35 @@ _BLOCK_MARKERS: tuple[str, ...] = (
     "just a moment...",
 )
 
-_STRIP_BLOCKS_RE = re.compile(
-    r"<(script|style|noscript)\b[^>]*>.*?</\1>|<!--.*?-->",
-    re.IGNORECASE | re.DOTALL,
+_SKIP_HTML_TAGS = frozenset({"script", "style", "noscript"})
+_VALID_HTML_TAG_RE = re.compile(r"^[a-z][a-z0-9:-]*$")
+_STANDARD_HTML_TAGS = frozenset(
+    {
+        "a", "abbr", "acronym", "address", "area", "article", "aside", "audio",
+        "b", "base", "basefont", "bdi", "bdo", "big", "blockquote", "body", "br", "button",
+        "canvas", "caption", "center", "cite", "code", "col", "colgroup",
+        "data", "datalist", "dd", "del", "details", "dfn", "dialog", "dir", "div", "dl", "dt",
+        "em", "embed",
+        "fieldset", "figcaption", "figure", "font", "footer", "form", "frame", "frameset",
+        "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html",
+        "i", "iframe", "img", "input", "ins",
+        "kbd",
+        "label", "legend", "li", "link",
+        "main", "map", "mark", "marquee", "math", "menu", "meta", "meter",
+        "nav", "nobr", "noframes", "noscript",
+        "object", "ol", "optgroup", "option", "output",
+        "p", "param", "picture", "pre", "progress",
+        "q",
+        "rp", "rt", "ruby",
+        "s", "samp", "script", "search", "section", "select", "small", "source", "span",
+        "strike", "strong", "style", "sub", "summary", "sup", "svg",
+        "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "time",
+        "title", "tr", "track", "tt",
+        "u", "ul",
+        "var", "video",
+        "wbr",
+    }
 )
-_TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 
 
@@ -219,14 +243,77 @@ def _coerce_positive_price(raw_price: Any) -> float | None:
     return val
 
 
+class _HtmlTextExtractor(HTMLParser):
+    """Extract plain text from HTML while preserving non-tag tokens like Vector<T>."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+        self._skip_depth = 0
+
+    @staticmethod
+    def _is_html_tag(tag: str, attrs: list[tuple[str, str | None]]) -> bool:
+        if not _VALID_HTML_TAG_RE.match(tag):
+            return False
+        if tag in _STANDARD_HTML_TAGS or ":" in tag or "-" in tag:
+            return True
+        return any(val is not None for _, val in attrs)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_lower = tag.lower()
+        if tag_lower in _SKIP_HTML_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if self._is_html_tag(tag_lower, attrs):
+            self._parts.append(" ")
+            return
+        raw = self.get_starttag_text()
+        self._parts.append(raw if raw is not None else f"<{tag}>")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._skip_depth > 0:
+            return
+        tag_lower = tag.lower()
+        if tag_lower in _SKIP_HTML_TAGS:
+            return
+        if self._is_html_tag(tag_lower, attrs):
+            self._parts.append(" ")
+            return
+        raw = self.get_starttag_text()
+        self._parts.append(raw if raw is not None else f"<{tag}/>")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_lower = tag.lower()
+        if tag_lower in _SKIP_HTML_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+        if _VALID_HTML_TAG_RE.match(tag_lower):
+            self._parts.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            self._parts.append(data)
+
+    def handle_comment(self, data: str) -> None:
+        return
+
+    def get_text(self) -> str:
+        return "".join(self._parts)
+
+
 def _strip_html_for_llm(html_text: str, max_html_chars: int) -> str:
     """Strip scripts/styles/tags and collapse whitespace to fit max_html_chars."""
-    without_blocks = _STRIP_BLOCKS_RE.sub(" ", html_text)
-    without_tags = _TAG_RE.sub(" ", without_blocks)
-    unescaped = html.unescape(without_tags)
-    collapsed = _WS_RE.sub(" ", unescaped).strip()
-    if max_html_chars <= 0:
+    if max_html_chars <= 0 or not html_text:
         return ""
+    extractor = _HtmlTextExtractor()
+    extractor.feed(html_text)
+    extractor.close()
+    collapsed = _WS_RE.sub(" ", extractor.get_text()).strip()
     return collapsed[:max_html_chars]
 
 

@@ -5,22 +5,28 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import math
 import os
 import sys
 import time
+import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from tools.brief.actions import (
+    ALLOWED_GATE_ACTIONS,
     DEFAULT_GOOGLE_OAUTH_PATH,
     READONLY_OAUTH_SCOPES,
     WRITE_OAUTH_SCOPES,
     build_oauth_consent_urls,
     exchange_oauth_authorization_code,
+    validate_action_args,
 )
 from tools.brief.config import (
     BriefConfig,
@@ -35,7 +41,13 @@ from tools.brief.daemon import (
     start_daemon_background,
     stop_daemon,
 )
-from tools.brief.gate import GATE_STATUSES, BriefApprovalGate, BriefGateStore
+from tools.brief.gate import (
+    GATE_STATUSES,
+    BriefApprovalGate,
+    BriefGateStore,
+    _validate_proposal_id,
+    write_proposal_atomic,
+)
 from tools.brief.harness import DryRunHarness
 from tools.brief.queue import BriefQueue
 from tools.brief.replay import run_replay
@@ -464,7 +476,8 @@ def _cmd_gate_status(args: argparse.Namespace) -> int:
             "  Counts         : "
             f"staged={status_payload['staged']} executed={status_payload['executed']} "
             f"edited_executed={status_payload['edited_executed']} "
-            f"dismissed={status_payload['dismissed']} expired={status_payload['expired']} "
+            f"dismissed={status_payload['dismissed']} superseded={status_payload['superseded']} "
+            f"expired={status_payload['expired']} "
             f"rejected={status_payload['rejected']} tampered={status_payload['tampered']} "
             f"failed={status_payload['failed']}"
         )
@@ -537,6 +550,110 @@ def _cmd_gate_dismiss(args: argparse.Namespace) -> int:
     res = gate.dismiss_proposal(args.proposal_id, note=args.note or "")
     print(json.dumps(res, indent=2, sort_keys=True))
     return 0 if res.get("ok") else 1
+
+
+def _cmd_propose(args: argparse.Namespace) -> int:
+    def _fail(msg: str) -> int:
+        print(json.dumps({"ok": False, "error": msg}, indent=2, sort_keys=True))
+        return 1
+
+    cfg = _load_runtime_config(args)
+    reason = str(args.reason or "").strip()
+    if not reason:
+        return _fail("reason must be a non-empty string.")
+    from_session = str(args.from_session or "").strip()
+    if not from_session:
+        return _fail("from_session must be a non-empty string.")
+
+    expires_in_hours = float(args.expires_in_hours)
+    max_hours = float(cfg.gate_max_proposal_ttl_seconds) / 3600.0
+    if not math.isfinite(expires_in_hours) or expires_in_hours <= 0.0:
+        return _fail("expires_in_hours must be > 0.")
+    if expires_in_hours > max_hours:
+        return _fail(
+            f"expires_in_hours ({expires_in_hours:g}) exceeds max allowed ({max_hours:g}h)."
+        )
+
+    try:
+        raw_args = json.loads(args.args_json)
+    except (TypeError, json.JSONDecodeError, ValueError) as exc:
+        return _fail(f"Invalid --args-json: {exc}")
+    if not isinstance(raw_args, dict):
+        return _fail("--args-json must decode to a JSON object.")
+
+    try:
+        normalized_args = validate_action_args(args.action, raw_args, tz_name=cfg.timezone)
+    except (TypeError, ValueError) as exc:
+        return _fail(f"Invalid arguments for {args.action}: {exc}")
+
+    tz = ZoneInfo(cfg.timezone)
+    now_ts = time.time()
+    now_dt = datetime.fromtimestamp(now_ts, tz=UTC).astimezone(tz)
+    if args.id is not None:
+        try:
+            proposal_id = _validate_proposal_id(args.id)
+        except (TypeError, ValueError) as exc:
+            return _fail(str(exc))
+    else:
+        action_slug = args.action.replace(".", "-")
+        proposal_id = f"prop-{action_slug}-{now_dt:%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
+
+    supersedes_id: str | None = None
+    if args.supersedes is not None:
+        try:
+            supersedes_id = _validate_proposal_id(args.supersedes)
+        except (TypeError, ValueError) as exc:
+            return _fail(f"Invalid --supersedes proposal id: {exc}")
+        if supersedes_id == proposal_id:
+            return _fail("--supersedes cannot equal --id.")
+
+    expires_dt = (
+        datetime.fromtimestamp(now_ts + (expires_in_hours * 3600.0), tz=UTC)
+        .astimezone(tz)
+        .replace(microsecond=0)
+    )
+    expires_iso = expires_dt.isoformat()
+
+    proposal_dict: dict[str, Any] = {
+        "id": proposal_id,
+        "action": args.action,
+        "args": normalized_args,
+        "reason": reason,
+        "expires_at": expires_iso,
+        "from_session": from_session,
+        "urgent": bool(args.urgent),
+    }
+    if supersedes_id is not None:
+        proposal_dict["supersedes_proposal_id"] = supersedes_id
+
+    try:
+        written_path = write_proposal_atomic(
+            cfg.proposals_pending_dir,
+            proposal_dict,
+            supersedes_proposal_id=supersedes_id,
+        )
+    except (OSError, TypeError, ValueError) as exc:
+        return _fail(f"Failed to write proposal: {exc}")
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "id": proposal_id,
+                "action": args.action,
+                "from_session": from_session,
+                "expires_at": expires_iso,
+                "urgent": bool(args.urgent),
+                "supersedes_proposal_id": supersedes_id,
+                "path": str(written_path),
+                "proposal": proposal_dict,
+            },
+            indent=2,
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+    )
+    return 0
 
 
 def _cmd_mint_oauth_urls(args: argparse.Namespace) -> int:
@@ -847,6 +964,55 @@ def build_parser() -> argparse.ArgumentParser:
     p_gate_dismiss.add_argument("proposal_id", help="Proposal ID to dismiss.")
     p_gate_dismiss.add_argument("--note", default="", help="Optional owner preference note.")
     p_gate_dismiss.set_defaults(func=_cmd_gate_dismiss)
+
+    p_propose = subparsers.add_parser(
+        "propose",
+        parents=[common_subparser_opts],
+        help="Validate and atomically write a gated BRIEF proposal JSON into proposals/pending/.",
+    )
+    p_propose.add_argument(
+        "--action",
+        required=True,
+        choices=sorted(ALLOWED_GATE_ACTIONS),
+        help="Allowlisted gate action.",
+    )
+    p_propose.add_argument(
+        "--args-json",
+        required=True,
+        help="JSON object string of action arguments.",
+    )
+    p_propose.add_argument(
+        "--reason",
+        required=True,
+        help="Concise one-line rationale for owner approval.",
+    )
+    p_propose.add_argument(
+        "--from-session",
+        required=True,
+        help="Originating BRIEF session tag.",
+    )
+    p_propose.add_argument(
+        "--id",
+        default=None,
+        help="Optional safe proposal ID (auto-generated when omitted).",
+    )
+    p_propose.add_argument(
+        "--expires-in-hours",
+        type=float,
+        default=168.0,
+        help="Proposal expiration TTL in hours (default: 168).",
+    )
+    p_propose.add_argument(
+        "--supersedes",
+        default=None,
+        help="Optional prior proposal ID superseded by this proposal.",
+    )
+    p_propose.add_argument(
+        "--urgent",
+        action="store_true",
+        help="Mark proposal urgent.",
+    )
+    p_propose.set_defaults(func=_cmd_propose)
 
     p_mint_oauth = subparsers.add_parser(
         "mint-oauth-urls",

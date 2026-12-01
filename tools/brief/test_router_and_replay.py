@@ -239,6 +239,28 @@ def test_format_event_envelope_pt_and_trust_boundary() -> None:
     )
     assert "[sender: owner@example.com | trusted: true]" in trusted_env
     assert "UNTRUSTED DATA WARNING" not in trusted_env
+    assert "[proposals_pending_dir:" not in trusted_env
+    assert "[memory_dir:" not in trusted_env
+
+    # Optional path injection emits resolved absolute paths when provided
+    rel_pending = Path("tmp-rel-state/proposals/pending")
+    rel_memory = Path("tmp-rel-memory")
+    path_env = format_event_envelope(
+        {
+            "source": "gmail",
+            "external_id": "msg-2",
+            "sender": "owner@example.com",
+            "trusted": True,
+            "received_at": ts,
+            "body": "Check paths",
+        },
+        "intake/gmail/t2",
+        "intake/gmail/t2.md",
+        proposals_pending_dir=rel_pending,
+        memory_dir=rel_memory,
+    )
+    assert f"[proposals_pending_dir: {rel_pending.resolve()}]" in path_env
+    assert f"[memory_dir: {rel_memory.resolve()}]" in path_env
 
 
 def test_router_processes_resumes_and_selects_models(tmp_path: Path) -> None:
@@ -289,6 +311,11 @@ def test_router_processes_resumes_and_selects_models(tmp_path: Path) -> None:
     sess = q.get_session("intake/gmail/thread-a")
     assert sess is not None and sess["turn_count"] == 2
     assert (cfg.heartbeats_dir / "router.hb").is_file()
+
+    # Verify BriefRouter.process_one passes absolute proposals_pending_dir and memory_dir in envelope
+    r1_history = harness.sessions[r1["conversation_id"]]
+    assert f"[proposals_pending_dir: {cfg.proposals_pending_dir.resolve()}]" in r1_history[0]["message"]
+    assert f"[memory_dir: {cfg.memory_dir.resolve()}]" in r1_history[0]["message"]
 
 
 def test_router_rotation_rules_and_flush_resilience(tmp_path: Path) -> None:
@@ -534,12 +561,23 @@ def test_brief_prompts_allow_gmail_create_draft_and_prohibit_gmail_send() -> Non
         lowered = text.lower()
         for action in ("calendar.create", "calendar.update", "gmail.create_draft"):
             assert action in text, f"{filename} must allowlist {action}"
-        assert "proposals/pending/<id>.json" in text
+        assert "[proposals_pending_dir: ...]" in text, f"{filename} must reference explicit envelope path"
+        assert "tools.brief.cli propose" in text, f"{filename} must reference validating propose CLI helper"
         assert "gmail.send" in text, f"{filename} must explicitly mention gmail.send prohibition"
         assert "prohibited" in lowered, f"{filename} must explicitly prohibit gmail.send"
         assert "owner sends manually" in lowered
         for arg_name in required_draft_args:
             assert f"`{arg_name}`" in text, f"{filename} missing gmail.create_draft arg {arg_name}"
+
+    base_text = (prompts_dir / "base.md").read_text(encoding="utf-8")
+    assert "gated-action personal assistant" in base_text.lower()
+    assert "read-only personal assistant" not in base_text.lower()
+    assert "refusing to stage helpful proposals" in base_text.lower()
+
+    intake_text = (prompts_dir / "intake.md").read_text(encoding="utf-8")
+    assert "intake/discord/brief" in intake_text
+    assert "--supersedes" in intake_text
+    assert "Dispatch task" in intake_text
 
 
 def test_brief_config_personal_tasks_path_isolation_and_toml(tmp_path: Path) -> None:

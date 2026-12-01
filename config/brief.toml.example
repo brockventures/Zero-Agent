@@ -61,3 +61,10 @@ skip_empty_daily_review = true
 [dismissals]
 mute_strikes = 3
 window_days = 30
+
+[calendar]
+calendar_ids = ["primary", "family-cal@group.calendar.google.com"]
+context_calendar_ids = []
+prep_lead_min_minutes = 45
+prep_lead_max_minutes = 60
+enable_prep_triggers = true

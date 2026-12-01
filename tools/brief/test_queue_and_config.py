@@ -64,6 +64,11 @@ def test_brief_toml_example_is_valid_and_pii_free() -> None:
     assert parsed["tasks"]["skip_empty_daily_review"] is True
     assert parsed["dismissals"]["mute_strikes"] == 3
     assert parsed["dismissals"]["window_days"] == 30
+    assert parsed["calendar"]["calendar_ids"] == ["primary", "family-cal@group.calendar.google.com"]
+    assert parsed["calendar"]["context_calendar_ids"] == []
+    assert parsed["calendar"]["prep_lead_min_minutes"] == 45
+    assert parsed["calendar"]["prep_lead_max_minutes"] == 60
+    assert parsed["calendar"]["enable_prep_triggers"] is True
 
 
 def test_config_wave1_fields_defaults_and_normalization(
@@ -694,3 +699,85 @@ def test_session_crud_and_list_sessions(tmp_path: Path) -> None:
     assert cleared["conversation_id"] is None
     assert cleared["turn_count"] == 0
     assert q.get_queue_stats()["sessions"] == 2
+
+
+def test_config_calendar_fields_defaults_normalization_and_clamping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("BRIEF_OWNER_EMAILS", raising=False)
+    defaults_cfg = BriefConfig()
+    assert defaults_cfg.calendar_ids == ["primary"]
+    assert defaults_cfg.context_calendar_ids == []
+    assert defaults_cfg.prep_lead_min_minutes == 45
+    assert defaults_cfg.prep_lead_max_minutes == 60
+    assert defaults_cfg.enable_prep_triggers is True
+
+    # Legacy TOML without [calendar] loads safe defaults
+    legacy_toml = tmp_path / "legacy.toml"
+    legacy_toml.write_text('[owner]\nallowlisted_emails = ["owner@example.com"]\n', encoding="utf-8")
+    legacy_cfg = BriefConfig.load(
+        config_path=legacy_toml,
+        state_dir=tmp_path / "s_cal_legacy",
+        memory_dir=tmp_path / "m_cal_legacy",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert legacy_cfg.calendar_ids == ["primary"]
+    assert legacy_cfg.context_calendar_ids == []
+    assert legacy_cfg.prep_lead_min_minutes == 45
+    assert legacy_cfg.prep_lead_max_minutes == 60
+    assert legacy_cfg.enable_prep_triggers is True
+
+    # Custom [calendar] section deduplicates IDs and parses prep settings
+    cal_toml = tmp_path / "calendar.toml"
+    cal_toml.write_text(
+        "[calendar]\n"
+        'calendar_ids = ["primary", " family-cal@group.calendar.google.com ", "primary", "work@example.com"]\n'
+        'context_calendar_ids = [" work@example.com ", "work@example.com", ""]\n'
+        "prep_lead_min_minutes = 30\n"
+        "prep_lead_max_minutes = 75\n"
+        "enable_prep_triggers = false\n",
+        encoding="utf-8",
+    )
+    cal_cfg = BriefConfig.load(
+        config_path=cal_toml,
+        state_dir=tmp_path / "s_cal",
+        memory_dir=tmp_path / "m_cal",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert cal_cfg.calendar_ids == [
+        "primary",
+        "family-cal@group.calendar.google.com",
+        "work@example.com",
+    ]
+    assert cal_cfg.context_calendar_ids == ["work@example.com"]
+    assert cal_cfg.prep_lead_min_minutes == 30
+    assert cal_cfg.prep_lead_max_minutes == 75
+    assert cal_cfg.enable_prep_triggers is False
+
+    # Empty calendar_ids in TOML falls back to ['primary']
+    empty_cal_toml = tmp_path / "empty_cal.toml"
+    empty_cal_toml.write_text("[calendar]\ncalendar_ids = []\n", encoding="utf-8")
+    empty_cal_cfg = BriefConfig.load(
+        config_path=empty_cal_toml,
+        state_dir=tmp_path / "s_cal_empty",
+        memory_dir=tmp_path / "m_cal_empty",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert empty_cal_cfg.calendar_ids == ["primary"]
+
+    # __post_init__ clamping and comma-separated string normalization
+    clamped = BriefConfig(
+        calendar_ids=[],
+        context_calendar_ids="work1@example.com, work2@example.com, work1@example.com",  # type: ignore[arg-type]
+        prep_lead_min_minutes=-10,
+        prep_lead_max_minutes=-5,
+    )
+    assert clamped.calendar_ids == ["primary"]
+    assert clamped.context_calendar_ids == ["work1@example.com", "work2@example.com"]
+    assert clamped.prep_lead_min_minutes == 0
+    assert clamped.prep_lead_max_minutes == 0
+
+    swapped = BriefConfig(prep_lead_min_minutes=65, prep_lead_max_minutes=45)
+    assert swapped.prep_lead_min_minutes == 65
+    assert swapped.prep_lead_max_minutes == 65

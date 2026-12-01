@@ -16,6 +16,7 @@ import json
 import os
 import re
 import signal
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,7 @@ from tools.bridge_state import (
     SESSIONS_FILE,
     TARGET_CHANNEL_ID,
     FORGE_CHANNEL_ID,
+    BRIEF_CHANNEL_ID,
     OWNER_USER_ID,
     get_runtime_rules,
     update_beacon,
@@ -1458,6 +1460,311 @@ async def attempt_hybrid_steering(
     return True
 
 
+BRIEF_CONFIG_PATH = Path("/workspace/memory/private/brief/config.toml")
+BRIEF_STATE_DIR = Path("/workspace/data/brief")
+BRIEF_MEMORY_DIR = Path("/workspace/memory/private/brief")
+BRIEF_SECRETS_PATH: Path | None = Path("/secrets/env.json")
+FORGE_DB_PATH = Path("/workspace/data/forge.db")
+_DEFAULT_BRIEF_CONFIG_PATH = BRIEF_CONFIG_PATH
+_IVY_BASEBALL_CHANNEL_ID = 1548196929308065893
+_UNSET = object()
+
+
+def _is_ivy_agent(bot: discord.Client | None = None) -> bool:
+    """Return True if executing inside the dedicated discord-ivy-agent container."""
+    if os.getenv("AGENT_ROLE", "").strip().lower() == "ivy":
+        return True
+    try:
+        if int(os.getenv("DISCORD_CHANNEL_ID", "0") or 0) == _IVY_BASEBALL_CHANNEL_ID:
+            return True
+    except (ValueError, TypeError):
+        pass
+    if TARGET_CHANNEL_ID == _IVY_BASEBALL_CHANNEL_ID:
+        return True
+    bot_user = getattr(bot, "user", None) if bot is not None else None
+    return getattr(bot_user, "id", None) == IVY_USER_ID
+
+
+def _resolve_default_brief_channel_id() -> int:
+    try:
+        from tools.brief.config import DEFAULT_CHANNEL_ID
+
+        return int(DEFAULT_CHANNEL_ID)
+    except Exception:
+        return int(BRIEF_CHANNEL_ID)
+
+
+def _lookup_referenced_brief_proposal(ref_msg_id: Any, db_path: Path) -> dict[str, Any] | None:
+    """Look up a staged or resolved `brief_proposal` Decision Card by Discord message ID."""
+    if ref_msg_id is None or not isinstance(ref_msg_id, (int, str)) or not db_path.is_file():
+        return None
+    ref_str = str(ref_msg_id).strip()
+    if not ref_str:
+        return None
+    ref_int = int(ref_str) if ref_str.isdigit() else None
+
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=1.5)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=1500;")
+        col_rows = conn.execute("PRAGMA table_info(forge_decisions)").fetchall()
+        columns = {str(r["name"]) for r in col_rows}
+        if not columns or "handler_type" not in columns or "payload_json" not in columns:
+            return None
+
+        msg_cols = [c for c in ("message_id", "discord_msg_id") if c in columns]
+        if not msg_cols:
+            return None
+
+        where_clauses: list[str] = []
+        params: list[Any] = []
+        for col in msg_cols:
+            if ref_int is not None:
+                where_clauses.append(f"({col} = ? OR CAST({col} AS TEXT) = ?)")
+                params.extend([ref_int, ref_str])
+            else:
+                where_clauses.append(f"CAST({col} AS TEXT) = ?")
+                params.append(ref_str)
+
+        order_sql = "ORDER BY created_at DESC" if "created_at" in columns else ""
+        status_col = "status" if "status" in columns else "'' AS status"
+        id_col = "id" if "id" in columns else "'' AS id"
+        sql = (
+            f"SELECT {id_col}, payload_json, {status_col} "
+            "FROM forge_decisions "
+            f"WHERE handler_type = 'brief_proposal' AND ({' OR '.join(where_clauses)}) "
+            f"{order_sql} LIMIT 1"
+        )
+        row = conn.execute(sql, params).fetchone()
+        if row is None:
+            return None
+
+        raw_payload = row["payload_json"]
+        payload: dict[str, Any] = {}
+        if isinstance(raw_payload, str) and raw_payload.strip():
+            parsed = json.loads(raw_payload)
+            if isinstance(parsed, dict):
+                payload = parsed
+
+        proposal_id = str(payload.get("proposal_id") or row["id"] or "").strip()
+        if not proposal_id:
+            return None
+
+        raw_args = payload.get("args")
+        args_val = raw_args if isinstance(raw_args, dict) else {}
+        return {
+            "proposal_id": proposal_id,
+            "action": str(payload.get("action") or "").strip(),
+            "args": args_val,
+            "reason": str(payload.get("reason") or "").strip(),
+            "status": str(row["status"] or "").strip(),
+            "decision_id": str(row["id"] or "").strip(),
+        }
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def _enqueue_brief_discord_message(
+    *,
+    ch_id: int,
+    author_name: str,
+    text: str,
+    external_id: str,
+    received_at: float,
+    ref_msg_id: int | str | None,
+    cfg_path: Path,
+    state_dir: Path,
+    memory_dir: Path,
+    secrets_path: Path | None,
+    db_path: Path,
+) -> bool:
+    """Load BRIEF config, attach referenced proposal context if any, and enqueue Discord message."""
+    if not cfg_path.is_file():
+        return False
+
+    from tools.brief.config import BriefConfig, is_kill_switch_active
+    from tools.brief.queue import BriefQueue
+
+    cfg = BriefConfig.load(
+        config_path=cfg_path,
+        state_dir=state_dir,
+        memory_dir=memory_dir,
+        secrets_path=secrets_path,
+    )
+    default_ch_id = _resolve_default_brief_channel_id()
+    target_channel_id = int(getattr(cfg, "channel_id", default_ch_id) or default_ch_id)
+    if ch_id != target_channel_id:
+        return False
+    if is_kill_switch_active(cfg):
+        return False
+
+    body_lines = [f"Author: {author_name}", "", text]
+    if ref_msg_id is not None:
+        proposal_ctx = _lookup_referenced_brief_proposal(ref_msg_id, db_path)
+        if proposal_ctx is not None:
+            args_json = json.dumps(
+                proposal_ctx.get("args") or {},
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+            body_lines.extend(
+                [
+                    "",
+                    "[REFERENCED BRIEF PROPOSAL]",
+                    f"proposal_id: {proposal_ctx['proposal_id']}",
+                    f"action: {proposal_ctx['action']}",
+                    f"args: {args_json}",
+                    f"reason: {proposal_ctx['reason']}",
+                    f"status: {proposal_ctx['status']}",
+                ]
+            )
+
+    queue = BriefQueue(
+        cfg.db_path,
+        allowlisted_senders=cfg.allowlisted_emails,
+    )
+    queue.init_db()
+    sender = cfg.allowlisted_emails[0] if cfg.allowlisted_emails else author_name
+    queue.enqueue_event(
+        source="discord",
+        key="brief",
+        target_tag="intake/discord/brief",
+        external_id=external_id,
+        sender=sender,
+        body="\n".join(body_lines),
+        received_at=received_at,
+    )
+    return True
+
+
+async def _maybe_route_brief_channel_message(
+    msg: discord.Message,
+    bot: discord.Client,
+    content: str,
+    *,
+    brief_config_path: Path | str | None = None,
+    brief_state_dir: Path | str | None = None,
+    brief_memory_dir: Path | str | None = None,
+    brief_secrets_path: Any = _UNSET,
+    forge_db_path: Path | str | None = None,
+) -> bool:
+    """Route owner messages in `#brief` directly into BRIEF's SQLite inbox queue."""
+    if is_vulcan_agent() or _is_ivy_agent(bot):
+        return False
+
+    author = getattr(msg, "author", None)
+    if author is None or getattr(author, "bot", False):
+        return False
+    if getattr(author, "id", None) != OWNER_USER_ID:
+        return False
+
+    raw_ch_id = getattr(getattr(msg, "channel", None), "id", None)
+    if not isinstance(raw_ch_id, (int, str)):
+        return False
+    try:
+        ch_id = int(raw_ch_id)
+    except (TypeError, ValueError):
+        return False
+
+    cfg_path = Path(brief_config_path) if brief_config_path is not None else BRIEF_CONFIG_PATH
+    if (
+        brief_config_path is None
+        and cfg_path == _DEFAULT_BRIEF_CONFIG_PATH
+        and ch_id != _resolve_default_brief_channel_id()
+    ):
+        return False
+
+    text = (content or "").strip()
+    if not text or text.startswith("!"):
+        return False
+
+    bot_user = getattr(bot, "user", None) if bot is not None else None
+    mentions = getattr(msg, "mentions", None) or ()
+    if bot_user is not None and bot_user in mentions:
+        return False
+    bot_id = getattr(bot_user, "id", None)
+    if isinstance(bot_id, (int, str)) and (f"<@{bot_id}>" in text or f"<@!{bot_id}>" in text):
+        return False
+    if re.match(r"^@zero(?=$|[\s:,;!?])", text, re.IGNORECASE):
+        return False
+
+    if not cfg_path.is_file():
+        return False
+
+    raw_display = getattr(author, "display_name", None)
+    raw_name = getattr(author, "name", None)
+    if isinstance(raw_display, str) and raw_display.strip():
+        author_name = raw_display.strip()
+    elif isinstance(raw_name, str) and raw_name.strip():
+        author_name = raw_name.strip()
+    else:
+        author_name = "Owner"
+
+    received_at = time.time()
+    created_at = getattr(msg, "created_at", None)
+    if created_at is not None and hasattr(created_at, "timestamp"):
+        try:
+            ts_val = float(created_at.timestamp())
+            if ts_val > 0:
+                received_at = ts_val
+        except (TypeError, ValueError):
+            pass
+
+    raw_msg_id = getattr(msg, "id", None)
+    msg_id_str = str(raw_msg_id).strip() if isinstance(raw_msg_id, (int, str)) else ""
+    external_id = (
+        f"discord:{msg_id_str}"
+        if msg_id_str
+        else f"discord:{int(received_at * 1000)}"
+    )
+
+    ref = getattr(msg, "reference", None)
+    raw_ref_id = getattr(ref, "message_id", None) if ref is not None else None
+    ref_msg_id = raw_ref_id if isinstance(raw_ref_id, (int, str)) else None
+
+    state_dir = Path(brief_state_dir) if brief_state_dir is not None else BRIEF_STATE_DIR
+    memory_dir = Path(brief_memory_dir) if brief_memory_dir is not None else BRIEF_MEMORY_DIR
+    raw_secrets = BRIEF_SECRETS_PATH if brief_secrets_path is _UNSET else brief_secrets_path
+    secrets_path = Path(raw_secrets) if raw_secrets is not None else None
+    db_path = Path(forge_db_path) if forge_db_path is not None else FORGE_DB_PATH
+
+    try:
+        enqueued = await asyncio.to_thread(
+            _enqueue_brief_discord_message,
+            ch_id=ch_id,
+            author_name=author_name,
+            text=text,
+            external_id=external_id,
+            received_at=received_at,
+            ref_msg_id=ref_msg_id,
+            cfg_path=cfg_path,
+            state_dir=state_dir,
+            memory_dir=memory_dir,
+            secrets_path=secrets_path,
+            db_path=db_path,
+        )
+    except Exception as exc:
+        print(f"[Bridge] Warning routing #brief message to BriefQueue: {exc}")
+        return False
+
+    if not enqueued:
+        return False
+
+    with contextlib.suppress(Exception):
+        add_reaction = getattr(msg, "add_reaction", None)
+        if callable(add_reaction):
+            res = add_reaction("👀")
+            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                await res
+    return True
+
+
 async def handle_message(
     msg: discord.Message,
     bot: discord.Client,
@@ -1678,6 +1985,9 @@ async def handle_message(
         )
         if cmd_handled:
             return
+
+    if await _maybe_route_brief_channel_message(msg, bot, content):
+        return
 
     from tools.bridge_ambient import collect_message_and_reply_attachments
     saved_attachments = await collect_message_and_reply_attachments(msg)

@@ -170,6 +170,19 @@ class TestChannelHistoryCrossChannel(unittest.TestCase):
         self.assertIn("Shipped the new fix. [Reacts: 👍 (Mike)]", ctx_after)
         self.assertNotIn("🔥", ctx_after)
 
+    def test_author_name_normalization(self):
+        """Discord handles should deterministically normalize to canonical human names."""
+        ch_id = "1534452820995080192"
+        ch.record_message(ch_id, "lounge", "Arcane", False, "Found 32GB RAM.", msg_id=700, timestamp="2026-12-01 07:44:00 UTC")
+        ch.record_message(ch_id, "lounge", "Moon Problem", False, "Nice find.", msg_id=701, reply_to_id=700, timestamp="2026-12-01 07:45:00 UTC")
+        ch.record_message(ch_id, "lounge", "Arbiter", False, "Ship it.", msg_id=702, timestamp="2026-12-01 07:46:00 UTC")
+        ch.record_reaction(ch_id, 702, "👍", "wotnarg", added=True)
+
+        ctx = ch.format_channel_context(ch_id, limit=3)
+        self.assertIn("Alex (Arcane): Found 32GB RAM.", ctx)
+        self.assertIn('Dr. Coley (replying to @Alex (Arcane): "Found 32GB RAM."): Nice find.', ctx)
+        self.assertIn("Mike (Arbiter): Ship it. [Reacts: 👍 (David (wotnarg))]", ctx)
+
 
 class TestChannelHistoryUnseenDelta(unittest.TestCase):
     def setUp(self):
