@@ -132,6 +132,27 @@ def _parse_backoff_days(raw: Any) -> list[int]:
     return parsed or [3, 7, 14]
 
 
+def _parse_calendar_id_list(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    items: list[str]
+    if isinstance(raw, str):
+        items = raw.split(",")
+    elif isinstance(raw, (list, tuple, set)):
+        items = [str(item) for item in raw]
+    else:
+        return []
+
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        cleaned = str(item or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return result
+
+
 def _load_secrets_owner_emails(secrets_path: Path | None) -> list[str]:
     if secrets_path is None or not secrets_path.exists():
         return []
@@ -214,6 +235,13 @@ class BriefConfig:
     dismissal_mute_strikes: int = 3
     dismissal_window_days: int = 30
 
+    # [calendar]
+    calendar_ids: list[str] = field(default_factory=lambda: ["primary"])
+    context_calendar_ids: list[str] = field(default_factory=list)
+    prep_lead_min_minutes: int = 45
+    prep_lead_max_minutes: int = 60
+    enable_prep_triggers: bool = True
+
     # Runtime filesystem directories
     state_dir: Path = DEFAULT_STATE_DIR
     memory_dir: Path = DEFAULT_MEMORY_DIR
@@ -255,6 +283,14 @@ class BriefConfig:
         self.skip_empty_daily_review = bool(self.skip_empty_daily_review)
         self.dismissal_mute_strikes = max(1, int(self.dismissal_mute_strikes))
         self.dismissal_window_days = max(1, int(self.dismissal_window_days))
+        self.calendar_ids = _parse_calendar_id_list(self.calendar_ids) or ["primary"]
+        self.context_calendar_ids = _parse_calendar_id_list(self.context_calendar_ids)
+        self.prep_lead_min_minutes = max(0, int(self.prep_lead_min_minutes))
+        self.prep_lead_max_minutes = max(
+            self.prep_lead_min_minutes,
+            int(self.prep_lead_max_minutes),
+        )
+        self.enable_prep_triggers = bool(self.enable_prep_triggers)
 
     @property
     def db_path(self) -> Path:
@@ -384,6 +420,7 @@ class BriefConfig:
         gate = data.get("gate", {})
         tasks = data.get("tasks", {})
         dismissals = data.get("dismissals", {})
+        calendar = data.get("calendar", {})
         if not isinstance(runtime, dict):
             runtime = {}
         if not isinstance(polling, dict):
@@ -398,6 +435,8 @@ class BriefConfig:
             tasks = {}
         if not isinstance(dismissals, dict):
             dismissals = {}
+        if not isinstance(calendar, dict):
+            calendar = {}
 
         toml_emails = _parse_email_list(owner.get("allowlisted_emails", []))
         vip_emails = _parse_email_list(owner.get("vip_senders", []))
@@ -490,6 +529,16 @@ class BriefConfig:
             personal_tasks_path=personal_tasks_path,
             dismissal_mute_strikes=int(dismissals.get("mute_strikes", 3)),
             dismissal_window_days=int(dismissals.get("window_days", 30)),
+            calendar_ids=_parse_calendar_id_list(
+                calendar.get("calendar_ids", ["primary"])
+            )
+            or ["primary"],
+            context_calendar_ids=_parse_calendar_id_list(
+                calendar.get("context_calendar_ids", [])
+            ),
+            prep_lead_min_minutes=int(calendar.get("prep_lead_min_minutes", 45)),
+            prep_lead_max_minutes=int(calendar.get("prep_lead_max_minutes", 60)),
+            enable_prep_triggers=bool(calendar.get("enable_prep_triggers", True)),
             state_dir=resolved_state,
             memory_dir=resolved_memory,
             prompts_dir=resolved_prompts,

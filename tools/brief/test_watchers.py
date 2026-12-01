@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import logging
+import ssl
 import sys
 import urllib.error
 import urllib.request
@@ -29,6 +30,7 @@ from tools.brief.watchers import (
     GmailWatcher,
     GoogleReadonlyApiClient,
     _extract_gmail_body_text,
+    call_with_backoff,
     classify_gmail_filter,
     resolve_readonly_oauth_credentials,
     should_prefilter_gmail,
@@ -864,6 +866,8 @@ def test_calendar_watcher_startup_incremental_cancelled_filtering_and_410_recove
             }
 
         if mode["phase"] == "incremental":
+            if params.get("timeMin") is not None:
+                return {"items": []}
             assert params.get("syncToken") == "sync-100"
             return {
                 "nextSyncToken": "sync-200",
@@ -1125,3 +1129,541 @@ def test_extract_gmail_body_text_html_nested_noscript_and_malformed_endtag() -> 
 
     extracted = _extract_gmail_body_text(payload)
     assert extracted == "Alpha Beta Target < $500"
+
+
+def test_call_with_backoff_transient_ssl_timeout_and_non_retryable_http_errors() -> None:
+    sleeps: list[float] = []
+    attempts = {"count": 0}
+
+    def _flaky_transient() -> str:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise TimeoutError("connect timed out")
+        if attempts["count"] == 2:
+            raise ssl.SSLError("The handshake operation timed out")
+        if attempts["count"] == 3:
+            raise urllib.error.URLError(ssl.SSLError("TLS handshake timeout"))
+        return "ok"
+
+    assert (
+        call_with_backoff(
+            _flaky_transient,
+            max_attempts=4,
+            base_seconds=0.5,
+            sleep_fn=sleeps.append,
+            rng=lambda _a, _b: 0.0,
+        )
+        == "ok"
+    )
+    assert attempts["count"] == 4
+    assert sleeps == [0.5, 1.0, 2.0]
+
+    # URLError wrapping TimeoutError / string timeout also retries
+    urlerr_attempts = {"count": 0}
+    urlerr_sleeps: list[float] = []
+
+    def _flaky_urlerr() -> str:
+        urlerr_attempts["count"] += 1
+        if urlerr_attempts["count"] == 1:
+            raise urllib.error.URLError(TimeoutError("timed out"))
+        if urlerr_attempts["count"] == 2:
+            raise urllib.error.URLError("The handshake operation timed out")
+        return "recovered"
+
+    assert (
+        call_with_backoff(
+            _flaky_urlerr,
+            max_attempts=3,
+            base_seconds=0.25,
+            sleep_fn=urlerr_sleeps.append,
+            rng=lambda _a, _b: 0.0,
+        )
+        == "recovered"
+    )
+    assert urlerr_attempts["count"] == 3
+    assert urlerr_sleeps == [0.25, 0.5]
+
+    # Exhausting transient retries raises the underlying error
+    always_ssl_sleeps: list[float] = []
+    with pytest.raises(ssl.SSLError, match="handshake"):
+        call_with_backoff(
+            lambda: (_ for _ in ()).throw(ssl.SSLError("handshake failed")),
+            max_attempts=3,
+            base_seconds=0.1,
+            sleep_fn=always_ssl_sleeps.append,
+            rng=lambda _a, _b: 0.0,
+        )
+    assert len(always_ssl_sleeps) == 2
+
+    # HTTPError subclasses URLError, so 400/401/403/404/410 MUST NOT be retried
+    for code in (400, 401, 403, 404, 410):
+        http_attempts = {"count": 0}
+        http_sleeps: list[float] = []
+
+        def _non_retryable(status_code: int = code, counter: dict[str, int] = http_attempts) -> None:
+            counter["count"] += 1
+            raise urllib.error.HTTPError(
+                "https://www.googleapis.com/calendar/v3/calendars/primary/events",
+                status_code,
+                "client error",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=None,
+            )
+
+        with pytest.raises(urllib.error.HTTPError):
+            call_with_backoff(
+                _non_retryable,
+                max_attempts=4,
+                sleep_fn=http_sleeps.append,
+            )
+        assert http_attempts["count"] == 1
+        assert http_sleeps == []
+
+    # HTTPError 503 IS retried
+    retry_http_attempts = {"count": 0}
+    retry_http_sleeps: list[float] = []
+
+    def _retryable_503() -> str:
+        retry_http_attempts["count"] += 1
+        if retry_http_attempts["count"] == 1:
+            raise urllib.error.HTTPError(
+                "https://www.googleapis.com/calendar/v3/calendars/primary/events",
+                503,
+                "service unavailable",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=None,
+            )
+        return "ok-503"
+
+    assert (
+        call_with_backoff(
+            _retryable_503,
+            max_attempts=3,
+            base_seconds=0.2,
+            sleep_fn=retry_http_sleeps.append,
+            rng=lambda _a, _b: 0.0,
+        )
+        == "ok-503"
+    )
+    assert retry_http_attempts["count"] == 2
+    assert retry_http_sleeps == [0.2]
+
+
+def test_calendar_watcher_multicalendar_sync_cursors_url_encoding_and_legacy_mocks(
+    tmp_path: Path,
+) -> None:
+    family_cal = "family-cal@group.calendar.google.com"
+    work_cal = "work-cal@example.com"
+    cfg = BriefConfig(
+        allowlisted_emails=["owner@example.com"],
+        calendar_ids=["primary", family_cal, work_cal],
+        context_calendar_ids=[work_cal],
+        enable_prep_triggers=False,
+        dry_run=True,
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        prompts_dir=REPO_ROOT / "prompts" / "brief",
+    )
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+    cursors = CursorStore(cfg.cursors_path)
+
+    now_ts = 1795490000.0
+    phase = {"step": "watermark"}
+    seen_urls: list[str] = []
+
+    def _handler(url: str, params: dict[str, Any]) -> dict[str, Any]:
+        seen_urls.append(url)
+        assert params.get("timeMin") is None
+        if url == f"{CALENDAR_API_BASE}/calendars/primary/events":
+            if phase["step"] == "watermark":
+                return {"nextSyncToken": "sync-p-1", "items": []}
+            assert params.get("syncToken") == "sync-p-1"
+            return {
+                "nextSyncToken": "sync-p-2",
+                "items": [
+                    {
+                        "id": "ev-primary-1",
+                        "status": "confirmed",
+                        "summary": "Dentist",
+                        "updated": "2026-11-23T18:00:00Z",
+                        "organizer": {"email": "owner@example.com"},
+                        "start": {"dateTime": "2026-11-25T10:00:00-08:00"},
+                        "end": {"dateTime": "2026-11-25T11:00:00-08:00"},
+                    }
+                ],
+            }
+        if url == f"{CALENDAR_API_BASE}/calendars/family-cal%40group.calendar.google.com/events":
+            if phase["step"] == "watermark":
+                return {"nextSyncToken": "sync-f-1", "items": []}
+            assert params.get("syncToken") == "sync-f-1"
+            return {
+                "nextSyncToken": "sync-f-2",
+                "items": [
+                    {
+                        "id": "ev-family-1",
+                        "status": "confirmed",
+                        "summary": "Soccer Practice",
+                        "updated": "2026-11-23T18:05:00Z",
+                        "organizer": {"email": "partner@example.com"},
+                        "location": "North Field",
+                        "start": {"dateTime": "2026-11-25T16:00:00-08:00"},
+                        "end": {"dateTime": "2026-11-25T17:00:00-08:00"},
+                    }
+                ],
+            }
+        if url == f"{CALENDAR_API_BASE}/calendars/work-cal%40example.com/events":
+            if phase["step"] == "watermark":
+                return {"nextSyncToken": "sync-w-1", "items": []}
+            assert params.get("syncToken") == "sync-w-1"
+            return {
+                "nextSyncToken": "sync-w-2",
+                "items": [
+                    {
+                        "id": "ev-work-1",
+                        "status": "confirmed",
+                        "summary": "Arch Sync",
+                        "updated": "2026-11-23T18:10:00Z",
+                        "organizer": {"email": "work-cal@example.com"},
+                        "start": {"dateTime": "2026-11-25T13:00:00-08:00"},
+                        "end": {"dateTime": "2026-11-25T14:00:00-08:00"},
+                    }
+                ],
+            }
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    watcher = CalendarWatcher(
+        queue,
+        cursors,
+        cfg,
+        api_client=FakeApiClient(_handler),
+        now_fn=lambda: now_ts,
+        sleep_fn=lambda _: None,
+    )
+
+    res_start = watcher.poll_once()
+    assert res_start["status"] == "watermarked"
+    assert res_start["sync_token"] == "sync-p-1"
+    loaded_cursors = cursors.load()
+    assert loaded_cursors["calendar_sync_token"] == "sync-p-1"
+    assert loaded_cursors[f"calendar_sync_token:{family_cal}"] == "sync-f-1"
+    assert loaded_cursors[f"calendar_sync_token:{work_cal}"] == "sync-w-1"
+    assert queue.get_queue_stats()["total"] == 0
+
+    phase["step"] = "incremental"
+    res_inc = watcher.poll_once()
+    assert res_inc["status"] == "ok"
+    assert res_inc["sync_token"] == "sync-p-2"
+    assert res_inc["enqueued"] == 3
+    loaded_after = cursors.load()
+    assert loaded_after["calendar_sync_token"] == "sync-p-2"
+    assert loaded_after[f"calendar_sync_token:{family_cal}"] == "sync-f-2"
+    assert loaded_after[f"calendar_sync_token:{work_cal}"] == "sync-w-2"
+
+    claimed: dict[str, dict[str, Any]] = {}
+    while (ev := queue.claim_next_event(now=now_ts + 10)) is not None:
+        claimed[ev["key"]] = ev
+    assert set(claimed.keys()) == {"ev-primary-1", "ev-family-1", "ev-work-1"}
+
+    assert "Calendar:" not in claimed["ev-primary-1"]["body"]
+    assert claimed["ev-primary-1"]["external_id"] == "ev-primary-1:2026-11-23T18:00:00Z"
+
+    assert f"Calendar: {family_cal}" in claimed["ev-family-1"]["body"]
+    assert claimed["ev-family-1"]["external_id"] == f"{family_cal}:ev-family-1:2026-11-23T18:05:00Z"
+
+    assert f"Calendar: {work_cal}" in claimed["ev-work-1"]["body"]
+
+    # Legacy single-calendar mock implementing list_events(sync_token=..., page_token=...)
+    # without calendar_id / time_min / time_max / single_events kwargs must not raise TypeError.
+    class LegacyListEventsClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str | None, str | None]] = []
+
+        def list_events(
+            self,
+            *,
+            sync_token: str | None = None,
+            page_token: str | None = None,
+        ) -> dict[str, Any]:
+            self.calls.append((sync_token, page_token))
+            if sync_token is None:
+                return {"nextSyncToken": "legacy-sync-1", "items": []}
+            return {"nextSyncToken": "legacy-sync-2", "items": []}
+
+    legacy_cfg = BriefConfig(
+        allowlisted_emails=["owner@example.com"],
+        enable_prep_triggers=True,
+        state_dir=tmp_path / "legacy_state",
+        memory_dir=tmp_path / "legacy_mem",
+        prompts_dir=REPO_ROOT / "prompts" / "brief",
+    )
+    legacy_q = BriefQueue(legacy_cfg.db_path, allowlisted_senders=legacy_cfg.allowlisted_emails)
+    legacy_q.init_db()
+    legacy_cursors = CursorStore(legacy_cfg.cursors_path)
+    legacy_client = LegacyListEventsClient()
+    legacy_watcher = CalendarWatcher(
+        legacy_q,
+        legacy_cursors,
+        legacy_cfg,
+        api_client=legacy_client,
+        now_fn=lambda: now_ts,
+        sleep_fn=lambda _: None,
+    )
+    assert legacy_watcher.poll_once()["status"] == "watermarked"
+    assert legacy_watcher.poll_once()["status"] == "ok"
+    assert len(legacy_client.calls) == 3  # watermark + incremental sync + prep scan
+
+
+def test_calendar_watcher_prep_triggers_window_filtering_dedupe_reschedule_and_pruning(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    family_cal = "family-cal@group.calendar.google.com"
+    work_cal = "work-cal@example.com"
+    cfg = BriefConfig(
+        allowlisted_emails=["owner@example.com"],
+        calendar_ids=["primary", family_cal, work_cal],
+        context_calendar_ids=[work_cal],
+        prep_lead_min_minutes=45,
+        prep_lead_max_minutes=60,
+        enable_prep_triggers=True,
+        dry_run=True,
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        prompts_dir=REPO_ROOT / "prompts" / "brief",
+    )
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+    cursors = CursorStore(cfg.cursors_path)
+
+    # Pre-seed sync tokens + one stale (>48h) prep entry to verify pruning
+    base_now = 1795490000.0
+    cursors.save(
+        {
+            "calendar_sync_token": "sync-p-1",
+            f"calendar_sync_token:{family_cal}": "sync-f-1",
+            f"calendar_sync_token:{work_cal}": "sync-w-1",
+            "calendar_prep_notified": {
+                "old-ev|2026-11-20T10:00:00Z": base_now - (49.0 * 3600.0),
+            },
+        }
+    )
+
+    now_holder = {"ts": base_now}
+
+    def _iso_offset(minutes: int, base: float | None = None) -> str:
+        ref = now_holder["ts"] if base is None else base
+        dt = datetime.fromtimestamp(ref, tz=UTC) + timedelta(minutes=minutes)
+        return dt.isoformat().replace("+00:00", "Z")
+
+    primary_start_50 = _iso_offset(50)
+    family_start_55 = _iso_offset(55)
+    rescheduled_start_52 = _iso_offset(52, base=base_now + 600.0)
+    prep_mode = {"step": "initial"}
+
+    class MultiCalendarClient:
+        def __init__(self) -> None:
+            self.prep_calls: list[tuple[str, dict[str, Any]]] = []
+
+        def list_events(
+            self,
+            *,
+            calendar_id: str = "primary",
+            sync_token: str | None = None,
+            page_token: str | None = None,
+            time_min: str | None = None,
+            time_max: str | None = None,
+            single_events: bool | None = None,
+        ) -> dict[str, Any]:
+            if sync_token is not None:
+                return {"nextSyncToken": sync_token, "items": []}
+
+            self.prep_calls.append(
+                (
+                    calendar_id,
+                    {
+                        "time_min": time_min,
+                        "time_max": time_max,
+                        "single_events": single_events,
+                    },
+                )
+            )
+            assert single_events is True
+            assert calendar_id != work_cal  # context_calendar_ids must be skipped
+
+            if calendar_id == "primary":
+                if prep_mode["step"] == "initial":
+                    return {
+                        "items": [
+                            {
+                                "id": "ev-prep-loc",
+                                "status": "confirmed",
+                                "summary": "Pediatrician Visit",
+                                "location": "123 Clinic Way",
+                                "organizer": {"email": "owner@example.com"},
+                                "start": {"dateTime": primary_start_50},
+                                "end": {"dateTime": _iso_offset(110)},
+                            },
+                            {
+                                "id": "ev-no-context",
+                                "status": "confirmed",
+                                "summary": "Solo Focus Block",
+                                "attendees": [{"email": "owner@example.com", "self": True}],
+                                "start": {"dateTime": _iso_offset(50)},
+                                "end": {"dateTime": _iso_offset(80)},
+                            },
+                            {
+                                "id": "ev-all-day",
+                                "status": "confirmed",
+                                "summary": "School Holiday",
+                                "location": "Home",
+                                "start": {"date": "2026-11-24"},
+                                "end": {"date": "2026-11-25"},
+                            },
+                            {
+                                "id": "ev-cancelled",
+                                "status": "cancelled",
+                                "summary": "Cancelled Call",
+                                "location": "Room 2",
+                                "start": {"dateTime": _iso_offset(50)},
+                                "end": {"dateTime": _iso_offset(80)},
+                            },
+                            {
+                                "id": "ev-tentative",
+                                "status": "tentative",
+                                "summary": "Maybe Coffee",
+                                "location": "Cafe",
+                                "start": {"dateTime": _iso_offset(50)},
+                                "end": {"dateTime": _iso_offset(80)},
+                            },
+                            {
+                                "id": "ev-too-soon",
+                                "status": "confirmed",
+                                "summary": "Too Soon",
+                                "location": "Office",
+                                "start": {"dateTime": _iso_offset(30)},
+                                "end": {"dateTime": _iso_offset(60)},
+                            },
+                            {
+                                "id": "ev-too-far",
+                                "status": "confirmed",
+                                "summary": "Too Far",
+                                "location": "Office",
+                                "start": {"dateTime": _iso_offset(75)},
+                                "end": {"dateTime": _iso_offset(105)},
+                            },
+                        ]
+                    }
+                # Rescheduled ev-prep-loc to a new start time inside [45, 60]
+                return {
+                    "items": [
+                        {
+                            "id": "ev-prep-loc",
+                            "status": "confirmed",
+                            "summary": "Pediatrician Visit",
+                            "location": "123 Clinic Way",
+                            "organizer": {"email": "owner@example.com"},
+                            "start": {"dateTime": rescheduled_start_52},
+                            "end": {"dateTime": _iso_offset(112, base=base_now + 600.0)},
+                        }
+                    ]
+                }
+
+            if calendar_id == family_cal:
+                if prep_mode["step"] == "initial":
+                    return {
+                        "items": [
+                            {
+                                "id": "ev-family-zoom",
+                                "status": "confirmed",
+                                "summary": "Parent Teacher Conference",
+                                "hangoutLink": "https://meet.example.com/ptc",
+                                "organizer": {"email": "teacher@school.example.org"},
+                                "start": {"dateTime": family_start_55},
+                                "end": {"dateTime": _iso_offset(85)},
+                            }
+                        ]
+                    }
+                return {"items": []}
+
+            raise AssertionError(f"Unexpected calendar_id: {calendar_id}")
+
+    client = MultiCalendarClient()
+    watcher = CalendarWatcher(
+        queue,
+        cursors,
+        cfg,
+        api_client=client,
+        now_fn=lambda: now_holder["ts"],
+        sleep_fn=lambda _: None,
+    )
+
+    # 1. Initial poll triggers 2 valid prep events, skips no-context/all-day/cancelled/tentative/out-of-window/context-cal
+    res1 = watcher.poll_once()
+    assert res1["status"] == "ok"
+    assert res1["prep_enqueued"] == 2
+    assert res1["enqueued"] == 2
+    assert [cal for cal, _ in client.prep_calls] == ["primary", family_cal]
+
+    ev_a = queue.claim_next_event(now=base_now + 1)
+    ev_b = queue.claim_next_event(now=base_now + 1)
+    ev_none = queue.claim_next_event(now=base_now + 1)
+    assert ev_a is not None and ev_b is not None and ev_none is None
+
+    by_ext = {ev_a["external_id"]: ev_a, ev_b["external_id"]: ev_b}
+    assert f"prep:ev-prep-loc:{primary_start_50}" in by_ext
+    assert f"prep:ev-family-zoom:{family_start_55}" in by_ext
+
+    p_ev = by_ext[f"prep:ev-prep-loc:{primary_start_50}"]
+    assert p_ev["source"] == "calendar"
+    assert "[PREP REMINDER: starts in 50m]" in p_ev["body"]
+    assert "Location: 123 Clinic Way" in p_ev["body"]
+    assert "Calendar:" not in p_ev["body"]
+
+    f_ev = by_ext[f"prep:ev-family-zoom:{family_start_55}"]
+    assert f"Calendar: {family_cal}" in f_ev["body"]
+    assert "Meeting Link: https://meet.example.com/ptc" in f_ev["body"]
+
+    # Stale >48h entry was pruned from calendar_prep_notified
+    notified_map = cursors.load()["calendar_prep_notified"]
+    assert "old-ev|2026-11-20T10:00:00Z" not in notified_map
+    assert len(notified_map) == 2
+
+    # 2. Polling again with identical (event_id, start_time) dedupes cleanly
+    res2 = watcher.poll_once()
+    assert res2["prep_enqueued"] == 0
+    assert res2["enqueued"] == 0
+    assert queue.claim_next_event(now=base_now + 2) is None
+
+    # 3. Rescheduling ev-prep-loc to a new start time re-alerts once
+    now_holder["ts"] = base_now + 600.0
+    prep_mode["step"] = "rescheduled"
+    res3 = watcher.poll_once()
+    assert res3["prep_enqueued"] == 1
+    assert res3["enqueued"] == 1
+    ev_resched = queue.claim_next_event(now=now_holder["ts"] + 1)
+    assert ev_resched is not None
+    assert ev_resched["external_id"] == f"prep:ev-prep-loc:{rescheduled_start_52}"
+
+    # 4. Disabling enable_prep_triggers skips prep queries altogether
+    client.prep_calls.clear()
+    cfg_disabled = BriefConfig(
+        allowlisted_emails=["owner@example.com"],
+        calendar_ids=["primary"],
+        enable_prep_triggers=False,
+        state_dir=cfg.state_dir,
+        memory_dir=cfg.memory_dir,
+        prompts_dir=cfg.prompts_dir,
+    )
+    watcher_disabled = CalendarWatcher(
+        queue,
+        cursors,
+        cfg_disabled,
+        api_client=client,
+        now_fn=lambda: now_holder["ts"],
+        sleep_fn=lambda _: None,
+    )
+    res4 = watcher_disabled.poll_once()
+    assert res4["prep_enqueued"] == 0
+    assert client.prep_calls == []

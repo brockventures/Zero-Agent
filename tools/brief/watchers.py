@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import logging
 import os
 import random
 import re
+import socket
+import ssl
 import sys
 import threading
 import time
@@ -42,6 +45,17 @@ CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3"
 _ALWAYS_DROP_LABELS = ("SENT", "DRAFT", "TRASH", "SPAM")
 _CATEGORY_DROP_LABELS = ("CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS")
 _RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+_PREP_NOTIFIED_RETENTION_SECONDS = 48.0 * 3600.0
+_TRANSIENT_NETWORK_TOKENS = (
+    "timed out",
+    "timeout",
+    "handshake",
+    "ssl",
+    "connection reset",
+    "temporary failure",
+    "eof",
+    "network is unreachable",
+)
 _SKIP_HTML_TAGS = frozenset({"script", "style", "noscript"})
 _VALID_HTML_TAG_RE = re.compile(r"^[a-z][a-z0-9:-]*$")
 _STANDARD_HTML_TAGS = frozenset(
@@ -175,6 +189,46 @@ def compute_backoff_delay(
     return min(float(max_seconds), max(0.0, base_delay + jitter))
 
 
+def _is_transient_network_error(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    if isinstance(
+        exc,
+        (
+            TimeoutError,
+            socket.timeout,
+            ssl.SSLError,
+            socket.gaierror,
+            socket.herror,
+            ConnectionError,
+            EOFError,
+        ),
+    ):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, BaseException):
+            if _is_transient_network_error(reason):
+                return True
+            if isinstance(reason, OSError) and not isinstance(
+                reason,
+                (
+                    FileNotFoundError,
+                    PermissionError,
+                    IsADirectoryError,
+                    NotADirectoryError,
+                ),
+            ):
+                msg = str(reason).lower()
+                return any(tok in msg for tok in _TRANSIENT_NETWORK_TOKENS)
+            return False
+        if isinstance(reason, str):
+            msg = reason.lower()
+            return any(tok in msg for tok in _TRANSIENT_NETWORK_TOKENS)
+        return False
+    return False
+
+
 def call_with_backoff(
     fn: Callable[[], Any],
     *,
@@ -186,14 +240,17 @@ def call_with_backoff(
     sleep_fn: Callable[[float], None] = time.sleep,
     rng: Callable[[float, float], float] | None = None,
 ) -> Any:
-    """Execute `fn()` with exponential backoff + jitter on HTTP 429/5xx errors."""
+    """Execute `fn()` with exponential backoff + jitter on HTTP 429/5xx or transient network/TLS errors."""
     attempts = max(1, int(max_attempts))
     for attempt in range(attempts):
         try:
             return fn()
         except Exception as exc:
             status = _extract_http_status(exc)
-            is_retryable = status is not None and (status in retryable_statuses or 500 <= status < 600)
+            if status is not None:
+                is_retryable = status in retryable_statuses or 500 <= status < 600
+            else:
+                is_retryable = _is_transient_network_error(exc)
             if not is_retryable or attempt >= attempts - 1:
                 raise
             delay = compute_backoff_delay(
@@ -1188,36 +1245,179 @@ def _format_calendar_when(boundary: Mapping[str, Any] | None, tz_name: str) -> s
     return "(unspecified)"
 
 
+def _format_utc_iso(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _extract_conference_link(event: Mapping[str, Any]) -> str:
+    hangout = str(event.get("hangoutLink") or "").strip()
+    if hangout:
+        return hangout
+    conf = event.get("conferenceData")
+    if isinstance(conf, Mapping):
+        entry_points = conf.get("entryPoints")
+        if isinstance(entry_points, list):
+            for entry in entry_points:
+                if not isinstance(entry, Mapping):
+                    continue
+                uri = str(entry.get("uri") or "").strip()
+                if uri:
+                    return uri
+    return ""
+
+
+def _format_attendees_summary(event: Mapping[str, Any]) -> str:
+    attendees = event.get("attendees")
+    if not isinstance(attendees, list):
+        return ""
+    labels: list[str] = []
+    for att in attendees:
+        if not isinstance(att, Mapping) or att.get("self"):
+            continue
+        label = str(att.get("displayName") or att.get("email") or "").strip()
+        if label:
+            labels.append(label)
+    if not labels:
+        return ""
+    if len(labels) > 8:
+        return ", ".join(labels[:8]) + f" (+{len(labels) - 8} more)"
+    return ", ".join(labels)
+
+
+def _is_self_declined(event: Mapping[str, Any]) -> bool:
+    attendees = event.get("attendees")
+    if not isinstance(attendees, list):
+        return False
+    for att in attendees:
+        if not isinstance(att, Mapping):
+            continue
+        if att.get("self") and str(att.get("responseStatus") or "").strip().lower() == "declined":
+            return True
+    return False
+
+
+def _has_prep_context(event: Mapping[str, Any]) -> bool:
+    if str(event.get("location") or "").strip():
+        return True
+    if str(event.get("description") or "").strip():
+        return True
+    if _extract_conference_link(event):
+        return True
+    conf = event.get("conferenceData")
+    if isinstance(conf, Mapping) and str(conf.get("conferenceId") or "").strip():
+        return True
+    attachments = event.get("attachments")
+    if isinstance(attachments, list) and len(attachments) > 0:
+        return True
+    attendees = event.get("attendees")
+    if isinstance(attendees, list):
+        for att in attendees:
+            if not isinstance(att, Mapping) or att.get("self"):
+                continue
+            if str(att.get("email") or att.get("displayName") or "").strip():
+                return True
+    return False
+
+
+def _prune_prep_notified(raw: Any, now_ts: float) -> tuple[dict[str, float], bool]:
+    if not isinstance(raw, Mapping):
+        return {}, False
+    pruned: dict[str, float] = {}
+    dirty = False
+    for key, val in raw.items():
+        if not isinstance(key, str) or not key:
+            dirty = True
+            continue
+        try:
+            ts_val = float(val)
+        except (TypeError, ValueError):
+            dirty = True
+            continue
+        if (now_ts - ts_val) <= _PREP_NOTIFIED_RETENTION_SECONDS:
+            pruned[key] = ts_val
+        else:
+            dirty = True
+    return pruned, dirty
+
+
 class CalendarWatcher(_BaseWatcher):
-    """Read-only Google Calendar syncToken watermark watcher."""
+    """Read-only Google Calendar multi-calendar syncToken & pre-event prep watcher."""
+
+    @staticmethod
+    def _sync_cursor_key(calendar_id: str) -> str:
+        if calendar_id == "primary":
+            return "calendar_sync_token"
+        return f"calendar_sync_token:{calendar_id}"
 
     def _list_events(
         self,
         *,
+        calendar_id: str = "primary",
         sync_token: str | None = None,
         page_token: str | None = None,
+        time_min: str | None = None,
+        time_max: str | None = None,
+        single_events: bool | None = None,
     ) -> dict[str, Any]:
         if hasattr(self.api_client, "list_events"):
+            list_fn = self.api_client.list_events
+            kwargs: dict[str, Any] = {
+                "sync_token": sync_token,
+                "page_token": page_token,
+            }
+            try:
+                sig = inspect.signature(list_fn)
+                params_spec = sig.parameters
+                accepts_varkw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in params_spec.values()
+                )
+            except (TypeError, ValueError):
+                params_spec = {}
+                accepts_varkw = False
+
+            optional_args: dict[str, Any] = {
+                "calendar_id": calendar_id,
+                "time_min": time_min,
+                "time_max": time_max,
+                "single_events": single_events,
+            }
+            for name, val in optional_args.items():
+                if name == "calendar_id":
+                    if accepts_varkw or name in params_spec:
+                        kwargs[name] = val
+                elif val is not None and (accepts_varkw or name in params_spec):
+                    kwargs[name] = val
+
             return call_with_backoff(
-                lambda: self.api_client.list_events(
-                    sync_token=sync_token,
-                    page_token=page_token,
-                ),
+                lambda: list_fn(**kwargs),
                 sleep_fn=self._sleep_fn,
             )
+
         params: dict[str, Any] = {}
         if sync_token:
             params["syncToken"] = sync_token
             params["showDeleted"] = "true"
         if page_token:
             params["pageToken"] = page_token
-        return self._api_get(f"{CALENDAR_API_BASE}/calendars/primary/events", params=params)
+        if time_min is not None:
+            params["timeMin"] = time_min
+        if time_max is not None:
+            params["timeMax"] = time_max
+        if single_events is not None:
+            params["singleEvents"] = "true" if single_events else "false"
+        encoded_cal = urllib.parse.quote(calendar_id, safe="")
+        return self._api_get(f"{CALENDAR_API_BASE}/calendars/{encoded_cal}/events", params=params)
 
-    def _fetch_sync_watermark(self) -> str:
+    def _fetch_sync_watermark(self, calendar_id: str = "primary") -> str:
         page_token: str | None = None
         sync_token = ""
         while True:
-            page = self._list_events(sync_token=None, page_token=page_token)
+            page = self._list_events(
+                calendar_id=calendar_id,
+                sync_token=None,
+                page_token=page_token,
+            )
             next_sync = str(page.get("nextSyncToken") or "").strip()
             if next_sync:
                 sync_token = next_sync
@@ -1226,26 +1426,18 @@ class CalendarWatcher(_BaseWatcher):
                 break
             page_token = next_page
         if not sync_token:
-            raise RuntimeError("Calendar API did not return nextSyncToken during watermark sync.")
-        self.cursors.set("calendar_sync_token", sync_token)
+            raise RuntimeError(
+                f"Calendar API did not return nextSyncToken during watermark sync ({calendar_id})."
+            )
+        self.cursors.set(self._sync_cursor_key(calendar_id), sync_token)
         return sync_token
 
-    def poll_once(self) -> dict[str, Any]:
-        """Poll Google Calendar once, watermarking on startup and advancing syncToken post-commit."""
-        now_ts = float(self._now_fn())
-        cursor_data = self.cursors.load()
-        current_sync_token = str(cursor_data.get("calendar_sync_token") or "").strip()
-
-        if not current_sync_token:
-            sync_token = self._fetch_sync_watermark()
-            touch_heartbeat(self.config.heartbeats_dir, "calendar_watcher", now=now_ts)
-            return {
-                "status": "watermarked",
-                "sync_token": sync_token,
-                "enqueued": 0,
-                "filtered": 0,
-            }
-
+    def _sync_single_calendar(
+        self,
+        calendar_id: str,
+        current_sync_token: str,
+        now_ts: float,
+    ) -> dict[str, Any]:
         events: list[Mapping[str, Any]] = []
         next_sync_token = current_sync_token
         page_token: str | None = None
@@ -1253,6 +1445,7 @@ class CalendarWatcher(_BaseWatcher):
         try:
             while True:
                 page = self._list_events(
+                    calendar_id=calendar_id,
                     sync_token=current_sync_token,
                     page_token=page_token,
                 )
@@ -1268,18 +1461,24 @@ class CalendarWatcher(_BaseWatcher):
                 page_token = next_page
         except Exception as exc:
             if _extract_http_status(exc) == 410:
-                new_sync = self._fetch_sync_watermark()
+                new_sync = self._fetch_sync_watermark(calendar_id)
                 pt_now = _format_pt_timestamp(now_ts, tz_name=self.config.timezone)
-                self._notify(
-                    f"[BRIEF] Calendar syncToken expired (HTTP 410) at {pt_now}; "
-                    "re-watermarked cleanly. Check upcoming calendar events for any gap."
-                )
-                touch_heartbeat(self.config.heartbeats_dir, "calendar_watcher", now=now_ts)
+                if calendar_id == "primary":
+                    self._notify(
+                        f"[BRIEF] Calendar syncToken expired (HTTP 410) at {pt_now}; "
+                        "re-watermarked cleanly. Check upcoming calendar events for any gap."
+                    )
+                else:
+                    self._notify(
+                        f"[BRIEF] Calendar syncToken expired for {calendar_id} (HTTP 410) at {pt_now}; "
+                        "re-watermarked cleanly. Check upcoming calendar events for any gap."
+                    )
                 return {
                     "status": "rewatermarked",
                     "sync_token": new_sync,
                     "enqueued": 0,
                     "filtered": 0,
+                    "duplicates": 0,
                 }
             raise
 
@@ -1297,7 +1496,11 @@ class CalendarWatcher(_BaseWatcher):
                 continue
 
             updated_val = str(ev.get("updated") or ev.get("etag") or "").strip()
-            external_id = f"{event_id}:{updated_val}"
+            external_id = (
+                f"{event_id}:{updated_val}"
+                if calendar_id == "primary"
+                else f"{calendar_id}:{event_id}:{updated_val}"
+            )
 
             organizer = ev.get("organizer") if isinstance(ev.get("organizer"), Mapping) else {}
             creator = ev.get("creator") if isinstance(ev.get("creator"), Mapping) else {}
@@ -1329,6 +1532,8 @@ class CalendarWatcher(_BaseWatcher):
                 f"End: {end_str}",
                 f"Organizer: {sender or '(unknown)'}",
             ]
+            if calendar_id != "primary":
+                lines.append(f"Calendar: {calendar_id}")
             if location:
                 lines.append(f"Location: {location}")
             if description:
@@ -1350,15 +1555,238 @@ class CalendarWatcher(_BaseWatcher):
 
         # Advance syncToken ONLY AFTER all surviving queue commits succeed.
         if next_sync_token and next_sync_token != current_sync_token:
-            self.cursors.set("calendar_sync_token", next_sync_token)
+            self.cursors.set(self._sync_cursor_key(calendar_id), next_sync_token)
 
-        touch_heartbeat(self.config.heartbeats_dir, "calendar_watcher", now=now_ts)
         return {
             "status": "ok",
             "sync_token": next_sync_token,
             "enqueued": enqueued,
             "filtered": filtered,
             "duplicates": duplicates,
+        }
+
+    def _scan_prep_triggers(
+        self,
+        now_ts: float,
+        cursor_data: Mapping[str, Any],
+    ) -> dict[str, int]:
+        notified, dirty = _prune_prep_notified(
+            cursor_data.get("calendar_prep_notified"),
+            now_ts,
+        )
+        context_set = set(self.config.context_calendar_ids)
+        prep_calendars = [
+            cal_id for cal_id in self.config.calendar_ids if cal_id not in context_set
+        ]
+        if not prep_calendars:
+            if dirty:
+                self.cursors.set("calendar_prep_notified", notified)
+            return {"enqueued": 0, "filtered": 0, "duplicates": 0}
+
+        min_lead = self.config.prep_lead_min_minutes
+        max_lead = self.config.prep_lead_max_minutes
+        now_dt = datetime.fromtimestamp(now_ts, tz=UTC)
+        time_min = _format_utc_iso(now_dt + timedelta(minutes=min_lead))
+        time_max = _format_utc_iso(now_dt + timedelta(minutes=max_lead) + timedelta(seconds=1))
+
+        prep_enqueued = 0
+        prep_filtered = 0
+        prep_duplicates = 0
+
+        try:
+            for cal_id in prep_calendars:
+                page_token: str | None = None
+                items: list[Mapping[str, Any]] = []
+                while True:
+                    page = self._list_events(
+                        calendar_id=cal_id,
+                        sync_token=None,
+                        page_token=page_token,
+                        time_min=time_min,
+                        time_max=time_max,
+                        single_events=True,
+                    )
+                    for item in page.get("items") or ():
+                        if isinstance(item, Mapping):
+                            items.append(item)
+                    next_page = str(page.get("nextPageToken") or "").strip()
+                    if not next_page:
+                        break
+                    page_token = next_page
+
+                for ev in items:
+                    event_id = str(ev.get("id") or "").strip()
+                    if not event_id:
+                        continue
+                    status_val = str(ev.get("status") or "confirmed").strip().lower()
+                    if status_val != "confirmed" or _is_self_declined(ev):
+                        prep_filtered += 1
+                        continue
+
+                    start_obj = ev.get("start")
+                    if not isinstance(start_obj, Mapping):
+                        prep_filtered += 1
+                        continue
+                    start_iso = str(start_obj.get("dateTime") or "").strip()
+                    if not start_iso:
+                        # Skip all-day events (start.date)
+                        prep_filtered += 1
+                        continue
+                    start_dt = _parse_calendar_iso_datetime(start_iso, self.config.timezone)
+                    if start_dt is None:
+                        prep_filtered += 1
+                        continue
+
+                    lead_seconds = start_dt.timestamp() - now_ts
+                    if lead_seconds < (min_lead * 60.0) or lead_seconds > (max_lead * 60.0):
+                        continue
+
+                    if not _has_prep_context(ev):
+                        prep_filtered += 1
+                        continue
+
+                    dedupe_key = f"{event_id}|{_format_utc_iso(start_dt)}"
+                    if dedupe_key in notified:
+                        prep_duplicates += 1
+                        continue
+
+                    organizer = (
+                        ev.get("organizer") if isinstance(ev.get("organizer"), Mapping) else {}
+                    )
+                    creator = ev.get("creator") if isinstance(ev.get("creator"), Mapping) else {}
+                    sender = str(
+                        (organizer or {}).get("email")
+                        or (creator or {}).get("email")
+                        or ""
+                    ).strip()
+
+                    summary = str(ev.get("summary") or "(untitled event)").strip()
+                    start_str = _format_calendar_when(ev.get("start"), self.config.timezone)
+                    end_str = _format_calendar_when(ev.get("end"), self.config.timezone)
+                    location = str(ev.get("location") or "").strip()
+                    conf_link = _extract_conference_link(ev)
+                    attendees_str = _format_attendees_summary(ev)
+                    description = str(ev.get("description") or "").strip()
+                    if len(description) > 2000:
+                        description = description[:1997] + "..."
+
+                    minutes_until = max(0, round(lead_seconds / 60.0))
+                    lines = [
+                        f"[PREP REMINDER: starts in {minutes_until}m]",
+                        f"Event: {summary}",
+                        f"Status: {status_val}",
+                        f"Start: {start_str}",
+                        f"End: {end_str}",
+                        f"Organizer: {sender or '(unknown)'}",
+                    ]
+                    if cal_id != "primary":
+                        lines.append(f"Calendar: {cal_id}")
+                    if location:
+                        lines.append(f"Location: {location}")
+                    if conf_link:
+                        lines.append(f"Meeting Link: {conf_link}")
+                    if attendees_str:
+                        lines.append(f"Attendees: {attendees_str}")
+                    if description:
+                        lines.append(f"\n{description}")
+
+                    inserted_id = self.queue.enqueue_event(
+                        source="calendar",
+                        key=event_id,
+                        target_tag=f"intake/calendar/{event_id}",
+                        external_id=f"prep:{event_id}:{start_iso}",
+                        sender=sender,
+                        body="\n".join(lines),
+                        received_at=now_ts,
+                    )
+                    notified[dedupe_key] = now_ts
+                    dirty = True
+                    if inserted_id is not None:
+                        prep_enqueued += 1
+                    else:
+                        prep_duplicates += 1
+        finally:
+            if dirty:
+                self.cursors.set("calendar_prep_notified", notified)
+
+        return {
+            "enqueued": prep_enqueued,
+            "filtered": prep_filtered,
+            "duplicates": prep_duplicates,
+        }
+
+    def poll_once(self) -> dict[str, Any]:
+        """Poll Google Calendar(s) once, watermarking on startup and running prep triggers."""
+        now_ts = float(self._now_fn())
+        cursor_data = self.cursors.load()
+        calendar_ids = list(self.config.calendar_ids) or ["primary"]
+
+        sync_tokens_by_cal: dict[str, str] = {}
+        watermarked_cals: list[str] = []
+        rewatermarked_cals: list[str] = []
+        incremental_cals: list[str] = []
+        enqueued = 0
+        filtered = 0
+        duplicates = 0
+
+        for cal_id in calendar_ids:
+            cursor_key = self._sync_cursor_key(cal_id)
+            current_sync_token = str(cursor_data.get(cursor_key) or "").strip()
+            if not current_sync_token:
+                sync_token = self._fetch_sync_watermark(cal_id)
+                sync_tokens_by_cal[cal_id] = sync_token
+                watermarked_cals.append(cal_id)
+                continue
+
+            cal_res = self._sync_single_calendar(cal_id, current_sync_token, now_ts)
+            sync_tokens_by_cal[cal_id] = str(cal_res["sync_token"])
+            if cal_res["status"] == "rewatermarked":
+                rewatermarked_cals.append(cal_id)
+            else:
+                incremental_cals.append(cal_id)
+                enqueued += int(cal_res["enqueued"])
+                filtered += int(cal_res["filtered"])
+                duplicates += int(cal_res["duplicates"])
+
+        primary_sync_token = sync_tokens_by_cal.get(
+            "primary",
+            sync_tokens_by_cal.get(calendar_ids[0], ""),
+        )
+
+        if not incremental_cals and not rewatermarked_cals:
+            touch_heartbeat(self.config.heartbeats_dir, "calendar_watcher", now=now_ts)
+            return {
+                "status": "watermarked",
+                "sync_token": primary_sync_token,
+                "enqueued": 0,
+                "filtered": 0,
+            }
+
+        if not incremental_cals and rewatermarked_cals:
+            touch_heartbeat(self.config.heartbeats_dir, "calendar_watcher", now=now_ts)
+            return {
+                "status": "rewatermarked",
+                "sync_token": primary_sync_token,
+                "enqueued": 0,
+                "filtered": 0,
+            }
+
+        prep_enqueued = 0
+        if self.config.enable_prep_triggers:
+            prep_res = self._scan_prep_triggers(now_ts, cursor_data)
+            prep_enqueued = int(prep_res["enqueued"])
+            enqueued += prep_enqueued
+            filtered += int(prep_res["filtered"])
+            duplicates += int(prep_res["duplicates"])
+
+        touch_heartbeat(self.config.heartbeats_dir, "calendar_watcher", now=now_ts)
+        return {
+            "status": "ok",
+            "sync_token": primary_sync_token,
+            "enqueued": enqueued,
+            "filtered": filtered,
+            "duplicates": duplicates,
+            "prep_enqueued": prep_enqueued,
         }
 
     def run_forever(
