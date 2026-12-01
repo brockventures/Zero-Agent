@@ -274,6 +274,8 @@ def test_formatting_discipline_urls_banana_and_handoff():
     # Already-wrapped URL was not double-wrapped
     assert "<<https://example.com/spec>>" not in cleaned
     assert "<https://example.com/spec>" in cleaned
+    # Line breaks preserved for structured bullets
+    assert "\n" in cleaned
 
 
 def test_clean_message_content():
@@ -353,14 +355,13 @@ def test_fetch_recent_banana_stand_messages_filtering(monkeypatch):
 
 
 def test_heuristic_summary_fallback(mock_substantive_messages):
-    """Fallback summarizer must produce clean 2-3 sentence summary without LLM."""
+    """Fallback summarizer must produce structured headline + bullet summary without LLM."""
     summary = summarize_discussion(mock_substantive_messages)
     assert summary
     assert "🍌" not in summary
     assert "```" not in summary
-    # Sentences count: roughly 2-3
-    sentences = [s for s in summary.split(".") if s.strip()]
-    assert 2 <= len(sentences) <= 4
+    assert "**Standup Recap:**" in summary
+    assert "\n- **" in summary
 
 
 # -------------------------------------------------------------------------
