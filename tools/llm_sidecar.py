@@ -30,37 +30,37 @@ if str(TOOLS_DIR.parent) not in sys.path:
 # Canonical 3-Tier Sidecar Model Routing Registry
 # ---------------------------------------------------------------------------
 SIDECAR_MODEL_MAP: dict[str, str] = {
-    # Tier 1: High-Conviction Decisions & Code Architecture (Gemini 4 Argon High)
-    "kalshi_paper_bot": "gemini-4-argon-high",
-    "kalshi_evening_review": "gemini-4-argon-high",
-    "kalshi_night_audit": "gemini-4-argon-high",
-    "monthly_hardcode_regex_audit": "gemini-4-argon-high",
+    # Tier 1: High-Conviction Decisions & Code Architecture (Gemini 4 Neon High)
+    "kalshi_paper_bot": "gemini-4-neon-high",
+    "kalshi_evening_review": "gemini-4-neon-high",
+    "kalshi_night_audit": "gemini-4-neon-high",
+    "monthly_hardcode_regex_audit": "gemini-4-neon-high",
 
-    # Tier 2: Domain Synthesis, Quant Track Sweeps, Ivy Baseball Brain & Forensics (Gemini 4 Argon Medium / Low)
-    "quant_daily_sweep": "gemini-4-argon-medium",
-    "quant_cross_venue_arb": "gemini-4-argon-medium",
-    "quant_polymarket_standalone": "gemini-4-argon-medium",
-    "quant_hyperliquid_basis": "gemini-4-argon-medium",
-    "quant_trend_momentum": "gemini-4-argon-medium",
-    "reddit_fantasy_scanner": "gemini-4-argon-medium",
-    "cash_sweep_monitor": "gemini-4-argon-medium",
-    "monthly_variance_digest": "gemini-4-argon-medium",
-    "weekly_social_review": "gemini-4-argon-low",
-    "weekly_meal_proposal": "gemini-4-argon-low",
-    "nas_logs": "gemini-4-argon-low",
-    "scheduled_agent_turn": "gemini-4-argon-low",
+    # Tier 2: Domain Synthesis, Quant Track Sweeps, Ivy Baseball Brain & Forensics (Gemini 4 Neon Medium / Hydrogen Medium)
+    "quant_daily_sweep": "gemini-4-neon-medium",
+    "quant_cross_venue_arb": "gemini-4-neon-medium",
+    "quant_polymarket_standalone": "gemini-4-neon-medium",
+    "quant_hyperliquid_basis": "gemini-4-neon-medium",
+    "quant_trend_momentum": "gemini-4-neon-medium",
+    "reddit_fantasy_scanner": "gemini-4-neon-medium",
+    "cash_sweep_monitor": "gemini-4-neon-medium",
+    "monthly_variance_digest": "gemini-4-neon-medium",
+    "weekly_social_review": "gemini-4-hydrogen-medium",
+    "weekly_meal_proposal": "gemini-4-hydrogen-medium",
+    "nas_logs": "gemini-4-hydrogen-medium",
+    "scheduled_agent_turn": "gemini-4-hydrogen-medium",
 
-    # Tier 3: High-Speed Curation, Filtering & Triage (Gemini 3.8 Flash Low)
-    "nightly_triage": "gemini-3.8-flash-low",
-    "nas_container_diag": "gemini-3.8-flash-low",
-    "dreaming": "gemini-3.8-flash-low",
-    "personal_data_sync": "gemini-3.8-flash-low",
-    "amazon_order_listener": "gemini-3.8-flash-low",
-    "resident_agents_seeding": "gemini-3.8-flash-high",
+    # Tier 3: High-Speed Curation, Filtering & Triage (Gemini 4 Hydrogen Medium / High)
+    "nightly_triage": "gemini-4-hydrogen-medium",
+    "nas_container_diag": "gemini-4-hydrogen-medium",
+    "dreaming": "gemini-4-hydrogen-medium",
+    "personal_data_sync": "gemini-4-hydrogen-medium",
+    "amazon_order_listener": "gemini-4-hydrogen-medium",
+    "resident_agents_seeding": "gemini-4-hydrogen-high",
 }
 
 
-def get_sidecar_model(job_key: str, default: str = "gemini-4-argon-low") -> str:
+def get_sidecar_model(job_key: str, default: str = "gemini-4-hydrogen-medium") -> str:
     """Resolve and preflight-validate the configured model for a given sidecar job."""
     env_override = os.environ.get(f"SIDECAR_MODEL_{job_key.upper()}")
     configured = env_override or SIDECAR_MODEL_MAP.get(job_key, default)
@@ -165,7 +165,7 @@ def call_sidecar_llm_json(
 
 
 # ---------------------------------------------------------------------------
-# Quant Portfolio Manager LLM Decision Engine (Tier 1: Gemini 4 Argon High)
+# Quant Portfolio Manager LLM Decision Engine (Tier 1: Gemini 4 Neon High)
 # ---------------------------------------------------------------------------
 def evaluate_quant_candidates_llm(
     track_key: str,
@@ -174,7 +174,7 @@ def evaluate_quant_candidates_llm(
     portfolio_context: dict[str, Any],
     max_picks: int = 6,
 ) -> dict[str, Any]:
-    """Run Gemini 4 Argon (High) as the Quant Portfolio Manager over candidate setups.
+    """Run Gemini 4 Neon (High) as the Quant Portfolio Manager over candidate setups.
 
     Evaluates candidate trades for resolution-rule divergence, weather/macro regime traps,
     orderbook/liquidity quality, and correlation against existing open positions.
@@ -194,7 +194,7 @@ def evaluate_quant_candidates_llm(
         "rationale_by_index": {},
         "unwinds": [],
         "pm_thesis": "",
-        "model_used": get_sidecar_model(track_key, "gemini-4-argon-medium"),
+        "model_used": get_sidecar_model(track_key, "gemini-4-neon-medium"),
     }
     if _is_test_fast_mode() or not candidates:
         return default_result
@@ -263,7 +263,7 @@ def evaluate_quant_candidates_llm(
 
 
 # ---------------------------------------------------------------------------
-# Cross-Container Ivy Brain for Fantasy Baseball Reddit Drafts (Tier 2: Argon Medium)
+# Cross-Container Ivy Brain for Fantasy Baseball Reddit Drafts (Tier 2: Neon Medium)
 # ---------------------------------------------------------------------------
 NICKNAME_MAP: dict[str, str] = {
     "PCA": "Pete Crow-Armstrong",
@@ -311,7 +311,7 @@ def extract_fantasy_players(
 ) -> list[str]:
     """Perform fast deterministic candidate player token matching first.
 
-    Spawns the gemini-3.8-flash-low player extraction subprocess only if
+    Spawns the gemini-4-hydrogen-medium player extraction subprocess only if
     deterministic matching finds 0 players.
     """
     found: list[str] = []
@@ -342,7 +342,7 @@ def extract_fantasy_players(
                 "Respond ONLY with valid JSON array of player names:\n[\"Full Name 1\"]"
             )
             ext_res = subprocess.run(
-                ["agy", "--model=gemini-3.8-flash-low", "--disable-slash-commands", f"-p={extract_prompt}"],
+                ["agy", "--model=gemini-4-hydrogen-medium", "--disable-slash-commands", f"-p={extract_prompt}"],
                 capture_output=True, text=True, timeout=15
             )
             raw = (ext_res.stdout or "").strip()
@@ -374,7 +374,7 @@ def call_ivy_fantasy_brain(
     if _is_test_fast_mode():
         return ("", {}) if return_context else ""
 
-    resolved_model = model or get_sidecar_model("reddit_fantasy_scanner", "gemini-4-argon-medium")
+    resolved_model = model or get_sidecar_model("reddit_fantasy_scanner", "gemini-4-neon-medium")
     comment_body = (candidate.get("text") or candidate.get("body") or "").strip()
     thread_title = (candidate.get("thread_title") or "r/fantasybaseball Daily Thread").strip()
     author = (candidate.get("author") or "leaguemate").strip()
@@ -565,7 +565,7 @@ try:
         if p_name and len(p_name) > 3 and p_name.lower() in body_low and p_name not in extracted_players:
             extracted_players.append(p_name)
 
-    # Spawn the gemini-3.8-flash-low player extraction subprocess ONLY if deterministic matching finds 0 players
+    # Spawn the gemini-4-hydrogen-medium player extraction subprocess ONLY if deterministic matching finds 0 players
     if not extracted_players:
         extract_prompt = (
             "Extract any MLB / fantasy baseball player names or nicknames mentioned in this Reddit comment, "
@@ -577,7 +577,7 @@ try:
             '{{"players": ["Full Name 1", "Full Name 2"], "teams": 12, "keepers": null, "scoring": "roto_5x5", "horizon": "redraft_or_keeper", "is_points": false, "is_dynasty": false, "is_rebuild": false, "is_contender": false}}'
         )
         ext_res = subprocess.run(
-            ["agy", "--model=gemini-3.8-flash-low", "--disable-slash-commands", f"-p={{extract_prompt}}"],
+            ["agy", "--model=gemini-4-hydrogen-medium", "--disable-slash-commands", f"-p={{extract_prompt}}"],
             capture_output=True, text=True, timeout=30
         )
         ext_raw = (ext_res.stdout or "").strip()

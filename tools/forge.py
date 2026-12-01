@@ -145,7 +145,7 @@ WORKER_MODEL_FALLBACK_MAP: dict[str, str] = {
     "gemini-4-hydrogen-xhigh": "gemini-4-neon-medium",
     "gemini-4-neon-low": "gemini-4-neon-medium",
     "gemini-4-neon-medium": "gemini-4-neon-high",
-    "gemini-4-neon-high": "gemini-4-argon-high",
+    "gemini-4-neon-high": "gemini-4-carbon-high",
     "gemini-4-neon-xhigh": "gemini-4-neon-high",
     "gemini-4-argon-low": "gemini-4-neon-medium",
     "gemini-4-argon-medium": "gemini-4-neon-medium",
@@ -231,7 +231,7 @@ def resolve_worker_model_fallback(
         DEFAULT_WORKER_MODEL,
         ESCALATION_WORKER_MODEL,
         FINAL_ESCALATION_WORKER_MODEL,
-        "gemini-4-argon-high",
+        "gemini-4-carbon-high",
     ):
         if candidate not in rej:
             return candidate

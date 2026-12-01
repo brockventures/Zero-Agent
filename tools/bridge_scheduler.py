@@ -1869,7 +1869,7 @@ async def dispatch_scheduled_prompt(
         # Do not send noisy interstitial "scheduled" placeholder messages into Discord scrollback
         mode = "home" if (target_cid == TARGET_CHANNEL_ID or is_home_channel(ch) or is_home_channel(target_cid)) else "external"
         is_outbox_turn = bool(job_id and str(job_id).startswith("outbox_turn_"))
-        _model_override = None if is_outbox_turn else "gemini-3.8-flash-low"
+        _model_override = None if is_outbox_turn else "gemini-4-hydrogen-medium"
         if not is_outbox_turn:
             try:
                 from tools.scheduler_tool import load_schedule as _load_sched

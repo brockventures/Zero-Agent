@@ -258,7 +258,7 @@ class WarmClassifierDaemon:
             "agy",
             "--input-format=stream-json",
             "--output-format=stream-json",
-            "--model=gemini-3.8-flash-low",
+            "--model=gemini-4-hydrogen-medium",
             "--disable-slash-commands",
             "--print-timeout=4h",
             "--print=",
@@ -598,7 +598,7 @@ def score_relevance_with_reaction(
         res = subprocess.run(
             [
                 "agy",
-                "--model=gemini-3.8-flash-low",
+                "--model=gemini-4-hydrogen-medium",
                 "--disable-slash-commands",
                 f"-p={prompt}",
             ],
