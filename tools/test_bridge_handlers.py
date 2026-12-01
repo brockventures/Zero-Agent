@@ -2662,6 +2662,321 @@ class TestBridgeHandlers(unittest.IsolatedAsyncioTestCase):
                 purge_channel_steers(cid, queue_dir=qdir)
 
 
+class TestBriefChannelIngress(unittest.IsolatedAsyncioTestCase):
+    """Tests for two-way `#brief` Discord ingress and proposal edit context."""
+
+    def setUp(self):
+        import sqlite3
+
+        self._sqlite3 = sqlite3
+        self.orig_testing = os.environ.get("TESTING")
+        os.environ["TESTING"] = "1"
+        self.temp_dir = tempfile.mkdtemp()
+        self.temp_path = Path(self.temp_dir)
+
+        self.brief_state_dir = self.temp_path / "brief_state"
+        self.brief_memory_dir = self.temp_path / "brief_memory"
+        self.brief_state_dir.mkdir(parents=True, exist_ok=True)
+        self.brief_memory_dir.mkdir(parents=True, exist_ok=True)
+        self.brief_config_path = self.brief_memory_dir / "config.toml"
+        self.brief_config_path.write_text(
+            "\n".join(
+                [
+                    "[runtime]",
+                    'mode = "gate"',
+                    "",
+                    "[channel]",
+                    f"channel_id = {bs.BRIEF_CHANNEL_ID}",
+                    "",
+                    "[owner]",
+                    'allowlisted_emails = ["owner@example.com"]',
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        self.forge_db_path = self.temp_path / "forge.db"
+
+        import tools.channel_history as ch
+
+        self.orig_history_file = ch.CHANNEL_HISTORY_FILE
+        self.orig_history_store = {k: v.copy() for k, v in ch._history_store.items()}
+        ch.CHANNEL_HISTORY_FILE = self.temp_path / "channel_history.json"
+        ch._history_store.clear()
+
+        self.patches = [
+            patch("tools.bridge_state.is_vulcan_agent", return_value=False),
+            patch("tools.bridge_handlers.is_vulcan_agent", return_value=False),
+            patch("tools.bridge_handlers.BRIEF_CONFIG_PATH", self.brief_config_path),
+            patch("tools.bridge_handlers.BRIEF_STATE_DIR", self.brief_state_dir),
+            patch("tools.bridge_handlers.BRIEF_MEMORY_DIR", self.brief_memory_dir),
+            patch("tools.bridge_handlers.BRIEF_SECRETS_PATH", None),
+            patch("tools.bridge_handlers.FORGE_DB_PATH", self.forge_db_path),
+        ]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        import tools.channel_history as ch
+
+        ch.CHANNEL_HISTORY_FILE = self.orig_history_file
+        ch._history_store = self.orig_history_store
+        if self.orig_testing is None:
+            os.environ.pop("TESTING", None)
+        else:
+            os.environ["TESTING"] = self.orig_testing
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _make_brief_bot(self, bot_id: int = 1542285964213358633) -> MagicMock:
+        bot = MagicMock()
+        bot.user = MagicMock()
+        bot.user.id = bot_id
+        return bot
+
+    def _make_brief_msg(
+        self,
+        content: str,
+        *,
+        msg_id: int = 9001,
+        author_id: int | None = None,
+        is_bot: bool = False,
+        author_name: str = "Owner",
+        mentions: list | None = None,
+        reference_msg_id: int | None = None,
+    ) -> MagicMock:
+        msg = MagicMock()
+        msg.id = msg_id
+        msg.type = discord.MessageType.reply if reference_msg_id is not None else discord.MessageType.default
+        msg.channel = MagicMock()
+        msg.channel.id = bs.BRIEF_CHANNEL_ID
+        msg.channel.name = "brief"
+        msg.channel.typing = AsyncMock()
+        msg.author = MagicMock()
+        msg.author.id = bs.OWNER_USER_ID if author_id is None else author_id
+        msg.author.bot = is_bot
+        msg.author.display_name = author_name
+        msg.author.name = author_name
+        msg.content = content
+        msg.created_at = MagicMock()
+        msg.created_at.timestamp.return_value = time.time()
+        msg.created_at.strftime.return_value = "2026-12-01 17:00:00 UTC"
+        msg.attachments = []
+        msg.role_mentions = []
+        msg.mentions = mentions or []
+        msg.add_reaction = AsyncMock()
+        if reference_msg_id is not None:
+            msg.reference = MagicMock()
+            msg.reference.message_id = reference_msg_id
+            msg.reference.resolved = None
+        else:
+            msg.reference = None
+        return msg
+
+    def _read_inbox_events(self) -> list[dict]:
+        db_path = self.brief_state_dir / "inbox.db"
+        if not db_path.exists():
+            return []
+        conn = self._sqlite3.connect(db_path)
+        try:
+            conn.row_factory = self._sqlite3.Row
+            rows = conn.execute("SELECT * FROM events ORDER BY id ASC").fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def _create_forge_decisions_db(
+        self,
+        *,
+        msg_col: str = "message_id",
+        card_msg_id: int | str = 777001,
+        handler_type: str = "brief_proposal",
+        status: str = "pending",
+        proposal_id: str = "prop-cal-1",
+    ) -> None:
+        conn = self._sqlite3.connect(self.forge_db_path)
+        try:
+            conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS forge_decisions (
+                    id TEXT PRIMARY KEY,
+                    category TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    handler_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    {msg_col} TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            payload = {
+                "proposal_id": proposal_id,
+                "action": "calendar.create",
+                "args": {
+                    "calendar_id": "family-cal@group.calendar.google.com",
+                    "summary": "Dentist Appointment",
+                    "start": "2026-12-02T10:00:00-08:00",
+                    "end": "2026-12-02T11:00:00-08:00",
+                },
+                "reason": "Schedule follow-up dentist visit",
+            }
+            conn.execute(
+                f"""
+                INSERT INTO forge_decisions (
+                    id, category, title, summary, handler_type, payload_json,
+                    channel_id, {msg_col}, status, created_at
+                ) VALUES (?, 'brief', 'Proposal', 'Summary', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"dec-{proposal_id}",
+                    handler_type,
+                    json.dumps(payload),
+                    bs.BRIEF_CHANNEL_ID,
+                    card_msg_id,
+                    status,
+                    time.time(),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    async def test_brief_channel_owner_message_enqueues_trusted_discord_event(self):
+        """Normal owner messages in #brief route into BriefQueue and skip home_turn_queue."""
+        bot = self._make_brief_bot()
+        msg = self._make_brief_msg("Draft a reply confirming Friday at 2pm", msg_id=8801)
+        home_queue = AsyncMock()
+        ext_queue = AsyncMock()
+
+        await bh.handle_message(msg, bot, home_turn_queue=home_queue, ext_turn_queue=ext_queue)
+
+        home_queue.put.assert_not_awaited()
+        ext_queue.put.assert_not_awaited()
+        msg.add_reaction.assert_awaited_once_with("👀")
+
+        events = self._read_inbox_events()
+        self.assertEqual(len(events), 1)
+        ev = events[0]
+        self.assertEqual(ev["source"], "discord")
+        self.assertEqual(ev["key"], "brief")
+        self.assertEqual(ev["target_tag"], "intake/discord/brief")
+        self.assertEqual(ev["external_id"], "discord:8801")
+        self.assertEqual(ev["sender"], "owner@example.com")
+        self.assertEqual(ev["trusted"], 1)
+        self.assertIn("Author: Owner", ev["body"])
+        self.assertIn("Draft a reply confirming Friday at 2pm", ev["body"])
+        self.assertNotIn("[REFERENCED BRIEF PROPOSAL]", ev["body"])
+
+    async def test_brief_channel_reply_to_proposal_attaches_metadata(self):
+        """Inline replies to a brief_proposal Decision Card attach proposal context for --supersedes."""
+        self._create_forge_decisions_db(
+            msg_col="message_id",
+            card_msg_id=777001,
+            handler_type="brief_proposal",
+            status="pending",
+            proposal_id="prop-cal-42",
+        )
+        bot = self._make_brief_bot()
+        msg = self._make_brief_msg(
+            "Move this to 3pm instead",
+            msg_id=8802,
+            reference_msg_id=777001,
+        )
+        home_queue = AsyncMock()
+        ext_queue = AsyncMock()
+
+        await bh.handle_message(msg, bot, home_turn_queue=home_queue, ext_turn_queue=ext_queue)
+
+        home_queue.put.assert_not_awaited()
+        events = self._read_inbox_events()
+        self.assertEqual(len(events), 1)
+        body = events[0]["body"]
+        self.assertIn("Move this to 3pm instead", body)
+        self.assertIn("[REFERENCED BRIEF PROPOSAL]", body)
+        self.assertIn("proposal_id: prop-cal-42", body)
+        self.assertIn("action: calendar.create", body)
+        self.assertIn("Dentist Appointment", body)
+        self.assertIn("reason: Schedule follow-up dentist visit", body)
+        self.assertIn("status: pending", body)
+
+    async def test_brief_channel_reply_discord_msg_id_str_match_and_fail_open(self):
+        """Matches string discord_msg_id rows and fails open on non-brief_proposal or missing DB."""
+        self._create_forge_decisions_db(
+            msg_col="discord_msg_id",
+            card_msg_id="777002",
+            handler_type="brief_proposal",
+            status="staged",
+            proposal_id="prop-cal-43",
+        )
+        bot = self._make_brief_bot()
+        msg = self._make_brief_msg(
+            "Change calendar to primary",
+            msg_id=8803,
+            reference_msg_id=777002,
+        )
+        await bh.handle_message(msg, bot, home_turn_queue=AsyncMock(), ext_turn_queue=AsyncMock())
+
+        non_brief_msg = self._make_brief_msg(
+            "Just checking on my schedule today",
+            msg_id=8804,
+            reference_msg_id=999999,
+        )
+        await bh.handle_message(non_brief_msg, bot, home_turn_queue=AsyncMock(), ext_turn_queue=AsyncMock())
+
+        events = self._read_inbox_events()
+        self.assertEqual(len(events), 2)
+        self.assertIn("proposal_id: prop-cal-43", events[0]["body"])
+        self.assertIn("status: staged", events[0]["body"])
+        self.assertNotIn("[REFERENCED BRIEF PROPOSAL]", events[1]["body"])
+
+    async def test_brief_channel_ops_escape_hatches_fall_through_to_home_queue(self):
+        """! commands, @Zero prefixes, and explicit bot mentions in #brief fall through to Zero."""
+        bot = self._make_brief_bot()
+        cases = [
+            self._make_brief_msg("!status", msg_id=8810),
+            self._make_brief_msg("@Zero check daemon logs", msg_id=8811),
+            self._make_brief_msg("zero logs please", msg_id=8812, mentions=[bot.user]),
+            self._make_brief_msg(f"<@{bot.user.id}> inspect brief queue", msg_id=8813),
+        ]
+
+        for msg in cases:
+            home_queue = AsyncMock()
+            ext_queue = AsyncMock()
+            await bh.handle_message(msg, bot, home_turn_queue=home_queue, ext_turn_queue=ext_queue)
+            home_queue.put.assert_awaited_once()
+            ext_queue.put.assert_not_awaited()
+            msg.add_reaction.assert_not_awaited()
+
+        self.assertEqual(self._read_inbox_events(), [])
+
+    async def test_brief_channel_guards_non_owner_bots_kill_switch_and_modes(self):
+        """Non-owner authors, bots, Vulcan/Ivy modes, and active kill switch never enqueue."""
+        bot = self._make_brief_bot()
+
+        non_owner_msg = self._make_brief_msg("Hello", msg_id=8820, author_id=999999999)
+        self.assertFalse(await bh._maybe_route_brief_channel_message(non_owner_msg, bot, non_owner_msg.content))
+
+        bot_msg = self._make_brief_msg("Bot echo", msg_id=8821, is_bot=True)
+        self.assertFalse(await bh._maybe_route_brief_channel_message(bot_msg, bot, bot_msg.content))
+
+        owner_msg = self._make_brief_msg("Check inbox", msg_id=8822)
+        with patch("tools.bridge_handlers.is_vulcan_agent", return_value=True):
+            self.assertFalse(await bh._maybe_route_brief_channel_message(owner_msg, bot, owner_msg.content))
+
+        with patch.dict(os.environ, {"AGENT_ROLE": "ivy"}):
+            self.assertFalse(await bh._maybe_route_brief_channel_message(owner_msg, bot, owner_msg.content))
+
+        (self.brief_state_dir / "kill_switch.flag").write_text("paused\n", encoding="utf-8")
+        home_queue = AsyncMock()
+        await bh.handle_message(owner_msg, bot, home_turn_queue=home_queue, ext_turn_queue=AsyncMock())
+        home_queue.put.assert_awaited_once()
+
+        self.assertEqual(self._read_inbox_events(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
 
