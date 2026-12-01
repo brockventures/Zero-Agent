@@ -28,6 +28,7 @@ from tools.brief.watchers import (
     CursorStore,
     GmailWatcher,
     GoogleReadonlyApiClient,
+    _extract_gmail_body_text,
     classify_gmail_filter,
     resolve_readonly_oauth_credentials,
     should_prefilter_gmail,
@@ -1080,3 +1081,47 @@ def test_reader_mode_alerts_spool_to_outbox_pending_without_touching_outbox(
     assert all_calls[1][0] == (str(all_cfg.channel_id), "[BRIEF] All-mode router alert")
     assert all_calls[1][1] == {"source_turn": "brief-router"}
     assert not all_cfg.outbox_pending_dir.exists()
+
+
+def test_extract_gmail_body_text_html_parser_preserves_generics_and_inequalities() -> None:
+    html_body = (
+        "<html><head><style>body { color: red; }</style></head>"
+        "<body>"
+        "<!-- hidden comment -->"
+        "<script>const secret = 'drop_me';</script>"
+        "<noscript><p>Enable JS</p></noscript>"
+        "<div>Hello</div><div>World</div>"
+        "<p>Use Vector<T>, Vector&lt;T&gt;, and Map<K, V> for &lt;div&gt;literal&lt;/div&gt;</p>"
+        "<p>Deal price < $500"
+    )
+    payload = {
+        "mimeType": "text/html",
+        "body": {"data": _b64(html_body)},
+    }
+
+    extracted = _extract_gmail_body_text(payload)
+    assert "drop_me" not in extracted
+    assert "color: red" not in extracted
+    assert "Enable JS" not in extracted
+    assert "hidden comment" not in extracted
+    assert "Hello World" in extracted
+    assert "Vector<T>, Vector<T>, and Map<K, V>" in extracted
+    assert "<div>literal</div>" in extracted
+    assert extracted.endswith("Deal price < $500")
+
+
+def test_extract_gmail_body_text_html_nested_noscript_and_malformed_endtag() -> None:
+    html_body = (
+        "<noscript><noscript>inner</noscript>outer</noscript></noscript>"
+        "<custom-widget data-id='1'>Alpha</custom-widget><custom-widget data-id='2'>Beta</custom-widget>"
+        "<p>Target < $500"
+    )
+    payload = {
+        "mimeType": "multipart/alternative",
+        "parts": [
+            {"mimeType": "text/html", "body": {"data": _b64(html_body)}},
+        ],
+    }
+
+    extracted = _extract_gmail_body_text(payload)
+    assert extracted == "Alpha Beta Target < $500"

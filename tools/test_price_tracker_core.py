@@ -12,6 +12,7 @@ if str(TOOLS_DIR) not in sys.path:
 from price_tracker_core import (
     PriceHistoryStore,
     StockState,
+    _strip_html_for_llm,
     detect_captcha_or_block,
     extract_listings_with_llm_fallback,
     is_orderable,
@@ -333,3 +334,42 @@ class TestCaptchaAndLlmFallback:
         assert items[0]["price"] == 274.99
         assert meta["healed"] is True
         assert meta["suggested_selector"] == ".sku-card"
+
+    def test_strip_html_for_llm_preserves_generics_inequalities_and_word_boundaries(self) -> None:
+        raw_html = (
+            "<html><head><style>.hide{display:none}</style>"
+            "<script>var token='secret_script';</script></head>"
+            "<body><!-- comment --><noscript><p>no js</p></noscript>"
+            "<div>Drive</div><div>Deals</div>"
+            "<p>Model Vector<T> &amp; Vector&lt;T&gt; Map<K, V> &lt;span&gt;tag&lt;/span&gt;</p>"
+            "<p>Alert price < $500"
+        )
+        stripped = _strip_html_for_llm(raw_html, max_html_chars=2000)
+        assert "secret_script" not in stripped
+        assert "display:none" not in stripped
+        assert "no js" not in stripped
+        assert "comment" not in stripped
+        assert "Drive Deals" in stripped
+        assert "Vector<T> & Vector<T> Map<K, V>" in stripped
+        assert "<span>tag</span>" in stripped
+        assert stripped.endswith("Alert price < $500")
+
+        assert _strip_html_for_llm(raw_html, max_html_chars=0) == ""
+
+    def test_llm_fallback_prompt_preserves_generics_and_inequalities(self) -> None:
+        captured_prompts: list[str] = []
+
+        def llm_stub(prompt: str) -> dict:
+            captured_prompts.append(prompt)
+            return {"items": [], "suggested_selector": None}
+
+        extract_listings_with_llm_fallback(
+            html_text="<div>Vector<T> unit</div><div>price < $500</div>",
+            source="B&H",
+            url="https://example.com/bh",
+            domain_hint="hardware",
+            deterministic_parser=lambda _h: [],
+            llm_caller=llm_stub,
+        )
+        assert len(captured_prompts) == 1
+        assert "Vector<T> unit price < $500" in captured_prompts[0]

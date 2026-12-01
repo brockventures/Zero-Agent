@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import html
 import json
 import logging
 import os
@@ -18,6 +17,7 @@ import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parseaddr, parsedate_to_datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -42,7 +42,35 @@ CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3"
 _ALWAYS_DROP_LABELS = ("SENT", "DRAFT", "TRASH", "SPAM")
 _CATEGORY_DROP_LABELS = ("CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS")
 _RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_SKIP_HTML_TAGS = frozenset({"script", "style", "noscript"})
+_VALID_HTML_TAG_RE = re.compile(r"^[a-z][a-z0-9:-]*$")
+_STANDARD_HTML_TAGS = frozenset(
+    {
+        "a", "abbr", "acronym", "address", "area", "article", "aside", "audio",
+        "b", "base", "basefont", "bdi", "bdo", "big", "blockquote", "body", "br", "button",
+        "canvas", "caption", "center", "cite", "code", "col", "colgroup",
+        "data", "datalist", "dd", "del", "details", "dfn", "dialog", "dir", "div", "dl", "dt",
+        "em", "embed",
+        "fieldset", "figcaption", "figure", "font", "footer", "form", "frame", "frameset",
+        "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html",
+        "i", "iframe", "img", "input", "ins",
+        "kbd",
+        "label", "legend", "li", "link",
+        "main", "map", "mark", "marquee", "math", "menu", "meta", "meter",
+        "nav", "nobr", "noframes", "noscript",
+        "object", "ol", "optgroup", "option", "output",
+        "p", "param", "picture", "pre", "progress",
+        "q",
+        "rp", "rt", "ruby",
+        "s", "samp", "script", "search", "section", "select", "small", "source", "span",
+        "strike", "strong", "style", "sub", "summary", "sup", "svg",
+        "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "time",
+        "title", "tr", "track", "tt",
+        "u", "ul",
+        "var", "video",
+        "wbr",
+    }
+)
 _WHITESPACE_RE = re.compile(r"\s+")
 
 __all__ = [
@@ -627,6 +655,79 @@ def _decode_b64url(data: str) -> str:
         return ""
 
 
+class _HtmlTextExtractor(HTMLParser):
+    """Extract plain text from HTML while preserving non-tag tokens like Vector<T>."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+        self._skip_depth = 0
+
+    @staticmethod
+    def _is_html_tag(tag: str, attrs: list[tuple[str, str | None]]) -> bool:
+        if not _VALID_HTML_TAG_RE.match(tag):
+            return False
+        if tag in _STANDARD_HTML_TAGS or ":" in tag or "-" in tag:
+            return True
+        return any(val is not None for _, val in attrs)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_lower = tag.lower()
+        if tag_lower in _SKIP_HTML_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if self._is_html_tag(tag_lower, attrs):
+            self._parts.append(" ")
+            return
+        raw = self.get_starttag_text()
+        self._parts.append(raw if raw is not None else f"<{tag}>")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._skip_depth > 0:
+            return
+        tag_lower = tag.lower()
+        if tag_lower in _SKIP_HTML_TAGS:
+            return
+        if self._is_html_tag(tag_lower, attrs):
+            self._parts.append(" ")
+            return
+        raw = self.get_starttag_text()
+        self._parts.append(raw if raw is not None else f"<{tag}/>")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_lower = tag.lower()
+        if tag_lower in _SKIP_HTML_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+        if _VALID_HTML_TAG_RE.match(tag_lower):
+            self._parts.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            self._parts.append(data)
+
+    def handle_comment(self, data: str) -> None:
+        return
+
+    def get_text(self) -> str:
+        return "".join(self._parts)
+
+
+def _extract_html_text(html_text: str) -> str:
+    """Convert HTML email content to collapsed plain text without stripping non-HTML <...>."""
+    if not html_text:
+        return ""
+    extractor = _HtmlTextExtractor()
+    extractor.feed(html_text)
+    extractor.close()
+    return _WHITESPACE_RE.sub(" ", extractor.get_text()).strip()
+
+
 def _extract_gmail_body_text(payload: Mapping[str, Any] | None, snippet: str = "") -> str:
     plain_chunks: list[str] = []
     html_chunks: list[str] = []
@@ -651,9 +752,7 @@ def _extract_gmail_body_text(payload: Mapping[str, Any] | None, snippet: str = "
     if plain_chunks:
         text = "\n".join(c.strip() for c in plain_chunks if c.strip())
     elif html_chunks:
-        joined = "\n".join(html_chunks)
-        stripped = _HTML_TAG_RE.sub(" ", html.unescape(joined))
-        text = _WHITESPACE_RE.sub(" ", stripped).strip()
+        text = _extract_html_text("\n".join(html_chunks))
     else:
         text = str(snippet or "").strip()
 
