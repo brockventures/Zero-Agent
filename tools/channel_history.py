@@ -215,10 +215,30 @@ def format_ts_pt(raw_ts: str | None) -> str:
         pass
     return raw_ts.split(" ")[1] if " " in raw_ts else raw_ts
 
+_AUTHOR_DISPLAY_MAP = {
+    "arcane": "Alex (Arcane)",
+    "azylman": "Alex (Arcane)",
+    "arbiter": "Mike (Arbiter)",
+    "moon problem": "Dr. Coley",
+    "ian": "Dr. Coley",
+    "ian coley": "Dr. Coley",
+    "wotnarg": "Ryan",
+}
+
+
+def _normalize_author_name(name: str | None) -> str:
+    """Map known Discord handles/nicknames to canonical human names."""
+    if not name:
+        return "Unknown"
+    cleaned = str(name).strip()
+    return _AUTHOR_DISPLAY_MAP.get(cleaned.lower(), cleaned)
+
+
 def _format_message_line(m: dict, context_msgs: list[dict] | None = None) -> str:
     """Format single message line with timestamp, author, reply context, and truncated content."""
     ts = format_ts_pt(m.get("timestamp", ""))
-    author_label = f"{m.get('author', 'Unknown')}" + (" (bot)" if m.get("is_bot") else "")
+    author_name = _normalize_author_name(m.get("author"))
+    author_label = f"{author_name}" + (" (bot)" if m.get("is_bot") else "")
     content = m.get("content", "").strip()
     if len(content) > 600:
         content = content[:590] + "... [truncated]"
@@ -245,13 +265,14 @@ def _format_message_line(m: dict, context_msgs: list[dict] | None = None) -> str
                     break
 
         if target_author:
+            norm_target = _normalize_author_name(target_author)
             clean_snip = (target_snip or "").strip().replace("\n", " ")
             if len(clean_snip) > 40:
                 clean_snip = clean_snip[:37] + "..."
             if clean_snip:
-                reply_annot = f" (replying to @{target_author}: \"{clean_snip}\")"
+                reply_annot = f" (replying to @{norm_target}: \"{clean_snip}\")"
             else:
-                reply_annot = f" (replying to @{target_author})"
+                reply_annot = f" (replying to @{norm_target})"
         else:
             reply_annot = " (replying to previous message)"
 
@@ -261,7 +282,7 @@ def _format_message_line(m: dict, context_msgs: list[dict] | None = None) -> str
         r_parts = []
         for em, u_list in reacts.items():
             if isinstance(u_list, list) and u_list:
-                r_parts.append(f"{em} ({', '.join(str(u) for u in u_list)})")
+                r_parts.append(f"{em} ({', '.join(_normalize_author_name(str(u)) for u in u_list)})")
             elif isinstance(u_list, int) and u_list > 0:
                 r_parts.append(f"{em} (x{u_list})")
         if r_parts:
