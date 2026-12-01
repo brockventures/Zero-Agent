@@ -181,7 +181,7 @@ class TestChannelHistoryCrossChannel(unittest.TestCase):
         ctx = ch.format_channel_context(ch_id, limit=3)
         self.assertIn("Alex (Arcane): Found 32GB RAM.", ctx)
         self.assertIn('Dr. Coley (replying to @Alex (Arcane): "Found 32GB RAM."): Nice find.', ctx)
-        self.assertIn("Mike (Arbiter): Ship it. [Reacts: 👍 (Ryan)]", ctx)
+        self.assertIn("Mike (Arbiter): Ship it. [Reacts: 👍 (David (wotnarg))]", ctx)
 
 
 class TestChannelHistoryUnseenDelta(unittest.TestCase):

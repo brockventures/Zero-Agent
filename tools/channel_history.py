@@ -222,7 +222,7 @@ _AUTHOR_DISPLAY_MAP = {
     "moon problem": "Dr. Coley",
     "ian": "Dr. Coley",
     "ian coley": "Dr. Coley",
-    "wotnarg": "Ryan",
+    "wotnarg": "David (wotnarg)",
 }
 
 
