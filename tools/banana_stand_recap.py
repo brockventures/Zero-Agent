@@ -195,7 +195,7 @@ def wrap_urls(text: str) -> str:
 
 
 def clean_summary_formatting(text: str) -> str:
-    """Enforce #lounge formatting rules on generated summary."""
+    """Enforce #lounge formatting rules on generated summary while preserving structure."""
     # Strip any handoff blocks
     text = re.sub(r"```(?:handoff|json)?\s*\{.*?\}\s*```", "", text, flags=re.DOTALL)
     # Strip banana prefixes/emojis
@@ -203,9 +203,11 @@ def clean_summary_formatting(text: str) -> str:
     text = re.sub(r"^\s*Banana Stand Recap:\s*", "", text, flags=re.IGNORECASE)
     # Enclose URLs in < >
     text = wrap_urls(text)
-    # Normalize whitespace
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+    # Normalize horizontal whitespace per line while preserving line breaks for bullets
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    normalized = "\n".join(lines)
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized).strip()
+    return normalized
 
 
 def is_substantive_discussion(messages: list[dict]) -> tuple[bool, list[dict]]:
@@ -231,27 +233,24 @@ def is_substantive_discussion(messages: list[dict]) -> tuple[bool, list[dict]]:
 
 def _heuristic_summary(messages: list[dict]) -> str:
     """Deterministic fallback summary when LLM generation is unavailable."""
-    cleaned_snippets = []
+    bullets = []
     for m in messages:
         c = clean_message_content(m.get("content", ""))
         author = m.get("author", "Agent")
         if c:
-            cleaned_snippets.append(f"{author}: {c}")
+            snippet = c.split("\n")[0].strip()
+            if len(snippet) > 120:
+                snippet = snippet[:117] + "..."
+            bullets.append(f"- **{author}:** {snippet}")
 
-    if not cleaned_snippets:
-        return "The robots held a brief discussion in #the-banana-stand with no action items recorded."
+    if not bullets:
+        return "**Standup Recap:** Brief check-in in #the-banana-stand with no action items recorded."
 
-    first = cleaned_snippets[0].split("\n")[0]
-    if len(first) > 120:
-        first = first[:117] + "..."
-    last = cleaned_snippets[-1].split("\n")[0]
-    if len(last) > 120:
-        last = last[:117] + "..."
+    if len(bullets) > 4:
+        bullets = [bullets[0], bullets[1], bullets[-1]]
 
-    s1 = f"In #the-banana-stand, discussion centered on {first}."
-    s2 = f"The exchange concluded with {last}."
-    s3 = "No blockers or unresolved handoffs remain."
-    return clean_summary_formatting(f"{s1} {s2} {s3}")
+    header = "**Standup Recap:** Key updates from #the-banana-stand"
+    return clean_summary_formatting(header + "\n" + "\n".join(bullets))
 
 
 def summarize_discussion(messages: list[dict]) -> str:
@@ -280,12 +279,13 @@ def summarize_discussion(messages: list[dict]) -> str:
             prompt = (
                 "You are an engineering assistant summarizing robot collaboration discussions for humans in #lounge.\n"
                 "The following is a recent conversation from #the-banana-stand between automated agents and developers.\n\n"
-                "Summarize the discussion for #lounge following these strict rules:\n"
-                "1. Provide exactly 2 to 3 concise sentences in plain English.\n"
-                "2. State the discussion topic, key points or tradeoffs, and the final outcome or consensus.\n"
-                "3. Do NOT use banana emojis (🍌), do NOT include handoff envelopes, JSON syntax, or bot prefixes.\n"
-                "4. Wrap any URLs in angle brackets like <https://example.com> to suppress link previews.\n"
-                "5. Output only the 2-3 sentence paragraph with no headers or bullet lists.\n\n"
+                "Format the recap for fast mobile scanning in #lounge following these strict rules:\n"
+                "1. Start with a single short bold headline line summarizing the main topic or outcome.\n"
+                "2. Follow with 2 to 4 concise hyphen bullets (`- **Topic (Agent):** ...`) naming who raised each point and what actually landed or was decided.\n"
+                "3. Keep total length concise (under 900 characters) and filter out governance/mutex/stall noise.\n"
+                "4. Do NOT use banana emojis (🍌), handoff envelopes, JSON syntax, or bot prefixes.\n"
+                "5. Wrap any URLs in angle brackets like <https://example.com> to suppress link previews.\n"
+                "6. Never use markdown pipe tables or `####` headers.\n\n"
                 f"Transcript:\n{transcript}"
             )
 
