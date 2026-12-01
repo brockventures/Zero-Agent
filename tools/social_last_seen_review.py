@@ -24,6 +24,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+_TOOLS_DIR = Path(__file__).resolve().parent
+_REPO_DIR = _TOOLS_DIR.parent
+for _p in (str(_REPO_DIR), str(_TOOLS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+try:
+    from tools.bridge_models import get_tier_model
+except ImportError:
+    from bridge_models import get_tier_model
+
 PT = ZoneInfo("America/Los_Angeles")
 TARGET_CHANNEL_ID = 1542081375287640084
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/workspace/data"))
@@ -422,12 +433,15 @@ def identify_social_updates(days: int = 7) -> list[dict]:
     proposed_updates.sort(key=lambda x: x["proposed_last_seen"], reverse=True)
 
     # ---------------------------------------------------------
-    # 4. LLM Semantic Catch-Up Verification (Gemini 4 Hydrogen Medium)
+    # 4. LLM Semantic Catch-Up Verification (global fast tier)
     # ---------------------------------------------------------
     if proposed_updates:
         try:
-            from tools.llm_sidecar import call_sidecar_llm_json, get_sidecar_model
-            model_id = get_sidecar_model("weekly_social_review", "gemini-4-hydrogen-medium")
+            try:
+                from tools.llm_sidecar import call_sidecar_llm_json, get_sidecar_model
+            except ImportError:
+                from llm_sidecar import call_sidecar_llm_json, get_sidecar_model
+            model_id = get_sidecar_model("weekly_social_review", get_tier_model("fast"))
             prompt = (
                 f"You are filtering candidate 'Last Seen' social tracker updates ({model_id}).\n"
                 "Evaluate each person's candidate calendar events and SMS snippets below.\n"

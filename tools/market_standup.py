@@ -29,6 +29,13 @@ from zoneinfo import ZoneInfo
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
+if str(TOOLS_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR.parent))
+
+try:
+    from tools.bridge_models import get_tier_model
+except ImportError:
+    from bridge_models import get_tier_model
 
 from banana import claim, release, BananaError, BananaBlockedError
 from outbox import queue_outbox_message
@@ -354,7 +361,7 @@ def synthesize_standing_agenda(state: dict, chat_transcript: str = "", date_labe
     )
     try:
         res = subprocess.run(
-            ["agy", "--model=gemini-4-hydrogen-medium", "--disable-slash-commands", f"-p={prompt}"],
+            ["agy", f"--model={get_tier_model('fast')}", "--disable-slash-commands", f"-p={prompt}"],
             capture_output=True, text=True, timeout=25
         )
         if res.returncode == 0 and res.stdout.strip():

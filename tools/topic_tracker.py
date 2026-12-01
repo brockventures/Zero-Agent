@@ -7,6 +7,7 @@ when conclusions/answers arrive with reply: none.
 
 import os
 import json
+import sys
 import time
 import re
 import subprocess
@@ -15,6 +16,17 @@ import urllib.parse
 from pathlib import Path
 from datetime import datetime
 from zoneinfo import ZoneInfo
+
+_TOOLS_DIR = Path(__file__).resolve().parent
+_REPO_DIR = _TOOLS_DIR.parent
+for _p in (str(_REPO_DIR), str(_TOOLS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+try:
+    from tools.bridge_models import get_tier_model
+except ImportError:
+    from bridge_models import get_tier_model
 
 PT = ZoneInfo("America/Los_Angeles")
 DATA_DIR = Path("/workspace/data")
@@ -137,7 +149,7 @@ def _summarize_resolution(clean_text: str, subject: str, author_name: str) -> st
         res = subprocess.run(
             [
                 "agy",
-                "--model=gemini-4-hydrogen-medium",
+                f"--model={get_tier_model('fast')}",
                 "--disable-slash-commands",
                 f"-p={prompt}"
             ],

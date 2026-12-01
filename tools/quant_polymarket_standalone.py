@@ -26,6 +26,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+_TOOLS_DIR = Path(__file__).resolve().parent
+_REPO_DIR = _TOOLS_DIR.parent
+for _p in (str(_REPO_DIR), str(_TOOLS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+try:
+    from tools.bridge_models import get_tier_model
+except ImportError:
+    from bridge_models import get_tier_model
+
 PT = ZoneInfo("America/Los_Angeles")
 DB_PATH = Path("/workspace/data/quant_paper.db")
 
@@ -489,7 +500,7 @@ def run_polymarket_standalone_scan(conn=None, execute=True, verbose=False):
         "sizing_multipliers": {},
         "rationale_by_index": {},
         "pm_thesis": "",
-        "model_used": "gemini-4-neon-medium",
+        "model_used": get_tier_model("medium"),
     }
     unheld_opps = [o for o in all_opps if (o["strategy"], o["event_title"]) not in open_keys]
     if execute and unheld_opps and current_cash >= 25.0:

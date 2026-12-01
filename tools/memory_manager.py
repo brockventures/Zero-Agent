@@ -34,6 +34,13 @@ USER_RYAN_FILE = PRIV_DIR / "user_ryan.md"
 
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
+if str(TOOLS_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR.parent))
+
+try:
+    from tools.bridge_models import get_tier_model
+except ImportError:
+    from bridge_models import get_tier_model
 
 log = logging.getLogger("memory_manager")
 
@@ -469,8 +476,11 @@ def _evaluate_episode_llm(ep: list[dict], ch_name: str, is_public: bool) -> dict
     prompt = SCORING_PROMPT.format(channel_name=ch_name, tier=tier, transcript=transcript_text)
     
     try:
-        from tools.llm_sidecar import get_sidecar_model
-        dream_model = get_sidecar_model("dreaming", "gemini-4-hydrogen-medium")
+        try:
+            from tools.llm_sidecar import get_sidecar_model
+        except ImportError:
+            from llm_sidecar import get_sidecar_model
+        dream_model = get_sidecar_model("dreaming", get_tier_model("fast"))
         res = subprocess.run([
             "agy",
             f"--model={dream_model}",

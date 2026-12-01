@@ -16,6 +16,13 @@ from zoneinfo import ZoneInfo
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
+if str(TOOLS_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR.parent))
+
+try:
+    from tools.bridge_models import get_tier_model
+except ImportError:
+    from bridge_models import get_tier_model
 
 from actual import Actual
 from actual.queries import get_transactions, get_categories
@@ -165,10 +172,13 @@ def generate_variance_digest(target_month: str = "", test: bool = False, post: b
             actionable_overages = [o for o in overages if abs(o["diff"]) > 150.0]
             llm_notes = ""
             if actionable_overages:
-                model_id = "gemini-4-neon-medium"
+                model_id = get_tier_model("medium")
                 try:
-                    from tools.llm_sidecar import call_sidecar_llm, get_sidecar_model
-                    model_id = get_sidecar_model("monthly_variance_digest", "gemini-4-neon-medium")
+                    try:
+                        from tools.llm_sidecar import call_sidecar_llm, get_sidecar_model
+                    except ImportError:
+                        from llm_sidecar import call_sidecar_llm, get_sidecar_model
+                    model_id = get_sidecar_model("monthly_variance_digest", model_id)
                 except Exception:
                     pass
                 lines.append(f"### 💡 Strategic CFO Notes (`{model_id}`)")

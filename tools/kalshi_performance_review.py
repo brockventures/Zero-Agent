@@ -23,6 +23,17 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+_TOOLS_DIR = Path(__file__).resolve().parent
+_REPO_DIR = _TOOLS_DIR.parent
+for _p in (str(_REPO_DIR), str(_TOOLS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+try:
+    from tools.bridge_models import get_tier_model
+except ImportError:
+    from bridge_models import get_tier_model
+
 PT = ZoneInfo("America/Los_Angeles")
 ENV_PATH = Path("/workspace/.env")
 if ENV_PATH.exists():
@@ -635,8 +646,11 @@ def recalibrate_models(params, metrics, dry_run=False):
     # 3. LLM Quant Portfolio Manager Post-Mortem & Calibration Synthesis (only when Book 1 has active/settled positions)
     if metrics.get("open_count", 0) > 0 or metrics.get("today_settled_count", 0) > 0:
         try:
-            from tools.llm_sidecar import call_sidecar_llm_json, get_sidecar_model
-            model_id = get_sidecar_model("kalshi_night_audit", "gemini-4-neon-high")
+            try:
+                from tools.llm_sidecar import call_sidecar_llm_json, get_sidecar_model
+            except ImportError:
+                from llm_sidecar import call_sidecar_llm_json, get_sidecar_model
+            model_id = get_sidecar_model("kalshi_night_audit", get_tier_model("high"))
             llm_prompt = (
                 f"You are Zero's Quantitative Portfolio Manager ({model_id}) conducting the daily Kalshi & Multi-Venue Quant calibration review.\n\n"
                 f"Current Portfolio Metrics & Brier Calibration:\n{json.dumps(metrics, indent=2, default=str)}\n\n"

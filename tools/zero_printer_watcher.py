@@ -35,9 +35,20 @@ import requests
 sys.stdout.reconfigure(line_buffering=True)
 sys.stderr.reconfigure(line_buffering=True)
 
-for _p in ("/workspace", "/workspace/tools"):
+_TOOLS_DIR = Path(__file__).resolve().parent
+_REPO_DIR = _TOOLS_DIR.parent
+for _p in (str(_TOOLS_DIR), str(_REPO_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+for _p in ("/workspace", "/workspace/tools"):
+    if _p not in sys.path:
+        sys.path.append(_p)
+
+try:
+    from tools.bridge_models import get_tier_model
+except ImportError:
+    from bridge_models import get_tier_model
+
 import nas_config
 OCTOPRINT_DEFAULT_URL = f"http://{nas_config.HOST_2_IP}:8888"
 OCTOPRINT_DEFAULT_KEY = "8FC0C5F37CD14D4384100ED682682A80"
@@ -750,7 +761,7 @@ def evaluate_print_image(image_path: Path, completion: float = 0.0, timeout: flo
             res = subprocess.run(
                 [
                     "agy",
-                    "--model=gemini-4-hydrogen-medium",
+                    f"--model={get_tier_model('fast')}",
                     "--disable-slash-commands",
                     f"-p={prompt}"
                 ],

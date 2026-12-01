@@ -16,6 +16,10 @@ import sqlite3
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+_TOOLS_DIR = Path(__file__).resolve().parent
+for _p in (str(REPO_ROOT), str(_TOOLS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 HISTORY_FILE = REPO_ROOT / "data/gif_history.json" if (REPO_ROOT / "data/gif_history.json").exists() else Path("/workspace/data/gif_history.json")
 FAILURE_LOG_FILE = REPO_ROOT / "data/gif_failures.jsonl" if (REPO_ROOT / "data/gif_failures.jsonl").exists() else Path("/workspace/data/gif_failures.jsonl")
 CANONICAL_GIFS_FILE = REPO_ROOT / "data/canonical_gifs.json" if (REPO_ROOT / "data/canonical_gifs.json").exists() else Path("/workspace/data/canonical_gifs.json")
@@ -989,10 +993,14 @@ CRITICAL INSTRUCTIONS:
     if not raw_out:
         import subprocess
         try:
+            try:
+                from tools.bridge_models import get_tier_model
+            except ImportError:
+                from bridge_models import get_tier_model
             res = subprocess.run(
                 [
                     "agy",
-                    "--model=gemini-4-hydrogen-medium",
+                    f"--model={get_tier_model('fast')}",
                     "--disable-slash-commands",
                     f"-p={prompt}"
                 ],

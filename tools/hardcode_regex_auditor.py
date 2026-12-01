@@ -22,6 +22,29 @@ from typing import Any, Dict, List, Optional
 
 DEFAULT_TARGET_DIR = Path("/workspace/tools")
 
+_TOOLS_DIR = Path(__file__).resolve().parent
+if str(_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR))
+if str(_TOOLS_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR.parent))
+
+try:
+    from tools.bridge_models import get_tier_model
+except ImportError:
+    from bridge_models import get_tier_model
+
+
+def _default_forge_worker_model() -> str:
+    try:
+        from tools.forge import DEFAULT_WORKER_MODEL
+        return DEFAULT_WORKER_MODEL
+    except ImportError:
+        try:
+            from forge import DEFAULT_WORKER_MODEL
+            return DEFAULT_WORKER_MODEL
+        except ImportError:
+            return get_tier_model("fast")
+
 # Regex rules for scanning source code
 PATTERNS = [
     {
@@ -155,10 +178,13 @@ class CodebaseAuditor:
 
 
 def run_llm_semantic_audit(target_path: Path, static_findings: List[Dict[str, Any]]) -> str:
-    """Invoke Gemini 4 Neon (High) to perform semantic architecture review over tools/sidecars."""
+    """Invoke global high tier to perform semantic architecture review over tools/sidecars."""
     try:
-        from tools.llm_sidecar import call_sidecar_llm, get_sidecar_model
-        model_id = get_sidecar_model("monthly_hardcode_regex_audit", "gemini-4-neon-high")
+        try:
+            from tools.llm_sidecar import call_sidecar_llm, get_sidecar_model
+        except ImportError:
+            from llm_sidecar import call_sidecar_llm, get_sidecar_model
+        model_id = get_sidecar_model("monthly_hardcode_regex_audit", get_tier_model("high"))
         py_files = sorted(target_path.glob("*.py")) if target_path.is_dir() else [target_path]
         # Gather compact AST / heuristic signatures across recently modified scripts
         py_files.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
@@ -238,7 +264,7 @@ def build_audit_forge_plan(
             "chunk_index": len(chunks),
             "title": f"Remediate {f['rule_id']} in {fname}",
             "repo": "/workspace",
-            "worker_model": "gemini-4-hydrogen-high",
+            "worker_model": _default_forge_worker_model(),
             "target_files": target_files,
             "target_symbols": [rel_path],
             "prohibited_files": ["tools/bridge.py"],
@@ -264,7 +290,7 @@ def build_audit_forge_plan(
             "chunk_index": len(chunks),
             "title": f"Simplify branching & regex density in {fname}",
             "repo": "/workspace",
-            "worker_model": "gemini-4-hydrogen-high",
+            "worker_model": _default_forge_worker_model(),
             "target_files": target_files,
             "target_symbols": [rel_path],
             "prohibited_files": ["tools/bridge.py"],
@@ -345,10 +371,13 @@ def format_audit_report(
     summaries = collect_module_density_summaries(target_path)
     llm_review = run_llm_semantic_audit(target_path, findings)
     try:
-        from tools.llm_sidecar import get_sidecar_model
-        audit_model_id = get_sidecar_model("monthly_hardcode_regex_audit", "gemini-4-neon-high")
+        try:
+            from tools.llm_sidecar import get_sidecar_model
+        except ImportError:
+            from llm_sidecar import get_sidecar_model
+        audit_model_id = get_sidecar_model("monthly_hardcode_regex_audit", get_tier_model("high"))
     except Exception:
-        audit_model_id = "gemini-4-neon-high"
+        audit_model_id = get_tier_model("high")
     llm_block = f"\n\n### 🧠 Semantic Architecture Review (`{audit_model_id}`)\n{llm_review}" if llm_review else ""
 
     plan = build_audit_forge_plan(findings, summaries, origin_channel_id=channel_id)

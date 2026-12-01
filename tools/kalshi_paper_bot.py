@@ -32,6 +32,11 @@ if str(TOOLS_DIR.parent) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR.parent))
 
 try:
+    from tools.bridge_models import get_tier_model
+except ImportError:
+    from bridge_models import get_tier_model
+
+try:
     from tools.kalshi_cross_bracket import detect_cross_bracket_arbitrage, sweep_kalshi_events
 except ImportError:
     from kalshi_cross_bracket import detect_cross_bracket_arbitrage, sweep_kalshi_events
@@ -1587,7 +1592,7 @@ def main():
             "rationale_by_index": {},
             "unwinds": [],
             "pm_thesis": "",
-            "model_used": "gemini-4-neon-high",
+            "model_used": get_tier_model("high"),
         }
         st_pre = get_portfolio_status(conn)
         held_tickers = {p["ticker"] for p in st_pre["open_positions"]}

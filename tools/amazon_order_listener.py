@@ -21,9 +21,16 @@ from datetime import datetime
 from html import unescape
 import base64
 
+from pathlib import Path
+
+_TOOLS_DIR = Path(__file__).resolve().parent
+_REPO_DIR = _TOOLS_DIR.parent
 WORKSPACE = "/workspace"
+for _p in (str(_TOOLS_DIR), str(_REPO_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 if WORKSPACE not in sys.path:
-    sys.path.insert(0, WORKSPACE)
+    sys.path.append(WORKSPACE)
 
 try:
     from tools.zero_mail_listener import get_access_token, load_env
@@ -228,9 +235,16 @@ def parse_amazon_order(mdata: dict) -> dict:
         "message_id": mdata.get("id"),
     }
 
-    # 5. Lightweight LLM Synthesis / Extraction (gemini-4-hydrogen-medium) when not in test fast-mode
+    # 5. Lightweight LLM Synthesis / Extraction (global fast tier) when not in test fast-mode
     try:
-        from tools.llm_sidecar import _is_test_fast_mode, call_sidecar_llm_json
+        try:
+            from tools.bridge_models import get_tier_model
+        except ImportError:
+            from bridge_models import get_tier_model
+        try:
+            from tools.llm_sidecar import _is_test_fast_mode, call_sidecar_llm_json, get_sidecar_model
+        except ImportError:
+            from llm_sidecar import _is_test_fast_mode, call_sidecar_llm_json, get_sidecar_model
         if not _is_test_fast_mode():
             body_for_llm = plain_text.strip()
             if not body_for_llm and html_raw:
@@ -253,7 +267,7 @@ def parse_amazon_order(mdata: dict) -> dict:
                 parsed_llm = call_sidecar_llm_json(
                     job_key="amazon_order_listener",
                     prompt=llm_prompt,
-                    model="gemini-4-hydrogen-medium",
+                    model=get_sidecar_model("amazon_order_listener", get_tier_model("fast")),
                     timeout=30,
                 )
                 if isinstance(parsed_llm, dict):

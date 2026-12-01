@@ -19,6 +19,17 @@ from pathlib import Path
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+_TOOLS_DIR = Path(__file__).resolve().parent
+_REPO_DIR = _TOOLS_DIR.parent
+for _p in (str(_REPO_DIR), str(_TOOLS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+try:
+    from tools.bridge_models import get_tier_model
+except ImportError:
+    from bridge_models import get_tier_model
+
 PT = ZoneInfo("America/Los_Angeles")
 DATA_DIR = Path("/workspace/data")
 BRAIN_DIR = Path("/root/.gemini/antigravity-cli/brain")
@@ -659,7 +670,7 @@ def synthesize_session_milestones(
             print(f"[Summarizer] Warm classifier synthesis fallback to Popen: {we}")
 
         proc = subprocess.Popen(
-            ["agy", "--model=gemini-4-hydrogen-medium", "--disable-slash-commands", f"-p={prompt}"],
+            ["agy", f"--model={get_tier_model('fast')}", "--disable-slash-commands", f"-p={prompt}"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

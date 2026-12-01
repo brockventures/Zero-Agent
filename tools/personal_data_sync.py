@@ -29,9 +29,19 @@ DATA_DIR = WORKSPACE / "data"
 CONFIG_DIR = WORKSPACE / "config"
 PRIVATE_MEM_DIR = WORKSPACE / "memory" / "private"
 
-for _p in (str(WORKSPACE), str(WORKSPACE / "tools")):
+_TOOLS_DIR = Path(__file__).resolve().parent
+_REPO_DIR = _TOOLS_DIR.parent
+for _p in (str(_TOOLS_DIR), str(_REPO_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+for _p in (str(WORKSPACE), str(WORKSPACE / "tools")):
+    if _p not in sys.path:
+        sys.path.append(_p)
+
+try:
+    from tools.bridge_models import get_tier_model
+except ImportError:
+    from bridge_models import get_tier_model
 
 
 def update_frontmatter_field(md_text: str, key: str, value: str) -> str:
@@ -99,7 +109,10 @@ def sync_amazon_purchasing_profile() -> tuple[bool, str]:
     # Optional lightweight LLM synthesis of recent purchasing themes
     theme_bullets: list[str] = []
     try:
-        from tools.llm_sidecar import _is_test_fast_mode, call_sidecar_llm_json
+        try:
+            from tools.llm_sidecar import _is_test_fast_mode, call_sidecar_llm_json, get_sidecar_model
+        except ImportError:
+            from llm_sidecar import _is_test_fast_mode, call_sidecar_llm_json, get_sidecar_model
         if not _is_test_fast_mode() and sorted_orders:
             compact_items = [
                 {"date": o.get("date", "")[:16], "total": o.get("total"), "items": o.get("items", [])}
@@ -111,7 +124,8 @@ def sync_amazon_purchasing_profile() -> tuple[bool, str]:
                 f"Orders:\n{json.dumps(compact_items, indent=2)}\n\n"
                 "Return ONLY valid JSON: {\"themes\": [\"- **<Theme>:** <1-sentence summary of specific items>\", ...]}"
             )
-            parsed = call_sidecar_llm_json("personal_data_sync", prompt, model="gemini-4-hydrogen-medium", timeout=35)
+            sync_model = get_sidecar_model("personal_data_sync", get_tier_model("fast"))
+            parsed = call_sidecar_llm_json("personal_data_sync", prompt, model=sync_model, timeout=35)
             if isinstance(parsed, dict) and isinstance(parsed.get("themes"), list):
                 theme_bullets = [str(b).strip() for b in parsed["themes"] if str(b).strip()]
     except Exception:
@@ -207,11 +221,14 @@ def sync_plex_taste_profile() -> tuple[bool, str]:
                 info["latest_dt"] = dt_str
                 info["latest_ep"] = ep_code
 
-    # Use Gemini 4 Hydrogen (Medium) to semantically partition Ryan's personal viewing vs Rosie/Isaac kids' media
-    sync_model = "gemini-4-hydrogen-medium"
+    # Use global fast tier to semantically partition Ryan's personal viewing vs Rosie/Isaac kids' media
+    sync_model = get_tier_model("fast")
     try:
-        from tools.llm_sidecar import get_sidecar_model
-        sync_model = get_sidecar_model("personal_data_sync", "gemini-4-hydrogen-medium")
+        try:
+            from tools.llm_sidecar import get_sidecar_model
+        except ImportError:
+            from llm_sidecar import get_sidecar_model
+        sync_model = get_sidecar_model("personal_data_sync", sync_model)
     except Exception:
         pass
     kids_titles_set: set[str] = set()
