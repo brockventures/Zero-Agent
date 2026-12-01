@@ -1587,7 +1587,7 @@ def main():
             "rationale_by_index": {},
             "unwinds": [],
             "pm_thesis": "",
-            "model_used": "gemini-4-argon-high",
+            "model_used": "gemini-4-neon-high",
         }
         st_pre = get_portfolio_status(conn)
         held_tickers = {p["ticker"] for p in st_pre["open_positions"]}

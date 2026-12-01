@@ -861,7 +861,7 @@ def run_cross_venue_scan(conn=None, execute=True, verbose=False):
         "sizing_multipliers": {},
         "rationale_by_index": {},
         "pm_thesis": "",
-        "model_used": "gemini-4-argon-high",
+        "model_used": "gemini-4-neon-medium",
     }
     unheld_opps = [
         o for o in opportunities

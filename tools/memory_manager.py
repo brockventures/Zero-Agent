@@ -470,7 +470,7 @@ def _evaluate_episode_llm(ep: list[dict], ch_name: str, is_public: bool) -> dict
     
     try:
         from tools.llm_sidecar import get_sidecar_model
-        dream_model = get_sidecar_model("dreaming", "gemini-3.8-flash-low")
+        dream_model = get_sidecar_model("dreaming", "gemini-4-hydrogen-medium")
         res = subprocess.run([
             "agy",
             f"--model={dream_model}",

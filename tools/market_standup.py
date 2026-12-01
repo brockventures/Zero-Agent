@@ -354,7 +354,7 @@ def synthesize_standing_agenda(state: dict, chat_transcript: str = "", date_labe
     )
     try:
         res = subprocess.run(
-            ["agy", "--model=gemini-3.8-flash-low", "--disable-slash-commands", f"-p={prompt}"],
+            ["agy", "--model=gemini-4-hydrogen-medium", "--disable-slash-commands", f"-p={prompt}"],
             capture_output=True, text=True, timeout=25
         )
         if res.returncode == 0 and res.stdout.strip():

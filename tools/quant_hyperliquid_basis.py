@@ -389,7 +389,7 @@ def manage_basis_portfolio(conn, assets, verbose: bool = False, enforce_spot_whi
         "rationale_by_index": {},
         "unwinds": [],
         "pm_thesis": "",
-        "model_used": "gemini-4-argon-high",
+        "model_used": "gemini-4-neon-medium",
     }
     unheld_candidates = [c for c in candidates if c["name"] not in open_assets]
     if available_slots > 0 and cash >= min_slot_allocation and unheld_candidates:

@@ -636,7 +636,7 @@ def recalibrate_models(params, metrics, dry_run=False):
     if metrics.get("open_count", 0) > 0 or metrics.get("today_settled_count", 0) > 0:
         try:
             from tools.llm_sidecar import call_sidecar_llm_json, get_sidecar_model
-            model_id = get_sidecar_model("kalshi_night_audit", "gemini-4-argon-high")
+            model_id = get_sidecar_model("kalshi_night_audit", "gemini-4-neon-high")
             llm_prompt = (
                 f"You are Zero's Quantitative Portfolio Manager ({model_id}) conducting the daily Kalshi & Multi-Venue Quant calibration review.\n\n"
                 f"Current Portfolio Metrics & Brier Calibration:\n{json.dumps(metrics, indent=2, default=str)}\n\n"

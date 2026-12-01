@@ -992,7 +992,7 @@ CRITICAL INSTRUCTIONS:
             res = subprocess.run(
                 [
                     "agy",
-                    "--model=gemini-3.8-flash-low",
+                    "--model=gemini-4-hydrogen-medium",
                     "--disable-slash-commands",
                     f"-p={prompt}"
                 ],

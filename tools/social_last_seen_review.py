@@ -422,12 +422,12 @@ def identify_social_updates(days: int = 7) -> list[dict]:
     proposed_updates.sort(key=lambda x: x["proposed_last_seen"], reverse=True)
 
     # ---------------------------------------------------------
-    # 4. LLM Semantic Catch-Up Verification (Gemini 4 Argon Low)
+    # 4. LLM Semantic Catch-Up Verification (Gemini 4 Hydrogen Medium)
     # ---------------------------------------------------------
     if proposed_updates:
         try:
             from tools.llm_sidecar import call_sidecar_llm_json, get_sidecar_model
-            model_id = get_sidecar_model("weekly_social_review", "gemini-4-argon-low")
+            model_id = get_sidecar_model("weekly_social_review", "gemini-4-hydrogen-medium")
             prompt = (
                 f"You are filtering candidate 'Last Seen' social tracker updates ({model_id}).\n"
                 "Evaluate each person's candidate calendar events and SMS snippets below.\n"

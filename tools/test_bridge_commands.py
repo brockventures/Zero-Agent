@@ -135,12 +135,19 @@ class TestBridgeCommands(unittest.IsolatedAsyncioTestCase):
         bot = MagicMock()
         queue = asyncio.Queue()
         mock_setter = MagicMock()
+        live = {
+            "gemini-4-neon-high": "Gemini 4 Neon (High)",
+            "gemini-4-neon-medium": "Gemini 4 Neon (Medium)",
+            "gemini-4-hydrogen-high": "Gemini 4 Hydrogen (High)",
+            "gemini-4-hydrogen-medium": "Gemini 4 Hydrogen (Medium)",
+        }
 
-        handled = await handle_operator_command(
-            msg, bot, "/model 3.8", "Ryan", queue, active_model_setter=mock_setter
-        )
+        with patch("tools.bridge_models.list_available_models", return_value=live):
+            handled = await handle_operator_command(
+                msg, bot, "/model 3.8", "Ryan", queue, active_model_setter=mock_setter
+            )
         self.assertTrue(handled)
-        mock_setter.assert_called_once_with("gemini-3.8-flash-high")
+        mock_setter.assert_called_once_with("gemini-4-hydrogen-high")
         msg.reply.assert_awaited_once()
 
     def test_model_aliases_neon(self):
@@ -150,6 +157,25 @@ class TestBridgeCommands(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(MODEL_ALIASES["neon-medium"], "gemini-4-neon-medium")
         self.assertEqual(MODEL_ALIASES["neon-low"], "gemini-4-neon-low")
         self.assertEqual(MODEL_ALIASES["neon-xhigh"], "gemini-4-neon-xhigh")
+
+    def test_model_aliases_legacy_remapping_and_carbon(self):
+        self.assertEqual(MODEL_ALIASES["argon"], "gemini-4-neon-high")
+        self.assertEqual(MODEL_ALIASES["argon-high"], "gemini-4-neon-high")
+        self.assertEqual(MODEL_ALIASES["argon-med"], "gemini-4-neon-medium")
+        self.assertEqual(MODEL_ALIASES["argon-medium"], "gemini-4-neon-medium")
+        self.assertEqual(MODEL_ALIASES["argon-low"], "gemini-4-hydrogen-medium")
+        self.assertEqual(MODEL_ALIASES["3.8"], "gemini-4-hydrogen-high")
+        self.assertEqual(MODEL_ALIASES["3.8-flash"], "gemini-4-hydrogen-high")
+        self.assertEqual(MODEL_ALIASES["3.8-flash-high"], "gemini-4-hydrogen-high")
+        self.assertEqual(MODEL_ALIASES["3.8-med"], "gemini-4-hydrogen-medium")
+        self.assertEqual(MODEL_ALIASES["3.8-medium"], "gemini-4-hydrogen-medium")
+        self.assertEqual(MODEL_ALIASES["3.8-low"], "gemini-4-hydrogen-medium")
+        self.assertEqual(MODEL_ALIASES["3.8-lite"], "gemini-4-hydrogen-medium")
+        self.assertEqual(MODEL_ALIASES["3.8-flash-low"], "gemini-4-hydrogen-medium")
+        self.assertEqual(MODEL_ALIASES["flash-low"], "gemini-4-hydrogen-medium")
+        self.assertEqual(MODEL_ALIASES["carbon"], "gemini-4-carbon-high")
+        self.assertEqual(MODEL_ALIASES["carbon-med"], "gemini-4-carbon-medium")
+        self.assertEqual(MODEL_ALIASES["carbon-low"], "gemini-4-carbon-low")
 
     async def test_handle_operator_command_model_switch_neon(self):
         msg = MagicMock()
@@ -184,12 +210,17 @@ class TestBridgeCommands(unittest.IsolatedAsyncioTestCase):
         bot = MagicMock()
         queue = asyncio.Queue()
         mock_setter = MagicMock()
+        live = {
+            "gemini-4-neon-high": "Gemini 4 Neon (High)",
+            "gemini-4-hydrogen-medium": "Gemini 4 Hydrogen (Medium)",
+        }
 
-        handled = await handle_operator_command(
-            msg, bot, "/model argon", "Ryan", queue, active_model_setter=mock_setter
-        )
+        with patch("tools.bridge_models.list_available_models", return_value=live):
+            handled = await handle_operator_command(
+                msg, bot, "/model argon", "Ryan", queue, active_model_setter=mock_setter
+            )
         self.assertTrue(handled)
-        mock_setter.assert_called_once_with("gemini-4-argon-high")
+        mock_setter.assert_called_once_with("gemini-4-neon-high")
         msg.reply.assert_awaited_once()
 
     async def test_slash_model_integration(self):
@@ -201,27 +232,41 @@ class TestBridgeCommands(unittest.IsolatedAsyncioTestCase):
         interaction.followup = MagicMock()
         interaction.followup.send = AsyncMock()
 
-        with patch("tools.bridge._get_active_model", return_value="gemini-3.8-flash-high"), \
-             patch("tools.bridge._set_active_model") as mock_set:
-            # Test empty prompt -> returns help with argon
+        live = {
+            "gemini-4-neon-high": "Gemini 4 Neon (High)",
+            "gemini-4-neon-medium": "Gemini 4 Neon (Medium)",
+            "gemini-4-hydrogen-high": "Gemini 4 Hydrogen (High)",
+            "gemini-4-hydrogen-medium": "Gemini 4 Hydrogen (Medium)",
+            "gemini-4-carbon-high": "Gemini 4 Carbon (High)",
+        }
+
+        with patch("tools.bridge._get_active_model", return_value="gemini-4-hydrogen-high"), \
+             patch("tools.bridge._set_active_model") as mock_set, \
+             patch("tools.bridge_models.list_available_models", return_value=live):
+            # Test empty prompt -> returns help with neon/hydrogen/carbon
             await slash_model.callback(interaction, "")
             interaction.response.defer.assert_awaited_once()
             interaction.followup.send.assert_awaited_once()
             help_text = interaction.followup.send.call_args[0][0]
-            self.assertIn("gemini-4-argon", help_text)
-            self.assertIn("argon", help_text)
+            self.assertIn("gemini-4-neon-high", help_text)
+            self.assertIn("neon", help_text)
+            self.assertIn("hydrogen", help_text)
+            self.assertIn("carbon", help_text)
 
-            # Test switching to argon
+            # Test switching via legacy argon alias -> resolves to gemini-4-neon-high
             interaction.response.defer.reset_mock()
             interaction.followup.send.reset_mock()
             await slash_model.callback(interaction, "argon")
             interaction.response.defer.assert_awaited_once()
-            mock_set.assert_called_once_with("gemini-4-argon-high")
+            mock_set.assert_called_once_with("gemini-4-neon-high")
             interaction.followup.send.assert_awaited_once()
 
-        # Test autocomplete returns argon choices
-        choices = await slash_model_autocomplete(interaction, "arg")
-        self.assertTrue(any(c.value == "argon" for c in choices))
+        # Test autocomplete returns neon/hydrogen/carbon choices
+        with patch("tools.bridge_models._read_cache", return_value={"fetched_at": 9999999999, "models": live}):
+            choices = await slash_model_autocomplete(interaction, "neo")
+            self.assertTrue(any(c.value == "neon" for c in choices))
+            choices_h = await slash_model_autocomplete(interaction, "hyd")
+            self.assertTrue(any(c.value == "hydrogen" for c in choices_h))
 
     async def test_slash_run_and_autocomplete(self):
         from tools.bridge import slash_run, slash_run_autocomplete, home_turn_queue

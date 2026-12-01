@@ -155,10 +155,10 @@ class CodebaseAuditor:
 
 
 def run_llm_semantic_audit(target_path: Path, static_findings: List[Dict[str, Any]]) -> str:
-    """Invoke Gemini 4 Argon (High) to perform semantic architecture review over tools/sidecars."""
+    """Invoke Gemini 4 Neon (High) to perform semantic architecture review over tools/sidecars."""
     try:
         from tools.llm_sidecar import call_sidecar_llm, get_sidecar_model
-        model_id = get_sidecar_model("monthly_hardcode_regex_audit", "gemini-4-argon-high")
+        model_id = get_sidecar_model("monthly_hardcode_regex_audit", "gemini-4-neon-high")
         py_files = sorted(target_path.glob("*.py")) if target_path.is_dir() else [target_path]
         # Gather compact AST / heuristic signatures across recently modified scripts
         py_files.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
@@ -344,7 +344,12 @@ def format_audit_report(
     """Format findings into a high-signal markdown audit report with Action Plan and optional Decision Card."""
     summaries = collect_module_density_summaries(target_path)
     llm_review = run_llm_semantic_audit(target_path, findings)
-    llm_block = f"\n\n### 🧠 Semantic Architecture Review (`gemini-4-argon-high`)\n{llm_review}" if llm_review else ""
+    try:
+        from tools.llm_sidecar import get_sidecar_model
+        audit_model_id = get_sidecar_model("monthly_hardcode_regex_audit", "gemini-4-neon-high")
+    except Exception:
+        audit_model_id = "gemini-4-neon-high"
+    llm_block = f"\n\n### 🧠 Semantic Architecture Review (`{audit_model_id}`)\n{llm_review}" if llm_review else ""
 
     plan = build_audit_forge_plan(findings, summaries, origin_channel_id=channel_id)
     plan_lines: List[str] = []

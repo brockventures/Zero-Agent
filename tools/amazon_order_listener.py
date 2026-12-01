@@ -228,7 +228,7 @@ def parse_amazon_order(mdata: dict) -> dict:
         "message_id": mdata.get("id"),
     }
 
-    # 5. Lightweight LLM Synthesis / Extraction (gemini-3.8-flash-low) when not in test fast-mode
+    # 5. Lightweight LLM Synthesis / Extraction (gemini-4-hydrogen-medium) when not in test fast-mode
     try:
         from tools.llm_sidecar import _is_test_fast_mode, call_sidecar_llm_json
         if not _is_test_fast_mode():
@@ -253,7 +253,7 @@ def parse_amazon_order(mdata: dict) -> dict:
                 parsed_llm = call_sidecar_llm_json(
                     job_key="amazon_order_listener",
                     prompt=llm_prompt,
-                    model="gemini-3.8-flash-low",
+                    model="gemini-4-hydrogen-medium",
                     timeout=30,
                 )
                 if isinstance(parsed_llm, dict):

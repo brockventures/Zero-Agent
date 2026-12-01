@@ -137,7 +137,7 @@ def _summarize_resolution(clean_text: str, subject: str, author_name: str) -> st
         res = subprocess.run(
             [
                 "agy",
-                "--model=gemini-3.8-flash-low",
+                "--model=gemini-4-hydrogen-medium",
                 "--disable-slash-commands",
                 f"-p={prompt}"
             ],

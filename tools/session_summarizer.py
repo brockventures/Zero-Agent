@@ -659,7 +659,7 @@ def synthesize_session_milestones(
             print(f"[Summarizer] Warm classifier synthesis fallback to Popen: {we}")
 
         proc = subprocess.Popen(
-            ["agy", "--model=gemini-3.8-flash-low", "--disable-slash-commands", f"-p={prompt}"],
+            ["agy", "--model=gemini-4-hydrogen-medium", "--disable-slash-commands", f"-p={prompt}"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

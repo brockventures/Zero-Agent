@@ -388,7 +388,7 @@ async def slash_reset(interaction: discord.Interaction):
 
 
 @bot.tree.command(name="model", description="View or switch the active AI model")
-@app_commands.describe(model_name="Model name or alias (e.g. argon, argon-low, flash, sonnet, opus, 3.8-low)")
+@app_commands.describe(model_name="Model name or alias (e.g. neon, neon-med, hydrogen, hydrogen-med, carbon, flash, sonnet, opus)")
 async def slash_model(interaction: discord.Interaction, model_name: str = ""):
     ok, err = _check_slash_authorized(interaction)
     if not ok:
@@ -410,7 +410,7 @@ async def slash_model(interaction: discord.Interaction, model_name: str = ""):
             help_lines.append("**Available Models (live from the CLI):**")
             help_lines.extend(f"- `{mid}` ({label})" for mid, label in available.items())
             help_lines.append("")
-            help_lines.append("*Shortcuts:* `argon`, `argon-med`, `argon-low`, `flash`, `3.8-low`, `sonnet`, `opus`, `gpt`")
+            help_lines.append("*Shortcuts:* `neon`, `neon-med`, `neon-low`, `neon-xhigh`, `hydrogen`, `hydrogen-med`, `hydrogen-low`, `hydrogen-xhigh`, `carbon`, `carbon-med`, `carbon-low`, `flash`, `sonnet`, `sonnet-medium`, `opus`")
         else:
             help_lines.append("⚠️ Could not fetch the live model list from the CLI. Try again in a moment.")
         help_lines.append("*Switch with:* `/model <name>` | *Set fallback with:* `/model fallback <name>`")
@@ -428,7 +428,8 @@ async def slash_model(interaction: discord.Interaction, model_name: str = ""):
         await interaction.followup.send(f"🛟 Fallback model is `{get_fallback_model(available)}`. Set it with `/model fallback <name>`.")
         return
 
-    resolved = resolve_model(name, available)
+    from tools.bridge_commands import MODEL_ALIASES
+    resolved = resolve_model(MODEL_ALIASES.get(name.lower(), name), available)
     if not resolved:
         valid = ", ".join(f"`{m}`" for m in available)
         await interaction.followup.send(f"❌ `{name}` isn't a model the CLI knows. Valid models: {valid}")
@@ -461,16 +462,21 @@ async def slash_model_autocomplete(interaction: discord.Interaction, current: st
 
     choices: list[app_commands.Choice[str]] = []
     shortcuts = [
-        ("argon (Gemini 4 Argon High)", "argon"),
-        ("argon-med (Gemini 4 Argon Medium)", "argon-med"),
-        ("argon-low (Gemini 4 Argon Low)", "argon-low"),
-        ("flash (Gemini 3.8 Flash High)", "flash"),
-        ("flash-medium (Gemini 3.8 Flash Medium)", "flash-medium"),
-        ("flash-low (Gemini 3.8 Flash Low)", "flash-low"),
+        ("neon (Gemini 4 Neon High)", "neon"),
+        ("neon-med (Gemini 4 Neon Medium)", "neon-med"),
+        ("neon-low (Gemini 4 Neon Low)", "neon-low"),
+        ("neon-xhigh (Gemini 4 Neon XHigh)", "neon-xhigh"),
+        ("hydrogen (Gemini 4 Hydrogen High)", "hydrogen"),
+        ("hydrogen-med (Gemini 4 Hydrogen Medium)", "hydrogen-med"),
+        ("hydrogen-low (Gemini 4 Hydrogen Low)", "hydrogen-low"),
+        ("hydrogen-xhigh (Gemini 4 Hydrogen XHigh)", "hydrogen-xhigh"),
+        ("carbon (Gemini 4 Carbon High)", "carbon"),
+        ("carbon-med (Gemini 4 Carbon Medium)", "carbon-med"),
+        ("carbon-low (Gemini 4 Carbon Low)", "carbon-low"),
+        ("flash (Gemini 4 Hydrogen High)", "flash"),
         ("sonnet (Claude Sonnet 5.5 High)", "sonnet"),
         ("sonnet-medium (Claude Sonnet 5.5 Medium)", "sonnet-medium"),
         ("opus (Claude Opus 5.5 High)", "opus"),
-        ("gpt (GPT-OSS 120B Medium)", "gpt"),
     ]
     cur = current.lower().strip()
     for label, val in shortcuts:

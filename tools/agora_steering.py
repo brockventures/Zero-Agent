@@ -11,7 +11,7 @@ Workflow:
 1. Queries GitHub API for brockventures/market-sandbox with 24-hour delta tracking (PRs merged today, commits today, open PRs).
 2. Queries Discord REST API for the full 24-hour collaboration context in #the-banana-stand and #lounge.
 3. Retrieves yesterday's briefing from durable history to compute true operational diffs and eliminate repetition.
-4. Synthesizes an executive, delta-focused PM status report (<1650 chars) via agy (gemini-3.8-flash-low).
+4. Synthesizes an executive, delta-focused PM status report (<1650 chars) via agy (gemini-4-hydrogen-medium).
 5. Enforces zero negative-prompt leakage: decisions must be explicitly asked blockers from chat, or 'None pending'.
 6. Queues message to #lounge via tools/outbox.py and durably logs full content to /workspace/data/agora_steering_history.json.
 """
@@ -322,7 +322,7 @@ def synthesize_pm_steering_update(
 
     try:
         res = subprocess.run(
-            ["agy", "--model=gemini-3.8-flash-low", "--disable-slash-commands", f"-p={prompt}"],
+            ["agy", "--model=gemini-4-hydrogen-medium", "--disable-slash-commands", f"-p={prompt}"],
             capture_output=True, text=True, timeout=25
         )
         if res.returncode == 0 and res.stdout.strip():

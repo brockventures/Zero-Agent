@@ -591,7 +591,7 @@ def run_trend_momentum_scan(conn=None, verbose: bool = False):
         "rationale_by_index": {},
         "unwinds": [],
         "pm_thesis": "",
-        "model_used": "gemini-4-argon-high",
+        "model_used": "gemini-4-neon-medium",
     }
     if unheld_candidates and available_slots > 0 and cash >= MIN_SLOT_ALLOCATION:
         cand_dicts = [

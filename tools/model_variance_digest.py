@@ -165,10 +165,15 @@ def generate_variance_digest(target_month: str = "", test: bool = False, post: b
             actionable_overages = [o for o in overages if abs(o["diff"]) > 150.0]
             llm_notes = ""
             if actionable_overages:
-                lines.append("### 💡 Strategic CFO Notes (`gemini-4-argon-medium`)")
+                model_id = "gemini-4-neon-medium"
                 try:
                     from tools.llm_sidecar import call_sidecar_llm, get_sidecar_model
-                    model_id = get_sidecar_model("monthly_variance_digest", "gemini-4-argon-medium")
+                    model_id = get_sidecar_model("monthly_variance_digest", "gemini-4-neon-medium")
+                except Exception:
+                    pass
+                lines.append(f"### 💡 Strategic CFO Notes (`{model_id}`)")
+                try:
+                    from tools.llm_sidecar import call_sidecar_llm
                     var_prompt = (
                         f"You are Ryan's household CFO advisor ({model_id}) analyzing the {month_label} Financial Model Variance Digest.\n"
                         f"Total Modeled Burn: ${total_modeled:,.2f} | Actual Burn: ${total_actual:,.2f} | Net Variance: ${net_burn_diff:+,.2f}\n"

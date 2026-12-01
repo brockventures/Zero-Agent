@@ -111,7 +111,7 @@ def sync_amazon_purchasing_profile() -> tuple[bool, str]:
                 f"Orders:\n{json.dumps(compact_items, indent=2)}\n\n"
                 "Return ONLY valid JSON: {\"themes\": [\"- **<Theme>:** <1-sentence summary of specific items>\", ...]}"
             )
-            parsed = call_sidecar_llm_json("personal_data_sync", prompt, model="gemini-3.8-flash-low", timeout=35)
+            parsed = call_sidecar_llm_json("personal_data_sync", prompt, model="gemini-4-hydrogen-medium", timeout=35)
             if isinstance(parsed, dict) and isinstance(parsed.get("themes"), list):
                 theme_bullets = [str(b).strip() for b in parsed["themes"] if str(b).strip()]
     except Exception:
@@ -207,7 +207,13 @@ def sync_plex_taste_profile() -> tuple[bool, str]:
                 info["latest_dt"] = dt_str
                 info["latest_ep"] = ep_code
 
-    # Use Gemini 3.8 Flash (Low) to semantically partition Ryan's personal viewing vs Rosie/Isaac kids' media
+    # Use Gemini 4 Hydrogen (Medium) to semantically partition Ryan's personal viewing vs Rosie/Isaac kids' media
+    sync_model = "gemini-4-hydrogen-medium"
+    try:
+        from tools.llm_sidecar import get_sidecar_model
+        sync_model = get_sidecar_model("personal_data_sync", "gemini-4-hydrogen-medium")
+    except Exception:
+        pass
     kids_titles_set: set[str] = set()
     all_titles = [
         {"title": s["title"], "type": "tv", "players": sorted(list(s["players"]))}
@@ -230,7 +236,7 @@ def sync_plex_taste_profile() -> tuple[bool, str]:
                 "Return ONLY valid JSON listing the exact title strings that belong to the kids/toddler cluster:\n"
                 "{\"kids_titles\": [\"Bluey (2018)\", \"Sesame Street\", ...]}"
             )
-            parsed = call_sidecar_llm_json("personal_data_sync", prompt, model="gemini-3.8-flash-low", timeout=35)
+            parsed = call_sidecar_llm_json("personal_data_sync", prompt, model=sync_model, timeout=35)
             if isinstance(parsed, dict) and isinstance(parsed.get("kids_titles"), list):
                 kids_titles_set = {str(t).strip().lower() for t in parsed["kids_titles"]}
     except Exception:
@@ -256,7 +262,7 @@ def sync_plex_taste_profile() -> tuple[bool, str]:
     sec3_lines = [
         "## 4. 🍿 Live Tautulli Watch Activity (`rqbrock` Personal History)",
         "",
-        f"*Auto-synced on {now_str} via Tautulli API (`user_id=330261023`, `rqbrock`, semantically partitioned via `gemini-3.8-flash-low`):*",
+        f"*Auto-synced on {now_str} via Tautulli API (`user_id=330261023`, `rqbrock`, semantically partitioned via `{sync_model}`):*",
         "",
     ]
     if personal_shows:

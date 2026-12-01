@@ -423,7 +423,7 @@ DEFAULT_JOBS = [
         "prompt": "Run the GOTCHI software sprint cycle using python3 /workspace/tools/sidecars.py gotchi_sprint --force. Execute the next open software issue on brockventures/gotchi or output [NO_REPLY] when idle.",
         "catchup_if_missed": False,
         "quiet_hours": [23, 7],
-        "model_override": "gemini-4-argon-medium"
+        "model_override": "gemini-4-neon-medium"
     },
     {
         "id": "agora_roguelike_engineer",

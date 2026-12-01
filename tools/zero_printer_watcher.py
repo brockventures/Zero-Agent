@@ -750,7 +750,7 @@ def evaluate_print_image(image_path: Path, completion: float = 0.0, timeout: flo
             res = subprocess.run(
                 [
                     "agy",
-                    "--model=gemini-3.8-flash-low",
+                    "--model=gemini-4-hydrogen-medium",
                     "--disable-slash-commands",
                     f"-p={prompt}"
                 ],

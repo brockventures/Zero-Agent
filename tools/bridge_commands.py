@@ -83,25 +83,33 @@ MODEL_ALIASES: dict[str, str] = {
     "neon-medium": "gemini-4-neon-medium",
     "neon-low": "gemini-4-neon-low",
     "neon-xhigh": "gemini-4-neon-xhigh",
-    "argon": "gemini-4-argon-high",
-    "argon-high": "gemini-4-argon-high",
-    "argon-med": "gemini-4-argon-medium",
-    "argon-medium": "gemini-4-argon-medium",
-    "argon-low": "gemini-4-argon-low",
+    "argon": "gemini-4-neon-high",
+    "argon-high": "gemini-4-neon-high",
+    "argon-med": "gemini-4-neon-medium",
+    "argon-medium": "gemini-4-neon-medium",
+    "argon-low": "gemini-4-hydrogen-medium",
     "hydrogen": "gemini-4-hydrogen-high",
     "hydrogen-high": "gemini-4-hydrogen-high",
     "hydrogen-med": "gemini-4-hydrogen-medium",
     "hydrogen-medium": "gemini-4-hydrogen-medium",
+    "hydrogen-low": "gemini-4-hydrogen-low",
     "hydrogen-xhigh": "gemini-4-hydrogen-xhigh",
-    "3.8": "gemini-3.8-flash-high",
+    "carbon": "gemini-4-carbon-high",
+    "carbon-high": "gemini-4-carbon-high",
+    "carbon-med": "gemini-4-carbon-medium",
+    "carbon-medium": "gemini-4-carbon-medium",
+    "carbon-low": "gemini-4-carbon-low",
+    "3.8": "gemini-4-hydrogen-high",
     "flash": "gemini-4-hydrogen-high",
-    "3.8-flash": "gemini-3.8-flash-high",
-    "3.8-flash-high": "gemini-3.8-flash-high",
-    "3.8-med": "gemini-3.8-flash-medium",
-    "3.8-medium": "gemini-3.8-flash-medium",
-    "3.8-lite": "gemini-3.8-flash-low",
-    "3.8-low": "gemini-3.8-flash-low",
-    "3.8-flash-low": "gemini-3.8-flash-low",
+    "flash-med": "gemini-4-hydrogen-medium",
+    "flash-medium": "gemini-4-hydrogen-medium",
+    "3.8-flash": "gemini-4-hydrogen-high",
+    "3.8-flash-high": "gemini-4-hydrogen-high",
+    "3.8-med": "gemini-4-hydrogen-medium",
+    "3.8-medium": "gemini-4-hydrogen-medium",
+    "3.8-lite": "gemini-4-hydrogen-medium",
+    "3.8-low": "gemini-4-hydrogen-medium",
+    "3.8-flash-low": "gemini-4-hydrogen-medium",
     "3.7": "gemini-3.7-flash-high",
     "3.7-flash": "gemini-3.7-flash-high",
     "3.7-flash-high": "gemini-3.7-flash-high",
@@ -110,7 +118,7 @@ MODEL_ALIASES: dict[str, str] = {
     "3.7-lite": "gemini-3.7-flash-low",
     "3.7-low": "gemini-3.7-flash-low",
     "3.7-flash-low": "gemini-3.7-flash-low",
-    "flash-low": "gemini-3.8-flash-low",
+    "flash-low": "gemini-4-hydrogen-medium",
     "3.5-lite": "gemini-3.7-flash-low",
     "3.5-flash-low": "gemini-3.7-flash-low",
     "3.5": "gemini-3.7-flash-medium",
@@ -863,7 +871,7 @@ async def handle_operator_command(
                 help_lines.append("**Available Models (live from the CLI):**")
                 help_lines.extend(f"- `{mid}` ({label})" for mid, label in available.items())
                 help_lines.append("")
-                help_lines.append("*Shortcuts:* `neon`, `neon-med`, `neon-low`, `neon-xhigh`, `argon`, `argon-med`, `argon-low`, `hydrogen`, `hydrogen-med`, `hydrogen-xhigh`, `flash`, `3.8-low`, `sonnet`, `sonnet-medium`, `opus`, `gpt`")
+                help_lines.append("*Shortcuts:* `neon`, `neon-med`, `neon-low`, `neon-xhigh`, `hydrogen`, `hydrogen-med`, `hydrogen-low`, `hydrogen-xhigh`, `carbon`, `carbon-med`, `carbon-low`, `flash`, `sonnet`, `sonnet-medium`, `opus`")
             else:
                 help_lines.append("⚠️ Could not fetch the live model list from the CLI. Try again in a moment.")
             help_lines.append("*Switch with:* `/model <name>` | *Set fallback with:* `/model fallback <name>`")
@@ -883,7 +891,7 @@ async def handle_operator_command(
             await msg.reply(f"🛟 Fallback model is `{get_fallback_model(available)}`. Set it with `/model fallback <name>`.")
             return True
 
-        resolved = resolve_model(name, available)
+        resolved = resolve_model(MODEL_ALIASES.get(name.lower(), name), available)
         if not resolved:
             valid = ", ".join(f"`{m}`" for m in available)
             await msg.reply(f"❌ `{name}` isn't a model the CLI knows. Valid models: {valid}")
