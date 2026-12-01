@@ -991,3 +991,214 @@ def test_check_brief_daemon_supervision_across_runtime_modes(
     assert res_reader["pid"] is None
     assert res_reader["restarted"] is False
     assert reader_wd_calls == [(None, {"dry_run": False})]
+
+
+def test_cli_propose_validates_writes_and_supersedes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from tools.brief.gate import BriefApprovalGate
+
+    state_dir = tmp_path / "state"
+    memory_dir = tmp_path / "memory"
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = memory_dir / "config.toml"
+    cfg_path.write_text(
+        "[gate]\nmax_proposal_ttl_seconds = 604800\n[safety]\ndry_run = true\n",
+        encoding="utf-8",
+    )
+
+    # 1. Valid gmail.create_draft with auto-generated ID and --urgent
+    rc_draft = cli.main(
+        [
+            "--config",
+            str(cfg_path),
+            "--state-dir",
+            str(state_dir),
+            "--memory-dir",
+            str(memory_dir),
+            "propose",
+            "--action",
+            "gmail.create_draft",
+            "--args-json",
+            json.dumps(
+                {
+                    "to": "parent@example.org",
+                    "subject": "Re: Practice Schedule",
+                    "body": "Sounds good, we will be there at 4pm PT.",
+                    "thread_id": "thread-123",
+                }
+            ),
+            "--reason",
+            "Draft reply confirming practice attendance.",
+            "--from-session",
+            "intake/gmail/thread-123",
+            "--expires-in-hours",
+            "24",
+            "--urgent",
+        ]
+    )
+    assert rc_draft == 0
+    draft_out = json.loads(capsys.readouterr().out)
+    assert draft_out["ok"] is True
+    assert draft_out["action"] == "gmail.create_draft"
+    assert draft_out["id"].startswith("prop-gmail-create_draft-")
+    assert draft_out["urgent"] is True
+    draft_path = Path(draft_out["path"])
+    assert draft_path.is_file()
+    assert draft_path.parent == state_dir / "proposals" / "pending"
+    exp_dt = datetime.fromisoformat(draft_out["expires_at"])
+    assert exp_dt.tzinfo is not None
+    assert exp_dt.astimezone(ZoneInfo("America/Los_Angeles")).utcoffset() == exp_dt.utcoffset()
+
+    # 2. Valid calendar.create with explicit ID and --supersedes
+    rc_cal = cli.main(
+        [
+            "--config",
+            str(cfg_path),
+            "--state-dir",
+            str(state_dir),
+            "--memory-dir",
+            str(memory_dir),
+            "propose",
+            "--id",
+            "prop-cal-revised-1",
+            "--action",
+            "calendar.create",
+            "--args-json",
+            json.dumps(
+                {
+                    "summary": "Dentist Appointment",
+                    "start": "2026-12-03T10:00:00-08:00",
+                    "end": "2026-12-03T11:00:00-08:00",
+                }
+            ),
+            "--reason",
+            "Owner moved dentist slot to 10am PT.",
+            "--from-session",
+            "intake/discord/brief",
+            "--supersedes",
+            draft_out["id"],
+        ]
+    )
+    assert rc_cal == 0
+    cal_out = json.loads(capsys.readouterr().out)
+    assert cal_out["ok"] is True
+    assert cal_out["id"] == "prop-cal-revised-1"
+    assert cal_out["supersedes_proposal_id"] == draft_out["id"]
+    written_cal = json.loads(Path(cal_out["path"]).read_text(encoding="utf-8"))
+    assert written_cal["supersedes_proposal_id"] == draft_out["id"]
+
+    # Verify both generated proposals pass BriefApprovalGate.scan_pending_proposals()
+    cfg = BriefConfig.load(config_path=cfg_path, state_dir=state_dir, memory_dir=memory_dir)
+    dismissed_cards: list[str] = []
+    gate = BriefApprovalGate(
+        cfg,
+        stage_card_fn=lambda **kw: {"decision_id": f"dec-{kw['payload']['proposal_id']}"},
+        dismiss_card_fn=lambda did, **_kw: dismissed_cards.append(did) or {"ok": True},
+    )
+    scan_res = gate.scan_pending_proposals()
+    assert scan_res["staged"] == 2
+    assert scan_res["rejected"] == 0
+    assert scan_res["superseded"] == 1
+    assert dismissed_cards == [f"dec-{draft_out['id']}"]
+
+    # 3. Validation failures exit non-zero cleanly without writing files
+    bad_cases = [
+        # Malformed JSON
+        [
+            "--action",
+            "calendar.create",
+            "--args-json",
+            "{not-json",
+            "--reason",
+            "r",
+            "--from-session",
+            "intake/discord/brief",
+        ],
+        # Non-object JSON
+        [
+            "--action",
+            "calendar.create",
+            "--args-json",
+            "[]",
+            "--reason",
+            "r",
+            "--from-session",
+            "intake/discord/brief",
+        ],
+        # Invalid action args (missing end, end <= start, missing required field)
+        [
+            "--action",
+            "gmail.create_draft",
+            "--args-json",
+            json.dumps({"to": "not-an-email", "subject": "Hi", "body": "Body"}),
+            "--reason",
+            "r",
+            "--from-session",
+            "intake/gmail/t1",
+        ],
+        # TTL <= 0 or exceeding max_proposal_ttl_seconds (168h)
+        [
+            "--action",
+            "calendar.update",
+            "--args-json",
+            json.dumps({"event_id": "evt-1", "summary": "New"}),
+            "--reason",
+            "r",
+            "--from-session",
+            "intake/discord/brief",
+            "--expires-in-hours",
+            "0",
+        ],
+        [
+            "--action",
+            "calendar.update",
+            "--args-json",
+            json.dumps({"event_id": "evt-1", "summary": "New"}),
+            "--reason",
+            "r",
+            "--from-session",
+            "intake/discord/brief",
+            "--expires-in-hours",
+            "200",
+        ],
+        # Self-superseding
+        [
+            "--id",
+            "prop-self-cli",
+            "--action",
+            "calendar.update",
+            "--args-json",
+            json.dumps({"event_id": "evt-1", "summary": "New"}),
+            "--reason",
+            "r",
+            "--from-session",
+            "intake/discord/brief",
+            "--supersedes",
+            "prop-self-cli",
+        ],
+    ]
+    before_files = set((state_dir / "proposals" / "pending").iterdir())
+    for bad_args in bad_cases:
+        rc_bad = cli.main(
+            [
+                "--config",
+                str(cfg_path),
+                "--state-dir",
+                str(state_dir),
+                "--memory-dir",
+                str(memory_dir),
+                "propose",
+                *bad_args,
+            ]
+        )
+        assert rc_bad == 1
+        err_payload = json.loads(capsys.readouterr().out)
+        assert err_payload["ok"] is False
+        assert err_payload["error"]
+    assert set((state_dir / "proposals" / "pending").iterdir()) == before_files
+

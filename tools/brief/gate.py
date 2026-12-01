@@ -39,6 +39,7 @@ GATE_STATUSES = (
     "executed",
     "edited_executed",
     "dismissed",
+    "superseded",
     "expired",
     "rejected",
     "tampered",
@@ -328,17 +329,32 @@ def _parse_expires_at(raw_value: Any, tz_name: str) -> tuple[float, str]:
 def write_proposal_atomic(
     proposals_pending_dir: Path | str,
     proposal_dict: Mapping[str, Any],
+    *,
+    supersedes_proposal_id: str | None = None,
 ) -> Path:
     """Atomically write a proposal JSON to `<id>.json.tmp` -> fsync -> `<id>.json`."""
     if not isinstance(proposal_dict, Mapping):
         raise TypeError("proposal_dict must be a mapping")
-    proposal_id = _validate_proposal_id(proposal_dict.get("id"))
+    payload = dict(proposal_dict)
+    proposal_id = _validate_proposal_id(payload.get("id"))
+
+    if supersedes_proposal_id is not None:
+        sup_id = _validate_proposal_id(supersedes_proposal_id)
+        if sup_id == proposal_id:
+            raise ValueError("supersedes_proposal_id cannot equal proposal id")
+        payload["supersedes_proposal_id"] = sup_id
+    elif "supersedes_proposal_id" in payload and payload["supersedes_proposal_id"] is not None:
+        sup_id = _validate_proposal_id(payload["supersedes_proposal_id"])
+        if sup_id == proposal_id:
+            raise ValueError("supersedes_proposal_id cannot equal proposal id")
+        payload["supersedes_proposal_id"] = sup_id
+
     pending_dir = Path(proposals_pending_dir)
     pending_dir.mkdir(parents=True, exist_ok=True)
 
     target_path = pending_dir / f"{proposal_id}.json"
     tmp_path = pending_dir / f"{proposal_id}.json.tmp"
-    serialized = json.dumps(dict(proposal_dict), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    serialized = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     try:
         with tmp_path.open("w", encoding="utf-8") as handle:
             handle.write(serialized)
@@ -563,8 +579,8 @@ class BriefGateStore:
         error: str | None = None,
         resolved_at: float | None = None,
     ) -> dict[str, Any] | None:
-        """Atomically transition a 'staged' proposal (e.g. dismissed/expired)."""
-        if new_status not in {"dismissed", "expired", "tampered", "failed"}:
+        """Atomically transition a 'staged' proposal (e.g. dismissed/superseded/expired)."""
+        if new_status not in {"dismissed", "superseded", "expired", "tampered", "failed"}:
             raise ValueError(f"Unsupported staged transition status: {new_status!r}")
         ts = time.time() if resolved_at is None else float(resolved_at)
         with self._tx() as conn:
@@ -878,6 +894,16 @@ def _default_stage_card(
     )
 
 
+def _default_dismiss_card(
+    decision_id: str,
+    *,
+    note: str = "",
+) -> dict[str, Any]:
+    from tools.forge import dismiss_decision
+
+    return dismiss_decision(decision_id, note=note)
+
+
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -1068,6 +1094,7 @@ class BriefApprovalGate:
         queue: BriefQueue | None = None,
         gate_store: BriefGateStore | None = None,
         stage_card_fn: Callable[..., dict[str, Any]] | None = None,
+        dismiss_card_fn: Callable[..., dict[str, Any]] | None = None,
         api_client: Any = None,
         now_fn: Callable[[], float] | None = None,
         budget_check_fn: Callable[[float], bool] | None = None,
@@ -1090,6 +1117,7 @@ class BriefApprovalGate:
         self.gate_store = gate_store or BriefGateStore(config.gate_db_path)
         self.gate_store.init_db()
         self._stage_card_fn = stage_card_fn or _default_stage_card
+        self._dismiss_card_fn = dismiss_card_fn or _default_dismiss_card
         self.api_client = api_client
         self._budget_check_fn = budget_check_fn
         self._alert_fn = alert_fn
@@ -1331,6 +1359,68 @@ class BriefApprovalGate:
             error=error_msg,
         )
 
+    def _supersede_prior_proposal(
+        self,
+        old_proposal_id: str,
+        *,
+        superseded_by: str,
+        now_ts: float,
+    ) -> dict[str, Any] | None:
+        """Transition a staged prior proposal to 'superseded', archive, dismiss card, and emit receipt."""
+        receipt_json = json.dumps(
+            {"superseded": True, "superseded_by": superseded_by},
+            sort_keys=True,
+        )
+        old_row = self.gate_store.transition_staged(
+            old_proposal_id,
+            new_status="superseded",
+            receipt_json=receipt_json,
+            error=None,
+            resolved_at=now_ts,
+        )
+        if old_row is None:
+            return None
+
+        pending_path = (
+            Path(old_row["source_path"])
+            if old_row.get("source_path")
+            else (self.config.proposals_pending_dir / f"{old_proposal_id}.json")
+        )
+        if not pending_path.is_file():
+            fallback_pending = self.config.proposals_pending_dir / f"{old_proposal_id}.json"
+            pending_path = fallback_pending if fallback_pending.is_file() else pending_path
+
+        archived_path = self._archive_file(pending_path, f"{old_proposal_id}.superseded.json")
+        if archived_path is not None:
+            self.gate_store.set_archived_path(old_proposal_id, archived_path)
+
+        old_decision_id = str(old_row.get("decision_id") or "").strip()
+        if old_decision_id:
+            try:
+                self._dismiss_card_fn(
+                    old_decision_id,
+                    note=f"Superseded by proposal {superseded_by}",
+                )
+            except Exception as exc:  # noqa: BLE001 - card dismissal must not abort gate scan
+                logger.warning(
+                    "Failed to dismiss superseded FORGE Decision Card %s for %s: %s",
+                    old_decision_id,
+                    old_proposal_id,
+                    exc,
+                )
+
+        self._emit_receipt(
+            proposal_id=old_proposal_id,
+            status="superseded",
+            action=str(old_row["action"]),
+            from_session=str(old_row["from_session"]),
+            reason=str(old_row["reason"]),
+            now_ts=now_ts,
+            receipt={"superseded_by": superseded_by},
+            note=f"Superseded by proposal {superseded_by}",
+        )
+        return old_row
+
     def scan_pending_proposals(self, now: float | None = None) -> dict[str, Any]:
         """Scan proposals/pending/*.json, validate schemas, snapshot hashes, and stage cards."""
         now_ts = float(self._now_fn() if now is None else now)
@@ -1342,16 +1432,19 @@ class BriefApprovalGate:
             "skipped_existing": 0,
             "rejected": 0,
             "expired": 0,
+            "superseded": 0,
             "deferred_quiet_hours": 0,
             "deferred_budget": 0,
             "staged_ids": [],
             "rejected_ids": [],
             "expired_ids": [],
+            "superseded_ids": [],
             "errors": [],
         }
         if not pending_dir.is_dir():
             return summary
 
+        deferred_supersedes: list[tuple[str, str]] = []
         entries = sorted(pending_dir.iterdir(), key=lambda p: p.name)
         for entry in entries:
             if not entry.is_file():
@@ -1474,9 +1567,21 @@ class BriefApprovalGate:
             # Validate remaining schema & strict action allowlist
             validation_error: str | None = None
             normalized_args: dict[str, Any] | None = None
+            supersedes_proposal_id: str | None = None
             max_ttl = float(self.config.gate_max_proposal_ttl_seconds)
 
-            if (expires_ts - now_ts) > max_ttl:
+            raw_supersedes = data.get("supersedes_proposal_id")
+            if raw_supersedes is not None:
+                try:
+                    supersedes_proposal_id = _validate_proposal_id(raw_supersedes)
+                    if supersedes_proposal_id == proposal_id:
+                        validation_error = "supersedes_proposal_id cannot equal proposal id."
+                except (TypeError, ValueError) as exc:
+                    validation_error = f"Invalid supersedes_proposal_id: {exc}"
+
+            if validation_error is not None:
+                pass
+            elif (expires_ts - now_ts) > max_ttl:
                 validation_error = (
                     f"expires_at exceeds gate_max_proposal_ttl_seconds ({int(max_ttl)}s)."
                 )
@@ -1603,6 +1708,19 @@ class BriefApprovalGate:
             if decision_id:
                 self.gate_store.update_decision_id(proposal_id, decision_id)
 
+            if supersedes_proposal_id is not None:
+                if self.gate_store.has_proposal(supersedes_proposal_id):
+                    superseded_row = self._supersede_prior_proposal(
+                        supersedes_proposal_id,
+                        superseded_by=proposal_id,
+                        now_ts=now_ts,
+                    )
+                    if superseded_row is not None:
+                        summary["superseded"] += 1
+                        summary["superseded_ids"].append(supersedes_proposal_id)
+                else:
+                    deferred_supersedes.append((proposal_id, supersedes_proposal_id))
+
             self._record_proactive_send(
                 now_ts,
                 urgent=urgent,
@@ -1611,6 +1729,16 @@ class BriefApprovalGate:
             )
             summary["staged"] += 1
             summary["staged_ids"].append(proposal_id)
+
+        for new_pid, old_pid in deferred_supersedes:
+            superseded_row = self._supersede_prior_proposal(
+                old_pid,
+                superseded_by=new_pid,
+                now_ts=now_ts,
+            )
+            if superseded_row is not None:
+                summary["superseded"] += 1
+                summary["superseded_ids"].append(old_pid)
 
         return summary
 

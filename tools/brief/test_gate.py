@@ -1375,3 +1375,145 @@ def test_gate_runtime_mode_skips_inbox_db_and_spools_atomic_receipts(tmp_path: P
     assert all_gate.queue is not None
     assert all_cfg.db_path.is_file()
 
+
+def test_write_proposal_atomic_and_scan_superseding_lifecycle(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path, dry_run=True)
+    now_ts = _ts_pt(2026, 11, 24, 11, 0)
+
+    # 1. write_proposal_atomic validates supersedes_proposal_id and rejects self-supersede
+    with pytest.raises(ValueError):
+        write_proposal_atomic(
+            cfg.proposals_pending_dir,
+            _sample_create_proposal("prop-self"),
+            supersedes_proposal_id="prop-self",
+        )
+    with pytest.raises(ValueError):
+        write_proposal_atomic(
+            cfg.proposals_pending_dir,
+            _sample_create_proposal("prop-bad-sup"),
+            supersedes_proposal_id="../escape",
+        )
+
+    # 2. Invalid supersedes_proposal_id on disk is rejected and archived
+    bad_sup = _sample_create_proposal("prop-invalid-sup-file")
+    bad_sup["supersedes_proposal_id"] = "prop-invalid-sup-file"
+    bad_file = cfg.proposals_pending_dir / "prop-invalid-sup-file.json"
+    bad_file.parent.mkdir(parents=True, exist_ok=True)
+    bad_file.write_text(json.dumps(bad_sup), encoding="utf-8")
+
+    dismissed_cards: list[tuple[str, str]] = []
+    fail_stage_ids: set[str] = set()
+
+    def _stage(**kw: Any) -> dict[str, Any]:
+        pid = kw["payload"]["proposal_id"]
+        if pid in fail_stage_ids:
+            raise RuntimeError(f"boom staging {pid}")
+        return {"decision_id": f"dec-{pid}"}
+
+    def _dismiss(decision_id: str, *, note: str = "") -> dict[str, Any]:
+        dismissed_cards.append((decision_id, note))
+        return {"ok": True, "decision_id": decision_id, "status": "dismissed"}
+
+    gate = BriefApprovalGate(
+        cfg,
+        stage_card_fn=_stage,
+        dismiss_card_fn=_dismiss,
+        now_fn=lambda: now_ts,
+    )
+
+    bad_res = gate.scan_pending_proposals(now=now_ts)
+    assert bad_res["rejected"] == 1
+    assert bad_res["rejected_ids"] == ["prop-invalid-sup-file"]
+    assert (cfg.proposals_archive_dir / "prop-invalid-sup-file.rejected.json").is_file()
+
+    # 3. Stage initial proposal prop-sup-old
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        _sample_create_proposal(
+            "prop-sup-old",
+            expires_at="2026-11-26T18:00:00-08:00",
+            summary="Original Meeting",
+        ),
+    )
+    res1 = gate.scan_pending_proposals(now=now_ts + 10)
+    assert res1["staged"] == 1
+    assert res1["superseded"] == 0
+
+    # 4. If staging the new superseding proposal fails, prior proposal stays staged (rollback-safe)
+    fail_stage_ids.add("prop-sup-fail")
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        _sample_create_proposal(
+            "prop-sup-fail",
+            expires_at="2026-11-26T18:00:00-08:00",
+            summary="Failed Revision",
+        ),
+        supersedes_proposal_id="prop-sup-old",
+    )
+    res_fail = gate.scan_pending_proposals(now=now_ts + 20)
+    assert res_fail["staged"] == 0
+    assert res_fail["superseded"] == 0
+    assert len(res_fail["errors"]) == 1
+    assert dismissed_cards == []
+    old_row_still_staged = gate.gate_store.get_proposal("prop-sup-old")
+    assert old_row_still_staged is not None and old_row_still_staged["status"] == "staged"
+    assert gate.gate_store.get_proposal("prop-sup-fail") is None
+    (cfg.proposals_pending_dir / "prop-sup-fail.json").unlink()
+
+    # 5. Successful staging of prop-sup-new supersedes prop-sup-old cleanly without dismissal strikes
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        _sample_create_proposal(
+            "prop-sup-new",
+            expires_at="2026-11-26T18:00:00-08:00",
+            summary="Revised Meeting",
+        ),
+        supersedes_proposal_id="prop-sup-old",
+    )
+    res2 = gate.scan_pending_proposals(now=now_ts + 30)
+    assert res2["staged"] == 1
+    assert res2["staged_ids"] == ["prop-sup-new"]
+    assert res2["superseded"] == 1
+    assert res2["superseded_ids"] == ["prop-sup-old"]
+
+    old_row = gate.gate_store.get_proposal("prop-sup-old")
+    new_row = gate.gate_store.get_proposal("prop-sup-new")
+    assert old_row is not None and old_row["status"] == "superseded"
+    assert new_row is not None and new_row["status"] == "staged"
+    assert json.loads(old_row["receipt_json"])["superseded_by"] == "prop-sup-new"
+    assert (cfg.proposals_archive_dir / "prop-sup-old.superseded.json").is_file()
+    assert not (cfg.proposals_pending_dir / "prop-sup-old.json").exists()
+    assert dismissed_cards == [("dec-prop-sup-old", "Superseded by proposal prop-sup-new")]
+
+    # Superseded receipt emitted and zero dismissal strikes recorded
+    assert gate.queue is not None
+    receipts = _fetch_internal_events(gate.queue)
+    sup_ev = next(
+        ev for ev in receipts if ev["external_id"] == "gate-receipt:prop-sup-old:superseded"
+    )
+    assert "superseded" in sup_ev["body"]
+    assert "prop-sup-new" in sup_ev["body"]
+    with gate.gate_store._tx() as conn:
+        strike_cnt = conn.execute("SELECT COUNT(*) FROM brief_dismissal_strikes").fetchone()[0]
+    assert strike_cnt == 0
+
+    status_counts = gate.get_gate_status(now=now_ts + 40)
+    assert status_counts["superseded"] == 1
+    assert status_counts["staged"] == 1
+
+    # 6. Superseding an already non-staged proposal does not fail or double-dismiss
+    assert gate.dismiss_proposal("prop-sup-new", now=now_ts + 50)["ok"] is True
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        _sample_create_proposal(
+            "prop-sup-after-dismiss",
+            expires_at="2026-11-26T18:00:00-08:00",
+        ),
+        supersedes_proposal_id="prop-sup-new",
+    )
+    res3 = gate.scan_pending_proposals(now=now_ts + 60)
+    assert res3["staged"] == 1
+    assert res3["superseded"] == 0
+    assert len(dismissed_cards) == 1
+
+

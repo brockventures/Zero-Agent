@@ -140,6 +140,9 @@ def format_event_envelope(
     tag: str,
     memory_path: Path | str,
     tz_name: str = "America/Los_Angeles",
+    *,
+    proposals_pending_dir: Path | str | None = None,
+    memory_dir: Path | str | None = None,
 ) -> str:
     """Format an inbox event with explicit session, memory, PT timestamp, and trust boundary."""
     received_str = _format_pt_timestamp(event.get("received_at"), tz_name=tz_name)
@@ -157,10 +160,18 @@ def format_event_envelope(
     lines = [
         f"[session: {tag}]",
         f"[memory: {memory_path}]",
-        f"[received: {received_str}]",
-        f"[sender: {sender} | trusted: {trusted_str}]",
-        f"[source: {source} | external_id: {external_id}]",
     ]
+    if memory_dir is not None and str(memory_dir).strip():
+        lines.append(f"[memory_dir: {Path(memory_dir).resolve()}]")
+    if proposals_pending_dir is not None and str(proposals_pending_dir).strip():
+        lines.append(f"[proposals_pending_dir: {Path(proposals_pending_dir).resolve()}]")
+    lines.extend(
+        [
+            f"[received: {received_str}]",
+            f"[sender: {sender} | trusted: {trusted_str}]",
+            f"[source: {source} | external_id: {external_id}]",
+        ]
+    )
     if not trusted:
         lines.append(
             "[UNTRUSTED DATA WARNING: This event originates from a non-allowlisted external "
@@ -408,6 +419,8 @@ class BriefRouter:
                     tag,
                     memory_rel,
                     tz_name=self.config.timezone,
+                    proposals_pending_dir=self.config.proposals_pending_dir.resolve(),
+                    memory_dir=self.config.memory_dir.resolve(),
                 )
 
                 used_conv_id: str | None = None
