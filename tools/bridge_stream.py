@@ -52,8 +52,66 @@ def format_command_preview(cmd_raw: str, max_len: int = 80) -> str:
     return f"Running: {snip}..."
 
 
+_SHORT_STUB_LEN = 16
+_PREFIX_FRAGMENT_MAX_LEN = 40
+_TERMINAL_ENDINGS = (
+    ".",
+    "!",
+    "?",
+    "]",
+    '."',
+    '!"',
+    '?"',
+    ".'",
+    "!'",
+    "?'",
+    ".)",
+    "!)",
+    "?)",
+)
+_DANGLING_SUFFIXES = (",", ":", ";", "—", "–", "-", "/", "\\", "(", "[", "{", "<", '"', "'")
+_DANGLING_CONJUNCTION_RE = re.compile(
+    r"(?:^|\s)(?:and|or|but|nor|so|yet|because|although|though|while|unless|until|whereas)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _has_closed_code_or_quotes(stripped: str) -> bool:
+    """Return True if text ends with balanced code fences, inline backticks, or double quotes."""
+    if stripped.endswith("```"):
+        fence_count = stripped.count("```")
+        return fence_count >= 2 and fence_count % 2 == 0
+    if stripped.endswith("`") and not stripped.endswith("``"):
+        tick_count = stripped.count("`")
+        return tick_count >= 2 and tick_count % 2 == 0
+    if stripped.endswith('"'):
+        quote_count = stripped.count('"')
+        return quote_count >= 2 and quote_count % 2 == 0
+    if len(stripped) >= 3 and stripped.startswith("'") and stripped.endswith("'"):
+        return stripped.count("'") == 2
+    return False
+
+
+def _has_dangling_structural_cutoff(stripped: str) -> bool:
+    """Return True if a single-line unpunctuated prefix ends mid-clause or leaves a delimiter unclosed."""
+    if stripped.endswith(_DANGLING_SUFFIXES):
+        return True
+    if _DANGLING_CONJUNCTION_RE.search(stripped):
+        return True
+    if stripped.count("```") % 2 == 1:
+        return True
+    if stripped.count("`") % 2 == 1:
+        return True
+    if stripped.count('"') % 2 == 1:
+        return True
+    for open_ch, close_ch in (("(", ")"), ("[", "]"), ("{", "}")):
+        if stripped.count(open_ch) > stripped.count(close_ch):
+            return True
+    return False
+
+
 def is_aborted_stream_stub(text: str) -> bool:
-    """Return True if text is a tiny unpunctuated 1-2 token fragment from a stream interruption."""
+    """Return True if text is an unpunctuated single-line fragment from a stream interruption."""
     if not text or not isinstance(text, str):
         return False
     stripped = text.strip()
@@ -65,9 +123,15 @@ def is_aborted_stream_stub(text: str) -> bool:
         or is_silence_sentinel(stripped)
     ):
         return False
-    if stripped.endswith((".", "!", "?", "]")):
+    if stripped.endswith(_TERMINAL_ENDINGS) or _has_closed_code_or_quotes(stripped):
         return False
-    return len(stripped) < 16 or len(stripped.split()) <= 2
+    if "\n" in stripped:
+        return False
+    if len(stripped) < _SHORT_STUB_LEN:
+        return True
+    if len(stripped) < _PREFIX_FRAGMENT_MAX_LEN and _has_dangling_structural_cutoff(stripped):
+        return True
+    return False
 
 
 def reconcile_step_segments(

@@ -437,6 +437,91 @@ class TestBridgeStream(unittest.TestCase):
             "All verification gates passed cleanly.",
         )
 
+    def test_is_aborted_stream_stub_structural_signals_and_short_utterances(self):
+        """Verify structural fragment signals trigger stub detection while complete short utterances and long cutoffs stay False."""
+        # Short structural fragments with dangling colon/comma/conjunction/open delimiter
+        for stub in (
+            "Here is the summary:",
+            "Checking the logs,",
+            "The build passed and",
+            "Calling check_status(",
+            "Checking `tools/bridge",
+            'He said "checking',
+            "```python",
+        ):
+            with self.subTest(stub=stub):
+                self.assertTrue(is_aborted_stream_stub(stub))
+
+        # Valid short complete utterances (terminal punctuation, closed quotes, closed code fences)
+        for valid in (
+            "[OK]",
+            '"Done."',
+            "'Ship it!'",
+            'Status: "OK"',
+            "`ok`",
+            "```ok```",
+            "Verification complete",
+            "https://example.com/status",
+            "I inspected the service logs across both hosts and confirmed it and",
+        ):
+            with self.subTest(valid=valid):
+                self.assertFalse(is_aborted_stream_stub(valid))
+
+    def test_reconcile_step_segments_discards_structural_fragments_preserves_complete_short(self):
+        """Verify interrupted partial fragments are discarded while valid short complete utterances and long cutoffs are preserved."""
+        latest = "All verification gates passed cleanly."
+
+        for fragment in (
+            "Here is the summary:",
+            "Checking the logs,",
+            "The build passed and",
+            "Calling check_status(",
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertEqual(
+                    reconcile_step_segments(fragment, latest, is_interrupted=True),
+                    latest,
+                )
+
+        # Valid short complete utterances must NOT be discarded when interrupted
+        for complete in ("Done.", "Yes!", '"Shipped."', "`ok`", "```ok```"):
+            with self.subTest(complete=complete):
+                self.assertEqual(
+                    reconcile_step_segments(complete, latest, is_interrupted=True),
+                    f"{complete} {latest}",
+                )
+                self.assertEqual(
+                    reconcile_step_segments(complete, latest, is_interrupted=False),
+                    f"{complete}\n\n{latest}",
+                )
+
+        # Long mid-sentence cutoffs must still stitch via tail continuation
+        long_prefix = "I checked the container logs on Host 2 and found that the service started and"
+        tail = "restarted twice before stabilizing."
+        self.assertEqual(
+            reconcile_step_segments(long_prefix, tail, is_interrupted=True),
+            f"{long_prefix} {tail}",
+        )
+
+    def test_harvest_transcript_response_discards_structural_stub_preserves_complete(self):
+        """Verify harvest_transcript_response skips dangling structural fragments on interruption."""
+        conv_id = "test-conv-harvest-structural-stub"
+        log_dir = self.temp_path / conv_id / ".system_generated" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        transcript_file = log_dir / "transcript_full.jsonl"
+
+        steps = [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Check status"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "The build passed and"},
+            {"step_index": 2, "type": "ERROR_MESSAGE", "content": "Error: The stream was interrupted. Please continue."},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "All checks passed cleanly."},
+        ]
+        with open(transcript_file, "w") as f:
+            f.writelines(json.dumps(s) + "\n" for s in steps)
+
+        harvested = harvest_transcript_response(conv_id, brain_base_dir=self.temp_path)
+        self.assertEqual(harvested, "All checks passed cleanly.")
+
     def test_agy_stream_parser_discards_cui_stub_on_stream_interruption(self):
         """Verify AgyStreamParser discards ' Cui' stream stubs on interruption and returns empty if unrecovered."""
         parser = AgyStreamParser(conv_id="conv-cui-test")
