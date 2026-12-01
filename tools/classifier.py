@@ -8,6 +8,11 @@ import sys
 import threading
 import time
 
+try:
+    from tools.bridge_models import get_tier_model
+except ImportError:
+    from bridge_models import get_tier_model
+
 PEER_SNOWFLAKE_TAGS = [
     r"<@!?1468012353206354197>",  # Amos
     r"<@!?1492043459618537492>",  # Marvin
@@ -258,7 +263,7 @@ class WarmClassifierDaemon:
             "agy",
             "--input-format=stream-json",
             "--output-format=stream-json",
-            "--model=gemini-4-hydrogen-medium",
+            f"--model={get_tier_model('fast')}",
             "--disable-slash-commands",
             "--print-timeout=4h",
             "--print=",
@@ -598,7 +603,7 @@ def score_relevance_with_reaction(
         res = subprocess.run(
             [
                 "agy",
-                "--model=gemini-4-hydrogen-medium",
+                f"--model={get_tier_model('fast')}",
                 "--disable-slash-commands",
                 f"-p={prompt}",
             ],

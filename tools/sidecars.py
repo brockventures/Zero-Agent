@@ -969,9 +969,10 @@ def _triage_unread_emails(messages: list[dict]) -> tuple[list[str], list[str], l
         f"}}"
     )
     try:
+        from tools.bridge_models import get_tier_model
         from tools.llm_sidecar import _is_test_fast_mode, get_sidecar_model
         if not _is_test_fast_mode():
-            triage_model = get_sidecar_model("nightly_triage", "gemini-4-hydrogen-medium")
+            triage_model = get_sidecar_model("nightly_triage", get_tier_model("fast"))
             res = subprocess.run(
                 ["agy", f"--model={triage_model}", "--disable-slash-commands", f"-p={prompt}"],
                 capture_output=True, text=True, timeout=25

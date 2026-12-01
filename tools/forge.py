@@ -63,6 +63,19 @@ TOOLS_DIR = WORKSPACE_DIR / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.append(str(TOOLS_DIR))
 
+try:
+    from tools.bridge_models import (
+        MODEL_TIER_FAST,
+        MODEL_TIER_HIGH,
+        MODEL_TIER_MEDIUM,
+    )
+except ImportError:
+    from bridge_models import (
+        MODEL_TIER_FAST,
+        MODEL_TIER_HIGH,
+        MODEL_TIER_MEDIUM,
+    )
+
 DATA_DIR = WORKSPACE_DIR / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 FORGE_LOGS_DIR = DATA_DIR / "forge_logs"
@@ -117,9 +130,9 @@ BASEBALL_CHANNEL_ID = 1548196929308065893
 OWNER_USER_ID = int(os.getenv("DISCORD_OWNER_ID", "179407724335988736"))
 
 DEFAULT_WORKER_MODEL = "gemini-4-hydrogen-high"
-ESCALATION_WORKER_MODEL = "gemini-4-neon-medium"
-FINAL_ESCALATION_WORKER_MODEL = "gemini-4-neon-high"
-PREFLIGHT_ARCHITECT_MODEL = "gemini-4-neon-medium"
+ESCALATION_WORKER_MODEL = MODEL_TIER_MEDIUM
+FINAL_ESCALATION_WORKER_MODEL = MODEL_TIER_HIGH
+PREFLIGHT_ARCHITECT_MODEL = MODEL_TIER_MEDIUM
 CORE_INFRA_PREFLIGHT_PATHS = (
     "tools/bridge",
     "tools/forge.py",
@@ -136,22 +149,28 @@ AUTO_DEPLOY_REPO_HOOKS: dict[str, dict[str, Any]] = {
 DEFAULT_LEASE_TTL_SECONDS = 300.0
 
 WORKER_MODEL_FALLBACK_MAP: dict[str, str] = {
-    "gemini-3.8-flash-high": "gemini-4-hydrogen-high",
-    "gemini-3.8-flash-medium": "gemini-4-hydrogen-high",
-    "gemini-3.8-flash-low": "gemini-4-hydrogen-high",
-    "gemini-3.8-flash": "gemini-4-hydrogen-high",
-    "gemini-4-hydrogen-medium": "gemini-4-hydrogen-high",
-    "gemini-4-hydrogen-high": "gemini-4-neon-medium",
-    "gemini-4-hydrogen-xhigh": "gemini-4-neon-medium",
-    "gemini-4-neon-low": "gemini-4-neon-medium",
-    "gemini-4-neon-medium": "gemini-4-neon-high",
+    "gemini-3.8-flash-high": DEFAULT_WORKER_MODEL,
+    "gemini-3.8-flash-medium": DEFAULT_WORKER_MODEL,
+    "gemini-3.8-flash-low": DEFAULT_WORKER_MODEL,
+    "gemini-3.8-flash": DEFAULT_WORKER_MODEL,
+    "gemini-4-hydrogen-medium": DEFAULT_WORKER_MODEL,
+    "gemini-4-hydrogen-high": ESCALATION_WORKER_MODEL,
+    "gemini-4-hydrogen-xhigh": ESCALATION_WORKER_MODEL,
+    "gemini-4-neon-low": ESCALATION_WORKER_MODEL,
+    "gemini-4-neon-medium": FINAL_ESCALATION_WORKER_MODEL,
     "gemini-4-neon-high": "gemini-4-carbon-high",
-    "gemini-4-neon-xhigh": "gemini-4-neon-high",
-    "gemini-4-argon-low": "gemini-4-neon-medium",
-    "gemini-4-argon-medium": "gemini-4-neon-medium",
-    "gemini-4-argon-high": "gemini-4-neon-high",
-    "gemini-4-carbon-high": "gemini-4-neon-high",
+    "gemini-4-neon-xhigh": FINAL_ESCALATION_WORKER_MODEL,
+    "gemini-4-argon-low": ESCALATION_WORKER_MODEL,
+    "gemini-4-argon-medium": ESCALATION_WORKER_MODEL,
+    "gemini-4-argon-high": FINAL_ESCALATION_WORKER_MODEL,
+    "gemini-4-carbon-high": FINAL_ESCALATION_WORKER_MODEL,
 }
+if MODEL_TIER_FAST not in WORKER_MODEL_FALLBACK_MAP:
+    WORKER_MODEL_FALLBACK_MAP[MODEL_TIER_FAST] = DEFAULT_WORKER_MODEL
+if MODEL_TIER_MEDIUM not in WORKER_MODEL_FALLBACK_MAP:
+    WORKER_MODEL_FALLBACK_MAP[MODEL_TIER_MEDIUM] = FINAL_ESCALATION_WORKER_MODEL
+if MODEL_TIER_HIGH not in WORKER_MODEL_FALLBACK_MAP:
+    WORKER_MODEL_FALLBACK_MAP[MODEL_TIER_HIGH] = "gemini-4-carbon-high"
 
 
 _LEGACY_FLASH_PREFIXES = (
@@ -189,6 +208,7 @@ def resolve_worker_model_for_attempt(
         return FINAL_ESCALATION_WORKER_MODEL
     if attempt >= 2 and clean_base in (
         DEFAULT_WORKER_MODEL,
+        MODEL_TIER_FAST,
         "gemini-4-hydrogen-medium",
         "gemini-4-hydrogen-xhigh",
         "gemini-4-neon-low",

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Tests for tools/bridge_models.py (live model registry, alias resolution, fallback)."""
 
+import importlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -227,6 +229,84 @@ class TestFallback(unittest.TestCase):
         self.assertNotIn(1549555629222404096, bs.CRAB_CAVERN_CHANNEL_IDS)
         # Unpinned channel falls back to global default (None override)
         self.assertIsNone(bm.get_channel_model_override(999999999999999999, "random-unpinned"))
+
+
+class TestGlobalModelTiers(unittest.TestCase):
+    def test_default_tier_constants_and_helper(self):
+        with patch.dict(
+            os.environ,
+            {
+                "ZERO_MODEL_TIER_FAST": "",
+                "ZERO_MODEL_TIER_MEDIUM": "",
+                "ZERO_MODEL_TIER_HIGH": "",
+                "ZERO_MODEL_TIER_IMAGE": "",
+            },
+            clear=False,
+        ):
+            self.assertEqual(bm.MODEL_TIER_FAST, "gemini-4-hydrogen-medium")
+            self.assertEqual(bm.MODEL_TIER_MEDIUM, "gemini-4-neon-medium")
+            self.assertEqual(bm.MODEL_TIER_HIGH, "gemini-4-neon-high")
+            self.assertEqual(bm.MODEL_TIER_IMAGE, "gemini-4-hydrogen-medium")
+
+            self.assertEqual(bm.get_tier_model("fast"), "gemini-4-hydrogen-medium")
+            self.assertEqual(bm.get_tier_model("FAST"), "gemini-4-hydrogen-medium")
+            self.assertEqual(bm.get_tier_model("MODEL_TIER_FAST"), "gemini-4-hydrogen-medium")
+            self.assertEqual(bm.get_tier_model("medium"), "gemini-4-neon-medium")
+            self.assertEqual(bm.get_tier_model("med"), "gemini-4-neon-medium")
+            self.assertEqual(bm.get_tier_model("high"), "gemini-4-neon-high")
+            self.assertEqual(bm.get_tier_model("image"), "gemini-4-hydrogen-medium")
+            self.assertEqual(bm.get_tier_model("unknown", default="custom-fallback"), "custom-fallback")
+            self.assertEqual(bm.get_tier_model("unknown"), "gemini-4-hydrogen-medium")
+
+    def test_runtime_and_import_env_overrides(self):
+        with patch.dict(
+            os.environ,
+            {
+                "ZERO_MODEL_TIER_FAST": "custom-fast-1",
+                "ZERO_MODEL_TIER_MEDIUM": "custom-med-1",
+                "ZERO_MODEL_TIER_HIGH": "custom-high-1",
+                "ZERO_MODEL_TIER_IMAGE": "custom-img-1",
+            },
+            clear=False,
+        ):
+            self.assertEqual(bm.get_tier_model("fast"), "custom-fast-1")
+            self.assertEqual(bm.get_tier_model("medium"), "custom-med-1")
+            self.assertEqual(bm.get_tier_model("high"), "custom-high-1")
+            self.assertEqual(bm.get_tier_model("image"), "custom-img-1")
+
+            import tools.llm_sidecar as ls
+            with patch.object(bm, "preflight_model", side_effect=lambda m: (m, None)):
+                self.assertEqual(ls.get_sidecar_model("nightly_triage"), "custom-fast-1")
+                self.assertEqual(ls.get_sidecar_model("quant_daily_sweep"), "custom-med-1")
+                self.assertEqual(ls.get_sidecar_model("kalshi_paper_bot"), "custom-high-1")
+
+            try:
+                reloaded = importlib.reload(bm)
+                self.assertEqual(reloaded.MODEL_TIER_FAST, "custom-fast-1")
+                self.assertEqual(reloaded.MODEL_TIER_MEDIUM, "custom-med-1")
+                self.assertEqual(reloaded.MODEL_TIER_HIGH, "custom-high-1")
+                self.assertEqual(reloaded.MODEL_TIER_IMAGE, "custom-img-1")
+            finally:
+                os.environ.pop("ZERO_MODEL_TIER_FAST", None)
+                os.environ.pop("ZERO_MODEL_TIER_MEDIUM", None)
+                os.environ.pop("ZERO_MODEL_TIER_HIGH", None)
+                os.environ.pop("ZERO_MODEL_TIER_IMAGE", None)
+                importlib.reload(bm)
+
+    def test_downstream_modules_wired_to_tiers(self):
+        import tools.forge as forge_mod
+        import tools.gemini_image as gi
+        import tools.llm_sidecar as ls
+
+        self.assertEqual(gi.SUBSCRIPTION_MODEL, bm.MODEL_TIER_IMAGE)
+        self.assertEqual(gi.MODEL_CASCADE, ["gemini-3.1-flash-image", "gemini-3.1-flash-image-preview"])
+        self.assertEqual(ls.SIDECAR_MODEL_MAP["kalshi_paper_bot"], bm.MODEL_TIER_HIGH)
+        self.assertEqual(ls.SIDECAR_MODEL_MAP["quant_daily_sweep"], bm.MODEL_TIER_MEDIUM)
+        self.assertEqual(ls.SIDECAR_MODEL_MAP["nightly_triage"], bm.MODEL_TIER_FAST)
+        self.assertEqual(ls.SIDECAR_MODEL_MAP["resident_agents_seeding"], bm.MODEL_TIER_FAST)
+        self.assertEqual(forge_mod.ESCALATION_WORKER_MODEL, bm.MODEL_TIER_MEDIUM)
+        self.assertEqual(forge_mod.FINAL_ESCALATION_WORKER_MODEL, bm.MODEL_TIER_HIGH)
+        self.assertEqual(forge_mod.PREFLIGHT_ARCHITECT_MODEL, bm.MODEL_TIER_MEDIUM)
 
 
 if __name__ == "__main__":

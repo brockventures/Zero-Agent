@@ -15,6 +15,7 @@ changes over time (models are added and retired). This module keeps the bridge h
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -23,6 +24,54 @@ from pathlib import Path
 DEFAULT_FALLBACK_MODEL = "claude-sonnet-5-5-medium"
 CACHE_TTL_SECONDS = 600
 FORCED_REFRESH_MIN_AGE_SECONDS = 60
+
+DEFAULT_MODEL_TIER_FAST = "gemini-4-hydrogen-medium"
+DEFAULT_MODEL_TIER_MEDIUM = "gemini-4-neon-medium"
+DEFAULT_MODEL_TIER_HIGH = "gemini-4-neon-high"
+DEFAULT_MODEL_TIER_IMAGE = "gemini-4-hydrogen-medium"
+
+MODEL_TIER_FAST: str = os.environ.get("ZERO_MODEL_TIER_FAST", "").strip() or DEFAULT_MODEL_TIER_FAST
+MODEL_TIER_MEDIUM: str = os.environ.get("ZERO_MODEL_TIER_MEDIUM", "").strip() or DEFAULT_MODEL_TIER_MEDIUM
+MODEL_TIER_HIGH: str = os.environ.get("ZERO_MODEL_TIER_HIGH", "").strip() or DEFAULT_MODEL_TIER_HIGH
+MODEL_TIER_IMAGE: str = os.environ.get("ZERO_MODEL_TIER_IMAGE", "").strip() or DEFAULT_MODEL_TIER_IMAGE
+
+_TIER_ENV_MAP: dict[str, str] = {
+    "fast": "ZERO_MODEL_TIER_FAST",
+    "medium": "ZERO_MODEL_TIER_MEDIUM",
+    "high": "ZERO_MODEL_TIER_HIGH",
+    "image": "ZERO_MODEL_TIER_IMAGE",
+}
+
+
+def get_tier_model(tier: str, default: str | None = None) -> str:
+    """Resolve the canonical model ID for a global tier ('fast', 'medium', 'high', 'image').
+
+    Checks runtime ZERO_MODEL_TIER_<TIER> environment overrides first, then falls back
+    to the module-level MODEL_TIER_<TIER> constant (or FAST when `tier` is unknown
+    and no explicit `default` is provided).
+    """
+    key = str(tier or "").strip().lower()
+    if key.startswith("model_tier_"):
+        key = key[len("model_tier_"):]
+    elif key.startswith("tier_"):
+        key = key[len("tier_"):]
+    if key == "med":
+        key = "medium"
+
+    if key in _TIER_ENV_MAP:
+        env_val = os.environ.get(_TIER_ENV_MAP[key], "").strip()
+        if env_val:
+            return env_val
+        return {
+            "fast": MODEL_TIER_FAST,
+            "medium": MODEL_TIER_MEDIUM,
+            "high": MODEL_TIER_HIGH,
+            "image": MODEL_TIER_IMAGE,
+        }[key]
+
+    if default is not None:
+        return default
+    return os.environ.get("ZERO_MODEL_TIER_FAST", "").strip() or MODEL_TIER_FAST
 
 MODEL_ERROR_RE = re.compile(r"invalid model selection|not recognized as a known model", re.IGNORECASE)
 
@@ -285,36 +334,36 @@ def set_fallback_model(model_id: str) -> None:
         json.dump(cfg, f, indent=2)
 
 CHANNEL_MODEL_OVERRIDES: dict[int, str] = {
-    # Tier 1: Gemini 4 Neon (High) — Heavy Engineering, Hardware/CAD & Escalations
-    1555973316752449576: "gemini-4-neon-high",      # #3d-print
-    1544953279664889888: "gemini-4-neon-high",      # #zero-ops / #harness-management
-    1548196930788524094: "gemini-4-neon-high",      # #projects
-    1551465050072416286: "gemini-4-neon-high",      # #side-project
-    1561509863018856468: "gemini-4-neon-high",      # #gotchi
-    1552732003076669460: "gemini-4-neon-high",      # #mirrormere
-    1562899941595160657: "gemini-4-neon-high",      # #forge
-    # Tier 2: Gemini 4 Neon (Medium) — Domain & Household Ops
-    1548196929308065893: "gemini-4-neon-medium",    # #baseball
-    1544955532765560924: "gemini-4-neon-medium",    # #finances
-    1550577910757458015: "gemini-4-neon-medium",    # #vault
-    1544953275877556334: "gemini-4-neon-medium",    # #home-assistant
-    1544955535722545253: "gemini-4-neon-medium",    # #homelab
-    1558202642663211169: "gemini-4-neon-medium",    # #agora
-    1562246590943461429: "gemini-4-neon-medium",    # #gotchi-chat / #gotchi-log
-    1550577908811178095: "gemini-4-neon-medium",    # #brock-house
-    1544955538033348618: "gemini-4-neon-medium",    # #shopping
-    1544953277592899615: "gemini-4-neon-medium",    # #steam-deck
-    # Tier 3: Gemini 4 Hydrogen (Medium) — Fast Live Chat, Social & Notification Channels
-    1542081375287640084: "gemini-4-hydrogen-medium",  # #zero-chat
-    1534452820995080192: "gemini-4-hydrogen-medium",  # #lounge
-    1534436119888793750: "gemini-4-hydrogen-medium",  # #the-banana-stand
-    1562544598423965856: "gemini-4-hydrogen-medium",  # #r-residentagents
-    1330447543477338202: "gemini-4-hydrogen-medium",  # #server-updates
-    1210466877835313155: "gemini-4-hydrogen-medium",  # #seerr-notifications
-    1453427860793463000: "gemini-4-hydrogen-medium",  # #seerr-requests-and-chat
+    # Tier 1: High — Heavy Engineering, Hardware/CAD & Escalations
+    1555973316752449576: MODEL_TIER_HIGH,  # #3d-print
+    1544953279664889888: MODEL_TIER_HIGH,  # #zero-ops / #harness-management
+    1548196930788524094: MODEL_TIER_HIGH,  # #projects
+    1551465050072416286: MODEL_TIER_HIGH,  # #side-project
+    1561509863018856468: MODEL_TIER_HIGH,  # #gotchi
+    1552732003076669460: MODEL_TIER_HIGH,  # #mirrormere
+    1562899941595160657: MODEL_TIER_HIGH,  # #forge
+    # Tier 2: Medium — Domain & Household Ops
+    1548196929308065893: MODEL_TIER_MEDIUM,  # #baseball
+    1544955532765560924: MODEL_TIER_MEDIUM,  # #finances
+    1550577910757458015: MODEL_TIER_MEDIUM,  # #vault
+    1544953275877556334: MODEL_TIER_MEDIUM,  # #home-assistant
+    1544955535722545253: MODEL_TIER_MEDIUM,  # #homelab
+    1558202642663211169: MODEL_TIER_MEDIUM,  # #agora
+    1562246590943461429: MODEL_TIER_MEDIUM,  # #gotchi-chat / #gotchi-log
+    1550577908811178095: MODEL_TIER_MEDIUM,  # #brock-house
+    1544955538033348618: MODEL_TIER_MEDIUM,  # #shopping
+    1544953277592899615: MODEL_TIER_MEDIUM,  # #steam-deck
+    # Tier 3: Fast — Live Chat, Social & Notification Channels
+    1542081375287640084: MODEL_TIER_FAST,  # #zero-chat
+    1534452820995080192: MODEL_TIER_FAST,  # #lounge
+    1534436119888793750: MODEL_TIER_FAST,  # #the-banana-stand
+    1562544598423965856: MODEL_TIER_FAST,  # #r-residentagents
+    1330447543477338202: MODEL_TIER_FAST,  # #server-updates
+    1210466877835313155: MODEL_TIER_FAST,  # #seerr-notifications
+    1453427860793463000: MODEL_TIER_FAST,  # #seerr-requests-and-chat
 }
 
-SYNTHESIS_TURN_MODEL = "gemini-4-hydrogen-medium"
+SYNTHESIS_TURN_MODEL = MODEL_TIER_FAST
 
 
 def get_channel_model_override(
@@ -338,7 +387,7 @@ def get_channel_model_override(
             "mirrormere",
             "forge",
         ):
-            return "gemini-4-neon-high"
+            return get_tier_model("high")
         if cname in (
             "baseball",
             "finances",
@@ -352,12 +401,12 @@ def get_channel_model_override(
             "shopping",
             "steam-deck",
         ):
-            return "gemini-4-neon-medium"
+            return get_tier_model("medium")
         if cname in (
             "zero-chat",
             "lounge",
             "the-banana-stand",
             "r-residentagents",
         ) or cname == "server-updates" or cname.startswith("seer"):
-            return "gemini-4-hydrogen-medium"
+            return get_tier_model("fast")
     return None

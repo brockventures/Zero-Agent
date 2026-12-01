@@ -26,44 +26,96 @@ if str(TOOLS_DIR) not in sys.path:
 if str(TOOLS_DIR.parent) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR.parent))
 
+try:
+    from tools.bridge_models import (
+        MODEL_TIER_FAST,
+        MODEL_TIER_HIGH,
+        MODEL_TIER_MEDIUM,
+        get_tier_model,
+    )
+except ImportError:
+    from bridge_models import (
+        MODEL_TIER_FAST,
+        MODEL_TIER_HIGH,
+        MODEL_TIER_MEDIUM,
+        get_tier_model,
+    )
+
 # ---------------------------------------------------------------------------
 # Canonical 3-Tier Sidecar Model Routing Registry
 # ---------------------------------------------------------------------------
 SIDECAR_MODEL_MAP: dict[str, str] = {
-    # Tier 1: High-Conviction Decisions & Code Architecture (Gemini 4 Neon High)
-    "kalshi_paper_bot": "gemini-4-neon-high",
-    "kalshi_evening_review": "gemini-4-neon-high",
-    "kalshi_night_audit": "gemini-4-neon-high",
-    "monthly_hardcode_regex_audit": "gemini-4-neon-high",
+    # Tier 1: High-Conviction Decisions & Code Architecture
+    "kalshi_paper_bot": MODEL_TIER_HIGH,
+    "kalshi_evening_review": MODEL_TIER_HIGH,
+    "kalshi_night_audit": MODEL_TIER_HIGH,
+    "monthly_hardcode_regex_audit": MODEL_TIER_HIGH,
 
-    # Tier 2: Domain Synthesis, Quant Track Sweeps, Ivy Baseball Brain & Forensics (Gemini 4 Neon Medium / Hydrogen Medium)
-    "quant_daily_sweep": "gemini-4-neon-medium",
-    "quant_cross_venue_arb": "gemini-4-neon-medium",
-    "quant_polymarket_standalone": "gemini-4-neon-medium",
-    "quant_hyperliquid_basis": "gemini-4-neon-medium",
-    "quant_trend_momentum": "gemini-4-neon-medium",
-    "reddit_fantasy_scanner": "gemini-4-neon-medium",
-    "cash_sweep_monitor": "gemini-4-neon-medium",
-    "monthly_variance_digest": "gemini-4-neon-medium",
-    "weekly_social_review": "gemini-4-hydrogen-medium",
-    "weekly_meal_proposal": "gemini-4-hydrogen-medium",
-    "nas_logs": "gemini-4-hydrogen-medium",
-    "scheduled_agent_turn": "gemini-4-hydrogen-medium",
+    # Tier 2: Domain Synthesis, Quant Track Sweeps, Ivy Baseball Brain & Forensics
+    "quant_daily_sweep": MODEL_TIER_MEDIUM,
+    "quant_cross_venue_arb": MODEL_TIER_MEDIUM,
+    "quant_polymarket_standalone": MODEL_TIER_MEDIUM,
+    "quant_hyperliquid_basis": MODEL_TIER_MEDIUM,
+    "quant_trend_momentum": MODEL_TIER_MEDIUM,
+    "reddit_fantasy_scanner": MODEL_TIER_MEDIUM,
+    "cash_sweep_monitor": MODEL_TIER_MEDIUM,
+    "monthly_variance_digest": MODEL_TIER_MEDIUM,
+    "weekly_social_review": MODEL_TIER_FAST,
+    "weekly_meal_proposal": MODEL_TIER_FAST,
+    "nas_logs": MODEL_TIER_FAST,
+    "scheduled_agent_turn": MODEL_TIER_FAST,
 
-    # Tier 3: High-Speed Curation, Filtering & Triage (Gemini 4 Hydrogen Medium / High)
-    "nightly_triage": "gemini-4-hydrogen-medium",
-    "nas_container_diag": "gemini-4-hydrogen-medium",
-    "dreaming": "gemini-4-hydrogen-medium",
-    "personal_data_sync": "gemini-4-hydrogen-medium",
-    "amazon_order_listener": "gemini-4-hydrogen-medium",
-    "resident_agents_seeding": "gemini-4-hydrogen-high",
+    # Tier 3: High-Speed Curation, Filtering & Triage
+    "nightly_triage": MODEL_TIER_FAST,
+    "nas_container_diag": MODEL_TIER_FAST,
+    "dreaming": MODEL_TIER_FAST,
+    "personal_data_sync": MODEL_TIER_FAST,
+    "amazon_order_listener": MODEL_TIER_FAST,
+    "resident_agents_seeding": MODEL_TIER_FAST,
+}
+
+_SIDECAR_TIER_BY_JOB: dict[str, str] = {
+    "kalshi_paper_bot": "high",
+    "kalshi_evening_review": "high",
+    "kalshi_night_audit": "high",
+    "monthly_hardcode_regex_audit": "high",
+    "quant_daily_sweep": "medium",
+    "quant_cross_venue_arb": "medium",
+    "quant_polymarket_standalone": "medium",
+    "quant_hyperliquid_basis": "medium",
+    "quant_trend_momentum": "medium",
+    "reddit_fantasy_scanner": "medium",
+    "cash_sweep_monitor": "medium",
+    "monthly_variance_digest": "medium",
+    "weekly_social_review": "fast",
+    "weekly_meal_proposal": "fast",
+    "nas_logs": "fast",
+    "scheduled_agent_turn": "fast",
+    "nightly_triage": "fast",
+    "nas_container_diag": "fast",
+    "dreaming": "fast",
+    "personal_data_sync": "fast",
+    "amazon_order_listener": "fast",
+    "resident_agents_seeding": "fast",
 }
 
 
-def get_sidecar_model(job_key: str, default: str = "gemini-4-hydrogen-medium") -> str:
+def get_sidecar_model(job_key: str, default: str | None = None) -> str:
     """Resolve and preflight-validate the configured model for a given sidecar job."""
     env_override = os.environ.get(f"SIDECAR_MODEL_{job_key.upper()}")
-    configured = env_override or SIDECAR_MODEL_MAP.get(job_key, default)
+    if env_override:
+        configured = env_override
+    elif job_key in SIDECAR_MODEL_MAP:
+        mapped = SIDECAR_MODEL_MAP[job_key]
+        tier_name = _SIDECAR_TIER_BY_JOB.get(job_key)
+        expected_const = {
+            "fast": MODEL_TIER_FAST,
+            "medium": MODEL_TIER_MEDIUM,
+            "high": MODEL_TIER_HIGH,
+        }.get(tier_name)
+        configured = get_tier_model(tier_name) if tier_name and mapped == expected_const else mapped
+    else:
+        configured = default if default is not None else get_tier_model("fast")
     try:
         from tools.bridge_models import preflight_model
         valid_model, _ = preflight_model(configured)
@@ -194,7 +246,7 @@ def evaluate_quant_candidates_llm(
         "rationale_by_index": {},
         "unwinds": [],
         "pm_thesis": "",
-        "model_used": get_sidecar_model(track_key, "gemini-4-neon-medium"),
+        "model_used": get_sidecar_model(track_key, get_tier_model("medium")),
     }
     if _is_test_fast_mode() or not candidates:
         return default_result
@@ -342,7 +394,7 @@ def extract_fantasy_players(
                 "Respond ONLY with valid JSON array of player names:\n[\"Full Name 1\"]"
             )
             ext_res = subprocess.run(
-                ["agy", "--model=gemini-4-hydrogen-medium", "--disable-slash-commands", f"-p={extract_prompt}"],
+                ["agy", f"--model={get_tier_model('fast')}", "--disable-slash-commands", f"-p={extract_prompt}"],
                 capture_output=True, text=True, timeout=15
             )
             raw = (ext_res.stdout or "").strip()
@@ -374,7 +426,7 @@ def call_ivy_fantasy_brain(
     if _is_test_fast_mode():
         return ("", {}) if return_context else ""
 
-    resolved_model = model or get_sidecar_model("reddit_fantasy_scanner", "gemini-4-neon-medium")
+    resolved_model = model or get_sidecar_model("reddit_fantasy_scanner", get_tier_model("medium"))
     comment_body = (candidate.get("text") or candidate.get("body") or "").strip()
     thread_title = (candidate.get("thread_title") or "r/fantasybaseball Daily Thread").strip()
     author = (candidate.get("author") or "leaguemate").strip()
@@ -384,6 +436,7 @@ def call_ivy_fantasy_brain(
 
     remote_payload = {
         "model": resolved_model,
+        "extract_model": get_tier_model("fast"),
         "thread_title": thread_title,
         "author": author,
         "body": comment_body,
@@ -396,6 +449,7 @@ sys.path.insert(0, '/workspace/tools')
 payload = json.loads(base64.b64decode('{b64_payload}').decode('utf-8'))
 body = payload['body']
 model = payload['model']
+extract_model = payload['extract_model']
 
 NICKNAME_MAP = {{
     'PCA': 'Pete Crow-Armstrong',
@@ -577,7 +631,7 @@ try:
             '{{"players": ["Full Name 1", "Full Name 2"], "teams": 12, "keepers": null, "scoring": "roto_5x5", "horizon": "redraft_or_keeper", "is_points": false, "is_dynasty": false, "is_rebuild": false, "is_contender": false}}'
         )
         ext_res = subprocess.run(
-            ["agy", "--model=gemini-4-hydrogen-medium", "--disable-slash-commands", f"-p={{extract_prompt}}"],
+            ["agy", f"--model={{extract_model}}", "--disable-slash-commands", f"-p={{extract_prompt}}"],
             capture_output=True, text=True, timeout=30
         )
         ext_raw = (ext_res.stdout or "").strip()

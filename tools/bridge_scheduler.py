@@ -34,6 +34,7 @@ from tools.bridge_formatting import (
     chunk_text,
     parse_interactive_choices,
 )
+from tools.bridge_models import get_tier_model
 import tools.bridge_runner as br
 
 LAST_SCHEDULED_DISPATCH = {}
@@ -1869,7 +1870,7 @@ async def dispatch_scheduled_prompt(
         # Do not send noisy interstitial "scheduled" placeholder messages into Discord scrollback
         mode = "home" if (target_cid == TARGET_CHANNEL_ID or is_home_channel(ch) or is_home_channel(target_cid)) else "external"
         is_outbox_turn = bool(job_id and str(job_id).startswith("outbox_turn_"))
-        _model_override = None if is_outbox_turn else "gemini-4-hydrogen-medium"
+        _model_override = None if is_outbox_turn else get_tier_model("fast")
         if not is_outbox_turn:
             try:
                 from tools.scheduler_tool import load_schedule as _load_sched

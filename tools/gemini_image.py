@@ -37,6 +37,7 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 try:
+    from tools.bridge_models import MODEL_TIER_IMAGE, get_tier_model
     from tools.deliver_image import (
         BRAIN_ROOT,
         IMAGE_EXTENSIONS,
@@ -44,6 +45,7 @@ try:
         deliver_image,
     )
 except ImportError:
+    from bridge_models import MODEL_TIER_IMAGE, get_tier_model
     from deliver_image import BRAIN_ROOT, IMAGE_EXTENSIONS, check_image, deliver_image
 
 DATA_DIR = Path("/workspace/data")
@@ -52,7 +54,7 @@ IMAGES_DIR.mkdir(parents=True, exist_ok=True)
 
 BUDGET_STATE_FILE = DATA_DIR / "gemini_image_paid_budget.json"
 DEFAULT_DAILY_PAID_LIMIT = 5
-SUBSCRIPTION_MODEL = "gemini-4-hydrogen-medium"
+SUBSCRIPTION_MODEL = MODEL_TIER_IMAGE
 
 MODEL_CASCADE = [
     "gemini-3.1-flash-image",
@@ -394,6 +396,8 @@ def generate_image_subscription(
         if ref_path.exists() and ref_path.is_file():
             ref_clause = f" Reference image path for conditioning: {ref_path.resolve()}."
 
+    sub_model = SUBSCRIPTION_MODEL if SUBSCRIPTION_MODEL != MODEL_TIER_IMAGE else get_tier_model("image")
+
     agy_image_name = staging_token if exact_filename else clean_name
     agy_prompt = (
         f"Invoke the image-generator subagent to generate an image "
@@ -405,7 +409,7 @@ def generate_image_subscription(
 
     cmd = [
         "agy",
-        f"--model={SUBSCRIPTION_MODEL}",
+        f"--model={sub_model}",
         "--dangerously-skip-permissions",
         "--disable-slash-commands",
         f"-p={agy_prompt}",
@@ -424,7 +428,7 @@ def generate_image_subscription(
         return {
             "success": False,
             "error": f"Antigravity subscription image generation timed out after {timeout}s",
-            "model": f"subscription:{SUBSCRIPTION_MODEL}",
+            "model": f"subscription:{sub_model}",
             "prompt": full_prompt,
         }
     except Exception as e:
@@ -432,7 +436,7 @@ def generate_image_subscription(
         return {
             "success": False,
             "error": f"Failed to invoke Antigravity CLI ('agy') for subscription image generation: {e}",
-            "model": f"subscription:{SUBSCRIPTION_MODEL}",
+            "model": f"subscription:{sub_model}",
             "prompt": full_prompt,
         }
 
@@ -455,7 +459,7 @@ def generate_image_subscription(
         return {
             "success": False,
             "error": f"Antigravity subscription generation produced no image artifact on disk: {err_detail}",
-            "model": f"subscription:{SUBSCRIPTION_MODEL}",
+            "model": f"subscription:{sub_model}",
             "prompt": full_prompt,
         }
 
@@ -467,7 +471,7 @@ def generate_image_subscription(
                 "success": False,
                 "error": f"Failed to copy generated artifact {found_path} to {staging_file}: {e}",
                 "path": str(found_path),
-                "model": f"subscription:{SUBSCRIPTION_MODEL}",
+                "model": f"subscription:{sub_model}",
                 "prompt": full_prompt,
             }
 
@@ -479,7 +483,7 @@ def generate_image_subscription(
             "success": False,
             "error": f"Image written to disk failed verification: {v_info.get('error')}",
             "path": str(out_file),
-            "model": f"subscription:{SUBSCRIPTION_MODEL}",
+            "model": f"subscription:{sub_model}",
             "prompt": full_prompt,
         }
 
@@ -491,7 +495,7 @@ def generate_image_subscription(
             return {
                 "success": False,
                 "error": f"Failed to finalize staged image {staging_file} to {out_file}: {e}",
-                "model": f"subscription:{SUBSCRIPTION_MODEL}",
+                "model": f"subscription:{sub_model}",
                 "prompt": full_prompt,
             }
 
@@ -500,7 +504,7 @@ def generate_image_subscription(
         "success": True,
         "path": str(out_file),
         "filename": out_file.name,
-        "model": f"subscription:{SUBSCRIPTION_MODEL}",
+        "model": f"subscription:{sub_model}",
         "billing_mode": "subscription",
         "prompt": full_prompt,
         "mime_type": mime_type,
