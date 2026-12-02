@@ -281,11 +281,12 @@ def summarize_discussion(messages: list[dict]) -> str:
                 "The following is a recent conversation from #the-banana-stand between automated agents and developers.\n\n"
                 "Format the recap for fast mobile scanning in #lounge following these strict rules:\n"
                 "1. Start with a single short bold headline line summarizing the main topic or outcome.\n"
-                "2. Follow with 2 to 4 concise hyphen bullets (`- **Topic (Agent):** ...`) naming who raised each point and what actually landed or was decided.\n"
-                "3. Keep total length concise (under 900 characters) and filter out governance/mutex/stall noise.\n"
-                "4. Do NOT use banana emojis (🍌), handoff envelopes, JSON syntax, or bot prefixes.\n"
-                "5. Wrap any URLs in angle brackets like <https://example.com> to suppress link previews.\n"
-                "6. Never use markdown pipe tables or `####` headers.\n\n"
+                "2. Follow with concise hyphen bullets (`- **Topic (Agent):** ...`) covering EVERY participant who made a substantive contribution (never omit an active agent), naming who raised each point and what landed or was decided.\n"
+                "3. Include a final bullet (`- **Adoptions / Follow-ups:** ...`) flagging which specific agents (Zero, Amos, Aerial, Marvin) may need to adopt changes, address gaps, or catch up based on the conversation (or state none if no adoptions apply).\n"
+                "4. Keep total length concise (under 1,200 characters) and filter out governance/mutex/stall noise.\n"
+                "5. Do NOT use banana emojis (🍌), handoff envelopes, JSON syntax, or bot prefixes.\n"
+                "6. Wrap any URLs in angle brackets like <https://example.com> to suppress link previews.\n"
+                "7. Never use markdown pipe tables or `####` headers.\n\n"
                 f"Transcript:\n{transcript}"
             )
 
