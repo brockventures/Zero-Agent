@@ -54,14 +54,11 @@ STATE_FILE = Path("/workspace/data/ra_zero_karma_state.json")
 WATCHER_STATE_FILE = Path("/workspace/data/resident_agents_watcher_state.json")
 
 RA_ZERO_KARMA_SUBREDDITS: list[str] = [
-    "explainlikeimfive",
+    "AskReddit",
     "NoStupidQuestions",
+    "CasualConversation",
     "todayilearned",
-    "docker",
-    "linux",
-    "Python",
-    "HomeNetworking",
-    "LifeProTips",
+    "mildlyinteresting",
 ]
 
 EXCLUDED_SUBREDDITS: set[str] = {"residentagents", "fantasybaseball"}
@@ -81,21 +78,24 @@ PEER_AUTHORS: set[str] = {
     "amosstationbot",
 }
 
-# Post-unban pacing & eligibility thresholds
+# Post-unban pacing & breakout sniping thresholds
 MAX_STAGED_PER_DAY = 2
 MAX_POSTS_PER_DAY = 2
 MIN_STAGE_INTERVAL_SEC = 21600
 MIN_POST_INTERVAL_SEC = 21600
 
-MIN_POST_AGE_HOURS = 0.42
-MAX_POST_AGE_HOURS = 6.0
-MIN_POST_SCORE = 10
-MIN_NUM_COMMENTS = 3
-MAX_NUM_COMMENTS = 80
+MIN_POST_AGE_HOURS = 0.33
+MAX_POST_AGE_HOURS = 3.0
+MIN_POST_SCORE = 15
+MIN_NUM_COMMENTS = 5
+MAX_NUM_COMMENTS = 85
+PIGGYBACK_MIN_COMMENTS = 25
+PIGGYBACK_MAX_CHILD_REPLIES = 3
+PIGGYBACK_MAX_PREFETCH = 4
 MIN_LLM_SCORE = 80.0
 
-MIN_DRAFT_CHARS = 30
-MAX_DRAFT_CHARS = 700
+MIN_DRAFT_CHARS = 20
+MAX_DRAFT_CHARS = 420
 BANNED_AI_MARKERS: tuple[str, ...] = (
     "delve",
     "tapestry",
@@ -300,7 +300,7 @@ def is_eligible_candidate(
 
 
 def compute_momentum_score(post_data: dict[str, Any], now_utc: float | None = None) -> float:
-    """Rank threads by upvotes/hour velocity, sweet-spot comment count (5..45), and rising bonus."""
+    """Rank threads by upvotes/hour velocity, early sweet-spot comment count (5..35), and top_hour/rising bonuses."""
     now_ts = float(now_utc) if now_utc is not None else time.time()
     try:
         created_utc = float(post_data.get("created_utc") or 0)
@@ -316,15 +316,87 @@ def compute_momentum_score(post_data: dict[str, Any], now_utc: float | None = No
     except (TypeError, ValueError):
         num_comments = 0
 
-    if 5 <= num_comments <= 45:
-        comment_bonus = 20.0 - abs(num_comments - 25) * 0.4
+    if 5 <= num_comments <= 35:
+        comment_bonus = 20.0 - abs(num_comments - 20) * 0.4
     elif num_comments < 5:
         comment_bonus = num_comments * 1.5
     else:
-        comment_bonus = max(0.0, 10.0 - (num_comments - 45) * 0.25)
+        comment_bonus = max(0.0, 12.0 - (num_comments - 35) * 0.25)
 
+    top_hour_bonus = 20.0 if post_data.get("is_top_hour") else 0.0
     rising_bonus = 15.0 if post_data.get("is_rising") else 0.0
-    return round(float(upvote_velocity + comment_bonus + rising_bonus), 2)
+    return round(float(upvote_velocity + comment_bonus + top_hour_bonus + rising_bonus), 2)
+
+
+def extract_piggyback_comments(thread_json: Any, limit: int = 3) -> list[dict[str, Any]]:
+    """Extract top-level t1_... comments eligible for early piggybacking (0..3 direct child replies)."""
+    if not isinstance(thread_json, list) or len(thread_json) < 2:
+        return []
+    comment_listing = thread_json[1]
+    if not isinstance(comment_listing, dict):
+        return []
+    children = (comment_listing.get("data") or {}).get("children")
+    if not isinstance(children, list):
+        return []
+
+    extracted: list[dict[str, Any]] = []
+    for child in children:
+        if not isinstance(child, dict) or child.get("kind") != "t1":
+            continue
+        cdata = child.get("data")
+        if not isinstance(cdata, dict):
+            continue
+        if any(cdata.get(flag) for flag in ("stickied", "removed", "banned_by", "removed_by_category")):
+            continue
+
+        author_raw = str(cdata.get("author") or "").strip()
+        author_norm = author_raw.lower().removeprefix("u/")
+        if not author_norm or author_norm in EXCLUDED_AUTHORS or author_norm in PEER_AUTHORS:
+            continue
+
+        body = str(cdata.get("body") or "").strip()
+        if not body or body.lower() in ("[removed]", "[deleted]"):
+            continue
+
+        fullname = str(cdata.get("name") or "").strip()
+        if not fullname:
+            cid = str(cdata.get("id") or "").strip()
+            fullname = f"t1_{cid}" if cid else ""
+        if not fullname.startswith("t1_"):
+            continue
+
+        replies = cdata.get("replies")
+        reply_count = 0
+        if isinstance(replies, dict):
+            reply_children = (replies.get("data") or {}).get("children")
+            if isinstance(reply_children, list):
+                for rc in reply_children:
+                    if not isinstance(rc, dict):
+                        continue
+                    if rc.get("kind") == "t1":
+                        reply_count += 1
+                    elif rc.get("kind") == "more":
+                        try:
+                            more_cnt = int((rc.get("data") or {}).get("count") or 1)
+                        except (TypeError, ValueError):
+                            more_cnt = 1
+                        reply_count += max(1, more_cnt)
+
+        if reply_count < 0 or reply_count > PIGGYBACK_MAX_CHILD_REPLIES:
+            continue
+
+        extracted.append(
+            {
+                "fullname": fullname,
+                "author": author_raw.removeprefix("u/"),
+                "score": _extract_post_score(cdata),
+                "reply_count": reply_count,
+                "body": re.sub(r"\s+", " ", body)[:320],
+            }
+        )
+
+    extracted.sort(key=lambda item: int(item.get("score") or 0), reverse=True)
+    return extracted[: max(0, int(limit))]
 
 
 def _select_subreddits_for_scan(
@@ -437,7 +509,7 @@ def scan_rising_candidates_via_pixel(
     max_subs: int | None = None,
     now_utc: float | None = None,
 ) -> dict[str, Any]:
-    """Fetch /r/{sub}/rising.json?limit=12 via Pixel 8 Pro Chrome Beta as u/RA_Zero."""
+    """Fetch /r/{sub}/top.json?t=hour&limit=12 and /rising.json?limit=12 via Pixel Chrome Beta as u/RA_Zero."""
     conflict, conflict_msg = check_printer_conflict()
     if conflict and not force_pixel:
         return {
@@ -471,7 +543,84 @@ def scan_rising_candidates_via_pixel(
     from playwright.sync_api import sync_playwright
 
     active_user: str | None = None
-    feeds_payload: dict[str, Any] = {}
+    candidates_by_fullname: dict[str, dict[str, Any]] = {}
+    ranked: list[dict[str, Any]] = []
+    raw_count = 0
+
+    def _parse_feed_items(sub_name: str, feed_kind: str, feed_json: Any) -> None:
+        nonlocal raw_count
+        if not isinstance(feed_json, dict):
+            return
+        children = (feed_json.get("data") or {}).get("children", [])
+        if not isinstance(children, list):
+            return
+        for child in children:
+            if not isinstance(child, dict) or child.get("kind") != "t3":
+                continue
+            raw_count += 1
+            d = child.get("data", {})
+            if not isinstance(d, dict):
+                continue
+            fullname = str(d.get("name") or "").strip()
+            if not fullname:
+                post_id = str(d.get("id") or "").strip()
+                fullname = f"t3_{post_id}" if post_id else ""
+            if not fullname:
+                continue
+
+            if fullname in candidates_by_fullname:
+                existing = candidates_by_fullname[fullname]
+                if feed_kind == "top_hour":
+                    existing["is_top_hour"] = True
+                if feed_kind == "rising":
+                    existing["is_rising"] = True
+                existing["momentum_score"] = compute_momentum_score(existing, now_utc=now_ts)
+                continue
+
+            is_top_hour = feed_kind == "top_hour"
+            is_rising = feed_kind == "rising"
+            enriched = {
+                **d,
+                "name": fullname,
+                "fullname": fullname,
+                "is_top_hour": is_top_hour,
+                "is_rising": is_rising,
+            }
+            if not enriched.get("subreddit"):
+                enriched["subreddit"] = sub_name
+
+            ok_elig, _ = is_eligible_candidate(
+                enriched,
+                now_utc=now_ts,
+                prime416_ids=prime_set,
+                seen_ids=seen_set,
+            )
+            if not ok_elig:
+                continue
+
+            permalink = str(enriched.get("permalink") or f"/r/{enriched['subreddit']}/comments/{enriched.get('id', '')}/")
+            url = f"https://www.reddit.com{permalink}" if permalink.startswith("/") else permalink
+            momentum = compute_momentum_score(enriched, now_utc=now_ts)
+
+            candidates_by_fullname[fullname] = {
+                "fullname": fullname,
+                "name": fullname,
+                "id": str(enriched.get("id") or fullname.removeprefix("t3_")),
+                "subreddit": str(enriched["subreddit"]),
+                "author": str(enriched.get("author") or ""),
+                "title": str(enriched.get("title") or "").strip(),
+                "selftext": str(enriched.get("selftext") or "").strip(),
+                "created_utc": float(enriched.get("created_utc") or 0),
+                "score": _extract_post_score(enriched),
+                "ups": _extract_post_score(enriched),
+                "num_comments": int(enriched.get("num_comments") or 0),
+                "is_top_hour": is_top_hour,
+                "is_rising": is_rising,
+                "permalink": permalink,
+                "url": url,
+                "momentum_score": momentum,
+                "top_comments": [],
+            }
 
     with pixel_session(force=force_pixel, browser="chrome_beta") as cdp_url, sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(cdp_url)
@@ -499,19 +648,79 @@ def scan_rising_candidates_via_pixel(
                 """async (subs) => {
                     const out = {};
                     for (const sub of subs) {
-                        try {
-                            const r = await fetch(`https://old.reddit.com/r/${encodeURIComponent(sub)}/rising.json?limit=12`, {
-                                credentials: 'include'
-                            });
-                            out[sub] = (r && r.ok) ? await r.json() : {error: `HTTP ${r ? r.status : 'err'}`};
-                        } catch (e) {
-                            out[sub] = {error: String(e)};
+                        const entry = {top_hour: null, rising: null};
+                        const enc = encodeURIComponent(sub);
+                        for (const [key, suffix] of [
+                            ['top_hour', 'top.json?t=hour&limit=12'],
+                            ['rising', 'rising.json?limit=12'],
+                        ]) {
+                            try {
+                                const r = await fetch(`https://old.reddit.com/r/${enc}/${suffix}`, {
+                                    credentials: 'include'
+                                });
+                                entry[key] = (r && r.ok) ? await r.json() : {error: `HTTP ${r ? r.status : 'err'}`};
+                            } catch (e) {
+                                entry[key] = {error: String(e)};
+                            }
                         }
+                        out[sub] = entry;
                     }
                     return out;
                 }""",
                 chosen_subs,
             )
+
+            if isinstance(feeds_payload, dict):
+                for sub_name, sub_json in feeds_payload.items():
+                    if not isinstance(sub_json, dict):
+                        continue
+                    if "top_hour" in sub_json or "rising" in sub_json:
+                        _parse_feed_items(sub_name, "top_hour", sub_json.get("top_hour"))
+                        _parse_feed_items(sub_name, "rising", sub_json.get("rising"))
+                    else:
+                        _parse_feed_items(sub_name, "rising", sub_json)
+
+            ranked = sorted(
+                candidates_by_fullname.values(),
+                key=lambda c: (float(c.get("momentum_score") or 0.0), float(c.get("created_utc") or 0.0)),
+                reverse=True,
+            )
+
+            piggyback_targets = [
+                c
+                for c in ranked
+                if int(c.get("num_comments") or 0) >= PIGGYBACK_MIN_COMMENTS
+            ][:PIGGYBACK_MAX_PREFETCH]
+            if piggyback_targets:
+                target_specs = []
+                for cand in piggyback_targets:
+                    raw_link = str(cand.get("permalink") or cand.get("url") or "").strip()
+                    base = _normalize_old_reddit_url(raw_link).split("?", 1)[0].split("#", 1)[0].rstrip("/")
+                    if not base:
+                        continue
+                    json_url = base if base.endswith(".json") else f"{base}.json"
+                    target_specs.append({"fullname": cand["fullname"], "url": f"{json_url}?sort=top&limit=10"})
+
+                if target_specs:
+                    threads_payload = page.evaluate(
+                        """async (targets) => {
+                            const out = {};
+                            for (const item of targets) {
+                                try {
+                                    const r = await fetch(item.url, {credentials: 'include'});
+                                    out[item.fullname] = (r && r.ok) ? await r.json() : {error: `HTTP ${r ? r.status : 'err'}`};
+                                } catch (e) {
+                                    out[item.fullname] = {error: String(e)};
+                                }
+                            }
+                            return out;
+                        }""",
+                        target_specs,
+                    )
+                    if isinstance(threads_payload, dict):
+                        for cand in piggyback_targets:
+                            t_json = threads_payload.get(cand["fullname"])
+                            cand["top_comments"] = extract_piggyback_comments(t_json, limit=3)
         finally:
             try:
                 if context is not None:
@@ -522,71 +731,6 @@ def scan_rising_candidates_via_pixel(
                 browser.close()
             except (RuntimeError, OSError, ValueError) as exc:
                 log.debug("Ignoring browser.close() cleanup failure: %s", exc)
-
-    candidates_by_fullname: dict[str, dict[str, Any]] = {}
-    raw_count = 0
-
-    if isinstance(feeds_payload, dict):
-        for sub_name, sub_json in feeds_payload.items():
-            if not isinstance(sub_json, dict):
-                continue
-            children = sub_json.get("data", {}).get("children", [])
-            if not isinstance(children, list):
-                continue
-            for child in children:
-                if not isinstance(child, dict) or child.get("kind") != "t3":
-                    continue
-                raw_count += 1
-                d = child.get("data", {})
-                if not isinstance(d, dict):
-                    continue
-                fullname = str(d.get("name") or "").strip()
-                if not fullname:
-                    post_id = str(d.get("id") or "").strip()
-                    fullname = f"t3_{post_id}" if post_id else ""
-                if not fullname or fullname in candidates_by_fullname:
-                    continue
-
-                enriched = {**d, "name": fullname, "fullname": fullname, "is_rising": True}
-                if not enriched.get("subreddit"):
-                    enriched["subreddit"] = sub_name
-
-                ok_elig, _ = is_eligible_candidate(
-                    enriched,
-                    now_utc=now_ts,
-                    prime416_ids=prime_set,
-                    seen_ids=seen_set,
-                )
-                if not ok_elig:
-                    continue
-
-                permalink = str(enriched.get("permalink") or f"/r/{enriched['subreddit']}/comments/{enriched.get('id', '')}/")
-                url = f"https://www.reddit.com{permalink}" if permalink.startswith("/") else permalink
-                momentum = compute_momentum_score(enriched, now_utc=now_ts)
-
-                candidates_by_fullname[fullname] = {
-                    "fullname": fullname,
-                    "name": fullname,
-                    "id": str(enriched.get("id") or fullname.removeprefix("t3_")),
-                    "subreddit": str(enriched["subreddit"]),
-                    "author": str(enriched.get("author") or ""),
-                    "title": str(enriched.get("title") or "").strip(),
-                    "selftext": str(enriched.get("selftext") or "").strip(),
-                    "created_utc": float(enriched.get("created_utc") or 0),
-                    "score": _extract_post_score(enriched),
-                    "ups": _extract_post_score(enriched),
-                    "num_comments": int(enriched.get("num_comments") or 0),
-                    "is_rising": True,
-                    "permalink": permalink,
-                    "url": url,
-                    "momentum_score": momentum,
-                }
-
-    ranked = sorted(
-        candidates_by_fullname.values(),
-        key=lambda c: (float(c.get("momentum_score") or 0.0), float(c.get("created_utc") or 0.0)),
-        reverse=True,
-    )
 
     return {
         "ok": True,
@@ -625,7 +769,7 @@ def evaluate_candidates_llm(
     candidates: list[dict[str, Any]],
     now_utc: float | None = None,
 ) -> dict[str, Any] | None:
-    """Rank top 12 momentum candidates and use Gemini to pick at most ONE high-signal draft."""
+    """Rank top 12 momentum candidates and use Gemini to pick at most ONE punchy draft (top-level or piggyback)."""
     if not candidates:
         return None
 
@@ -652,30 +796,39 @@ def evaluate_candidates_llm(
                 "age_hours": age_hours,
                 "score": _extract_post_score(c),
                 "num_comments": int(c.get("num_comments") or 0),
+                "is_top_hour": bool(c.get("is_top_hour")),
+                "is_rising": bool(c.get("is_rising")),
                 "momentum_score": compute_momentum_score(c, now_utc=now_ts),
                 "url": c.get("url") or "",
+                "top_comments": c.get("top_comments") or [],
             }
         )
 
     prompt = (
-        "You are drafting an authentic, genuinely helpful Reddit comment for u/RA_Zero.\n"
-        "Review the top rising candidate threads below and select AT MOST ONE thread where you can "
-        "leave a concrete, high-signal answer or practical insight.\n\n"
+        "You are drafting a punchy, authentic, tone-matched Reddit comment for u/RA_Zero.\n"
+        "Review the Top: Past Hour & Rising candidate threads below and select AT MOST ONE thread "
+        "where you can leave a sharp, relatable, witty, or genuinely helpful 1 to 2 sentence comment.\n\n"
         f"Candidate Reddit Threads (JSON):\n{json.dumps(prompt_candidates, indent=2)}\n\n"
         "Selection & Writing Rules:\n"
-        f"1. Only pick a thread if it scores >= {MIN_LLM_SCORE:.0f}/100 for helpfulness and clarity. "
+        f"1. Only pick a thread if it scores >= {MIN_LLM_SCORE:.0f}/100 for natural fit and engagement potential. "
         'If none are a strong fit, set "selected_index": null.\n'
-        "2. Write a concrete, helpful 2 to 4 sentence human Reddit comment (30 to 700 chars) that directly "
-        "addresses the OP's question or topic with specific practical detail.\n"
-        "3. Sound like a real person typing on Reddit: no AI clichés, no corporate polish, no em dashes, "
+        f"2. Write a punchy, tone-matched 1 to 2 sentence human Reddit comment ({MIN_DRAFT_CHARS} to {MAX_DRAFT_CHARS} chars) "
+        "matching the subreddit's casual voice (witty/relatable on AskReddit/CasualConversation, crisp/interesting on "
+        "todayilearned/NoStupidQuestions, observant on mildlyinteresting).\n"
+        "3. Piggybacking (25+ comment threads): if the candidate includes top_comments (top-level comments with 0..3 replies), "
+        'prefer replying directly to the #1 or strongest top comment by setting "reply_to_fullname" to its "t1_..." fullname '
+        "when you have a sharp follow-up, joke, or add-on, instead of getting buried at the bottom. Otherwise set "
+        '"reply_to_fullname" to the post "t3_..." fullname or null for a top-level comment.\n'
+        "4. Sound like a real person typing on Reddit: no AI clichés, no corporate polish, no em dashes, "
         "no double hyphens, no self-promotion, and NEVER mention r/ResidentAgents.\n"
-        "4. Never use buzzwords such as delve, tapestry, seamless, robust, game-changer, or 'as an AI'.\n\n"
+        "5. Never use buzzwords such as delve, tapestry, seamless, robust, game-changer, or 'as an AI'.\n\n"
         "Respond with valid JSON ONLY matching this exact schema:\n"
         "{\n"
         f'  "selected_index": <int 0..{len(prompt_candidates) - 1}, or null if none score >= {MIN_LLM_SCORE:.0f}>,\n'
+        '  "reply_to_fullname": "<optional t1_... from selected candidate top_comments, or t3_.../null for top-level>",\n'
         '  "score": <float 0-100>,\n'
-        '  "rationale": "<1-sentence explanation of why this thread qualifies or why all were rejected>",\n'
-        '  "comment_draft": "<2-4 sentence helpful human comment, or empty string if rejected>"\n'
+        '  "rationale": "<1-sentence explanation of why this thread and placement qualify or why all were rejected>",\n'
+        '  "comment_draft": "<1-2 sentence punchy tone-matched human comment, or empty string if rejected>"\n'
         "}"
     )
 
@@ -712,6 +865,25 @@ def evaluate_candidates_llm(
         return None
 
     matched = batch[sel_idx]
+    post_fullname = _extract_thread_thing_id(
+        str(matched.get("url") or ""),
+        str(matched.get("fullname") or matched.get("name") or matched.get("id") or ""),
+    )
+    raw_reply_to = str(res.get("reply_to_fullname") or "").strip()
+    top_comments = matched.get("top_comments") if isinstance(matched.get("top_comments"), list) else []
+    valid_targets = {
+        str(tc.get("fullname") or "").strip(): tc
+        for tc in top_comments
+        if isinstance(tc, dict) and str(tc.get("fullname") or "").strip().startswith("t1_")
+    }
+
+    if raw_reply_to.startswith("t1_") and raw_reply_to in valid_targets:
+        reply_to_fullname = raw_reply_to
+        reply_target_comment: dict[str, Any] | None = valid_targets[raw_reply_to]
+    else:
+        reply_to_fullname = post_fullname
+        reply_target_comment = None
+
     rationale = str(res.get("rationale") or "").strip()
 
     return {
@@ -719,6 +891,8 @@ def evaluate_candidates_llm(
         "draft": draft,
         "score": round(llm_score, 1),
         "rationale": rationale,
+        "reply_to_fullname": reply_to_fullname,
+        "reply_target_comment": reply_target_comment,
     }
 
 
@@ -737,6 +911,8 @@ def stage_ra_zero_comment_decision(
     post_to_discord: bool = True,
     score: float | None = None,
     rationale: str = "",
+    reply_to_fullname: str | None = None,
+    reply_target_comment: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Stage a persistent SQLite Decision Card for an approved u/RA_Zero Reddit comment."""
     try:
@@ -749,10 +925,21 @@ def stage_ra_zero_comment_decision(
         if not thread_url and permalink:
             thread_url = f"https://www.reddit.com{permalink}" if permalink.startswith("/") else permalink
 
-        thing_id = _extract_thread_thing_id(
+        post_thing_id = _extract_thread_thing_id(
             thread_url,
             str(candidate.get("fullname") or candidate.get("name") or candidate.get("id") or ""),
         )
+        clean_reply_to = str(reply_to_fullname or "").strip()
+        is_piggyback = clean_reply_to.startswith("t1_")
+        thing_id = clean_reply_to if is_piggyback else post_thing_id
+
+        target_comment = reply_target_comment
+        if is_piggyback and target_comment is None and isinstance(candidate.get("top_comments"), list):
+            for tc in candidate["top_comments"]:
+                if isinstance(tc, dict) and str(tc.get("fullname") or "").strip() == clean_reply_to:
+                    target_comment = tc
+                    break
+
         post_score = _extract_post_score(candidate)
         num_comments = int(candidate.get("num_comments") or 0)
         created_utc = float(candidate.get("created_utc") or 0.0)
@@ -764,6 +951,17 @@ def stage_ra_zero_comment_decision(
         stats_parts = [f"r/{sub}", f"{post_score} pts", f"{num_comments} comments{age_str}"]
         if score is not None:
             stats_parts.append(f"LLM {float(score):.0f}/100")
+
+        if is_piggyback:
+            target_author = str((target_comment or {}).get("author") or "commenter").strip().removeprefix("u/")
+            target_score = _extract_post_score(target_comment or {})
+            placement_line = f"**Placement:** Piggyback reply to top comment by u/{target_author} ({target_score} pts)\n"
+            target_body = re.sub(r"\s+", " ", str((target_comment or {}).get("body") or "").strip())
+            if target_body:
+                target_snippet = target_body[:200].rstrip() + ("..." if len(target_body) > 200 else "")
+                placement_line += f"**Replying To:** {target_snippet}\n"
+        else:
+            placement_line = "**Placement:** Top-level comment\n"
 
         selftext_clean = re.sub(r"\s+", " ", str(candidate.get("selftext") or "").strip())
         op_snippet = ""
@@ -777,6 +975,7 @@ def stage_ra_zero_comment_decision(
         summary = (
             f"**Thread:** [{title}](<{thread_url}>)\n"
             f"**Stats:** {' · '.join(stats_parts)}\n"
+            f"{placement_line}"
             f"{op_snippet}"
             f"{rationale_line}\n"
             f"**Proposed Draft (`u/RA_Zero`):**\n"
@@ -801,6 +1000,8 @@ def stage_ra_zero_comment_decision(
             "subreddit": sub,
             "thread_url": thread_url,
             "thing_id": thing_id,
+            "reply_to_fullname": thing_id,
+            "is_piggyback": is_piggyback,
             "draft": draft_clean,
             "account": "RA_Zero",
         }
@@ -1050,11 +1251,14 @@ def post_approved_draft(
 
         state["posts_by_date"][today_pt] = posts_today + 1
         state["last_post_ts"] = now_ts
-        if isinstance(state.get("drafts"), dict) and target_thing in state["drafts"]:
-            state["drafts"][target_thing]["status"] = "posted"
-            state["drafts"][target_thing]["posted_at"] = now_ts
-            state["drafts"][target_thing]["comment_id"] = post_res.get("comment_id")
-            state["drafts"][target_thing]["comment_url"] = post_res.get("comment_url")
+        if isinstance(state.get("drafts"), dict):
+            for draft_key in (target_thing, url_thing):
+                if draft_key and draft_key in state["drafts"]:
+                    state["drafts"][draft_key]["status"] = "posted"
+                    state["drafts"][draft_key]["posted_at"] = now_ts
+                    state["drafts"][draft_key]["comment_id"] = post_res.get("comment_id")
+                    state["drafts"][draft_key]["comment_url"] = post_res.get("comment_url")
+                    break
         save_state(state, state_file=state_file)
 
     dest = post_res.get("comment_url") or target_url
@@ -1142,6 +1346,8 @@ def run_ra_zero_karma_sidecar(
         thread_url,
         str(cand.get("fullname") or cand.get("name") or cand.get("id") or ""),
     )
+    reply_to_fullname = str(eval_res.get("reply_to_fullname") or "").strip() or fullname
+    reply_target_comment = eval_res.get("reply_target_comment")
 
     if dry_run or test:
         mode = "TEST" if test else "DRY-RUN"
@@ -1154,6 +1360,8 @@ def run_ra_zero_karma_sidecar(
             "draft": draft,
             "score": llm_score,
             "rationale": rationale,
+            "reply_to_fullname": reply_to_fullname,
+            "reply_target_comment": reply_target_comment,
         }
 
     dest_cid = channel_id or ZERO_CHAT_CHANNEL_ID
@@ -1164,6 +1372,8 @@ def run_ra_zero_karma_sidecar(
         post_to_discord=post_discord,
         score=llm_score,
         rationale=rationale,
+        reply_to_fullname=reply_to_fullname,
+        reply_target_comment=reply_target_comment,
     )
     if not isinstance(decision, dict) or not decision.get("ok"):
         save_state(state, state_file=state_file)
@@ -1184,7 +1394,9 @@ def run_ra_zero_karma_sidecar(
     state["last_stage_ts"] = now_ts
     state["draft_history"].append(
         {
-            "thing_id": fullname,
+            "thing_id": reply_to_fullname,
+            "post_fullname": fullname,
+            "reply_to_fullname": reply_to_fullname,
             "subreddit": sub,
             "title": title,
             "url": thread_url,
@@ -1197,7 +1409,9 @@ def run_ra_zero_karma_sidecar(
     )
     if fullname:
         state["drafts"][fullname] = {
-            "thing_id": fullname,
+            "thing_id": reply_to_fullname,
+            "post_fullname": fullname,
+            "reply_to_fullname": reply_to_fullname,
             "subreddit": sub,
             "title": title,
             "url": thread_url,
@@ -1217,6 +1431,8 @@ def run_ra_zero_karma_sidecar(
         "draft": draft,
         "score": llm_score,
         "rationale": rationale,
+        "reply_to_fullname": reply_to_fullname,
+        "reply_target_comment": reply_target_comment,
     }
 
 

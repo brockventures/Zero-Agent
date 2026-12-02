@@ -29,43 +29,51 @@ def _make_post(**overrides: Any) -> dict[str, Any]:
         "name": "t3_abc123",
         "fullname": "t3_abc123",
         "id": "abc123",
-        "subreddit": "Python",
+        "subreddit": "AskReddit",
         "author": "helpful_dev_99",
-        "title": "Why does asyncio.create_task drop exceptions if you do not await it?",
-        "selftext": "I noticed background tasks silently swallow errors in my script.",
+        "title": "What small habit unexpectedly improved your daily routine?",
+        "selftext": "",
         "created_utc": now_ts - 3600.0,
         "score": 25,
         "ups": 25,
         "num_comments": 12,
+        "is_top_hour": False,
         "is_rising": True,
         "locked": False,
         "removed": False,
         "stickied": False,
         "over_18": False,
         "archived": False,
-        "permalink": "/r/Python/comments/abc123/why_does_asyncio/",
+        "permalink": "/r/AskReddit/comments/abc123/what_small_habit/",
     }
     base.update(overrides)
     return base
 
 
 def test_constants_and_rate_limits() -> None:
-    assert set(sidecar.RA_ZERO_KARMA_SUBREDDITS) == {
-        "explainlikeimfive",
+    assert sidecar.RA_ZERO_KARMA_SUBREDDITS == [
+        "AskReddit",
         "NoStupidQuestions",
+        "CasualConversation",
         "todayilearned",
-        "docker",
-        "linux",
-        "Python",
-        "HomeNetworking",
-        "LifeProTips",
-    }
+        "mildlyinteresting",
+    ]
     assert sidecar.EXCLUDED_SUBREDDITS == {"residentagents", "fantasybaseball"}
     assert {"prime416", "ra_zero", "xvx016_aerial", "amosstationbot", "[deleted]", "automoderator"} <= sidecar.EXCLUDED_AUTHORS
     assert sidecar.MAX_STAGED_PER_DAY == 2
     assert sidecar.MAX_POSTS_PER_DAY == 2
     assert sidecar.MIN_STAGE_INTERVAL_SEC == 21600
     assert sidecar.MIN_POST_INTERVAL_SEC == 21600
+    assert sidecar.MIN_POST_AGE_HOURS == 0.33
+    assert sidecar.MAX_POST_AGE_HOURS == 3.0
+    assert sidecar.MIN_POST_SCORE == 15
+    assert sidecar.MIN_NUM_COMMENTS == 5
+    assert sidecar.MAX_NUM_COMMENTS == 85
+    assert sidecar.PIGGYBACK_MIN_COMMENTS == 25
+    assert sidecar.PIGGYBACK_MAX_CHILD_REPLIES == 3
+    assert sidecar.PIGGYBACK_MAX_PREFETCH == 4
+    assert sidecar.MIN_DRAFT_CHARS == 20
+    assert sidecar.MAX_DRAFT_CHARS == 420
     assert sidecar.MIN_LLM_SCORE == 80.0
 
 
@@ -151,103 +159,204 @@ def test_is_eligible_candidate_filters() -> None:
 
     assert sidecar.is_eligible_candidate(_make_post(selftext="[removed]"), now_utc=now_ts)[0] is False
 
-    # Age bounds (0.42..6.0 hours)
+    # Age bounds (0.33..3.0 hours)
     assert sidecar.is_eligible_candidate(_make_post(created_utc=now_ts - 900.0), now_utc=now_ts)[0] is False
-    assert sidecar.is_eligible_candidate(_make_post(created_utc=now_ts - 7 * 3600.0), now_utc=now_ts)[0] is False
+    assert sidecar.is_eligible_candidate(_make_post(created_utc=now_ts - 3.5 * 3600.0), now_utc=now_ts)[0] is False
     assert sidecar.is_eligible_candidate(_make_post(created_utc=now_ts - 0.5 * 3600.0), now_utc=now_ts)[0] is True
 
-    # Score bound (>= 10)
-    assert sidecar.is_eligible_candidate(_make_post(score=9, ups=9), now_utc=now_ts)[0] is False
-    assert sidecar.is_eligible_candidate(_make_post(score=10, ups=10), now_utc=now_ts)[0] is True
+    # Score bound (>= 15)
+    assert sidecar.is_eligible_candidate(_make_post(score=14, ups=14), now_utc=now_ts)[0] is False
+    assert sidecar.is_eligible_candidate(_make_post(score=15, ups=15), now_utc=now_ts)[0] is True
 
-    # Comment count bounds (3..80)
-    assert sidecar.is_eligible_candidate(_make_post(num_comments=2), now_utc=now_ts)[0] is False
-    assert sidecar.is_eligible_candidate(_make_post(num_comments=81), now_utc=now_ts)[0] is False
-    assert sidecar.is_eligible_candidate(_make_post(num_comments=3), now_utc=now_ts)[0] is True
-    assert sidecar.is_eligible_candidate(_make_post(num_comments=80), now_utc=now_ts)[0] is True
+    # Comment count bounds (5..85)
+    assert sidecar.is_eligible_candidate(_make_post(num_comments=4), now_utc=now_ts)[0] is False
+    assert sidecar.is_eligible_candidate(_make_post(num_comments=86), now_utc=now_ts)[0] is False
+    assert sidecar.is_eligible_candidate(_make_post(num_comments=5), now_utc=now_ts)[0] is True
+    assert sidecar.is_eligible_candidate(_make_post(num_comments=85), now_utc=now_ts)[0] is True
 
 
 def test_compute_momentum_score_ranking() -> None:
     now_ts = 1796197627.0
-    fast_rising = _make_post(created_utc=now_ts - 3600.0, score=80, num_comments=25, is_rising=True)
-    slow_post = _make_post(created_utc=now_ts - 3600.0, score=15, num_comments=25, is_rising=True)
+    fast_rising = _make_post(created_utc=now_ts - 3600.0, score=80, num_comments=20, is_rising=True)
+    slow_post = _make_post(created_utc=now_ts - 3600.0, score=15, num_comments=20, is_rising=True)
     assert sidecar.compute_momentum_score(fast_rising, now_utc=now_ts) > sidecar.compute_momentum_score(slow_post, now_utc=now_ts)
 
-    # Sweet spot comment count (5..45) beats <5 and >45 at identical velocity
+    # Sweet spot comment count (5..35) beats <5 and >35 at identical velocity
     sweet_spot = _make_post(created_utc=now_ts - 3600.0, score=20, num_comments=20, is_rising=True)
-    too_quiet = _make_post(created_utc=now_ts - 3600.0, score=20, num_comments=3, is_rising=True)
+    too_quiet = _make_post(created_utc=now_ts - 3600.0, score=20, num_comments=4, is_rising=True)
     too_crowded = _make_post(created_utc=now_ts - 3600.0, score=20, num_comments=75, is_rising=True)
     assert sidecar.compute_momentum_score(sweet_spot, now_utc=now_ts) > sidecar.compute_momentum_score(too_quiet, now_utc=now_ts)
     assert sidecar.compute_momentum_score(sweet_spot, now_utc=now_ts) > sidecar.compute_momentum_score(too_crowded, now_utc=now_ts)
 
-    # Rising bonus boosts score
-    non_rising = _make_post(created_utc=now_ts - 3600.0, score=20, num_comments=20, is_rising=False)
-    assert sidecar.compute_momentum_score(sweet_spot, now_utc=now_ts) > sidecar.compute_momentum_score(non_rising, now_utc=now_ts)
+    # Top-hour (+20) and rising (+15) bonuses stack cleanly
+    neither = _make_post(created_utc=now_ts - 3600.0, score=20, num_comments=20, is_top_hour=False, is_rising=False)
+    rising_only = _make_post(created_utc=now_ts - 3600.0, score=20, num_comments=20, is_top_hour=False, is_rising=True)
+    top_only = _make_post(created_utc=now_ts - 3600.0, score=20, num_comments=20, is_top_hour=True, is_rising=False)
+    both = _make_post(created_utc=now_ts - 3600.0, score=20, num_comments=20, is_top_hour=True, is_rising=True)
+    s_neither = sidecar.compute_momentum_score(neither, now_utc=now_ts)
+    assert sidecar.compute_momentum_score(rising_only, now_utc=now_ts) == round(s_neither + 15.0, 2)
+    assert sidecar.compute_momentum_score(top_only, now_utc=now_ts) == round(s_neither + 20.0, 2)
+    assert sidecar.compute_momentum_score(both, now_utc=now_ts) == round(s_neither + 35.0, 2)
+
+
+def test_extract_piggyback_comments_filters() -> None:
+    def _comment(
+        cid: str,
+        author: str,
+        score: int,
+        body: str,
+        child_replies: int = 0,
+        stickied: bool = False,
+        more_count: int = 0,
+    ) -> dict[str, Any]:
+        children_list: list[dict[str, Any]] = [
+            {"kind": "t1", "data": {"name": f"t1_{cid}_r{i}", "author": f"replier_{i}", "body": "nice"}}
+            for i in range(child_replies)
+        ]
+        if more_count > 0:
+            children_list.append({"kind": "more", "data": {"count": more_count}})
+        replies_val: Any = {"kind": "Listing", "data": {"children": children_list}} if children_list else ""
+        return {
+            "kind": "t1",
+            "data": {
+                "name": f"t1_{cid}",
+                "id": cid,
+                "author": author,
+                "score": score,
+                "body": body,
+                "stickied": stickied,
+                "replies": replies_val,
+            },
+        }
+
+    thread_json = [
+        {"kind": "Listing", "data": {"children": [{"kind": "t3", "data": _make_post(num_comments=40)}]}},
+        {
+            "kind": "Listing",
+            "data": {
+                "children": [
+                    _comment("stick", "AutoModerator", 999, "Please follow the rules.", stickied=True),
+                    _comment("peer1", "prime416", 500, "Peer account comment should be excluded.", child_replies=0),
+                    _comment("peer2", "xvx016_aerial", 450, "Another peer account excluded.", child_replies=1),
+                    _comment("del1", "[deleted]", 400, "[deleted]", child_replies=0),
+                    _comment("rem1", "some_user", 350, "[removed]", child_replies=0),
+                    _comment("crowded", "busy_user", 300, "Too many direct replies already.", child_replies=4),
+                    _comment("more_crowded", "busy_more", 280, "Collapsed more replies exceed 3.", child_replies=2, more_count=3),
+                    _comment("ok_low", "user_a", 45, "Solid second-best comment.", child_replies=3),
+                    _comment("ok_top", "user_b", 120, "Leaving my phone in another room fixed my sleep.", child_replies=1),
+                    _comment("ok_mid", "user_c", 80, "Putting keys on top of my lunchbox works too.", child_replies=0),
+                    _comment("ok_4th", "user_d", 20, "Fourth eligible comment gets truncated by limit=3.", child_replies=2),
+                    {"kind": "more", "data": {"count": 10}},
+                ]
+            },
+        },
+    ]
+
+    top = sidecar.extract_piggyback_comments(thread_json, limit=3)
+    assert [c["fullname"] for c in top] == ["t1_ok_top", "t1_ok_mid", "t1_ok_low"]
+    assert top[0]["author"] == "user_b"
+    assert top[0]["score"] == 120
+    assert top[0]["reply_count"] == 1
+    assert top[2]["reply_count"] == 3
 
 
 def test_validate_draft_text() -> None:
-    good = (
-        "Python keeps a reference to the task object internally while it is pending, "
-        "so exceptions stay attached until you await it or attach a done callback. "
-        "Adding task.add_done_callback makes uncaught tracebacks surface immediately."
-    )
-    assert sidecar.validate_draft_text(good)[0] is True
+    good_punchy = "Putting my phone charger across the room completely broke my doomscrolling habit."
+    assert sidecar.validate_draft_text(good_punchy)[0] is True
 
-    # Length bounds
-    assert sidecar.validate_draft_text("Too short.")[0] is False
-    assert sidecar.validate_draft_text("x " * 400)[0] is False
+    good_one_liner = "Honestly this works great."  # 26 chars >= 20
+    assert sidecar.validate_draft_text(good_one_liner)[0] is True
+
+    # Length bounds (20..420 chars for 1-2 sentence punchy drafts)
+    assert sidecar.validate_draft_text("Too short indeed.")[0] is False  # 17 chars < 20
+    assert sidecar.validate_draft_text("x " * 215)[0] is False  # 430 chars > 420
 
     # Em dash and double hyphen
-    assert sidecar.validate_draft_text(good + " Here is why\u2014it helps.")[0] is False
-    assert sidecar.validate_draft_text(good + " Here is why -- it helps.")[0] is False
+    assert sidecar.validate_draft_text(good_punchy + " That\u2014really helps.")[0] is False
+    assert sidecar.validate_draft_text(good_punchy + " That -- really helps.")[0] is False
 
     # Banned AI markers and promo
     for bad_word in ("delve", "tapestry", "seamless", "robust", "game-changer", "as an AI", "r/ResidentAgents"):
-        bad_text = f"You should {bad_word} into how asyncio tasks work in Python scripts today."
+        bad_text = f"You should {bad_word} into how this habit works today."
         ok, reason = sidecar.validate_draft_text(bad_text)
         assert ok is False, f"Expected rejection for {bad_word}: {reason}"
 
 
 def test_evaluate_candidates_llm() -> None:
     now_ts = 1796197627.0
+    top_comment = {
+        "fullname": "t1_top14",
+        "author": "early_bird",
+        "score": 94,
+        "reply_count": 1,
+        "body": "Charging my phone in the kitchen instead of beside my bed changed my mornings.",
+    }
     candidates: list[dict[str, Any]] = [
         _make_post(
             fullname=f"t3_c{i}",
             name=f"t3_c{i}",
             id=f"c{i}",
-            score=10 + i * 5,
-            num_comments=15,
+            score=15 + i * 5,
+            num_comments=30 if i == 14 else 15,
+            is_top_hour=(i == 14),
+            is_rising=True,
+            top_comments=[top_comment] if i == 14 else [],
             created_utc=now_ts - 3600.0,
         )
         for i in range(15)
     ]
 
     valid_draft = (
-        "If you create a background task with asyncio.create_task without keeping a strong reference, "
-        "Python can garbage-collect it mid-flight and swallow errors until shutdown. "
-        "Store tasks in a set and attach a done callback that logs exceptions."
+        "Same here, once the charger moved to the kitchen I stopped losing 40 minutes every morning. "
+        "Bought a cheap $10 alarm clock and never looked back."
     )
     mock_ok = {
         "selected_index": 0,
+        "reply_to_fullname": "t1_top14",
         "score": 88.0,
-        "rationale": "Clear Python asyncio pitfall with actionable answer.",
+        "rationale": "Strong piggyback add-on to the #1 comment.",
         "comment_draft": valid_draft,
     }
 
     with patch("tools.llm_sidecar.call_sidecar_llm_json", return_value=mock_ok) as mock_llm:
         res = sidecar.evaluate_candidates_llm(candidates, now_utc=now_ts)
         assert res is not None
-        # Highest momentum candidate (i=14, score=80) is sorted to index 0
+        # Highest momentum candidate (i=14, score=85 + top_hour) is sorted to index 0
         assert res["candidate"]["fullname"] == "t3_c14"
         assert res["score"] == 88.0
         assert res["draft"] == valid_draft
+        assert res["reply_to_fullname"] == "t1_top14"
+        assert res["reply_target_comment"] == top_comment
 
-        # Verify top 12 cap and timeout=45, job_key='ra_zero_karma_draft'
+        # Verify top 12 cap, dual-feed flags + top_comments in prompt, and timeout=45
         call_kwargs = mock_llm.call_args.kwargs
         assert call_kwargs["job_key"] == "ra_zero_karma_draft"
         assert call_kwargs["timeout"] == 45
         assert '"index": 11' in call_kwargs["prompt"]
         assert '"index": 12' not in call_kwargs["prompt"]
+        assert '"is_top_hour": true' in call_kwargs["prompt"]
+        assert '"is_rising": true' in call_kwargs["prompt"]
+        assert '"t1_top14"' in call_kwargs["prompt"]
+
+    # Hallucinated or non-matching t1_... falls back cleanly to post t3_...
+    with patch(
+        "tools.llm_sidecar.call_sidecar_llm_json",
+        return_value={**mock_ok, "reply_to_fullname": "t1_hallucinated"},
+    ):
+        res_fallback = sidecar.evaluate_candidates_llm(candidates, now_utc=now_ts)
+        assert res_fallback is not None
+        assert res_fallback["reply_to_fullname"] == "t3_c14"
+        assert res_fallback["reply_target_comment"] is None
+
+    # Null reply_to_fullname defaults to top-level post t3_...
+    with patch(
+        "tools.llm_sidecar.call_sidecar_llm_json",
+        return_value={**mock_ok, "reply_to_fullname": None},
+    ):
+        res_top_level = sidecar.evaluate_candidates_llm(candidates, now_utc=now_ts)
+        assert res_top_level is not None
+        assert res_top_level["reply_to_fullname"] == "t3_c14"
+        assert res_top_level["reply_target_comment"] is None
 
     # Rejects score < 80
     with patch("tools.llm_sidecar.call_sidecar_llm_json", return_value={**mock_ok, "score": 79.0}):
@@ -260,7 +369,7 @@ def test_evaluate_candidates_llm() -> None:
     # Rejects banned draft content even when LLM score >= 80
     with patch(
         "tools.llm_sidecar.call_sidecar_llm_json",
-        return_value={**mock_ok, "comment_draft": "Let us delve into this robust solution—it is seamless."},
+        return_value={**mock_ok, "comment_draft": "Let us delve into this robust solution\u2014it is seamless."},
     ):
         assert sidecar.evaluate_candidates_llm(candidates, now_utc=now_ts) is None
 
@@ -274,10 +383,10 @@ def test_scan_rising_candidates_via_pixel() -> None:
         captured_browser_arg.append(browser)
         yield "http://127.0.0.1:9223"
 
-    def _build_fake_playwright(me_payload: dict[str, Any], feeds_payload: dict[str, Any]):
+    def _build_fake_playwright(eval_side_effects: list[Any]):
         mock_page = MagicMock()
         mock_page.url = "https://old.reddit.com/"
-        mock_page.evaluate.side_effect = [me_payload, feeds_payload]
+        mock_page.evaluate.side_effect = eval_side_effects
         mock_context = MagicMock()
         mock_context.pages = [mock_page]
         mock_browser = MagicMock()
@@ -290,12 +399,11 @@ def test_scan_rising_candidates_via_pixel() -> None:
             yield mock_pw_inst
 
         fake_module = types.SimpleNamespace(sync_playwright=fake_sync_pw)
-        return fake_module, mock_context, mock_browser
+        return fake_module, mock_context, mock_browser, mock_page
 
     # 1. Non-RA_Zero account is rejected
-    fake_pw_wrong_user, _ctx1, br1 = _build_fake_playwright(
-        {"ok": True, "name": "prime416", "is_suspended": False},
-        {},
+    fake_pw_wrong_user, _ctx1, br1, _ = _build_fake_playwright(
+        [{"ok": True, "name": "prime416", "is_suspended": False}],
     )
     with patch.object(sidecar, "check_printer_conflict", return_value=(False, "Clear")), \
             patch.object(sidecar, "pixel_session", side_effect=fake_pixel_session), \
@@ -309,9 +417,8 @@ def test_scan_rising_candidates_via_pixel() -> None:
         br1.close.assert_called_once()
 
     # 2. Suspended RA_Zero account is rejected
-    fake_pw_susp, _, _ = _build_fake_playwright(
-        {"ok": True, "name": "RA_Zero", "is_suspended": True},
-        {},
+    fake_pw_susp, _, _, _ = _build_fake_playwright(
+        [{"ok": True, "name": "RA_Zero", "is_suspended": True}],
     )
     with patch.object(sidecar, "check_printer_conflict", return_value=(False, "Clear")), \
             patch.object(sidecar, "pixel_session", side_effect=fake_pixel_session), \
@@ -321,26 +428,87 @@ def test_scan_rising_candidates_via_pixel() -> None:
         assert res_susp["ok"] is False
         assert res_susp["is_suspended"] is True
 
-    # 3. Valid RA_Zero session scans 4-5 subs, filters prime416/seen/ineligible, sorts by momentum
-    eligible_low = _make_post(name="t3_low", fullname="t3_low", id="low", subreddit="linux", score=12, num_comments=6, created_utc=now_ts - 3600.0)
-    eligible_high = _make_post(name="t3_high", fullname="t3_high", id="high", subreddit="Python", score=65, num_comments=22, created_utc=now_ts - 3600.0)
-    prime_touched = _make_post(name="t3_prime", fullname="t3_prime", id="prime", subreddit="Python", score=90, num_comments=20, created_utc=now_ts - 3600.0)
-    already_seen = _make_post(name="t3_seen", fullname="t3_seen", id="seen", subreddit="linux", score=95, num_comments=20, created_utc=now_ts - 3600.0)
+    # 3. Dual-feed top_hour + rising merge, deduplication, and piggyback top-comment prefetch (num_comments >= 25)
+    eligible_rising_only = _make_post(
+        name="t3_low", fullname="t3_low", id="low", subreddit="NoStupidQuestions",
+        score=20, num_comments=10, created_utc=now_ts - 3600.0,
+    )
+    eligible_both = _make_post(
+        name="t3_both", fullname="t3_both", id="both", subreddit="AskReddit",
+        score=65, num_comments=30, created_utc=now_ts - 3600.0,
+    )
+    eligible_top_only = _make_post(
+        name="t3_top", fullname="t3_top", id="top", subreddit="todayilearned",
+        score=45, num_comments=26, created_utc=now_ts - 3600.0,
+    )
+    prime_touched = _make_post(
+        name="t3_prime", fullname="t3_prime", id="prime", subreddit="AskReddit",
+        score=90, num_comments=20, created_utc=now_ts - 3600.0,
+    )
+    already_seen = _make_post(
+        name="t3_seen", fullname="t3_seen", id="seen", subreddit="NoStupidQuestions",
+        score=95, num_comments=20, created_utc=now_ts - 3600.0,
+    )
 
     def _listing(items: list[dict[str, Any]]) -> dict[str, Any]:
         return {"data": {"children": [{"kind": "t3", "data": it} for it in items]}}
 
+    piggyback_threads = {
+        "t3_both": [
+            {"kind": "Listing", "data": {"children": [{"kind": "t3", "data": eligible_both}]}},
+            {
+                "kind": "Listing",
+                "data": {
+                    "children": [
+                        {
+                            "kind": "t1",
+                            "data": {
+                                "name": "t1_pb1",
+                                "author": "top_gal",
+                                "score": 110,
+                                "body": "Drink water before checking notifications.",
+                                "replies": "",
+                            },
+                        }
+                    ]
+                },
+            },
+        ],
+        "t3_top": [
+            {"kind": "Listing", "data": {"children": [{"kind": "t3", "data": eligible_top_only}]}},
+            {"kind": "Listing", "data": {"children": []}},
+        ],
+    }
+
     with patch("tools.ra_zero_karma_sidecar.random.randint", return_value=4), \
-            patch("tools.ra_zero_karma_sidecar.random.sample", return_value=["Python", "linux", "docker", "HomeNetworking"]):
+            patch(
+                "tools.ra_zero_karma_sidecar.random.sample",
+                return_value=["AskReddit", "NoStupidQuestions", "todayilearned", "CasualConversation"],
+            ):
         feeds = {
-            "Python": _listing([eligible_high, prime_touched]),
-            "linux": _listing([eligible_low, already_seen]),
-            "docker": _listing([]),
-            "HomeNetworking": _listing([]),
+            "AskReddit": {
+                "top_hour": _listing([eligible_both, prime_touched]),
+                "rising": _listing([eligible_both]),
+            },
+            "NoStupidQuestions": {
+                "top_hour": _listing([]),
+                "rising": _listing([eligible_rising_only, already_seen]),
+            },
+            "todayilearned": {
+                "top_hour": _listing([eligible_top_only]),
+                "rising": _listing([]),
+            },
+            "CasualConversation": {
+                "top_hour": _listing([]),
+                "rising": _listing([]),
+            },
         }
-        fake_pw_ok, _, br_ok = _build_fake_playwright(
-            {"ok": True, "name": "RA_Zero", "is_suspended": False},
-            feeds,
+        fake_pw_ok, _, br_ok, mock_page_ok = _build_fake_playwright(
+            [
+                {"ok": True, "name": "RA_Zero", "is_suspended": False},
+                feeds,
+                piggyback_threads,
+            ]
         )
         with patch.object(sidecar, "check_printer_conflict", return_value=(False, "Clear")), \
                 patch.object(sidecar, "pixel_session", side_effect=fake_pixel_session), \
@@ -354,7 +522,28 @@ def test_scan_rising_candidates_via_pixel() -> None:
             assert res_ok["ok"] is True
             assert res_ok["account"] == "RA_Zero"
             assert len(res_ok["subreddits_scanned"]) == 4
-            assert [c["fullname"] for c in res_ok["candidates"]] == ["t3_high", "t3_low"]
+            assert [c["fullname"] for c in res_ok["candidates"]] == ["t3_both", "t3_top", "t3_low"]
+
+            by_id = {c["fullname"]: c for c in res_ok["candidates"]}
+            assert by_id["t3_both"]["is_top_hour"] is True
+            assert by_id["t3_both"]["is_rising"] is True
+            assert by_id["t3_both"]["momentum_score"] == sidecar.compute_momentum_score(by_id["t3_both"], now_utc=now_ts)
+            assert [tc["fullname"] for tc in by_id["t3_both"]["top_comments"]] == ["t1_pb1"]
+
+            assert by_id["t3_top"]["is_top_hour"] is True
+            assert by_id["t3_top"]["is_rising"] is False
+            assert by_id["t3_top"]["top_comments"] == []
+
+            assert by_id["t3_low"]["is_top_hour"] is False
+            assert by_id["t3_low"]["is_rising"] is True
+            assert by_id["t3_low"]["top_comments"] == []
+
+            # Verify piggyback prefetch only requested the 2 threads with num_comments >= 25
+            prefetch_call = mock_page_ok.evaluate.call_args_list[2]
+            prefetch_targets = prefetch_call.args[1]
+            assert [t["fullname"] for t in prefetch_targets] == ["t3_both", "t3_top"]
+            assert all("sort=top&limit=10" in t["url"] for t in prefetch_targets)
+
             assert mock_close_ok.call_count == 2
             br_ok.close.assert_called_once()
 
@@ -377,19 +566,16 @@ def test_stage_ra_zero_comment_decision_and_approve_action_clarity() -> None:
         fullname="t3_xyz789",
         name="t3_xyz789",
         id="xyz789",
-        subreddit="Python",
-        title="How do I cancel an asyncio Task cleanly?",
-        selftext="Trying to avoid leaking tasks on shutdown in a small CLI.",
+        subreddit="AskReddit",
+        title="What small habit unexpectedly improved your daily routine?",
+        selftext="",
         score=42,
-        num_comments=14,
-        url="https://www.reddit.com/r/Python/comments/xyz789/how_do_i_cancel/",
+        num_comments=34,
+        url="https://www.reddit.com/r/AskReddit/comments/xyz789/what_small_habit/",
     )
-    draft = (
-        "Call task.cancel() and then await asyncio.gather(task, return_exceptions=True) "
-        "so CancelledError doesn't leak.\n"
-        "It's also safe to wrap cleanup in a try/finally block."
-    )
+    draft = "Putting my phone charger across the room completely fixed my morning snooze spiral."
 
+    # 1. Top-level comment staging
     with patch("tools.forge.stage_decision", return_value={"ok": True, "decision_id": "dec-test123"}) as mock_stage:
         res = sidecar.stage_ra_zero_comment_decision(
             cand,
@@ -397,7 +583,7 @@ def test_stage_ra_zero_comment_decision_and_approve_action_clarity() -> None:
             channel_id=123456789,
             post_to_discord=True,
             score=89.0,
-            rationale="Direct practical asyncio cancellation fix.",
+            rationale="Punchy relatable answer.",
         )
         assert res == {"ok": True, "decision_id": "dec-test123"}
         mock_stage.assert_called_once()
@@ -408,20 +594,21 @@ def test_stage_ra_zero_comment_decision_and_approve_action_clarity() -> None:
         assert kwargs["post_to_discord"] is True
 
         summary = kwargs["summary"]
-        assert "[How do I cancel an asyncio Task cleanly?](<https://www.reddit.com/r/Python/comments/xyz789/how_do_i_cancel/>)" in summary
-        assert "r/Python" in summary
+        assert "[What small habit unexpectedly improved your daily routine?](<https://www.reddit.com/r/AskReddit/comments/xyz789/what_small_habit/>)" in summary
+        assert "r/AskReddit" in summary
         assert "42 pts" in summary
-        assert "14 comments" in summary
-        assert "> Call task.cancel()" in summary
+        assert "34 comments" in summary
+        assert "**Placement:** Top-level comment" in summary
+        assert f"> {draft}" in summary
         assert (
-            "**Approve Action:** Post this comment in r/Python as u/RA_Zero "
+            "**Approve Action:** Post this comment in r/AskReddit as u/RA_Zero "
             "via human-paced mobile browser with zero automated voting."
         ) in summary
 
         payload = kwargs["payload"]
         cmd = payload["command"]
         assert "python3 /workspace/tools/ra_zero_karma_sidecar.py --post-draft" in cmd
-        assert "--thread-url https://www.reddit.com/r/Python/comments/xyz789/how_do_i_cancel/" in cmd
+        assert "--thread-url https://www.reddit.com/r/AskReddit/comments/xyz789/what_small_habit/" in cmd
         assert "--thing-id t3_xyz789" in cmd
         assert "--draft " in cmd
 
@@ -430,6 +617,45 @@ def test_stage_ra_zero_comment_decision_and_approve_action_clarity() -> None:
 
         ok_shell, shell_err = _validate_decision_shell_payload("shell", payload)
         assert ok_shell is True, shell_err
+
+    # 2. Piggyback reply staging (routes t1_... into --thing-id while keeping thread_url)
+    target_comment = {
+        "fullname": "t1_top77",
+        "author": "early_commenter",
+        "score": 142,
+        "reply_count": 1,
+        "body": "Leaving my keys on my lunchbox stopped me from forgetting either one.",
+    }
+    with patch("tools.forge.stage_decision", return_value={"ok": True, "decision_id": "dec-pb77"}) as mock_stage_pb:
+        res_pb = sidecar.stage_ra_zero_comment_decision(
+            cand,
+            "Same trick with my badge clipped to my sunglasses case.",
+            channel_id=123456789,
+            post_to_discord=True,
+            score=91.0,
+            rationale="Natural piggyback onto #1 comment.",
+            reply_to_fullname="t1_top77",
+            reply_target_comment=target_comment,
+        )
+        assert res_pb == {"ok": True, "decision_id": "dec-pb77"}
+        pb_kwargs = mock_stage_pb.call_args.kwargs
+        pb_summary = pb_kwargs["summary"]
+        assert "**Placement:** Piggyback reply to top comment by u/early_commenter (142 pts)" in pb_summary
+        assert (
+            "**Approve Action:** Post this comment in r/AskReddit as u/RA_Zero "
+            "via human-paced mobile browser with zero automated voting."
+        ) in pb_summary
+
+        pb_payload = pb_kwargs["payload"]
+        assert pb_payload["thing_id"] == "t1_top77"
+        assert pb_payload["thread_url"] == "https://www.reddit.com/r/AskReddit/comments/xyz789/what_small_habit/"
+        assert "--thing-id t1_top77" in pb_payload["command"]
+        assert "--thread-url https://www.reddit.com/r/AskReddit/comments/xyz789/what_small_habit/" in pb_payload["command"]
+
+        from tools.forge import _validate_decision_shell_payload
+
+        ok_pb_shell, pb_shell_err = _validate_decision_shell_payload("shell", pb_payload)
+        assert ok_pb_shell is True, pb_shell_err
 
 
 def test_verify_thread_safe_for_ra_zero_aborts_on_prime416_and_locked() -> None:
@@ -632,14 +858,23 @@ def test_run_ra_zero_karma_sidecar_staging_and_rate_limits(tmp_path: Path) -> No
         "candidates": [cand],
         "error": None,
     }
+    top_comment = {
+        "fullname": "t1_pb99",
+        "author": "early_bird",
+        "score": 88,
+        "reply_count": 1,
+        "body": "Setting a 10 minute kitchen timer keeps me from overthinking dinner.",
+    }
     eval_ok = {
         "candidate": cand,
         "draft": valid_draft,
         "score": 87.5,
-        "rationale": "Strong Python fit.",
+        "rationale": "Strong piggyback fit.",
+        "reply_to_fullname": "t1_pb99",
+        "reply_target_comment": top_comment,
     }
 
-    # 1. Stages 1 Decision Card and persists state
+    # 1. Stages 1 Decision Card and persists state (including piggyback target)
     with patch.object(sidecar, "scan_rising_candidates_via_pixel", return_value=scan_ok), \
             patch.object(sidecar, "evaluate_candidates_llm", return_value=eval_ok), \
             patch("tools.forge.stage_decision", return_value={"ok": True, "decision_id": "dec-stage1"}) as mock_stage:
@@ -651,7 +886,9 @@ def test_run_ra_zero_karma_sidecar_staging_and_rate_limits(tmp_path: Path) -> No
         assert ok is True, msg
         assert extra["staged"] is True
         assert extra["decision"]["decision_id"] == "dec-stage1"
+        assert extra["reply_to_fullname"] == "t1_pb99"
         mock_stage.assert_called_once()
+        assert mock_stage.call_args.kwargs["payload"]["thing_id"] == "t1_pb99"
 
         st = sidecar.load_state(state_file=state_path)
         assert "t3_stage1" in st["staged_ids"]
@@ -659,6 +896,7 @@ def test_run_ra_zero_karma_sidecar_staging_and_rate_limits(tmp_path: Path) -> No
         assert st["staged_by_date"][today_pt] == 1
         assert st["last_stage_ts"] == now_ts
         assert st["drafts"]["t3_stage1"]["status"] == "staged"
+        assert st["drafts"]["t3_stage1"]["reply_to_fullname"] == "t1_pb99"
 
     # 2. Enforces 6h staging cooldown unless force=True or test=True
     with patch.object(sidecar, "scan_rising_candidates_via_pixel") as mock_scan_cd:
