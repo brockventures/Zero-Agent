@@ -1,4 +1,4 @@
-"""Unit tests for tools/ra_zero_karma_sidecar.py (Chunk 1)."""
+"""Unit tests for tools/ra_zero_karma_sidecar.py."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 import sys
 import types
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -369,3 +370,407 @@ def test_static_zero_voting_and_no_private_topology() -> None:
     rfc1918_re = re.compile(r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b")
     assert not rfc1918_re.search(sidecar_src)
     assert not rfc1918_re.search(test_src)
+
+
+def test_stage_ra_zero_comment_decision_and_approve_action_clarity() -> None:
+    cand = _make_post(
+        fullname="t3_xyz789",
+        name="t3_xyz789",
+        id="xyz789",
+        subreddit="Python",
+        title="How do I cancel an asyncio Task cleanly?",
+        selftext="Trying to avoid leaking tasks on shutdown in a small CLI.",
+        score=42,
+        num_comments=14,
+        url="https://www.reddit.com/r/Python/comments/xyz789/how_do_i_cancel/",
+    )
+    draft = (
+        "Call task.cancel() and then await asyncio.gather(task, return_exceptions=True) "
+        "so CancelledError doesn't leak.\n"
+        "It's also safe to wrap cleanup in a try/finally block."
+    )
+
+    with patch("tools.forge.stage_decision", return_value={"ok": True, "decision_id": "dec-test123"}) as mock_stage:
+        res = sidecar.stage_ra_zero_comment_decision(
+            cand,
+            draft,
+            channel_id=123456789,
+            post_to_discord=True,
+            score=89.0,
+            rationale="Direct practical asyncio cancellation fix.",
+        )
+        assert res == {"ok": True, "decision_id": "dec-test123"}
+        mock_stage.assert_called_once()
+        kwargs = mock_stage.call_args.kwargs
+        assert kwargs["category"] == "reddit_ra_zero"
+        assert kwargs["handler_type"] == "shell"
+        assert kwargs["channel_id"] == 123456789
+        assert kwargs["post_to_discord"] is True
+
+        summary = kwargs["summary"]
+        assert "[How do I cancel an asyncio Task cleanly?](<https://www.reddit.com/r/Python/comments/xyz789/how_do_i_cancel/>)" in summary
+        assert "r/Python" in summary
+        assert "42 pts" in summary
+        assert "14 comments" in summary
+        assert "> Call task.cancel()" in summary
+        assert (
+            "**Approve Action:** Post this comment in r/Python as u/RA_Zero "
+            "via human-paced mobile browser with zero automated voting."
+        ) in summary
+
+        payload = kwargs["payload"]
+        cmd = payload["command"]
+        assert "python3 /workspace/tools/ra_zero_karma_sidecar.py --post-draft" in cmd
+        assert "--thread-url https://www.reddit.com/r/Python/comments/xyz789/how_do_i_cancel/" in cmd
+        assert "--thing-id t3_xyz789" in cmd
+        assert "--draft " in cmd
+
+        # Verify shell payload passes FORGE's bash syntax pre-flight
+        from tools.forge import _validate_decision_shell_payload
+
+        ok_shell, shell_err = _validate_decision_shell_payload("shell", payload)
+        assert ok_shell is True, shell_err
+
+
+def test_verify_thread_safe_for_ra_zero_aborts_on_prime416_and_locked() -> None:
+    captured_browsers: list[str] = []
+
+    @contextmanager
+    def fake_pixel_session(force: bool = False, browser: str = "chrome"):
+        captured_browsers.append(browser)
+        yield "http://127.0.0.1:9223"
+
+    def _build_pw(thread_json: Any, me_payload: dict[str, Any] | None = None):
+        me = me_payload or {"ok": True, "name": "RA_Zero", "is_suspended": False}
+        mock_page = MagicMock()
+        mock_page.url = "https://old.reddit.com/"
+        mock_page.evaluate.side_effect = [me, thread_json]
+        mock_context = MagicMock()
+        mock_context.pages = [mock_page]
+        mock_browser = MagicMock()
+        mock_browser.contexts = [mock_context]
+        mock_pw_inst = MagicMock()
+        mock_pw_inst.chromium.connect_over_cdp.return_value = mock_browser
+
+        @contextmanager
+        def fake_sync_pw():
+            yield mock_pw_inst
+
+        return types.SimpleNamespace(sync_playwright=fake_sync_pw)
+
+    def _make_thread_json(post_overrides: dict[str, Any] | None = None, comments: list[dict[str, Any]] | None = None):
+        post = _make_post(**(post_overrides or {}))
+        return [
+            {"kind": "Listing", "data": {"children": [{"kind": "t3", "data": post}]}},
+            {"kind": "Listing", "data": {"children": comments or []}},
+        ]
+
+    url = "https://www.reddit.com/r/Python/comments/abc123/why_does_asyncio/"
+
+    # 1. Aborts when u/prime416 appears in nested thread comments
+    nested_prime = [
+        {
+            "kind": "t1",
+            "data": {
+                "author": "some_user",
+                "replies": {
+                    "kind": "Listing",
+                    "data": {"children": [{"kind": "t1", "data": {"author": "prime416", "replies": ""}}]},
+                },
+            },
+        }
+    ]
+    with patch.object(sidecar, "check_printer_conflict", return_value=(False, "Clear")), \
+            patch.object(sidecar, "pixel_session", side_effect=fake_pixel_session), \
+            patch.object(sidecar, "close_extra_tabs"), \
+            patch.object(sidecar, "_load_prime416_touched_ids", return_value=set()), \
+            patch.dict(sys.modules, {"playwright.sync_api": _build_pw(_make_thread_json(comments=nested_prime))}):
+        ok, reason = sidecar.verify_thread_safe_for_ra_zero(url)
+        assert ok is False
+        assert "prime416" in reason.lower()
+        assert captured_browsers[-1] == "chrome_beta"
+
+    # 2. Aborts when thread is locked
+    with patch.object(sidecar, "check_printer_conflict", return_value=(False, "Clear")), \
+            patch.object(sidecar, "pixel_session", side_effect=fake_pixel_session), \
+            patch.object(sidecar, "close_extra_tabs"), \
+            patch.object(sidecar, "_load_prime416_touched_ids", return_value=set()), \
+            patch.dict(sys.modules, {"playwright.sync_api": _build_pw(_make_thread_json(post_overrides={"locked": True}))}):
+        ok_locked, reason_locked = sidecar.verify_thread_safe_for_ra_zero(url)
+        assert ok_locked is False
+        assert "locked" in reason_locked.lower()
+
+    # 3. Passes when clean (even with regular comments or AutoModerator sticky)
+    clean_comments = [
+        {"kind": "t1", "data": {"author": "AutoModerator", "replies": ""}},
+        {"kind": "t1", "data": {"author": "random_dev", "replies": ""}},
+    ]
+    with patch.object(sidecar, "check_printer_conflict", return_value=(False, "Clear")), \
+            patch.object(sidecar, "pixel_session", side_effect=fake_pixel_session), \
+            patch.object(sidecar, "close_extra_tabs"), \
+            patch.object(sidecar, "_load_prime416_touched_ids", return_value=set()), \
+            patch.dict(sys.modules, {"playwright.sync_api": _build_pw(_make_thread_json(comments=clean_comments))}):
+        ok_clean, reason_clean = sidecar.verify_thread_safe_for_ra_zero(url)
+        assert ok_clean is True, reason_clean
+
+
+def test_post_approved_draft_rate_limits_and_delegation(tmp_path: Path) -> None:
+    state_path = tmp_path / "ra_zero_state.json"
+    now_ts = 1796197627.0
+    today_pt = datetime.fromtimestamp(now_ts, tz=sidecar.PT).strftime("%Y-%m-%d")
+    valid_draft = (
+        "When you launch a task with asyncio.create_task, keeping a strong reference "
+        "and awaiting it or adding a done callback ensures exceptions are never swallowed."
+    )
+    url = "https://www.reddit.com/r/Python/comments/abc123/why_does_asyncio/"
+
+    # 1. Successful post delegates to post_reddit_comment_human_paced and persists state
+    with patch.object(sidecar, "verify_thread_safe_for_ra_zero", return_value=(True, "Safe")), \
+            patch(
+                "tools.resident_agents_watcher.post_reddit_comment_human_paced",
+                return_value={
+                    "ok": True,
+                    "browser": "chrome_beta",
+                    "account": "RA_Zero",
+                    "comment_id": "t1_new999",
+                    "comment_url": "https://www.reddit.com/r/Python/comments/abc123/why_does_asyncio/new999/",
+                },
+            ) as mock_post:
+        ok, msg, res = sidecar.post_approved_draft(
+            thread_url=url,
+            thing_id="t3_abc123",
+            draft_text=valid_draft,
+            state_file=state_path,
+            now_utc=now_ts,
+        )
+        assert ok is True, msg
+        assert res["comment_id"] == "t1_new999"
+        mock_post.assert_called_once()
+        assert mock_post.call_args.kwargs["thread_url"] == "https://old.reddit.com/r/Python/comments/abc123/why_does_asyncio/"
+        assert mock_post.call_args.kwargs["thing_id"] == "t3_abc123"
+
+        st = sidecar.load_state(state_file=state_path)
+        assert "t3_abc123" in st["posted_ids"]
+        assert st["posts_by_date"][today_pt] == 1
+        assert st["last_post_ts"] == now_ts
+
+    # 2. Enforces 6h spacing on a different thread 1 hour later
+    with patch.object(sidecar, "verify_thread_safe_for_ra_zero") as mock_verify, \
+            patch("tools.resident_agents_watcher.post_reddit_comment_human_paced") as mock_post_cd:
+        ok_cd, msg_cd, res_cd = sidecar.post_approved_draft(
+            thread_url="https://www.reddit.com/r/Python/comments/def456/other/",
+            thing_id="t3_def456",
+            draft_text=valid_draft,
+            state_file=state_path,
+            now_utc=now_ts + 3600.0,
+        )
+        assert ok_cd is False
+        assert res_cd.get("cooldown_active") is True
+        assert "cooldown" in msg_cd.lower()
+        mock_verify.assert_not_called()
+        mock_post_cd.assert_not_called()
+
+    # 3. Enforces daily post cap (MAX_POSTS_PER_DAY = 2)
+    st_cap = sidecar.load_state(state_file=state_path)
+    st_cap["posts_by_date"][today_pt] = sidecar.MAX_POSTS_PER_DAY
+    st_cap["last_post_ts"] = now_ts - 30000.0
+    sidecar.save_state(st_cap, state_file=state_path)
+
+    with patch.object(sidecar, "verify_thread_safe_for_ra_zero") as mock_verify_cap, \
+            patch("tools.resident_agents_watcher.post_reddit_comment_human_paced") as mock_post_cap:
+        ok_cap, msg_cap, res_cap = sidecar.post_approved_draft(
+            thread_url="https://www.reddit.com/r/Python/comments/def456/other/",
+            thing_id="t3_def456",
+            draft_text=valid_draft,
+            state_file=state_path,
+            now_utc=now_ts,
+        )
+        assert ok_cap is False
+        assert res_cap.get("rate_limited") is True
+        assert "cap reached" in msg_cap.lower()
+        mock_verify_cap.assert_not_called()
+        mock_post_cap.assert_not_called()
+
+    # 4. Aborts if pre-post safety check fails (e.g. prime416 commented after staging)
+    with patch.object(sidecar, "verify_thread_safe_for_ra_zero", return_value=(False, "Peer/excluded account already commented in thread: prime416")), \
+            patch("tools.resident_agents_watcher.post_reddit_comment_human_paced") as mock_post_blocked:
+        ok_blk, msg_blk, res_blk = sidecar.post_approved_draft(
+            thread_url="https://www.reddit.com/r/Python/comments/def456/other/",
+            thing_id="t3_def456",
+            draft_text=valid_draft,
+            force=True,
+            state_file=state_path,
+            now_utc=now_ts,
+        )
+        assert ok_blk is False
+        assert res_blk.get("safety_blocked") is True
+        assert "prime416" in msg_blk
+        mock_post_blocked.assert_not_called()
+
+
+def test_run_ra_zero_karma_sidecar_staging_and_rate_limits(tmp_path: Path) -> None:
+    state_path = tmp_path / "ra_zero_state.json"
+    now_ts = 1796197627.0
+    today_pt = datetime.fromtimestamp(now_ts, tz=sidecar.PT).strftime("%Y-%m-%d")
+    cand = _make_post(
+        fullname="t3_stage1",
+        name="t3_stage1",
+        id="stage1",
+        url="https://www.reddit.com/r/Python/comments/stage1/async_help/",
+    )
+    valid_draft = (
+        "Keeping a reference to created tasks in a module-level or instance set prevents "
+        "Python from garbage-collecting pending tasks before they log errors."
+    )
+    scan_ok = {
+        "ok": True,
+        "skipped_printer": False,
+        "account": "RA_Zero",
+        "is_suspended": False,
+        "subreddits_scanned": ["Python"],
+        "raw_count": 1,
+        "candidates": [cand],
+        "error": None,
+    }
+    eval_ok = {
+        "candidate": cand,
+        "draft": valid_draft,
+        "score": 87.5,
+        "rationale": "Strong Python fit.",
+    }
+
+    # 1. Stages 1 Decision Card and persists state
+    with patch.object(sidecar, "scan_rising_candidates_via_pixel", return_value=scan_ok), \
+            patch.object(sidecar, "evaluate_candidates_llm", return_value=eval_ok), \
+            patch("tools.forge.stage_decision", return_value={"ok": True, "decision_id": "dec-stage1"}) as mock_stage:
+        ok, msg, extra = sidecar.run_ra_zero_karma_sidecar(
+            post_discord=True,
+            state_file=state_path,
+            now_utc=now_ts,
+        )
+        assert ok is True, msg
+        assert extra["staged"] is True
+        assert extra["decision"]["decision_id"] == "dec-stage1"
+        mock_stage.assert_called_once()
+
+        st = sidecar.load_state(state_file=state_path)
+        assert "t3_stage1" in st["staged_ids"]
+        assert "t3_stage1" in st["seen_ids"]
+        assert st["staged_by_date"][today_pt] == 1
+        assert st["last_stage_ts"] == now_ts
+        assert st["drafts"]["t3_stage1"]["status"] == "staged"
+
+    # 2. Enforces 6h staging cooldown unless force=True or test=True
+    with patch.object(sidecar, "scan_rising_candidates_via_pixel") as mock_scan_cd:
+        ok_cd, _msg_cd, extra_cd = sidecar.run_ra_zero_karma_sidecar(
+            state_file=state_path,
+            now_utc=now_ts + 3600.0,
+        )
+        assert ok_cd is True
+        assert extra_cd["skipped_rate_limit"] is True
+        assert extra_cd["reason"] == "cooldown"
+        mock_scan_cd.assert_not_called()
+
+    # 3. Enforces daily staging cap (MAX_STAGED_PER_DAY = 2)
+    st_cap = sidecar.load_state(state_file=state_path)
+    st_cap["staged_by_date"][today_pt] = sidecar.MAX_STAGED_PER_DAY
+    st_cap["last_stage_ts"] = now_ts - 30000.0
+    sidecar.save_state(st_cap, state_file=state_path)
+
+    with patch.object(sidecar, "scan_rising_candidates_via_pixel") as mock_scan_cap:
+        ok_cap, _msg_cap, extra_cap = sidecar.run_ra_zero_karma_sidecar(
+            state_file=state_path,
+            now_utc=now_ts,
+        )
+        assert ok_cap is True
+        assert extra_cap["skipped_rate_limit"] is True
+        assert extra_cap["reason"] == "daily_cap"
+        mock_scan_cap.assert_not_called()
+
+    # 4. test=True bypasses rate limits without staging or mutating state
+    with patch.object(sidecar, "scan_rising_candidates_via_pixel", return_value=scan_ok) as mock_scan_test, \
+            patch.object(sidecar, "evaluate_candidates_llm", return_value=eval_ok), \
+            patch("tools.forge.stage_decision") as mock_stage_test:
+        ok_test, msg_test, extra_test = sidecar.run_ra_zero_karma_sidecar(
+            test=True,
+            state_file=state_path,
+            now_utc=now_ts,
+        )
+        assert ok_test is True
+        assert "[TEST]" in msg_test
+        assert extra_test["staged"] is False
+        mock_scan_test.assert_called_once()
+        mock_stage_test.assert_not_called()
+
+
+def test_cli_main_post_draft_and_scan_flags(tmp_path: Path) -> None:
+    draft_file = tmp_path / "draft.txt"
+    draft_text = (
+        "Store background tasks in a set and discard them inside task.add_done_callback "
+        "so Python holds a strong reference until completion."
+    )
+    draft_file.write_text(draft_text, encoding="utf-8")
+
+    # 1. --post-draft with --draft-file delegates to post_approved_draft -> post_reddit_comment_human_paced
+    with patch.object(sidecar, "verify_thread_safe_for_ra_zero", return_value=(True, "Safe")), \
+            patch.object(sidecar, "STATE_FILE", tmp_path / "state.json"), \
+            patch(
+                "tools.resident_agents_watcher.post_reddit_comment_human_paced",
+                return_value={"ok": True, "comment_id": "t1_cli1", "comment_url": "https://www.reddit.com/r/Python/comments/abc123/c/cli1/"},
+            ) as mock_post, \
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "ra_zero_karma_sidecar.py",
+                    "--post-draft",
+                    "--thread-url",
+                    "https://www.reddit.com/r/Python/comments/abc123/test/",
+                    "--thing-id",
+                    "t3_abc123",
+                    "--draft-file",
+                    str(draft_file),
+                ],
+            ):
+        try:
+            sidecar.main()
+            raise AssertionError("Expected SystemExit(0)")
+        except SystemExit as exc:
+            assert exc.code == 0
+        mock_post.assert_called_once()
+        assert mock_post.call_args.kwargs["text"] == draft_text
+
+    # 2. Scan CLI flags (--test --dry-run --quiet --no-post --channel-id --subreddits --force --force-pixel)
+    with patch.object(sidecar, "run_ra_zero_karma_sidecar", return_value=(True, "", {})) as mock_run, \
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "ra_zero_karma_sidecar.py",
+                    "--test",
+                    "--dry-run",
+                    "--quiet",
+                    "--no-post",
+                    "--channel-id",
+                    "987654321",
+                    "--subreddits",
+                    "Python,linux",
+                    "--force",
+                    "--force-pixel",
+                ],
+            ):
+        try:
+            sidecar.main()
+            raise AssertionError("Expected SystemExit(0)")
+        except SystemExit as exc:
+            assert exc.code == 0
+        mock_run.assert_called_once_with(
+            test=True,
+            dry_run=True,
+            quiet=True,
+            post_discord=False,
+            channel_id=987654321,
+            subreddits=["Python", "linux"],
+            force=True,
+            force_pixel=True,
+        )

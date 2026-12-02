@@ -1,21 +1,27 @@
-"""Organic Reddit Comment Draft Sidecar for u/RA_Zero (Chunk 1: Discovery, Filters & LLM Drafter).
+"""Organic Reddit Comment Draft Sidecar for u/RA_Zero.
 
 Scans rising threads in helpful-answer subreddits via Pixel 8 Pro Chrome Beta CDP,
 applies strict safety/eligibility filters and separation from u/prime416, ranks
-candidates by momentum, and drafts high-signal comments with Gemini.
+candidates by momentum, drafts high-signal comments with Gemini, stages
+approval-gated Decision Cards in #zero-chat, and posts approved drafts via
+human-paced mobile browser dwell.
 
 Enforces zero automated voting and strict account isolation from u/prime416.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import random
 import re
+import shlex
+import sqlite3
 import sys
 import time
 from collections.abc import Iterable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -67,6 +73,12 @@ EXCLUDED_AUTHORS: set[str] = {
     "amosstationbot",
     "[deleted]",
     "automoderator",
+}
+PEER_AUTHORS: set[str] = {
+    "prime416",
+    "ra_zero",
+    "xvx016_aerial",
+    "amosstationbot",
 }
 
 # Post-unban pacing & eligibility thresholds
@@ -335,6 +347,88 @@ def _select_subreddits_for_scan(
     return pool
 
 
+def _normalize_old_reddit_url(url: str) -> str:
+    """Normalize any reddit.com URL or relative permalink to https://old.reddit.com."""
+    clean = (url or "").strip()
+    if not clean:
+        return ""
+    if clean.startswith("/"):
+        return f"https://old.reddit.com{clean}"
+    for prefix in (
+        "https://www.reddit.com",
+        "http://www.reddit.com",
+        "https://reddit.com",
+        "http://reddit.com",
+        "https://m.reddit.com",
+        "http://m.reddit.com",
+        "http://old.reddit.com",
+    ):
+        if clean.startswith(prefix):
+            return f"https://old.reddit.com{clean[len(prefix):]}"
+    return clean
+
+
+def _extract_thread_thing_id(thread_url: str, thing_id: str = "") -> str:
+    """Normalize or derive a Reddit fullname (t1_... / t3_...) from args or thread URL."""
+    cleaned = (thing_id or "").strip()
+    if cleaned:
+        if cleaned.startswith(("t1_", "t3_")):
+            return cleaned
+        if re.fullmatch(r"[a-z0-9]+", cleaned, re.IGNORECASE):
+            return f"t3_{cleaned}"
+        return cleaned
+    match = re.search(r"/comments/([a-z0-9]+)/", thread_url or "", re.IGNORECASE)
+    if match:
+        return f"t3_{match.group(1)}"
+    return ""
+
+
+def _ensure_chrome_beta_ra_zero_session(page: Any) -> tuple[bool, str | None, bool, str | None]:
+    """Navigate to old.reddit.com if needed and verify active session is non-suspended u/RA_Zero."""
+    if not str(page.url or "").startswith("https://old.reddit.com"):
+        page.goto("https://old.reddit.com/", timeout=25000, wait_until="domcontentloaded")
+        page.wait_for_timeout(800)
+
+    for _ in range(10):
+        cur_url = str(page.url or "")
+        if "login/?reason=lor2" not in cur_url and "js_challenge" not in cur_url:
+            break
+        page.wait_for_timeout(1000)
+
+    me_res = page.evaluate(
+        """async () => {
+            try {
+                const r = await fetch('https://old.reddit.com/api/me.json', {credentials: 'include'});
+                if (!r || !r.ok) {
+                    return {ok: false, error: `HTTP ${r ? r.status : 'err'}`};
+                }
+                const j = await r.json();
+                const d = (j && j.data) ? j.data : {};
+                return {
+                    ok: true,
+                    name: String(d.name || '').trim(),
+                    is_suspended: Boolean(d.is_suspended),
+                };
+            } catch (e) {
+                return {ok: false, error: String(e)};
+            }
+        }"""
+    )
+
+    active_user = str((me_res or {}).get("name") or "").strip()
+    is_suspended = bool((me_res or {}).get("is_suspended", False))
+    if not isinstance(me_res, dict) or not me_res.get("ok") or active_user.lower() != "ra_zero" or is_suspended:
+        err_reason = (me_res or {}).get("error") if isinstance(me_res, dict) else "Invalid /api/me.json payload"
+        if not err_reason:
+            if is_suspended:
+                err_reason = f"Account u/{active_user or 'RA_Zero'} is suspended"
+            else:
+                err_reason = f"Active session is not u/RA_Zero (found: {active_user or 'logged_out'})"
+        return False, (active_user or None), is_suspended, str(err_reason)
+
+    return True, (active_user or "RA_Zero"), False, None
+
+
 def scan_rising_candidates_via_pixel(
     subreddits: list[str] | None = None,
     seen_ids: Iterable[str] | None = None,
@@ -376,7 +470,7 @@ def scan_rising_candidates_via_pixel(
 
     from playwright.sync_api import sync_playwright
 
-    me_res: dict[str, Any] = {}
+    active_user: str | None = None
     feeds_payload: dict[str, Any] = {}
 
     with pixel_session(force=force_pixel, browser="chrome_beta") as cdp_url, sync_playwright() as p:
@@ -388,49 +482,12 @@ def scan_rising_candidates_via_pixel(
             close_extra_tabs(context)
             page = context.pages[0] if context.pages else context.new_page()
 
-            if not str(page.url or "").startswith("https://old.reddit.com"):
-                page.goto("https://old.reddit.com/", timeout=25000, wait_until="domcontentloaded")
-                page.wait_for_timeout(800)
-
-            for _ in range(10):
-                cur_url = str(page.url or "")
-                if "login/?reason=lor2" not in cur_url and "js_challenge" not in cur_url:
-                    break
-                page.wait_for_timeout(1000)
-
-            me_res = page.evaluate(
-                """async () => {
-                    try {
-                        const r = await fetch('https://old.reddit.com/api/me.json', {credentials: 'include'});
-                        if (!r || !r.ok) {
-                            return {ok: false, error: `HTTP ${r ? r.status : 'err'}`};
-                        }
-                        const j = await r.json();
-                        const d = (j && j.data) ? j.data : {};
-                        return {
-                            ok: true,
-                            name: String(d.name || '').trim(),
-                            is_suspended: Boolean(d.is_suspended),
-                        };
-                    } catch (e) {
-                        return {ok: false, error: String(e)};
-                    }
-                }"""
-            )
-
-            active_user = str((me_res or {}).get("name") or "").strip()
-            is_suspended = bool((me_res or {}).get("is_suspended", False))
-            if not isinstance(me_res, dict) or not me_res.get("ok") or active_user.lower() != "ra_zero" or is_suspended:
-                err_reason = (me_res or {}).get("error") if isinstance(me_res, dict) else "Invalid /api/me.json payload"
-                if not err_reason:
-                    if is_suspended:
-                        err_reason = f"Account u/{active_user or 'RA_Zero'} is suspended"
-                    else:
-                        err_reason = f"Active session is not u/RA_Zero (found: {active_user or 'logged_out'})"
+            ok_sess, active_user, is_suspended, err_reason = _ensure_chrome_beta_ra_zero_session(page)
+            if not ok_sess:
                 return {
                     "ok": False,
                     "skipped_printer": False,
-                    "account": active_user or None,
+                    "account": active_user,
                     "is_suspended": is_suspended,
                     "subreddits_scanned": [],
                     "raw_count": 0,
@@ -534,7 +591,7 @@ def scan_rising_candidates_via_pixel(
     return {
         "ok": True,
         "skipped_printer": False,
-        "account": str(me_res.get("name") or "RA_Zero"),
+        "account": active_user or "RA_Zero",
         "is_suspended": False,
         "subreddits_scanned": chosen_subs,
         "raw_count": raw_count,
@@ -663,3 +720,562 @@ def evaluate_candidates_llm(
         "score": round(llm_score, 1),
         "rationale": rationale,
     }
+
+
+def _format_blockquote(text: str) -> str:
+    """Format multi-line text as a clean Discord blockquote."""
+    lines = [line.strip() for line in (text or "").strip().splitlines() if line.strip()]
+    if not lines:
+        return "> (empty)"
+    return "\n".join(f"> {line}" for line in lines)
+
+
+def stage_ra_zero_comment_decision(
+    candidate: dict[str, Any],
+    draft: str,
+    channel_id: int | None = None,
+    post_to_discord: bool = True,
+    score: float | None = None,
+    rationale: str = "",
+) -> dict[str, Any] | None:
+    """Stage a persistent SQLite Decision Card for an approved u/RA_Zero Reddit comment."""
+    try:
+        from tools.forge import stage_decision
+
+        sub = str(candidate.get("subreddit") or "reddit").strip().removeprefix("r/")
+        title = str(candidate.get("title") or "Untitled thread").strip()
+        permalink = str(candidate.get("permalink") or "").strip()
+        thread_url = str(candidate.get("url") or "").strip()
+        if not thread_url and permalink:
+            thread_url = f"https://www.reddit.com{permalink}" if permalink.startswith("/") else permalink
+
+        thing_id = _extract_thread_thing_id(
+            thread_url,
+            str(candidate.get("fullname") or candidate.get("name") or candidate.get("id") or ""),
+        )
+        post_score = _extract_post_score(candidate)
+        num_comments = int(candidate.get("num_comments") or 0)
+        created_utc = float(candidate.get("created_utc") or 0.0)
+        age_str = ""
+        if created_utc > 0:
+            age_mins = max(1, int((time.time() - created_utc) / 60.0))
+            age_str = f" · {age_mins}m ago" if age_mins < 60 else f" · {age_mins / 60.0:.1f}h ago"
+
+        stats_parts = [f"r/{sub}", f"{post_score} pts", f"{num_comments} comments{age_str}"]
+        if score is not None:
+            stats_parts.append(f"LLM {float(score):.0f}/100")
+
+        selftext_clean = re.sub(r"\s+", " ", str(candidate.get("selftext") or "").strip())
+        op_snippet = ""
+        if selftext_clean:
+            snippet = selftext_clean[:220].rstrip() + ("..." if len(selftext_clean) > 220 else "")
+            op_snippet = f"**OP Snippet:** {snippet}\n"
+
+        rationale_line = f"**Why:** {rationale.strip()}\n" if rationale and rationale.strip() else ""
+        draft_clean = (draft or "").strip()
+
+        summary = (
+            f"**Thread:** [{title}](<{thread_url}>)\n"
+            f"**Stats:** {' · '.join(stats_parts)}\n"
+            f"{op_snippet}"
+            f"{rationale_line}\n"
+            f"**Proposed Draft (`u/RA_Zero`):**\n"
+            f"{_format_blockquote(draft_clean)}\n\n"
+            f"**Approve Action:** Post this comment in r/{sub} as u/RA_Zero via human-paced mobile browser with zero automated voting."
+        )
+
+        cmd_parts = [
+            "python3",
+            "/workspace/tools/ra_zero_karma_sidecar.py",
+            "--post-draft",
+            "--thread-url",
+            shlex.quote(thread_url),
+            "--thing-id",
+            shlex.quote(thing_id),
+            "--draft",
+            shlex.quote(draft_clean),
+        ]
+        payload = {
+            "command": " ".join(cmd_parts),
+            "cwd": "/workspace",
+            "subreddit": sub,
+            "thread_url": thread_url,
+            "thing_id": thing_id,
+            "draft": draft_clean,
+            "account": "RA_Zero",
+        }
+        return stage_decision(
+            category="reddit_ra_zero",
+            title=f"u/RA_Zero Comment Draft in r/{sub}",
+            summary=summary,
+            handler_type="shell",
+            payload=payload,
+            channel_id=channel_id or ZERO_CHAT_CHANNEL_ID,
+            post_to_discord=post_to_discord,
+        )
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
+        log.warning("Failed to stage u/RA_Zero decision card: %s", exc)
+        return None
+
+
+def _collect_comment_authors(node: Any) -> set[str]:
+    """Recursively collect normalized comment author names from a Reddit comment listing."""
+    authors: set[str] = set()
+    if isinstance(node, list):
+        for item in node:
+            authors.update(_collect_comment_authors(item))
+        return authors
+    if not isinstance(node, dict):
+        return authors
+
+    children = node.get("data", {}).get("children", [])
+    if not isinstance(children, list):
+        return authors
+
+    for child in children:
+        if not isinstance(child, dict):
+            continue
+        if child.get("kind") == "t1":
+            cdata = child.get("data", {})
+            if isinstance(cdata, dict):
+                raw_author = str(cdata.get("author") or "").strip().lower().removeprefix("u/")
+                if raw_author:
+                    authors.add(raw_author)
+                replies = cdata.get("replies")
+                if isinstance(replies, dict):
+                    authors.update(_collect_comment_authors(replies))
+    return authors
+
+
+def _audit_thread_json_for_ra_zero(
+    thread_json: Any,
+    prime416_ids: Iterable[str] | None = None,
+) -> tuple[bool, str]:
+    """Audit live thread JSON for lock/remove flags, u/prime416 isolation, and peer overlap."""
+    if not isinstance(thread_json, list) or not thread_json:
+        if isinstance(thread_json, dict) and thread_json.get("error"):
+            return False, f"Failed to fetch thread JSON: {thread_json['error']}"
+        return False, "Invalid Reddit thread JSON response"
+
+    post_children = (thread_json[0] or {}).get("data", {}).get("children", []) if isinstance(thread_json[0], dict) else []
+    if not isinstance(post_children, list) or not post_children:
+        return False, "Thread listing missing post payload"
+
+    post_data = post_children[0].get("data", {}) if isinstance(post_children[0], dict) else {}
+    if not isinstance(post_data, dict) or not post_data:
+        return False, "Thread post data missing"
+
+    subreddit = str(post_data.get("subreddit") or "").strip().lower().removeprefix("r/")
+    if subreddit in EXCLUDED_SUBREDDITS:
+        return False, f"Excluded subreddit: r/{subreddit}"
+
+    prime_set = {str(x).strip() for x in prime416_ids if str(x).strip()} if prime416_ids is not None else set()
+    if _candidate_id_keys(post_data) & prime_set:
+        return False, "Thread already touched by u/prime416 watcher"
+
+    for flag in ("locked", "archived", "removed", "spam", "over_18", "banned_by", "removed_by_category"):
+        if post_data.get(flag):
+            return False, f"Thread is flagged ({flag})"
+
+    selftext_norm = str(post_data.get("selftext") or "").strip().lower()
+    title_norm = str(post_data.get("title") or "").strip().lower()
+    if selftext_norm in ("[removed]", "[deleted]") or title_norm in ("[removed]", "[deleted]"):
+        return False, "Thread has been removed or deleted"
+
+    op_author_raw = str(post_data.get("author") or "").strip()
+    op_author = op_author_raw.lower().removeprefix("u/")
+    if not op_author or op_author in EXCLUDED_AUTHORS:
+        return False, f"Excluded thread OP author: {op_author_raw or 'missing'}"
+
+    if len(thread_json) > 1:
+        comment_authors = _collect_comment_authors(thread_json[1])
+        blocked_participants = comment_authors & PEER_AUTHORS
+        if blocked_participants:
+            found = ", ".join(sorted(blocked_participants))
+            return False, f"Peer/excluded account already commented in thread: {found}"
+
+    return True, "Thread verified safe for u/RA_Zero"
+
+
+def verify_thread_safe_for_ra_zero(
+    thread_url: str,
+    force_pixel: bool = False,
+    prime416_ids: Iterable[str] | None = None,
+) -> tuple[bool, str]:
+    """Fetch live thread JSON on Chrome Beta (u/RA_Zero) and verify thread safety & isolation."""
+    target_url = _normalize_old_reddit_url(thread_url)
+    if not target_url or not target_url.startswith("https://old.reddit.com"):
+        return False, f"Invalid thread_url: {thread_url!r}"
+
+    sub_match = re.search(r"/r/([^/]+)/", target_url, re.IGNORECASE)
+    if sub_match and sub_match.group(1).strip().lower() in EXCLUDED_SUBREDDITS:
+        return False, f"Excluded subreddit: r/{sub_match.group(1).lower()}"
+
+    conflict, conflict_msg = check_printer_conflict()
+    if conflict and not force_pixel:
+        return False, f"Printer conflict active: {conflict_msg}"
+
+    base_url = target_url.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    json_url = base_url if base_url.endswith(".json") else f"{base_url}.json"
+    json_url = f"{json_url}?limit=200"
+
+    from playwright.sync_api import sync_playwright
+
+    thread_json: Any = None
+    with pixel_session(force=force_pixel, browser="chrome_beta") as cdp_url, sync_playwright() as p:
+        browser = p.chromium.connect_over_cdp(cdp_url)
+        context = None
+        page = None
+        try:
+            context = browser.contexts[0] if browser.contexts else browser.new_context()
+            close_extra_tabs(context)
+            page = context.pages[0] if context.pages else context.new_page()
+
+            ok_sess, _active_user, _is_suspended, err_reason = _ensure_chrome_beta_ra_zero_session(page)
+            if not ok_sess:
+                return False, str(err_reason or "Active session is not u/RA_Zero")
+
+            thread_json = page.evaluate(
+                """async (url) => {
+                    try {
+                        const r = await fetch(url, {credentials: 'include'});
+                        if (!r || !r.ok) {
+                            return {error: `HTTP ${r ? r.status : 'err'}`};
+                        }
+                        return await r.json();
+                    } catch (e) {
+                        return {error: String(e)};
+                    }
+                }""",
+                json_url,
+            )
+        finally:
+            try:
+                if context is not None:
+                    close_extra_tabs(context, keep_page=page)
+            except (RuntimeError, OSError, ValueError) as exc:
+                log.debug("Ignoring close_extra_tabs cleanup failure: %s", exc)
+            try:
+                browser.close()
+            except (RuntimeError, OSError, ValueError) as exc:
+                log.debug("Ignoring browser.close() cleanup failure: %s", exc)
+
+    prime_set = set(prime416_ids) if prime416_ids is not None else _load_prime416_touched_ids()
+    return _audit_thread_json_for_ra_zero(thread_json, prime416_ids=prime_set)
+
+
+def post_approved_draft(
+    thread_url: str,
+    thing_id: str,
+    draft_text: str,
+    dry_run: bool = False,
+    force: bool = False,
+    force_pixel: bool = False,
+    min_dwell_sec: float = 12.0,
+    max_dwell_sec: float = 25.0,
+    state_file: Path | None = None,
+    now_utc: float | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Verify rate limits and thread safety, then post an approved draft via u/RA_Zero."""
+    target_url = _normalize_old_reddit_url(thread_url)
+    if not target_url or not target_url.startswith("https://old.reddit.com"):
+        return False, f"Invalid thread_url: {thread_url!r}", {"ok": False}
+
+    target_thing = _extract_thread_thing_id(target_url, thing_id)
+    if not target_thing or not target_thing.startswith(("t1_", "t3_")):
+        return False, f"Invalid thing_id: {thing_id!r}", {"ok": False}
+
+    clean_draft = (draft_text or "").strip()
+    ok_draft, draft_err = validate_draft_text(clean_draft)
+    if not ok_draft:
+        return False, f"Invalid draft text: {draft_err}", {"ok": False}
+
+    now_ts = float(now_utc) if now_utc is not None else time.time()
+    today_pt = datetime.fromtimestamp(now_ts, tz=PT).strftime("%Y-%m-%d")
+    state = load_state(state_file=state_file)
+
+    posted_ids = set(state.get("posted_ids", []))
+    url_thing = _extract_thread_thing_id(target_url, "")
+    if not force and (target_thing in posted_ids or (url_thing and url_thing in posted_ids)):
+        return False, f"Already posted to {target_thing}", {"ok": False, "skipped_duplicate": True}
+
+    posts_today = int((state.get("posts_by_date") or {}).get(today_pt, 0))
+    if not force and posts_today >= MAX_POSTS_PER_DAY:
+        return (
+            False,
+            f"Daily u/RA_Zero post cap reached ({posts_today}/{MAX_POSTS_PER_DAY} for {today_pt})",
+            {"ok": False, "rate_limited": True, "posts_today": posts_today},
+        )
+
+    last_post_ts = float(state.get("last_post_ts") or 0)
+    elapsed = now_ts - last_post_ts
+    if not force and last_post_ts > 0 and elapsed < MIN_POST_INTERVAL_SEC:
+        remaining_min = int((MIN_POST_INTERVAL_SEC - elapsed) // 60) + 1
+        return (
+            False,
+            f"Post cooldown active ({remaining_min}m remaining before {MIN_POST_INTERVAL_SEC // 3600}h spacing)",
+            {"ok": False, "cooldown_active": True, "elapsed_sec": elapsed},
+        )
+
+    if not dry_run:
+        ok_safe, safe_reason = verify_thread_safe_for_ra_zero(target_url, force_pixel=force_pixel)
+        if not ok_safe:
+            return (
+                False,
+                f"Pre-post safety check failed: {safe_reason}",
+                {"ok": False, "safety_blocked": True, "reason": safe_reason},
+            )
+
+    from tools.resident_agents_watcher import post_reddit_comment_human_paced
+
+    post_res = post_reddit_comment_human_paced(
+        thread_url=target_url,
+        thing_id=target_thing,
+        text=clean_draft,
+        min_dwell_sec=min_dwell_sec,
+        max_dwell_sec=max_dwell_sec,
+        dry_run=dry_run,
+        force_pixel=force_pixel,
+    )
+    if not isinstance(post_res, dict) or not post_res.get("ok"):
+        err = post_res.get("error") if isinstance(post_res, dict) else "Unexpected posting failure"
+        return False, f"Failed to post u/RA_Zero comment: {err}", {"ok": False, "result": post_res}
+
+    if not dry_run:
+        for key_id in (target_thing, url_thing):
+            if key_id and key_id not in state["posted_ids"]:
+                state["posted_ids"].append(key_id)
+            if key_id and key_id not in state["seen_ids"]:
+                state["seen_ids"].append(key_id)
+
+        state["posts_by_date"][today_pt] = posts_today + 1
+        state["last_post_ts"] = now_ts
+        if isinstance(state.get("drafts"), dict) and target_thing in state["drafts"]:
+            state["drafts"][target_thing]["status"] = "posted"
+            state["drafts"][target_thing]["posted_at"] = now_ts
+            state["drafts"][target_thing]["comment_id"] = post_res.get("comment_id")
+            state["drafts"][target_thing]["comment_url"] = post_res.get("comment_url")
+        save_state(state, state_file=state_file)
+
+    dest = post_res.get("comment_url") or target_url
+    prefix = "[DRY-RUN] " if dry_run else ""
+    return True, f"{prefix}Posted comment via u/RA_Zero ({dest})", post_res
+
+
+def run_ra_zero_karma_sidecar(
+    test: bool = False,
+    dry_run: bool = False,
+    quiet: bool = False,
+    post_discord: bool = True,
+    channel_id: int | None = None,
+    subreddits: list[str] | None = None,
+    force: bool = False,
+    force_pixel: bool = False,
+    state_file: Path | None = None,
+    now_utc: float | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Run the approval-gated u/RA_Zero Reddit comment draft sidecar."""
+    now_ts = float(now_utc) if now_utc is not None else time.time()
+    today_pt = datetime.fromtimestamp(now_ts, tz=PT).strftime("%Y-%m-%d")
+    state = load_state(state_file=state_file)
+
+    if not force and not test:
+        staged_today = int((state.get("staged_by_date") or {}).get(today_pt, 0))
+        if staged_today >= MAX_STAGED_PER_DAY:
+            msg = "" if quiet else f"(daily staging cap reached: {staged_today}/{MAX_STAGED_PER_DAY} for {today_pt})"
+            return True, msg, {"skipped_rate_limit": True, "reason": "daily_cap", "staged_today": staged_today}
+
+        last_stage_ts = float(state.get("last_stage_ts") or 0)
+        elapsed = now_ts - last_stage_ts
+        if last_stage_ts > 0 and elapsed < MIN_STAGE_INTERVAL_SEC:
+            remaining_min = int((MIN_STAGE_INTERVAL_SEC - elapsed) // 60) + 1
+            msg = "" if quiet else f"(staging cooldown active: {remaining_min}m remaining)"
+            return True, msg, {"skipped_rate_limit": True, "reason": "cooldown", "elapsed_sec": elapsed}
+
+    scan_res = scan_rising_candidates_via_pixel(
+        subreddits=subreddits,
+        seen_ids=state.get("seen_ids", []),
+        force_pixel=force_pixel,
+        now_utc=now_ts,
+    )
+    if scan_res.get("skipped_printer"):
+        msg = "" if quiet else f"({scan_res.get('error') or 'Printer conflict active'})"
+        return True, msg, {"staged": False, **scan_res}
+
+    if not scan_res.get("ok"):
+        err = str(scan_res.get("error") or "Reddit scan failed")
+        return False, err, {"staged": False, **scan_res}
+
+    candidates = scan_res.get("candidates") or []
+    state["last_scan_ts"] = now_ts
+    state["last_run_at"] = datetime.fromtimestamp(now_ts, tz=PT).strftime("%Y-%m-%d %I:%M %p PT")
+
+    if not candidates:
+        if not test and not dry_run:
+            save_state(state, state_file=state_file)
+        msg = "" if quiet else "Scanned rising Reddit threads; no eligible u/RA_Zero candidates found."
+        return True, msg, {
+            "staged": False,
+            "candidates_count": 0,
+            "subreddits_scanned": scan_res.get("subreddits_scanned", []),
+        }
+
+    eval_res = evaluate_candidates_llm(candidates, now_utc=now_ts)
+    if not eval_res:
+        if not test and not dry_run:
+            save_state(state, state_file=state_file)
+        msg = "" if quiet else f"Evaluated {len(candidates)} candidate(s); none cleared quality threshold."
+        return True, msg, {
+            "staged": False,
+            "candidates_count": len(candidates),
+            "subreddits_scanned": scan_res.get("subreddits_scanned", []),
+        }
+
+    cand = eval_res["candidate"]
+    draft = eval_res["draft"]
+    llm_score = eval_res.get("score", 0.0)
+    rationale = eval_res.get("rationale", "")
+    sub = str(cand.get("subreddit") or "reddit").strip().removeprefix("r/")
+    title = str(cand.get("title") or "").strip()
+    thread_url = str(cand.get("url") or "").strip()
+    fullname = _extract_thread_thing_id(
+        thread_url,
+        str(cand.get("fullname") or cand.get("name") or cand.get("id") or ""),
+    )
+
+    if dry_run or test:
+        mode = "TEST" if test else "DRY-RUN"
+        msg = "" if quiet else f"[{mode}] r/{sub} ({llm_score}/100): {title}\nDraft: {draft}"
+        return True, msg, {
+            "staged": False,
+            "dry_run": dry_run,
+            "test": test,
+            "candidate": cand,
+            "draft": draft,
+            "score": llm_score,
+            "rationale": rationale,
+        }
+
+    dest_cid = channel_id or ZERO_CHAT_CHANNEL_ID
+    decision = stage_ra_zero_comment_decision(
+        cand,
+        draft,
+        channel_id=dest_cid,
+        post_to_discord=post_discord,
+        score=llm_score,
+        rationale=rationale,
+    )
+    if not isinstance(decision, dict) or not decision.get("ok"):
+        save_state(state, state_file=state_file)
+        return False, "Failed to stage u/RA_Zero Decision Card", {
+            "staged": False,
+            "candidate": cand,
+            "draft": draft,
+            "score": llm_score,
+        }
+
+    if fullname and fullname not in state["seen_ids"]:
+        state["seen_ids"].append(fullname)
+    if fullname and fullname not in state["staged_ids"]:
+        state["staged_ids"].append(fullname)
+
+    staged_today = int((state.get("staged_by_date") or {}).get(today_pt, 0))
+    state["staged_by_date"][today_pt] = staged_today + 1
+    state["last_stage_ts"] = now_ts
+    state["draft_history"].append(
+        {
+            "thing_id": fullname,
+            "subreddit": sub,
+            "title": title,
+            "url": thread_url,
+            "draft": draft,
+            "score": llm_score,
+            "decision_id": decision.get("decision_id"),
+            "staged_at": now_ts,
+            "date": today_pt,
+        }
+    )
+    if fullname:
+        state["drafts"][fullname] = {
+            "thing_id": fullname,
+            "subreddit": sub,
+            "title": title,
+            "url": thread_url,
+            "draft": draft,
+            "score": llm_score,
+            "decision_id": decision.get("decision_id"),
+            "status": "staged",
+            "staged_at": now_ts,
+        }
+    save_state(state, state_file=state_file)
+
+    msg = "" if quiet else f"Staged u/RA_Zero Decision Card ({decision.get('decision_id')}) in r/{sub}: {title}"
+    return True, msg, {
+        "staged": True,
+        "decision": decision,
+        "candidate": cand,
+        "draft": draft,
+        "score": llm_score,
+        "rationale": rationale,
+    }
+
+
+def main() -> None:
+    """CLI entrypoint for u/RA_Zero organic comment draft sidecar and approval execution."""
+    parser = argparse.ArgumentParser(description="u/RA_Zero Organic Reddit Comment Draft Sidecar")
+    parser.add_argument("--test", action="store_true", help="Run in test mode without staging or persisting state")
+    parser.add_argument("--dry-run", action="store_true", help="Preview scan/draft or post without mutating state or posting live")
+    parser.add_argument("--quiet", "-q", action="store_true", help="Suppress non-error output when nominal")
+    parser.add_argument("--no-post", dest="post_discord", action="store_false", default=True, help="Stage Decision Card without posting to Discord")
+    parser.add_argument("--channel-id", type=int, default=ZERO_CHAT_CHANNEL_ID, help="Destination Discord channel ID")
+    parser.add_argument("--subreddits", nargs="+", default=None, help="Override subreddit pool (space or comma separated)")
+    parser.add_argument("--force", action="store_true", help="Bypass daily/6h rate limits")
+    parser.add_argument("--force-pixel", action="store_true", help="Bypass 3D printer conflict guard")
+    parser.add_argument("--post-draft", action="store_true", help="Post an approved draft reply via u/RA_Zero")
+    parser.add_argument("--thread-url", type=str, default="", help="Target Reddit thread URL for --post-draft")
+    parser.add_argument("--thing-id", type=str, default="", help="Target Reddit thing fullname (t3_... / t1_...)")
+    parser.add_argument("--draft", type=str, default="", help="Approved comment draft text")
+    parser.add_argument("--draft-file", type=str, default="", help="Path to file containing approved draft text")
+    args = parser.parse_args()
+
+    if args.post_draft:
+        draft_text = args.draft
+        if not draft_text and args.draft_file:
+            try:
+                draft_text = Path(args.draft_file).read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                print(f"Failed to read draft file {args.draft_file}: {exc}", file=sys.stderr)
+                sys.exit(1)
+
+        ok_post, post_msg, _ = post_approved_draft(
+            thread_url=args.thread_url,
+            thing_id=args.thing_id,
+            draft_text=draft_text,
+            dry_run=args.dry_run,
+            force=args.force,
+            force_pixel=args.force_pixel,
+        )
+        print(post_msg, file=sys.stdout if ok_post else sys.stderr)
+        sys.exit(0 if ok_post else 1)
+
+    parsed_subs: list[str] | None = None
+    if args.subreddits:
+        parsed_subs = [p.strip() for item in args.subreddits for p in item.split(",") if p.strip()] or None
+
+    ok, report, _ = run_ra_zero_karma_sidecar(
+        test=args.test,
+        dry_run=args.dry_run,
+        quiet=args.quiet,
+        post_discord=args.post_discord,
+        channel_id=args.channel_id,
+        subreddits=parsed_subs,
+        force=args.force,
+        force_pixel=args.force_pixel,
+    )
+    if report:
+        print(report)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()
