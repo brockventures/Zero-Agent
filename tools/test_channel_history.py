@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa
 """
 test_channel_history.py - Unit tests for cross-channel context awareness in Crab Cavern.
 """
@@ -15,9 +16,14 @@ elif sys.path[0] != _REPO_ROOT:
 if "/workspace" not in sys.path:
     sys.path.append("/workspace")
 
+import io
+import json
+import os
 import shutil
+import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone, timedelta
 from collections import deque
 from unittest.mock import patch
@@ -309,6 +315,114 @@ class TestChannelHistoryUnseenDelta(unittest.TestCase):
         self.assertIn("Alert #5:", delta)
         self.assertNotIn("Alert #1:", delta)
         self.assertIn("--- END UNSEEN CHANNEL MESSAGES ---", delta)
+
+
+class TestChannelHistoryCLI(unittest.TestCase):
+    def setUp(self):
+        self.save_patcher = patch.object(ch, "save_history")
+        self.save_patcher.start()
+        self.orig_store = {
+            k: deque((dict(m) for m in q), maxlen=ch.MAX_HISTORY_PER_CHANNEL)
+            for k, q in ch._history_store.items()
+        }
+        ch._history_store.clear()
+
+    def tearDown(self):
+        self.save_patcher.stop()
+        ch._history_store.clear()
+        ch._history_store.update(self.orig_store)
+
+    def test_get_recent_messages_zero_limit_returns_empty(self):
+        ch_id = "1534452820995080192"
+        ch.record_message(ch_id, "lounge", "Ryan", False, "Hello", msg_id=1)
+        self.assertEqual(ch.get_recent_messages(ch_id, limit=0), [])
+        self.assertEqual(ch.get_recent_messages(ch_id, limit=-5), [])
+
+    def test_cli_crab_cavern_allows_shared_channel_and_formats_pt(self):
+        lounge_id = "1534452820995080192"
+        banana_id = "1534436119888793750"
+        ch.record_message(
+            lounge_id,
+            "lounge",
+            "Ryan",
+            False,
+            "Testing PT formatting",
+            msg_id=101,
+            timestamp="2026-09-03 04:12:11 UTC",
+        )
+        with patch.dict(os.environ, {"DISCORD_CHANNEL_ID": banana_id}):
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc = ch.main(["--channel", lounge_id, "--limit", "10"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(err_buf.getvalue(), "")
+            self.assertIn("[09:12:11 PM PT] Ryan: Testing PT formatting", out_buf.getvalue())
+
+            json_buf = io.StringIO()
+            with redirect_stdout(json_buf):
+                rc_json = ch.main(["--channel", lounge_id, "--limit", "500", "--json"])
+            self.assertEqual(rc_json, 0)
+            payload = json.loads(json_buf.getvalue())
+            self.assertEqual(payload["channel_id"], lounge_id)
+            self.assertEqual(payload["limit"], 100)
+            self.assertEqual(payload["count"], 1)
+            self.assertEqual(payload["messages"][0]["timestamp_pt"], "09:12:11 PM PT")
+
+    def test_cli_crab_cavern_rejects_home_channel_with_exit_2(self):
+        lounge_id = "1534452820995080192"
+        home_id = "1542081375287640084"
+        ch.record_message(home_id, "zero-chat", "Ryan", False, "Private home msg", msg_id=201)
+        with patch.dict(os.environ, {"DISCORD_CHANNEL_ID": lounge_id}):
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc = ch.main(["--channel", home_id])
+            self.assertEqual(rc, 2)
+            self.assertEqual(out_buf.getvalue(), "")
+            self.assertIn("Air-Gap Error", err_buf.getvalue())
+            self.assertNotIn("Private home msg", out_buf.getvalue())
+
+    def test_cli_unset_and_home_env_allow_home_channel(self):
+        home_id = "1542081375287640084"
+        ch.record_message(
+            home_id,
+            "zero-chat",
+            "Ryan",
+            False,
+            "Home status check",
+            msg_id=301,
+            timestamp="2026-09-03 04:12:11 UTC",
+        )
+        env_clean = {k: v for k, v in os.environ.items() if k != "DISCORD_CHANNEL_ID"}
+        with patch.dict(os.environ, env_clean, clear=True):
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc = ch.main(["--channel", home_id, "--limit", "0"])
+            self.assertEqual(rc, 0)
+            self.assertIn("Home status check", out_buf.getvalue())
+
+        with patch.dict(os.environ, {"DISCORD_CHANNEL_ID": home_id}):
+            out_buf2 = io.StringIO()
+            with redirect_stdout(out_buf2):
+                rc2 = ch.main(["--channel", home_id])
+            self.assertEqual(rc2, 0)
+            self.assertIn("Home status check", out_buf2.getvalue())
+
+    def test_cli_subprocess_exit_code_2_on_airgap_violation(self):
+        env = dict(os.environ)
+        env["DISCORD_CHANNEL_ID"] = "1534452820995080192"
+        proc = subprocess.run(
+            [sys.executable, "tools/channel_history.py", "--channel", "1542081375287640084"],
+            cwd=_REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("Air-Gap Error", proc.stderr)
 
 
 if __name__ == "__main__":

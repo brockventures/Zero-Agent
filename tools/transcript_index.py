@@ -38,6 +38,68 @@ EMBEDDING_DIM = 384
 RECENCY_DECAY_FLOOR = 0.90
 RECENCY_HALF_LIFE_DAYS = 30.0
 
+_FALLBACK_CRAB_CAVERN_CHANNEL_IDS = frozenset({
+    1534436119888793750,  # #the-banana-stand
+    1534452820995080192,  # #lounge
+    1551465050072416286,  # #side-project
+    1552732003076669460,  # #mirrormere
+    1558202642663211169,  # #agora
+    1561509863018856468,  # #gotchi
+    1562544598423965856,  # #r-residentagents
+})
+
+
+def _get_crab_cavern_channel_id_strs() -> set[str]:
+    """Return normalized string IDs for Crab Cavern channels from bridge_state (with fallback)."""
+    try:
+        from tools.bridge_state import CRAB_CAVERN_CHANNEL_IDS
+        return {str(cid).strip() for cid in CRAB_CAVERN_CHANNEL_IDS}
+    except Exception:
+        try:
+            repo_root = str(Path(__file__).resolve().parent.parent)
+            if repo_root not in sys.path:
+                sys.path.insert(0, repo_root)
+            from tools.bridge_state import CRAB_CAVERN_CHANNEL_IDS
+            return {str(cid).strip() for cid in CRAB_CAVERN_CHANNEL_IDS}
+        except Exception:
+            return {str(cid) for cid in _FALLBACK_CRAB_CAVERN_CHANNEL_IDS}
+
+
+def _is_crab_cavern_env() -> bool:
+    """Return True when DISCORD_CHANNEL_ID in env belongs to CRAB_CAVERN_CHANNEL_IDS."""
+    ch_id = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
+    if not ch_id:
+        return False
+    return ch_id in _get_crab_cavern_channel_id_strs()
+
+
+def _is_public_memory_entry(file_path: Optional[str], category: Optional[str]) -> bool:
+    """Allowlist only public and crab_cavern memory entries; exclude private, vault, and unknown tiers."""
+    cat = (category or "").strip().replace("\\", "/").strip("/").lower()
+    if cat == "private" or cat.startswith("private/") or cat == "vault" or cat.startswith("vault/"):
+        return False
+
+    raw_fp = (file_path or "").strip().replace("\\", "/")
+    if not raw_fp:
+        return False
+    norm_fp = os.path.normpath(raw_fp).replace("\\", "/").lower()
+    parts = [p for p in norm_fp.split("/") if p]
+
+    allowed_tiers = ("public", "crab_cavern")
+    blocked_tiers = ("private", "vault")
+    if "memory" in parts:
+        mem_idx = len(parts) - 1 - parts[::-1].index("memory")
+        if mem_idx + 1 >= len(parts) - 1:
+            return False
+        tier = parts[mem_idx + 1]
+        if tier in blocked_tiers:
+            return False
+        return tier in allowed_tiers
+
+    if any(seg in blocked_tiers for seg in parts):
+        return False
+    return cat in allowed_tiers or cat.startswith("public/") or cat.startswith("crab_cavern/")
+
 
 def compute_recency_multiplier(
     age_days: float,
@@ -341,10 +403,12 @@ def extract_frontmatter(content: str) -> Tuple[dict, str]:
 class TranscriptIndexer:
     def __init__(
         self,
-        db_path: str = DB_PATH,
+        db_path: Optional[str] = None,
         use_proxy: bool = True,
         busy_timeout_ms: int = 60000,
     ):
+        if db_path is None:
+            db_path = DB_PATH
         self.db_path = db_path
         self.use_proxy = use_proxy
         self.busy_timeout_ms = busy_timeout_ms
@@ -821,18 +885,25 @@ class TranscriptIndexer:
         rrf_k: int = DEFAULT_RRF_K,
         proxy_timeout: float = 8.0,
         allow_cold_model_load: bool = True,
+        public_only: bool = False,
     ) -> Dict[str, Any]:
         """Execute BM25, dense vector, or Reciprocal Rank Fusion hybrid search."""
         t_start = time.perf_counter()
+        effective_public_only = bool(public_only) or _is_crab_cavern_env()
         results = {
             "query": query,
             "target": target,
             "mode": mode,
+            "public_only": effective_public_only,
             "transcripts": [],
             "memory": [],
             "channel": [],
             "latency_ms": 0.0,
         }
+
+        if effective_public_only and target == "transcripts":
+            results["latency_ms"] = round((time.perf_counter() - t_start) * 1000, 2)
+            return results
 
         # Check if vector capability is available
         query_bytes = None
@@ -881,42 +952,75 @@ class TranscriptIndexer:
         # 1. Search Memory
         if target in ("all", "memory"):
             results["memory"] = self._search_memory_target(
-                fts_query, query_bytes, limit, mode, rrf_k, candidate_k
+                fts_query, query_bytes, limit, mode, rrf_k, candidate_k, public_only=effective_public_only
             )
 
         # 2. Search Transcripts
         if target in ("all", "transcripts"):
-            results["transcripts"] = self._search_transcripts_target(
-                fts_query, query_bytes, limit, mode, rrf_k, candidate_k
-            )
+            if effective_public_only:
+                results["transcripts"] = []
+            else:
+                results["transcripts"] = self._search_transcripts_target(
+                    fts_query, query_bytes, limit, mode, rrf_k, candidate_k, public_only=False
+                )
 
         # 3. Search Channel History
         if target in ("all", "channel"):
             results["channel"] = self._search_channel_target(
-                fts_query, query_bytes, limit, mode, rrf_k, candidate_k
+                fts_query, query_bytes, limit, mode, rrf_k, candidate_k, public_only=effective_public_only
             )
 
         results["latency_ms"] = round((time.perf_counter() - t_start) * 1000, 2)
         return results
 
-    def _search_memory_target(self, fts_query: str, query_bytes: Optional[bytes], limit: int, mode: str, rrf_k: int, candidate_k: int) -> List[dict]:
+    def _search_memory_target(
+        self,
+        fts_query: str,
+        query_bytes: Optional[bytes],
+        limit: int,
+        mode: str,
+        rrf_k: int,
+        candidate_k: int,
+        public_only: bool = False,
+    ) -> List[dict]:
         cursor = self.con.cursor()
         bm25_matches: List[dict] = []
         vec_matches: List[dict] = []
+        fetch_k = max(candidate_k * 10, 250) if public_only else candidate_k
 
         # A. FTS5 BM25
         if mode in ("hybrid", "fts") and fts_query:
             try:
-                q = """
-                    SELECT file_path, file_name, category, title, description,
-                           snippet(memory_fts, 5, '«b»', '«/b»', '...', 32) as match_content,
-                           bm25(memory_fts) as rank
-                    FROM memory_fts
-                    WHERE memory_fts MATCH ?
-                    ORDER BY rank ASC
-                    LIMIT ?
-                """
-                for row in cursor.execute(q, (fts_query, candidate_k)):
+                if public_only:
+                    q = """
+                        SELECT file_path, file_name, category, title, description,
+                               snippet(memory_fts, 5, '«b»', '«/b»', '...', 32) as match_content,
+                               bm25(memory_fts) as rank
+                        FROM memory_fts
+                        WHERE memory_fts MATCH ?
+                          AND (
+                            file_path LIKE '%/memory/public/%'
+                            OR file_path LIKE '%/memory/crab_cavern/%'
+                            OR LOWER(category) IN ('public', 'crab_cavern')
+                            OR LOWER(category) LIKE 'public/%'
+                            OR LOWER(category) LIKE 'crab_cavern/%'
+                          )
+                        ORDER BY rank ASC
+                        LIMIT ?
+                    """
+                else:
+                    q = """
+                        SELECT file_path, file_name, category, title, description,
+                               snippet(memory_fts, 5, '«b»', '«/b»', '...', 32) as match_content,
+                               bm25(memory_fts) as rank
+                        FROM memory_fts
+                        WHERE memory_fts MATCH ?
+                        ORDER BY rank ASC
+                        LIMIT ?
+                    """
+                for row in cursor.execute(q, (fts_query, fetch_k)):
+                    if public_only and not _is_public_memory_entry(row[0], row[2]):
+                        continue
                     bm25_matches.append({
                         "file_path": row[0],
                         "file_name": row[1],
@@ -939,7 +1043,7 @@ class TranscriptIndexer:
                     WHERE embedding MATCH ? AND k = ?
                     ORDER BY distance ASC
                     """,
-                    (query_bytes, candidate_k),
+                    (query_bytes, fetch_k),
                 ).fetchall()
                 if v_rows:
                     cids = [r[0] for r in v_rows]
@@ -958,6 +1062,8 @@ class TranscriptIndexer:
                     for cid, dist, emb_bytes in v_rows:
                         c_row = chunk_map.get(cid)
                         if c_row:
+                            if public_only and not _is_public_memory_entry(c_row[0], c_row[2]):
+                                continue
                             vec_matches.append({
                                 "chunk_id": cid,
                                 "distance": round(dist, 4),
@@ -1147,7 +1253,18 @@ class TranscriptIndexer:
             fused.append(entry)
         return fused
 
-    def _search_transcripts_target(self, fts_query: str, query_bytes: Optional[bytes], limit: int, mode: str, rrf_k: int, candidate_k: int) -> List[dict]:
+    def _search_transcripts_target(
+        self,
+        fts_query: str,
+        query_bytes: Optional[bytes],
+        limit: int,
+        mode: str,
+        rrf_k: int,
+        candidate_k: int,
+        public_only: bool = False,
+    ) -> List[dict]:
+        if public_only:
+            return []
         cursor = self.con.cursor()
         bm25_matches: List[dict] = []
         vec_matches: List[dict] = []
@@ -1299,23 +1416,53 @@ class TranscriptIndexer:
             fused.append(entry)
         return fused
 
-    def _search_channel_target(self, fts_query: str, query_bytes: Optional[bytes], limit: int, mode: str, rrf_k: int, candidate_k: int) -> List[dict]:
+    def _search_channel_target(
+        self,
+        fts_query: str,
+        query_bytes: Optional[bytes],
+        limit: int,
+        mode: str,
+        rrf_k: int,
+        candidate_k: int,
+        public_only: bool = False,
+    ) -> List[dict]:
         cursor = self.con.cursor()
         bm25_matches: List[dict] = []
         vec_matches: List[dict] = []
+        allowed_channels = _get_crab_cavern_channel_id_strs() if public_only else set()
+        if public_only and not allowed_channels:
+            return []
+        fetch_k = max(candidate_k * 10, 250) if public_only else candidate_k
 
         if mode in ("hybrid", "fts") and fts_query:
             try:
-                q = """
-                    SELECT message_id, channel_id, channel_name, author, timestamp,
-                           snippet(channel_fts, 5, '«b»', '«/b»', '...', 32) as match_content,
-                           bm25(channel_fts) as rank
-                    FROM channel_fts
-                    WHERE channel_fts MATCH ?
-                    ORDER BY rank ASC
-                    LIMIT ?
-                """
-                for row in cursor.execute(q, (fts_query, candidate_k)):
+                if public_only:
+                    ch_placeholders = ",".join("?" * len(allowed_channels))
+                    q = f"""
+                        SELECT message_id, channel_id, channel_name, author, timestamp,
+                               snippet(channel_fts, 5, '«b»', '«/b»', '...', 32) as match_content,
+                               bm25(channel_fts) as rank
+                        FROM channel_fts
+                        WHERE channel_fts MATCH ?
+                          AND CAST(channel_id AS TEXT) IN ({ch_placeholders})
+                        ORDER BY rank ASC
+                        LIMIT ?
+                    """
+                    params: tuple[Any, ...] = (fts_query, *sorted(allowed_channels), fetch_k)
+                else:
+                    q = """
+                        SELECT message_id, channel_id, channel_name, author, timestamp,
+                               snippet(channel_fts, 5, '«b»', '«/b»', '...', 32) as match_content,
+                               bm25(channel_fts) as rank
+                        FROM channel_fts
+                        WHERE channel_fts MATCH ?
+                        ORDER BY rank ASC
+                        LIMIT ?
+                    """
+                    params = (fts_query, fetch_k)
+                for row in cursor.execute(q, params):
+                    if public_only and str(row[1] or "").strip() not in allowed_channels:
+                        continue
                     bm25_matches.append({
                         "message_id": row[0],
                         "channel_id": row[1],
@@ -1337,7 +1484,7 @@ class TranscriptIndexer:
                     WHERE embedding MATCH ? AND k = ?
                     ORDER BY distance ASC
                     """,
-                    (query_bytes, candidate_k),
+                    (query_bytes, fetch_k),
                 ).fetchall()
                 if v_rows:
                     cids = [r[0] for r in v_rows]
@@ -1356,6 +1503,8 @@ class TranscriptIndexer:
                     for cid, dist in v_rows:
                         c_row = chunk_map.get(cid)
                         if c_row:
+                            if public_only and str(c_row[1] or "").strip() not in allowed_channels:
+                                continue
                             vec_matches.append({
                                 "chunk_id": cid,
                                 "distance": round(dist, 4),
@@ -1577,6 +1726,7 @@ def main():
     search_p.add_argument("--mode", choices=["hybrid", "fts", "vector"], default="hybrid", help="Search mode (default: hybrid)")
     search_p.add_argument("--limit", type=int, default=10, help="Maximum results per category")
     search_p.add_argument("--rrf-k", type=int, default=DEFAULT_RRF_K, help="RRF smoothing constant (default: 60)")
+    search_p.add_argument("--public-only", action="store_true", help="Restrict search to public/crab_cavern memory and Crab Cavern channels (skip transcripts)")
     search_p.add_argument("--json", action="store_true", help="Output raw JSON")
 
     # Stats command
@@ -1599,7 +1749,8 @@ def main():
                 target=args.target,
                 limit=args.limit,
                 mode=args.mode,
-                rrf_k=args.rrf_k
+                rrf_k=args.rrf_k,
+                public_only=args.public_only,
             )
             if args.json:
                 print(json.dumps(res, indent=2))
