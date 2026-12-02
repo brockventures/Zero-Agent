@@ -3497,6 +3497,25 @@ if __name__ == "__main__":
         )
         if rep:
             print(rep)
+    elif action in ("ra_zero_karma", "ra_zero_karma_sidecar", "ra_zero_draft"):
+        from tools.ra_zero_karma_sidecar import run_ra_zero_karma_sidecar
+        test = "--test" in sys.argv or "-t" in sys.argv
+        dry_run = "--dry-run" in sys.argv
+        quiet = "--quiet" in sys.argv or "-q" in sys.argv
+        no_post = "--no-post" in sys.argv
+        force = "--force" in sys.argv or "-f" in sys.argv
+        ok, rep, _ = run_sidecar_job(
+            "ra_zero_karma_sidecar",
+            "u/RA_Zero Organic Comment Draft Sidecar",
+            run_ra_zero_karma_sidecar,
+            test=test,
+            dry_run=dry_run,
+            quiet=quiet,
+            post_discord=not no_post,
+            force=force,
+        )
+        if rep:
+            print(rep)
     elif action in ("morning_inbox_triage_card", "morning_inbox_triage"):
         dry_run = "--dry-run" in sys.argv
         test = "--test" in sys.argv or "-t" in sys.argv

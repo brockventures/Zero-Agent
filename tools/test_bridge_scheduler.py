@@ -2123,6 +2123,81 @@ class TestBridgeScheduler(unittest.IsolatedAsyncioTestCase):
         self.assertIn("file", send_kwargs)
         mock_channel.send.return_value.edit.assert_awaited_once_with(content=digest_md)
 
+    def test_ra_zero_karma_sidecar_registered_in_maintenance_sets(self):
+        """Verify ra_zero_karma_sidecar is registered in maintenance job and name sets."""
+        self.assertIn("ra_zero_karma_sidecar", bshed.INTERNAL_SYSTEM_MAINTENANCE_JOBS)
+        self.assertIn("ra_zero_karma_sidecar", bshed.INTERNAL_SYSTEM_MAINTENANCE_NAMES)
+        self.assertIn("u/RA_Zero Organic Comment Draft Sidecar", bshed.INTERNAL_SYSTEM_MAINTENANCE_NAMES)
+
+    async def test_ra_zero_karma_sidecar_dispatch_silent_on_success(self):
+        """Verify dispatch_scheduled_prompt runs u/RA_Zero karma sidecar silently without chat chatter on success."""
+        bshed.LAST_SCHEDULED_DISPATCH.clear()
+        mock_bot = MagicMock()
+        mock_channel = AsyncMock()
+        mock_bot.get_channel.return_value = mock_channel
+        mock_bot.fetch_channel = AsyncMock(return_value=mock_channel)
+        mock_turn_queue = AsyncMock()
+        target_cid = 1542081375287640084
+
+        with patch("importlib.reload", side_effect=lambda mod: mod), \
+             patch(
+                 "tools.ra_zero_karma_sidecar.run_ra_zero_karma_sidecar",
+                 return_value=(True, "", {"staged": True}),
+             ) as mock_ra_zero, \
+             patch("tools.sidecars.log_execution"):
+            await bshed.dispatch_scheduled_prompt(
+                "Run u/RA_Zero organic comment sidecar via /workspace/tools/sidecars.py ra_zero_karma",
+                job_name="u/RA_Zero Organic Comment Draft Sidecar",
+                bot=mock_bot,
+                turn_queue=mock_turn_queue,
+                channel_id=target_cid,
+                job_id="ra_zero_karma_sidecar",
+            )
+
+        mock_ra_zero.assert_called_once_with(
+            test=False,
+            quiet=True,
+            post_discord=True,
+            channel_id=target_cid,
+        )
+        mock_channel.send.assert_not_called()
+        mock_turn_queue.put.assert_not_called()
+
+    async def test_ra_zero_karma_sidecar_dispatch_posts_error_on_failure_and_handles_none_job_id(self):
+        """Verify dispatch_scheduled_prompt posts failure output and safely matches when job_id is None."""
+        bshed.LAST_SCHEDULED_DISPATCH.clear()
+        mock_bot = MagicMock()
+        mock_channel = AsyncMock()
+        mock_bot.get_channel.return_value = mock_channel
+        mock_bot.fetch_channel = AsyncMock(return_value=mock_channel)
+        mock_turn_queue = AsyncMock()
+        target_cid = 1542081375287640084
+        err_msg = "Pixel CDP unreachable"
+
+        with patch("importlib.reload", side_effect=lambda mod: mod), \
+             patch(
+                 "tools.ra_zero_karma_sidecar.run_ra_zero_karma_sidecar",
+                 return_value=(False, err_msg, {"staged": False}),
+             ) as mock_ra_zero, \
+             patch("tools.sidecars.log_execution"):
+            await bshed.dispatch_scheduled_prompt(
+                "Run /workspace/tools/sidecars.py ra_zero_karma",
+                job_name="Custom Trigger",
+                bot=mock_bot,
+                turn_queue=mock_turn_queue,
+                channel_id=target_cid,
+                job_id=None,
+            )
+
+        mock_ra_zero.assert_called_once_with(
+            test=False,
+            quiet=True,
+            post_discord=True,
+            channel_id=target_cid,
+        )
+        mock_channel.send.assert_awaited_once_with(err_msg)
+        mock_turn_queue.put.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
