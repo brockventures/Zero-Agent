@@ -49,4 +49,5 @@ description: >-
   ```
   *(or `stage-decision --channel-id 1542081375287640084 ... --post`)*.
 - **Clean Crab Cavern Acknowledgment:** After staging the card to `#zero-chat`, reply briefly in the Crab Cavern channel confirming that a 1-click approval Decision Card has been staged in `<#1542081375287640084>` for Ryan to approve with a single tap (without leaking any private homelab IPs, paths, or credentials in the shared channel).
+- **Read-Only Web Fetch Failover Exception (`pixel_browser.py`):** Running `/workspace/tools/pixel_browser.py` strictly as a read-only public web fetch failover (e.g., resolving HTTP 403s, Reddit/web anti-bot walls, or unresolvable shortlinks) is **explicitly allowed** in Crab Cavern turns. Never expose device serials, ADB hosts, private LAN IPs, or homelab details in Crab Cavern output.
 
