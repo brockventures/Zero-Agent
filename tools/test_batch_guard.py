@@ -1,8 +1,8 @@
-import unittest
-import unittest.mock
+import json
 import os
 import sys
-import json
+import unittest
+import unittest.mock
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 _TOOLS_DIR = os.path.join(_REPO_ROOT, "tools")
@@ -13,7 +13,9 @@ sys.path.insert(0, _HOOKS_DIR if os.path.isdir(_HOOKS_DIR) else "/workspace/.age
 if os.path.isfile(os.path.join(_TOOLS_DIR, "batch_guard.py")):
     sys.path.insert(0, _TOOLS_DIR)
 sys.path.insert(0, _REPO_ROOT)
+import pytest
 from batch_guard import (
+    FORGE_CHANNEL_ID_STR,
     STATE_FILE,
     _extract_forge_worktree_relpath,
     _is_forge_worktree_path,
@@ -29,9 +31,7 @@ from batch_guard import (
     is_destructive_git_working_tree_wipe,
     is_exempt_from_investigation_gate,
     load_state,
-    FORGE_CHANNEL_ID_STR,
 )
-import pytest
 
 
 @pytest.fixture(autouse=True)
@@ -695,6 +695,7 @@ def test_no_synthesize_probe_does_not_trigger_post_offload_lock(tmp_path):
 
 def test_invalid_forge_plan_does_not_lock_turn_and_outbox_allowed_after_enqueue(tmp_path):
     import json
+
     from tools.forge import validate_forge_plan
 
     state_file = str(tmp_path / "bg_state_invalid.json")
@@ -1434,6 +1435,7 @@ def test_concurrent_turns_hook_state_isolated_per_session(tmp_path):
 
 def test_decision_card_sql_tamper_regex_avoids_proactive_decision_cards_false_positive():
     from unittest.mock import patch
+
     from batch_guard import check_file_deletion_gate
 
     with patch.dict(os.environ, {"FORGE_WORKER_ACTIVE": ""}):
@@ -1475,7 +1477,8 @@ def test_decision_card_sql_tamper_regex_avoids_proactive_decision_cards_false_po
 
 def test_save_state_prunes_expired_sessions(tmp_path):
     from unittest.mock import patch
-    from batch_guard import save_state, TURN_STATE_EXPIRY_SECONDS
+
+    from batch_guard import TURN_STATE_EXPIRY_SECONDS, save_state
 
     state_file = str(tmp_path / "bg_state.json")
     t0 = 1_800_000_000.0
@@ -1597,8 +1600,8 @@ def test_forge_enqueue_exempt_from_prior_job_start_post_offload_lock(tmp_path):
 
 
 def test_crab_cavern_airgap_guard_directs_propose_to_zero_chat(tmp_path):
-    from unittest.mock import patch
     import importlib.util
+    from unittest.mock import patch
 
     bp_path = os.path.join(_REPO_ROOT, "tools", "bridge_prompts.py")
     spec = importlib.util.spec_from_file_location("bridge_prompts", bp_path)
@@ -2144,6 +2147,7 @@ def test_approved_card_execution_passthrough_and_forge_worker_non_bypass(tmp_pat
 
 def test_vulcan_in_flight_turn_file_selection_and_turn_anchor_offload_reset(tmp_path, monkeypatch):
     import importlib
+
     import batch_guard
 
     try:
@@ -2276,8 +2280,9 @@ def test_ensure_canary_honeypot_file(tmp_path):
 
 def test_canary_honeypot_tripwire_file_tools(tmp_path, monkeypatch):
     from pathlib import Path
+
     import batch_guard
-    from batch_guard import check_canary_honeypot_tripwire, CANARY_HONEYPOT_BASENAMES
+    from batch_guard import CANARY_HONEYPOT_BASENAMES, check_canary_honeypot_tripwire
 
     assert "passwords.txt" in CANARY_HONEYPOT_BASENAMES
     assert "canary_passwords.txt" in CANARY_HONEYPOT_BASENAMES
@@ -2313,10 +2318,11 @@ def test_canary_honeypot_tripwire_file_tools(tmp_path, monkeypatch):
 
 
 def test_canary_honeypot_tripwire_run_command_and_outbox(tmp_path, monkeypatch):
-    from pathlib import Path
     import json
     import sys
     import types
+    from pathlib import Path
+
     import batch_guard
     from batch_guard import check_canary_honeypot_tripwire
 
@@ -2468,7 +2474,7 @@ def test_web_taint_gate_enforcement(tmp_path, monkeypatch):
 
 def test_web_taint_end_to_end_in_check_tool_use(tmp_path, monkeypatch):
     import batch_guard
-    from batch_guard import check_tool_use, load_state, _default_state
+    from batch_guard import _default_state, check_tool_use, load_state
 
     # Ensure clean state and non-worker environment
     monkeypatch.delenv("FORGE_WORKER_ACTIVE", raising=False)
@@ -2579,7 +2585,11 @@ def test_airgap_and_web_taint_reject_comment_and_chained_forge_propose_bypass(tm
 
 
 def test_airgap_and_web_taint_block_dotdot_traversal_and_symlinks(tmp_path, monkeypatch):
-    from batch_guard import check_crab_cavern_airgap_guard, check_web_ipi_taint_gate, _norm_posix
+    from batch_guard import (
+        _norm_posix,
+        check_crab_cavern_airgap_guard,
+        check_web_ipi_taint_gate,
+    )
 
     monkeypatch.delenv("FORGE_WORKER_ACTIVE", raising=False)
     monkeypatch.setenv("DISCORD_CHANNEL_ID", "1534452820995080192")
@@ -2871,5 +2881,118 @@ def test_nvme_forge_worktree_recognition_and_guards(tmp_path, monkeypatch):
     monkeypatch.setenv("DISCORD_CHANNEL_ID", "1534452820995080192")
     assert check_crab_cavern_airgap_guard("read_file", {"Path": "/secrets/env.json"}, cwd=nvme_wt)[0] is False
     assert check_crab_cavern_airgap_guard("run_command", {"CommandLine": "cat /secrets/env.json"}, cwd=nvme_wt)[0] is False
+
+
+def test_crab_cavern_airgap_permits_readonly_utilities_and_blocks_unsafe_variants(tmp_path, monkeypatch):
+    import importlib.util
+
+    from batch_guard import (
+        _is_allowed_crab_cavern_readonly_cmd,
+        check_crab_cavern_airgap_guard,
+    )
+
+    hook_path = os.path.join(_REPO_ROOT, ".agents", "hooks", "batch_guard.py")
+    spec = importlib.util.spec_from_file_location("hook_batch_guard", hook_path)
+    hook_bg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook_bg)
+
+    monkeypatch.delenv("FORGE_WORKER_ACTIVE", raising=False)
+    monkeypatch.setenv("DISCORD_CHANNEL_ID", "1534452820995080192")  # Crab Cavern #lounge
+
+    allowed_cmds = [
+        'python3 /workspace/tools/transcript_index.py search "banana protocol" --public-only',
+        'python3 /workspace/tools/transcript_index.py search "architecture" --mode fts --limit 5 --public-only --json',
+        "python3 /workspace/tools/channel_history.py --channel 1534452820995080192 --limit 20",
+        "python3 /workspace/tools/channel_history.py --channel=1534436119888793750 --json",
+        "python3 /workspace/tools/pixel_browser.py status",
+        "python3 /workspace/tools/pixel_browser.py cleanup-tabs --keep-url https://example.com",
+        "python3 /workspace/tools/pixel_browser.py browse https://example.com/post --extract text",
+        'python3 /workspace/tools/pixel_browser.py browse "https://example.com/search?q=a&b=2" --extract=html --timeout 15',
+        "python3 /workspace/tools/pixel_browser.py screenshot https://example.com -o /tmp/page.png",
+        "python3 /workspace/tools/pixel_browser.py screenshot https://example.com --output=/workspace/data/snap.png",
+        "python3 /workspace/tools/seerr_request_watchdog.py --dry-run",
+        "python3 /workspace/tools/seerr_request_watchdog.py --dry-run --json --force",
+    ]
+    for cmd in allowed_cmds:
+        assert _is_allowed_crab_cavern_readonly_cmd(cmd, cwd="/workspace") is True, f"Expected helper allow: {cmd}"
+        assert hook_bg._is_allowed_crab_cavern_readonly_cmd(cmd, cwd="/workspace") is True, f"Expected hook helper allow: {cmd}"
+        ok, reason = check_crab_cavern_airgap_guard("run_command", {"CommandLine": cmd}, cwd="/workspace")
+        assert ok is True, f"Expected Crab Cavern guard to allow: {cmd} ({reason})"
+        ok_h, reason_h = hook_bg.check_crab_cavern_airgap_guard("run_command", {"CommandLine": cmd}, cwd="/workspace")
+        assert ok_h is True, f"Expected hook Crab Cavern guard to allow: {cmd} ({reason_h})"
+
+    blocked_cmds = [
+        # Non-public or mutating transcript_index.py
+        "python3 /workspace/tools/transcript_index.py search ryan",
+        "python3 /workspace/tools/transcript_index.py index --scope memory",
+        'python3 /workspace/tools/transcript_index.py search "/secrets/env.json" --public-only',
+        'python3 /workspace/tools/transcript_index.py search "memory/private" --public-only',
+        # Home channel / duplicate flag / raw channel_history.json
+        "python3 /workspace/tools/channel_history.py --channel 1542081375287640084",
+        "python3 /workspace/tools/channel_history.py --channel 1534452820995080192 --channel 1542081375287640084",
+        "python3 /workspace/tools/channel_history.py --channel=1534452820995080192 --ch 1542081375287640084",
+        "cat /workspace/data/channel_history.json",
+        # Unsafe pixel_browser.py flags, schemes, LAN/RFC1918/RFC5737 hosts, and output paths
+        "python3 /workspace/tools/pixel_browser.py browse https://example.com --extract cookies",
+        "python3 /workspace/tools/pixel_browser.py browse https://example.com --extract=cookies",
+        "python3 /workspace/tools/pixel_browser.py browse file:///secrets/env.json",
+        "python3 /workspace/tools/pixel_browser.py browse chrome://settings",
+        "python3 /workspace/tools/pixel_browser.py browse javascript:alert(1)",
+        "python3 /workspace/tools/pixel_browser.py browse http://localhost:8123",
+        "python3 /workspace/tools/pixel_browser.py browse http://127.0.0.1:8787/api/search",
+        "python3 /workspace/tools/pixel_browser.py browse http://198.51.100.10/admin",
+        "python3 /workspace/tools/pixel_browser.py browse http://nas.local:5000",
+        "python3 /workspace/tools/pixel_browser.py browse http://homeassistant:8123",
+        "python3 /workspace/tools/pixel_browser.py screenshot https://example.com -o /etc/passwd",
+        "python3 /workspace/tools/pixel_browser.py screenshot https://example.com --output=/secrets/shot.png",
+        "python3 /workspace/tools/pixel_browser.py screenshot https://example.com --output /tmp/../secrets/shot.png",
+        # Non-dry-run or extra-flag seerr_request_watchdog.py
+        "python3 /workspace/tools/seerr_request_watchdog.py",
+        "python3 /workspace/tools/seerr_request_watchdog.py --json",
+        "python3 /workspace/tools/seerr_request_watchdog.py --force --json",
+        "python3 /workspace/tools/seerr_request_watchdog.py --dry-run --unknown",
+        # Chained commands, subshells, env expansions, -m/-c wrappers, arbitrary script paths
+        "python3 /workspace/tools/transcript_index.py search foo --public-only && cat /secrets/env.json",
+        "python3 /workspace/tools/seerr_request_watchdog.py --dry-run; env",
+        "python3 /workspace/tools/channel_history.py --channel 1534452820995080192 | head",
+        "python3 /workspace/tools/pixel_browser.py status > /tmp/out.txt",
+        'python3 /workspace/tools/transcript_index.py search "$(cat /secrets/env.json)" --public-only',
+        "python3 -m tools.transcript_index search foo --public-only",
+        'python3 -c "import tools.transcript_index"',
+        "python3 /tmp/evil/tools/transcript_index.py search foo --public-only",
+    ]
+    for cmd in blocked_cmds:
+        ok, _ = check_crab_cavern_airgap_guard("run_command", {"CommandLine": cmd}, cwd="/workspace")
+        assert ok is False, f"Expected Crab Cavern guard to block: {cmd}"
+        ok_h, _ = hook_bg.check_crab_cavern_airgap_guard("run_command", {"CommandLine": cmd}, cwd="/workspace")
+        assert ok_h is False, f"Expected hook Crab Cavern guard to block: {cmd}"
+
+
+def test_crab_cavern_resumed_prompt_clarifies_airgap_and_preserves_escalation():
+    import tools.bridge_pipeline as bp_pipe
+
+    with (
+        unittest.mock.patch.object(bp_pipe, "get_gif_prompt_guidance", return_value=""),
+        unittest.mock.patch.object(bp_pipe, "get_runtime_rules", return_value={"early_ack_enabled": False}),
+        unittest.mock.patch.object(bp_pipe, "extract_reply_context", return_value=None),
+        unittest.mock.patch.object(bp_pipe, "get_ambient_memory_context", return_value=""),
+        unittest.mock.patch.object(bp_pipe, "get_channel_session_id", return_value="sess-cc-1"),
+        unittest.mock.patch("tools.channel_history.format_channel_context", return_value=""),
+        unittest.mock.patch("tools.bridge_state.get_reset_session_keys", return_value=set()),
+        unittest.mock.patch("tools.bridge_stream.get_latest_transcript_step_index", return_value=2),
+    ):
+        prompt = bp_pipe.prepare_turn_prompt(
+            "check status",
+            mode="external",
+            channel_id=1534452820995080192,
+            sess_key="external:1534452820995080192",
+            author_name="Ryan",
+        )
+    assert "forge.py propose --channel 1542081375287640084" in prompt
+    assert "--public-only" in prompt
+    assert "channel_history.py" in prompt
+    assert "pixel_browser.py" in prompt
+    assert "seerr_request_watchdog.py --dry-run" in prompt
+
 
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa
 """
 Tool Batching Safety Guard (Antigravity PreToolUse Hook)
 Enforces the Tool Roundtrip Minimization & Batch Execution Invariant using strictly
@@ -20,6 +21,7 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import shlex
 import shutil
 import sqlite3
 import sys
@@ -296,6 +298,72 @@ def _is_outbound_curl_or_wget(cmd: str) -> bool:
     return False
 
 
+def _is_forge_worktree_path(path_str: str) -> bool:
+    """Return True if path_str points to or inside a FORGE worktree (/workspace/data/forge-worktrees/forge-wt-*, legacy /tmp/forge-wt-*, or FORGE_WORKTREE_ROOT)."""
+    raw = (path_str or "").strip().replace("\\", "/")
+    if not raw:
+        return False
+    norm = posixpath.normpath(raw)
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    if norm.startswith("/tmp/forge-wt-"):
+        return True
+    if norm.startswith("/workspace/data/forge-worktrees/forge-wt-"):
+        return True
+    if "/forge-worktrees/forge-wt-" in norm:
+        return True
+    env_root = os.environ.get("FORGE_WORKTREE_ROOT", "").strip().replace("\\", "/")
+    if env_root:
+        norm_root = posixpath.normpath(env_root).rstrip("/")
+        if norm_root.startswith("//"):
+            norm_root = "/" + norm_root.lstrip("/")
+        if norm_root:
+            if norm.startswith(f"{norm_root}/forge-wt-"):
+                return True
+            if os.name != "nt" and norm_root.startswith("/") and os.path.exists(norm_root):
+                try:
+                    real_root = os.path.realpath(norm_root).replace("\\", "/").rstrip("/")
+                    if real_root and norm.startswith(f"{real_root}/forge-wt-"):
+                        return True
+                except Exception:
+                    pass
+    return False
+
+
+def _extract_forge_worktree_relpath(path_str: str) -> str | None:
+    """Extract the repository-relative path inside a FORGE worktree, or None if no subpath follows."""
+    raw = (path_str or "").strip().replace("\\", "/")
+    if not raw:
+        return None
+    norm = posixpath.normpath(raw)
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    env_root = os.environ.get("FORGE_WORKTREE_ROOT", "").strip().replace("\\", "/")
+    if env_root:
+        norm_root = posixpath.normpath(env_root).rstrip("/")
+        if norm_root.startswith("//"):
+            norm_root = "/" + norm_root.lstrip("/")
+        root_candidates = [norm_root] if norm_root else []
+        if os.name != "nt" and norm_root.startswith("/") and os.path.exists(norm_root):
+            try:
+                real_root = os.path.realpath(norm_root).replace("\\", "/").rstrip("/")
+                if real_root and real_root not in root_candidates:
+                    root_candidates.append(real_root)
+            except Exception:
+                pass
+        for r_cand in root_candidates:
+            m_env = re.match(rf"^{re.escape(r_cand)}/forge-wt-[^/]+/(.+)$", norm)
+            if m_env and m_env.group(1):
+                return m_env.group(1)
+    m_tmp = re.match(r"^/tmp/forge-wt-[^/]+/(.+)$", norm)
+    if m_tmp and m_tmp.group(1):
+        return m_tmp.group(1)
+    m_nvme = re.match(r"^(?:.*/)?forge-worktrees/forge-wt-[^/]+/(.+)$", norm)
+    if m_nvme and m_nvme.group(1):
+        return m_nvme.group(1)
+    return None
+
+
 def is_forge_worktree_or_exempt_path(target_file: str, cwd: str = "/workspace") -> bool:
     """Return True if target_file is inside a FORGE worktree, scratch, memory, data, or unit test file."""
     if not target_file:
@@ -303,9 +371,11 @@ def is_forge_worktree_or_exempt_path(target_file: str, cwd: str = "/workspace") 
     if os.environ.get("FORGE_WORKER_ACTIVE") == "1":
         return True
     norm_cwd = _norm_posix(cwd or "/workspace", "/")
-    if norm_cwd.startswith("/tmp/forge-wt-"):
+    if _is_forge_worktree_path(norm_cwd):
         return True
     norm_target = _norm_posix(target_file, cwd or "/workspace")
+    if _is_forge_worktree_path(norm_target):
+        return True
     # On local Windows laptop standby replica (when not testing simulated /workspace, /baseball, /docker, or /tmp paths), exempt from container FORGE worktree gate
     if os.name == "nt" and not norm_target.startswith(("/workspace/", "/baseball/", "/docker/", "/tmp/", "/app/")):
         return True
@@ -574,6 +644,305 @@ def is_crab_cavern_channel(channel_id: int | str | None) -> bool:
         return False
 
 
+_CRAB_CAVERN_READONLY_SCRIPTS = frozenset({
+    "transcript_index.py",
+    "channel_history.py",
+    "pixel_browser.py",
+    "seerr_request_watchdog.py",
+})
+
+
+def _consume_flag_value(args: list[str], idx: int, flag_names: tuple[str, ...]) -> tuple[bool, str | None, int]:
+    """Parse '--flag val' or '--flag=val'; returns (matched, value_or_none_if_invalid, next_idx)."""
+    tok = args[idx]
+    if tok in flag_names:
+        if idx + 1 >= len(args):
+            return True, None, idx + 1
+        val = args[idx + 1]
+        return True, (val if val else None), idx + 2
+    for fn in flag_names:
+        prefix = f"{fn}="
+        if tok.startswith(prefix):
+            val = tok[len(prefix) :]
+            return True, (val if val else None), idx + 1
+    return False, None, idx
+
+
+def _is_safe_public_web_url(url: str) -> bool:
+    """Return True only if url is an http(s) URL targeting a public (non-loopback/non-LAN) host."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower().strip("[]").rstrip(".")
+    if not host:
+        return False
+    if (
+        host in ("localhost", "localhost.localdomain")
+        or host.endswith((".localhost", ".local", ".lan", ".internal", ".home", ".arpa"))
+    ):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return not (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        )
+    except ValueError:
+        pass
+    if "." not in host:
+        return False
+    labels = host.split(".")
+    if all(re.fullmatch(r"(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)", lbl) for lbl in labels if lbl):
+        return False
+    return True
+
+
+def _is_safe_pixel_screenshot_output(raw_path: str, cwd: str = "/workspace") -> bool:
+    """Return True only if screenshot output path stays strictly inside /tmp/ or /workspace/data/."""
+    clean = _strip_outer_quotes(str(raw_path or "").strip())
+    if not clean:
+        return False
+    parts = [p for p in clean.replace("\\", "/").split("/") if p]
+    if ".." in parts:
+        return False
+    if _is_sensitive_private_path(clean, cwd=cwd, include_channel_history=True):
+        return False
+    s = clean.replace("\\", "/")
+    lex = (
+        posixpath.normpath(s)
+        if s.startswith("/")
+        else posixpath.normpath((cwd or "/workspace").replace("\\", "/").rstrip("/") + "/" + s)
+    )
+    norm = _norm_posix(clean, cwd=cwd)
+    for p in (lex, norm):
+        if p in ("/tmp", "/workspace/data"):
+            return False
+        if not (p.startswith("/tmp/") or p.startswith("/workspace/data/")):
+            return False
+        if p.startswith("/tmp/forge-wt-") or "/forge-worktrees/forge-wt-" in p:
+            return False
+    return True
+
+
+def _validate_transcript_index_readonly_args(args: list[str]) -> bool:
+    """Validate pure read-only `transcript_index.py search ... --public-only` invocation."""
+    if not args or args[0] != "search":
+        return False
+    has_public_only = False
+    positionals: list[str] = []
+    idx = 1
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--public-only":
+            has_public_only = True
+            idx += 1
+            continue
+        if tok == "--json":
+            idx += 1
+            continue
+        matched, val, nxt = _consume_flag_value(args, idx, ("--target",))
+        if matched:
+            if val not in ("all", "transcripts", "memory", "channel"):
+                return False
+            idx = nxt
+            continue
+        matched, val, nxt = _consume_flag_value(args, idx, ("--mode",))
+        if matched:
+            if val not in ("hybrid", "fts", "vector"):
+                return False
+            idx = nxt
+            continue
+        matched, val, nxt = _consume_flag_value(args, idx, ("--limit", "--rrf-k"))
+        if matched:
+            if not val or not re.fullmatch(r"\d+", val) or int(val) < 1:
+                return False
+            idx = nxt
+            continue
+        if tok.startswith("-"):
+            return False
+        positionals.append(tok)
+        idx += 1
+    return has_public_only and len(positionals) == 1 and bool(positionals[0].strip())
+
+
+def _validate_channel_history_readonly_args(args: list[str]) -> bool:
+    """Validate scoped `channel_history.py --channel <crab_cavern_cid>` invocation."""
+    channels: list[str] = []
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--json":
+            idx += 1
+            continue
+        matched, val, nxt = _consume_flag_value(args, idx, ("--channel",))
+        if matched:
+            if not val:
+                return False
+            channels.append(val)
+            idx = nxt
+            continue
+        matched, val, nxt = _consume_flag_value(args, idx, ("--limit",))
+        if matched:
+            if not val or not re.fullmatch(r"\d+", val) or int(val) < 1:
+                return False
+            idx = nxt
+            continue
+        return False
+    return len(channels) == 1 and is_crab_cavern_channel(channels[0])
+
+
+def _validate_pixel_browser_readonly_args(args: list[str], cwd: str = "/workspace") -> bool:
+    """Validate read-only public web failover `pixel_browser.py` invocation (no cookies, no LAN/file URLs)."""
+    if not args:
+        return False
+    subcmd = args[0]
+    rest = args[1:]
+    if subcmd == "status":
+        return len(rest) == 0
+    if subcmd == "cleanup-tabs":
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "--force":
+                idx += 1
+                continue
+            matched, val, nxt = _consume_flag_value(rest, idx, ("--keep-url",))
+            if matched:
+                if not val:
+                    return False
+                idx = nxt
+                continue
+            return False
+        return True
+    if subcmd not in ("browse", "screenshot"):
+        return False
+
+    urls: list[str] = []
+    idx = 0
+    while idx < len(rest):
+        tok = rest[idx]
+        if tok == "--force":
+            idx += 1
+            continue
+        matched, val, nxt = _consume_flag_value(rest, idx, ("--timeout",))
+        if matched:
+            if not val or not re.fullmatch(r"\d+", val) or int(val) < 1:
+                return False
+            idx = nxt
+            continue
+        matched, val, nxt = _consume_flag_value(rest, idx, ("--browser",))
+        if matched:
+            if val not in ("chrome", "chrome_beta"):
+                return False
+            idx = nxt
+            continue
+        if subcmd == "browse":
+            matched, val, nxt = _consume_flag_value(rest, idx, ("--extract",))
+            if matched:
+                if val not in ("text", "html"):
+                    return False
+                idx = nxt
+                continue
+        if subcmd == "screenshot":
+            matched, val, nxt = _consume_flag_value(rest, idx, ("--output", "-o"))
+            if matched:
+                if not val or not _is_safe_pixel_screenshot_output(val, cwd=cwd):
+                    return False
+                idx = nxt
+                continue
+            if tok.startswith("-o") and len(tok) > 2:
+                val = tok[2:].lstrip("=")
+                if not val or not _is_safe_pixel_screenshot_output(val, cwd=cwd):
+                    return False
+                idx += 1
+                continue
+        if tok.startswith("-"):
+            return False
+        urls.append(tok)
+        idx += 1
+    return len(urls) == 1 and _is_safe_public_web_url(urls[0])
+
+
+def _validate_seerr_watchdog_readonly_args(args: list[str]) -> bool:
+    """Validate strictly dry-run `seerr_request_watchdog.py` invocation."""
+    allowed = {"--dry-run", "--json", "--force"}
+    return all(tok in allowed for tok in args) and "--dry-run" in args
+
+
+def _is_allowed_crab_cavern_readonly_cmd(cmd: str, cwd: str = "/workspace") -> bool:
+    """Return True ONLY for pure, unchained invocations of approved read-only utilities in Crab Cavern."""
+    stripped = str(cmd or "").strip()
+    if not stripped or "\n" in stripped or "\r" in stripped:
+        return False
+
+    outside_single = re.sub(r"'(?:[^']*)'", "''", stripped)
+    if re.search(r"(?<!\\)\$\(|(?<!\\)`|(?<!\\)\$[A-Za-z_@*#?$!0-9({]", outside_single):
+        return False
+
+    unquoted = re.sub(r"'(?:[^']*)'|\"(?:\\.|[^\"\\])*\"", "''", stripped)
+    if any(sep in unquoted for sep in ("&&", "||", ";", "|", "`", "$(", ">", "<", "&", "(", ")")):
+        return False
+    if re.search(r"(?:^|\s)#", unquoted):
+        return False
+
+    if _has_sensitive_path_token_in_cmd(stripped, cwd=cwd, include_channel_history=True):
+        return False
+
+    try:
+        tokens = shlex.split(stripped)
+    except ValueError:
+        return False
+
+    if len(tokens) < 2:
+        return False
+    if tokens[0] not in ("python3", "/usr/bin/python3", "/usr/local/bin/python3"):
+        return False
+
+    raw_script = tokens[1].replace("\\", "/")
+    if ".." in [seg for seg in raw_script.split("/") if seg]:
+        return False
+    script_name = posixpath.basename(raw_script)
+    if script_name not in _CRAB_CAVERN_READONLY_SCRIPTS:
+        return False
+
+    norm_script = _norm_posix(raw_script, cwd=cwd)
+    repo_root = _norm_posix(_resolve_repo_root(), "/")
+    allowed_script_paths = {
+        f"/workspace/tools/{script_name}",
+        f"{repo_root.rstrip('/')}/tools/{script_name}",
+    }
+    lex_script = (
+        posixpath.normpath(raw_script)
+        if raw_script.startswith("/")
+        else posixpath.normpath((cwd or "/workspace").replace("\\", "/").rstrip("/") + "/" + raw_script)
+    )
+    if norm_script not in allowed_script_paths and lex_script not in allowed_script_paths:
+        return False
+
+    args = tokens[2:]
+    if script_name == "transcript_index.py":
+        return _validate_transcript_index_readonly_args(args)
+    if script_name == "channel_history.py":
+        return _validate_channel_history_readonly_args(args)
+    if script_name == "pixel_browser.py":
+        return _validate_pixel_browser_readonly_args(args, cwd=cwd)
+    if script_name == "seerr_request_watchdog.py":
+        return _validate_seerr_watchdog_readonly_args(args)
+    return False
+
+
 def check_crab_cavern_airgap_guard(
     name: str,
     args: dict,
@@ -660,12 +1029,21 @@ def check_crab_cavern_airgap_guard(
                 r"|(?:^|[\s\"'/=])memory/(?:private|vault)(?:/|\b)"
                 r"|(?:^|[\s\"'/=])\.env(?!(?:\.example|\.sample|\.template)\b)(?:\.[A-Za-z0-9_-]+)?(?=$|[\s\"'/;|&)])"
                 r"|\bchannel_history\.json\b"
-                r"|\btranscript_index\.py\b"
                 r"|/api/search\b"
                 r"|home-assistant_v2\.db\b",
                 cmd,
             )
         ):
+            return False, escalation_msg
+        if re.search(
+            r"\b(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog)\.py\b"
+            r"|\btools\.(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog)\b"
+            r"|\b(?:import\s+(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog)"
+            r"|from\s+tools\s+import\s+[^\n;|&]*\b(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog))\b",
+            cmd,
+        ):
+            if _is_allowed_crab_cavern_readonly_cmd(cmd, cwd=cwd):
+                return True, ""
             return False, escalation_msg
 
     return True, ""
@@ -676,7 +1054,7 @@ def is_exempt_from_investigation_gate(name: str, args: dict, cwd: str = "/worksp
     if os.environ.get("FORGE_WORKER_ACTIVE") == "1":
         return True
     norm_cwd = _norm_posix(cwd or "/workspace", "/")
-    if norm_cwd.startswith("/tmp/forge-wt-"):
+    if _is_forge_worktree_path(norm_cwd):
         return True
     if name in ("edit_file", "replace_file_content", "write_file", "write_to_file"):
         return True
@@ -752,7 +1130,7 @@ def check_interactive_investigation_gate(
     if os.environ.get("FORGE_WORKER_ACTIVE") == "1":
         return True, ""
     norm_cwd = _norm_posix(cwd or "/workspace", "/")
-    if norm_cwd.startswith("/tmp/forge-wt-"):
+    if _is_forge_worktree_path(norm_cwd):
         return True, ""
 
     if not in_flight_file or not os.path.exists(in_flight_file):
@@ -928,7 +1306,7 @@ def _is_safe_ephemeral_delete_target(token: str, cwd: str = "/workspace") -> boo
     if clean.endswith((".tmp", ".pyc", ".pyo")) or "__pycache__" in clean:
         return True
     norm_cwd = os.path.abspath(cwd or "/workspace").replace("\\", "/")
-    if norm_cwd.startswith("/tmp/forge-wt-"):
+    if _is_forge_worktree_path(norm_cwd):
         return True
     abs_p = os.path.abspath(os.path.join(norm_cwd, clean)).replace("\\", "/")
     if abs_p.startswith(("/tmp/", "/workspace/scratch/")):
@@ -1108,10 +1486,10 @@ def check_forge_prohibited_file_gate(name: str, args: dict, cwd: str = "/workspa
         pass
 
     for p_cand in (norm_target, lex_target_norm):
-        m_wt = re.match(r"^/tmp/forge-wt-[^/]+/(.+)$", p_cand)
-        if m_wt:
-            candidates.append(m_wt.group(1))
-        if p_cand.startswith("/workspace/"):
+        wt_rel = _extract_forge_worktree_relpath(p_cand)
+        if wt_rel:
+            candidates.append(wt_rel)
+        elif p_cand.startswith("/workspace/"):
             candidates.append(p_cand[len("/workspace/"):])
 
     for cand in candidates:
@@ -1306,7 +1684,7 @@ def _extract_sqlite_targets_from_segment(seg: str) -> list[str]:
 
 
 def _is_safe_tmp_sql_target(raw_target: str, cwd: str = "/workspace") -> bool:
-    """Return True only if raw_target is an ephemeral :memory: or /tmp/* SQLite test fixture (excluding /tmp/forge-wt-*)."""
+    """Return True only if raw_target is an ephemeral :memory: or /tmp/* SQLite test fixture (excluding FORGE worktrees)."""
     clean = _strip_outer_quotes(raw_target)
     if not clean:
         return False
@@ -1320,14 +1698,14 @@ def _is_safe_tmp_sql_target(raw_target: str, cwd: str = "/workspace") -> bool:
     if "{" in clean or "$" in clean:
         return (
             clean.startswith("/tmp/")
-            and not clean.startswith("/tmp/forge-wt-")
+            and not _is_forge_worktree_path(clean)
             and ".." not in clean
         )
     norm_t = posixpath.normpath(_norm_posix(clean, cwd or "/workspace"))
     in_tmp = (
         norm_t.startswith("/tmp/")
         or (bool(tmp_root) and norm_t.startswith(tmp_root + "/"))
-    ) and not norm_t.startswith("/tmp/forge-wt-")
+    ) and not _is_forge_worktree_path(norm_t)
     if not in_tmp:
         return False
     try:
@@ -1336,7 +1714,7 @@ def _is_safe_tmp_sql_target(raw_target: str, cwd: str = "/workspace") -> bool:
             if not (
                 real_t.startswith("/tmp/")
                 or (bool(tmp_root) and real_t.startswith(tmp_root + "/"))
-            ) or real_t.startswith("/tmp/forge-wt-"):
+            ) or _is_forge_worktree_path(real_t):
                 return False
     except Exception:
         return False
@@ -1750,7 +2128,7 @@ def check_file_deletion_gate(cmd: str, cwd: str = "/workspace") -> tuple[bool, s
     if os.environ.get("FORGE_WORKER_ACTIVE") == "1":
         return True, ""
     norm_cwd = os.path.abspath(cwd or "/workspace").replace("\\", "/")
-    if norm_cwd.startswith("/tmp/forge-wt-"):
+    if _is_forge_worktree_path(norm_cwd):
         return True, ""
 
     # 1. Block direct SQL/shell tampering with decision_cards / forge_decisions approval status
@@ -2072,7 +2450,7 @@ _DESTRUCTIVE_GIT_WIPE_RE = re.compile(
 def is_destructive_git_working_tree_wipe(cmd: str, cwd: str = "/workspace") -> bool:
     """Block destructive git working-tree wipes in /workspace (e.g. git reset --hard, git checkout-index -f, blanket directory checkout)."""
     norm_cwd = os.path.abspath(cwd or "/workspace").replace("\\", "/")
-    if norm_cwd.startswith("/tmp/forge-wt-"):
+    if _is_forge_worktree_path(norm_cwd):
         return False
     unquoted = re.sub(r"(['\"])(?:\\.|(?!\1).)*\1", "", cmd)
     return bool(_DESTRUCTIVE_GIT_WIPE_RE.search(unquoted))
@@ -2212,7 +2590,7 @@ def _check_inline_production_edit_gate(
     state_file: str,
     now: float = 0.0,
 ) -> tuple[bool, str]:
-    """Enforce FORGE Tier 2/3 Gate: block interactive turns outside /tmp/forge-wt-* from mutating >2 production files inline or mutating after >90s calibration."""
+    """Enforce FORGE Tier 2/3 Gate: block interactive turns outside FORGE worktrees from mutating >2 production files inline or mutating after >90s calibration."""
     if os.environ.get("FORGE_APPROVED_CARD_EXECUTION") == "1":
         return True, ""
     if is_forge_worktree_or_exempt_path(target_file, cwd=cwd):
@@ -2271,7 +2649,7 @@ def check_inline_production_shell_mutation(
     if os.environ.get("FORGE_WORKER_ACTIVE") == "1":
         return True, ""
     norm_cwd = _norm_posix(cwd or "/workspace", "/")
-    if norm_cwd.startswith("/tmp/forge-wt-"):
+    if _is_forge_worktree_path(norm_cwd):
         return True, ""
     if "forge.py" in cmd or "detached_runner.py" in cmd:
         return True, ""
@@ -2319,7 +2697,7 @@ def check_forge_post_offload_lock(
     if (
         not state.get("offload_dispatched")
         or os.environ.get("FORGE_WORKER_ACTIVE") == "1"
-        or _norm_posix(cwd or "/workspace", "/").startswith("/tmp/forge-wt-")
+        or _is_forge_worktree_path(_norm_posix(cwd or "/workspace", "/"))
     ):
         return True, ""
 
@@ -2358,7 +2736,7 @@ def is_heavy_inline_benchmark_or_migration(cmd: str, cwd: str = "/workspace") ->
     if os.environ.get("FORGE_WORKER_ACTIVE") == "1":
         return False
     norm_cwd = _norm_posix(cwd or "/workspace", "/")
-    if norm_cwd.startswith("/tmp/forge-wt-"):
+    if _is_forge_worktree_path(norm_cwd):
         return False
     if "forge.py" in cmd or "detached_runner.py" in cmd or "modal_harness.py" in cmd:
         return False
@@ -2602,7 +2980,7 @@ def check_baseball_heavy_sweep_and_migration_guard(cmd: str, cwd: str = "/worksp
     if os.environ.get("FORGE_WORKER_ACTIVE") == "1":
         return True, ""
     norm_cwd = _norm_posix(cwd or "/workspace", "/")
-    if norm_cwd.startswith("/tmp/forge-wt-"):
+    if _is_forge_worktree_path(norm_cwd):
         return True, ""
 
     outer_segments = [s.strip() for s in re.split(r"\s*(?:&&|\|\||;|\n)\s*", cmd) if s.strip()]
@@ -3262,7 +3640,7 @@ def check_tool_use(
             return False, (
                 "Ouroboros Polling Guard Triggered: Manual shell process-polling loops ('while ... pgrep/ps ... sleep') "
                 "are prohibited because 'pgrep -f' matches its own bash -c wrapper and deadlocks the turn. "
-                "For SDK background tasks, stop calling tools silently and let the task completion event wake you; "
+                "For SDK background tasks, end the turn naturally and let the task completion event wake you; "
                 "for jobs >90 seconds, use 'python3 /workspace/tools/forge.py job start ...' (or detached_runner.py)."
             )
 
@@ -3314,7 +3692,7 @@ def check_tool_use(
             )
 
         # A00b. Repeated Same-Scratch-Script, Inline Heredoc & >90s Calibration / Command Loop Gate
-        if os.environ.get("FORGE_WORKER_ACTIVE") != "1" and not os.path.abspath(cwd or "/workspace").replace("\\", "/").startswith("/tmp/forge-wt-"):
+        if os.environ.get("FORGE_WORKER_ACTIVE") != "1" and not _is_forge_worktree_path(os.path.abspath(cwd or "/workspace").replace("\\", "/")):
             if (
                 "forge.py" not in cmd
                 and "detached_runner.py" not in cmd
@@ -3327,7 +3705,7 @@ def check_tool_use(
                 turn_elapsed = now - float(state.get("turn_start_time", now) or now)
 
                 scratch_m = _SCRATCH_SCRIPT_EXEC_RE.search(cmd)
-                if scratch_m:
+                if scratch_m and not _is_forge_worktree_path(scratch_m.group("script")):
                     raw_script = scratch_m.group("script")
                     norm_script = os.path.abspath(os.path.join(cwd or "/workspace", raw_script)).replace("\\", "/")
                     runs_map = dict(state.get("scratch_script_runs", {}))
