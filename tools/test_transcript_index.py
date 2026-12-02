@@ -467,3 +467,204 @@ def test_transcript_indexer_custom_busy_timeout(tmp_path):
         indexer.close()
 
 
+def test_is_public_memory_entry_allowlist():
+    from tools.transcript_index import _is_public_memory_entry
+
+    assert _is_public_memory_entry("/workspace/memory/public/arch.md", "public") is True
+    assert _is_public_memory_entry("/workspace/memory/crab_cavern/decisions.md", "crab_cavern") is True
+    assert _is_public_memory_entry("/workspace/memory/public/sub/note.md", "public/sub") is True
+
+    assert _is_public_memory_entry("/workspace/memory/private/user_ryan.md", "private") is False
+    assert _is_public_memory_entry("/workspace/memory/private/brief/item.md", "private/brief") is False
+    assert _is_public_memory_entry("/workspace/memory/vault/VAULT.md", "vault") is False
+    assert _is_public_memory_entry("/workspace/memory/unknown_root.md", "root") is False
+    assert _is_public_memory_entry("/workspace/memory/other/foo.md", "other") is False
+    # Path traversal and spoofed category must be rejected
+    assert _is_public_memory_entry("/workspace/memory/public/../private/secret.md", "public") is False
+    assert _is_public_memory_entry("/workspace/memory/private/secret.md", "public") is False
+
+
+def test_public_only_filtering_across_modes_and_crowding(tmp_path, monkeypatch):
+    """Verify public_only filters memory to public/crab_cavern, skips transcripts, and restricts channels to Crab Cavern."""
+    import tools.transcript_index as ti
+
+    monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
+    monkeypatch.setenv("TRANSCRIPT_DISABLE_PROXY", "1")
+
+    db_file = str(tmp_path / "public_only_test.db")
+    mem_dir = tmp_path / "memory"
+    (mem_dir / "public").mkdir(parents=True)
+    (mem_dir / "crab_cavern").mkdir(parents=True)
+    (mem_dir / "private").mkdir(parents=True)
+    (mem_dir / "vault").mkdir(parents=True)
+
+    (mem_dir / "public" / "shared_arch.md").write_text(
+        "---\ntitle: Public Shared Architecture\n---\ncrab_protocol public architecture guide.\n"
+    )
+    (mem_dir / "crab_cavern" / "peer_agreement.md").write_text(
+        "---\ntitle: Crab Cavern Peer Agreement\n---\ncrab_protocol shared consensus contract.\n"
+    )
+    # Create multiple private/vault docs to verify they don't crowd out public hits before [:limit]
+    for i in range(30):
+        (mem_dir / "private" / f"priv_{i}.md").write_text(
+            f"---\ntitle: Private Secret {i}\n---\ncrab_protocol private homelab token {i} secret.\n"
+        )
+    (mem_dir / "vault" / "vault_secret.md").write_text(
+        "---\ntitle: Vault Secret\n---\ncrab_protocol vault confidential strategy.\n"
+    )
+    (mem_dir / "root_unclassified.md").write_text(
+        "---\ntitle: Unclassified Root\n---\ncrab_protocol unclassified root note.\n"
+    )
+
+    ch_file = tmp_path / "channel_history.json"
+    ch_file.write_text(json.dumps({
+        "1534452820995080192": [
+            {
+                "id": "2001",
+                "channel_name": "lounge",
+                "author": "Ryan",
+                "timestamp": "2026-10-01 20:00:00",
+                "content": "crab_protocol discussion in lounge shared channel",
+            }
+        ],
+        "1534436119888793750": [
+            {
+                "id": "2002",
+                "channel_name": "the-banana-stand",
+                "author": "Amos",
+                "timestamp": "2026-10-01 20:01:00",
+                "content": "crab_protocol sync in the-banana-stand",
+            }
+        ],
+        "1542081375287640084": [
+            {
+                "id": "2003",
+                "channel_name": "zero-chat",
+                "author": "Ryan",
+                "timestamp": "2026-10-01 20:02:00",
+                "content": "crab_protocol private home zero-chat message",
+            }
+        ],
+    }))
+
+    brain_dir = tmp_path / "brain"
+    conv_dir = brain_dir / "conv_private_1" / ".system_generated" / "logs"
+    conv_dir.mkdir(parents=True)
+    (conv_dir / "transcript.jsonl").write_text(
+        json.dumps({
+            "step_index": 1,
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-10-01T20:05:00Z",
+            "content": "crab_protocol private home transcript turn",
+        }) + "\n"
+    )
+
+    monkeypatch.setattr(ti, "MEMORY_DIR", str(mem_dir))
+    monkeypatch.setattr(ti, "CHANNEL_HISTORY_PATH", str(ch_file))
+    monkeypatch.setattr(ti, "BRAIN_DIR", str(brain_dir))
+
+    indexer = TranscriptIndexer(db_file, use_proxy=False)
+    try:
+        stats = indexer.sync_all(force=True, embed=True, scope="all", depth="full")
+        assert stats["memory_files_indexed"] == 34
+        assert stats["channel_messages_indexed"] == 3
+        assert stats["transcripts_indexed"] == 1
+
+        # Unscoped search returns private, transcript, and home channel results
+        res_unscoped = indexer.search("crab_protocol", target="all", mode="fts", limit=5, public_only=False)
+        assert res_unscoped["public_only"] is False
+        assert len(res_unscoped["transcripts"]) >= 1
+        assert any(c["channel_id"] == "1542081375287640084" for c in res_unscoped["channel"])
+
+        # Public-only across all modes strictly excludes private/vault/root, transcripts, and Home channels
+        modes = ["fts", "hybrid"]
+        if indexer.has_vec:
+            modes.append("vector")
+        for mode in modes:
+            res_pub = indexer.search("crab_protocol", target="all", mode=mode, limit=2, public_only=True)
+            assert res_pub["public_only"] is True
+            assert res_pub["transcripts"] == []
+            assert len(res_pub["memory"]) == 2
+            mem_cats = {m["category"] for m in res_pub["memory"]}
+            assert mem_cats <= {"public", "crab_cavern"}
+            for m in res_pub["memory"]:
+                assert "/private/" not in m["file_path"]
+                assert "/vault/" not in m["file_path"]
+                assert "root_unclassified" not in m["file_path"]
+
+            assert len(res_pub["channel"]) == 2
+            ch_ids = {c["channel_id"] for c in res_pub["channel"]}
+            assert ch_ids == {"1534452820995080192", "1534436119888793750"}
+            assert "1542081375287640084" not in ch_ids
+    finally:
+        indexer.close()
+
+
+def test_public_only_auto_enforced_in_crab_cavern_env_and_cli(tmp_path, monkeypatch, capsys):
+    """Verify DISCORD_CHANNEL_ID in CRAB_CAVERN_CHANNEL_IDS forces public_only even without flag, and --public-only CLI works."""
+    import tools.transcript_index as ti
+
+    monkeypatch.setenv("TRANSCRIPT_DISABLE_PROXY", "1")
+    db_file = str(tmp_path / "env_enforce_test.db")
+    mem_dir = tmp_path / "memory"
+    (mem_dir / "public").mkdir(parents=True)
+    (mem_dir / "private").mkdir(parents=True)
+    (mem_dir / "public" / "pub_doc.md").write_text("---\ntitle: Pub\n---\ngalaxy_marker public fact.\n")
+    (mem_dir / "private" / "priv_doc.md").write_text("---\ntitle: Priv\n---\ngalaxy_marker private secret.\n")
+
+    ch_file = tmp_path / "channel_history.json"
+    ch_file.write_text(json.dumps({
+        "1534452820995080192": [
+            {"id": "1", "channel_name": "lounge", "author": "Ryan", "timestamp": "2026-10-01 20:00:00", "content": "galaxy_marker lounge"}
+        ],
+        "1542081375287640084": [
+            {"id": "2", "channel_name": "zero-chat", "author": "Ryan", "timestamp": "2026-10-01 20:00:00", "content": "galaxy_marker home"}
+        ],
+    }))
+
+    brain_dir = tmp_path / "brain"
+    conv_dir = brain_dir / "conv_1" / ".system_generated" / "logs"
+    conv_dir.mkdir(parents=True)
+    (conv_dir / "transcript.jsonl").write_text(
+        json.dumps({"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-10-01T20:00:00Z", "content": "galaxy_marker transcript"}) + "\n"
+    )
+
+    monkeypatch.setattr(ti, "MEMORY_DIR", str(mem_dir))
+    monkeypatch.setattr(ti, "CHANNEL_HISTORY_PATH", str(ch_file))
+    monkeypatch.setattr(ti, "BRAIN_DIR", str(brain_dir))
+    monkeypatch.setattr(ti, "DB_PATH", db_file)
+
+    indexer = TranscriptIndexer(db_file, use_proxy=False)
+    indexer.sync_all(force=True, embed=False, scope="all")
+    indexer.close()
+
+    # Auto-enforced via Crab Cavern DISCORD_CHANNEL_ID even when public_only=False is passed
+    monkeypatch.setenv("DISCORD_CHANNEL_ID", "1534452820995080192")
+    indexer2 = TranscriptIndexer(db_file, use_proxy=False)
+    try:
+        res = indexer2.search("galaxy_marker", target="all", mode="fts", public_only=False)
+        assert res["public_only"] is True
+        assert [m["category"] for m in res["memory"]] == ["public"]
+        assert res["transcripts"] == []
+        assert [c["channel_id"] for c in res["channel"]] == ["1534452820995080192"]
+
+        res_tr = indexer2.search("galaxy_marker", target="transcripts", mode="fts", public_only=False)
+        assert res_tr["public_only"] is True
+        assert res_tr["transcripts"] == []
+    finally:
+        indexer2.close()
+
+    # CLI --public-only flag works even from Home / unset env
+    capsys.readouterr()
+    monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
+    monkeypatch.setattr(sys, "argv", ["transcript_index.py", "search", "galaxy_marker", "--mode", "fts", "--public-only", "--json"])
+    ti.main()
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["public_only"] is True
+    assert [m["category"] for m in payload["memory"]] == ["public"]
+    assert payload["transcripts"] == []
+    assert [c["channel_id"] for c in payload["channel"]] == ["1534452820995080192"]
+
+

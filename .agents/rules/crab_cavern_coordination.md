@@ -49,5 +49,9 @@ description: >-
   ```
   *(or `stage-decision --channel-id 1542081375287640084 ... --post`)*.
 - **Clean Crab Cavern Acknowledgment:** After staging the card to `#zero-chat`, reply briefly in the Crab Cavern channel confirming that a 1-click approval Decision Card has been staged in `<#1542081375287640084>` for Ryan to approve with a single tap (without leaking any private homelab IPs, paths, or credentials in the shared channel).
-- **Read-Only Web Fetch Failover Exception (`pixel_browser.py`):** Running `/workspace/tools/pixel_browser.py` strictly as a read-only public web fetch failover (e.g., resolving HTTP 403s, Reddit/web anti-bot walls, or unresolvable shortlinks) is **explicitly allowed** in Crab Cavern turns. Never expose device serials, ADB hosts, private LAN IPs, or homelab details in Crab Cavern output.
+- **Air-Gap Scope & Explicitly Permitted Read-Only Utilities (Do Not Self-Censor):** The Crab Cavern air-gap specifically guards `/secrets/`, `.env` files, `memory/private/`, `memory/vault/`, Home channel data, raw `channel_history.json` reads, and SSH/NAS/Home Assistant mutations. Pure, unchained invocations of the following read-only tools are **explicitly allowed** in Crab Cavern turns (without exposing private LAN IPs, device serials, ADB hosts, or credentials):
+  - **Public-Scoped Memory Search:** `python3 /workspace/tools/transcript_index.py search "<query>" --public-only` (public & Crab Cavern memory/channels only; never private/vault/transcripts).
+  - **Shared-Channel History Reads:** `python3 /workspace/tools/channel_history.py --channel <crab_cavern_channel_id>` (Crab Cavern channel IDs only).
+  - **Read-Only Web Fetch Failover (`pixel_browser.py`):** `python3 /workspace/tools/pixel_browser.py <status|browse|screenshot|cleanup-tabs> ...` strictly for public HTTP(S) URLs (no `--extract cookies`, no LAN/loopback URLs, and screenshot `-o/--output` paths restricted to `/tmp/` or `/workspace/data/`).
+  - **Read-Only Seerr Status Check (`seerr_request_watchdog.py`):** `python3 /workspace/tools/seerr_request_watchdog.py --dry-run [--json] [--force]` (`--dry-run` required; never mutates state or posts alerts).
 

@@ -7,7 +7,10 @@ enables passive observation without unsolicited interruption, and formats
 recent channel history for LLM turns.
 """
 
+import argparse
 import json
+import os
+import sys
 import time
 import re
 from pathlib import Path
@@ -16,6 +19,32 @@ from zoneinfo import ZoneInfo
 from collections import deque
 
 PT_TZ = ZoneInfo("America/Los_Angeles")
+
+_FALLBACK_CRAB_CAVERN_CHANNEL_IDS = frozenset({
+    1534436119888793750,  # #the-banana-stand
+    1534452820995080192,  # #lounge
+    1551465050072416286,  # #side-project
+    1552732003076669460,  # #mirrormere
+    1558202642663211169,  # #agora
+    1561509863018856468,  # #gotchi
+    1562544598423965856,  # #r-residentagents
+})
+
+
+def _get_crab_cavern_channel_id_strs() -> set[str]:
+    """Return normalized string IDs for Crab Cavern channels from bridge_state (with fallback)."""
+    try:
+        from tools.bridge_state import CRAB_CAVERN_CHANNEL_IDS
+        return {str(cid).strip() for cid in CRAB_CAVERN_CHANNEL_IDS}
+    except Exception:
+        try:
+            repo_root = str(Path(__file__).resolve().parent.parent)
+            if repo_root not in sys.path:
+                sys.path.insert(0, repo_root)
+            from tools.bridge_state import CRAB_CAVERN_CHANNEL_IDS
+            return {str(cid).strip() for cid in CRAB_CAVERN_CHANNEL_IDS}
+        except Exception:
+            return {str(cid) for cid in _FALLBACK_CRAB_CAVERN_CHANNEL_IDS}
 
 DATA_DIR = Path("/workspace/data")
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -194,6 +223,8 @@ def record_reaction(
 
 def get_recent_messages(channel_id: int | str, limit: int = 15, exclude_msg_id: int | None = None) -> list[dict]:
     """Retrieve recent messages for a channel up to limit, oldest to newest."""
+    if limit <= 0:
+        return []
     ch_key = str(channel_id)
     if ch_key not in _history_store and not _history_store:
         load_history()
@@ -558,6 +589,63 @@ def format_unseen_delta_context(
     return f"{header}\n" + "\n".join(lines) + f"\n{footer}"
 
 
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for scoped read-only channel history inspection with Crab Cavern air-gap enforcement."""
+    parser = argparse.ArgumentParser(description="Read recent Discord channel history in Pacific Time (PT)")
+    parser.add_argument("--channel", required=True, type=str, help="Discord channel ID to inspect")
+    parser.add_argument("--limit", type=int, default=20, help="Number of recent messages to return (1..100, default: 20)")
+    parser.add_argument("--json", action="store_true", help="Output raw JSON payload with PT-formatted timestamps")
+    args = parser.parse_args(argv)
+
+    target_ch = str(args.channel).strip()
+    if not target_ch:
+        sys.stderr.write("Error: --channel must be a non-empty channel ID.\n")
+        return 2
+
+    caller_ch = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
+    crab_ids = _get_crab_cavern_channel_id_strs()
+    if caller_ch and caller_ch in crab_ids and target_ch not in crab_ids:
+        sys.stderr.write(
+            f"Crab Cavern Air-Gap Error: --channel {target_ch} is not a shared Crab Cavern channel "
+            f"(caller DISCORD_CHANNEL_ID={caller_ch}). Access to non-Crab-Cavern channels is blocked.\n"
+        )
+        return 2
+
+    limit = max(1, min(int(args.limit), 100))
+    msgs = get_recent_messages(target_ch, limit=limit)
+
+    if args.json:
+        payload = {
+            "channel_id": target_ch,
+            "channel_name": msgs[-1].get("channel_name", "") if msgs else "",
+            "limit": limit,
+            "count": len(msgs),
+            "messages": [
+                {
+                    **m,
+                    "timestamp_pt": format_ts_pt(m.get("timestamp")),
+                }
+                for m in msgs
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if not msgs:
+        print(f"No recorded messages for channel {target_ch}.")
+        return 0
+
+    ch_name = msgs[-1].get("channel_name") or target_ch
+    print(f"--- CHANNEL HISTORY (#{ch_name}, {len(msgs)} messages, PT timezone) ---")
+    for m in msgs:
+        print(_format_message_line(m, context_msgs=msgs))
+    print("--- END CHANNEL HISTORY ---")
+    return 0
+
+
 # Initialize on module import
 load_history()
 load_watermarks()
+
+if __name__ == "__main__":
+    sys.exit(main())
