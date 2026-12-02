@@ -1622,3 +1622,11 @@ def test_split_mode_end_to_end_handoff(tmp_path: Path) -> None:
     assert dup_res["enqueued"] == 0
 
 
+
+
+def test_should_deliver_response_bold_outcome_ignore():
+    from tools.brief.daemon import should_deliver_response
+
+    for text in ("**Outcome:** Ignore (silent in #brief).", "**Outcome: Ignore**", "Outcome: Ignore"):
+        assert should_deliver_response(text) == (False, "ignore")
+    assert should_deliver_response("**Outcome:** Inform\nhi") == (True, "inform")

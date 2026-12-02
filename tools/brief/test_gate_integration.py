@@ -33,6 +33,12 @@ from tools.brief.router import BriefRouter
 from tools.brief.watchdog import check_brief_health
 
 PT_TZ = ZoneInfo("America/Los_Angeles")
+# Anchor fixed-date fixtures to "today" so real-clock expiry checks never trip as time passes.
+_BASE_DAY = datetime.now(PT_TZ).date()
+
+
+def _day(offset: int):
+    return _BASE_DAY + timedelta(days=offset)
 
 
 def _ts_pt(year: int, month: int, day: int, hour: int, minute: int = 0) -> float:
@@ -117,7 +123,7 @@ def test_end_to_end_forge_decision_approve_edited_approve_and_dismiss(
     cfg = _write_gate_config(tmp_path, dry_run=False, write_token_path=write_token_path)
     forge_db = tmp_path / "forge.db"
     forge.init_forge_db(forge_db)
-    now_ts = _ts_pt(2026, 11, 24, 10, 0)
+    now_ts = _ts_pt(_BASE_DAY.year, _BASE_DAY.month, _BASE_DAY.day, 10, 0)
 
     http_calls: list[dict[str, Any]] = []
 
@@ -201,13 +207,13 @@ def test_end_to_end_forge_decision_approve_edited_approve_and_dismiss(
             "action": "calendar.create",
             "args": {
                 "summary": "Parent Teacher Sync",
-                "start": "2026-11-26T10:00:00-08:00",
-                "end": "2026-11-26T10:30:00-08:00",
+                "start": f"{_day(2).isoformat()}T10:00:00-08:00",
+                "end": f"{_day(2).isoformat()}T10:30:00-08:00",
                 "attendees": ["coach@example.org"],
                 "location": "Room 4",
             },
             "reason": "Owner asked to confirm meeting.",
-            "expires_at": "2026-11-28T18:00:00-08:00",
+            "expires_at": f"{_day(4).isoformat()}T18:00:00-08:00",
             "from_session": "intake/gmail/thread-101",
             "urgent": False,
         },
@@ -220,11 +226,11 @@ def test_end_to_end_forge_decision_approve_edited_approve_and_dismiss(
             "args": {
                 "event_id": "cal-evt-existing-2",
                 "summary": "Initial Title",
-                "start": "2026-11-27T14:00:00-08:00",
-                "end": "2026-11-27T15:00:00-08:00",
+                "start": f"{_day(3).isoformat()}T14:00:00-08:00",
+                "end": f"{_day(3).isoformat()}T15:00:00-08:00",
             },
             "reason": "Shift afternoon practice.",
-            "expires_at": "2026-11-28T18:00:00-08:00",
+            "expires_at": f"{_day(4).isoformat()}T18:00:00-08:00",
             "from_session": "intake/calendar/evt-2",
             "urgent": False,
         },
@@ -236,11 +242,11 @@ def test_end_to_end_forge_decision_approve_edited_approve_and_dismiss(
             "action": "calendar.create",
             "args": {
                 "summary": "Optional Coffee",
-                "start": "2026-11-29T09:00:00-08:00",
-                "end": "2026-11-29T09:30:00-08:00",
+                "start": f"{_day(5).isoformat()}T09:00:00-08:00",
+                "end": f"{_day(5).isoformat()}T09:30:00-08:00",
             },
             "reason": "Vendor suggested intro call.",
-            "expires_at": "2026-11-29T18:00:00-08:00",
+            "expires_at": f"{_day(5).isoformat()}T18:00:00-08:00",
             "from_session": "intake/gmail/thread-202",
             "urgent": False,
         },
@@ -310,8 +316,8 @@ def test_end_to_end_forge_decision_approve_edited_approve_and_dismiss(
         override_payload={
             "event_id": "cal-evt-existing-2",
             "summary": "Rescheduled Practice",
-            "start": "2026-11-27T15:30:00-08:00",
-            "end": "2026-11-27T16:30:00-08:00",
+            "start": f"{_day(3).isoformat()}T15:30:00-08:00",
+            "end": f"{_day(3).isoformat()}T16:30:00-08:00",
         },
         db_path=forge_db,
     )
@@ -351,7 +357,7 @@ def test_forge_execute_refuses_tampered_proposal_on_disk(tmp_path: Path) -> None
     cfg = _write_gate_config(tmp_path, dry_run=True)
     forge_db = tmp_path / "forge.db"
     forge.init_forge_db(forge_db)
-    now_ts = _ts_pt(2026, 11, 24, 11, 0)
+    now_ts = _ts_pt(_BASE_DAY.year, _BASE_DAY.month, _BASE_DAY.day, 11, 0)
 
     pending_file = write_proposal_atomic(
         cfg.proposals_pending_dir,
@@ -360,11 +366,11 @@ def test_forge_execute_refuses_tampered_proposal_on_disk(tmp_path: Path) -> None
             "action": "calendar.create",
             "args": {
                 "summary": "Original Title",
-                "start": "2026-11-26T10:00:00-08:00",
-                "end": "2026-11-26T11:00:00-08:00",
+                "start": f"{_day(2).isoformat()}T10:00:00-08:00",
+                "end": f"{_day(2).isoformat()}T11:00:00-08:00",
             },
             "reason": "Schedule review.",
-            "expires_at": "2026-11-28T18:00:00-08:00",
+            "expires_at": f"{_day(4).isoformat()}T18:00:00-08:00",
             "from_session": "intake/gmail/thread-999",
             "urgent": False,
         },
@@ -394,8 +400,8 @@ def test_forge_execute_refuses_tampered_proposal_on_disk(tmp_path: Path) -> None
         {
             "calendar_id": "primary",
             "summary": "Original Title",
-            "start": "2026-11-26T10:00:00-08:00",
-            "end": "2026-11-26T11:00:00-08:00",
+            "start": f"{_day(2).isoformat()}T10:00:00-08:00",
+            "end": f"{_day(2).isoformat()}T11:00:00-08:00",
         },
     )
     assert row["args_sha256"] == expected_hash
@@ -425,7 +431,7 @@ def test_daemon_tick_runs_gate_scan_expiry_and_heartbeat(tmp_path: Path) -> None
     queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
     queue.init_db()
 
-    t0 = _ts_pt(2026, 11, 24, 14, 0)
+    t0 = _ts_pt(_BASE_DAY.year, _BASE_DAY.month, _BASE_DAY.day, 14, 0)
     write_proposal_atomic(
         cfg.proposals_pending_dir,
         {
@@ -433,11 +439,11 @@ def test_daemon_tick_runs_gate_scan_expiry_and_heartbeat(tmp_path: Path) -> None
             "action": "calendar.create",
             "args": {
                 "summary": "Soon Expiring",
-                "start": "2026-11-25T09:00:00-08:00",
-                "end": "2026-11-25T10:00:00-08:00",
+                "start": f"{_day(1).isoformat()}T09:00:00-08:00",
+                "end": f"{_day(1).isoformat()}T10:00:00-08:00",
             },
             "reason": "Will expire on second tick.",
-            "expires_at": "2026-11-24T14:01:00-08:00",
+            "expires_at": f"{_day(0).isoformat()}T14:01:00-08:00",
             "from_session": "intake/gmail/thread-d1",
             "urgent": False,
         },
@@ -853,7 +859,7 @@ def test_brief_edit_and_dismiss_modals_integration(
     cfg = _write_gate_config(tmp_path, dry_run=True)
     forge_db = tmp_path / "forge.db"
     live_forge.init_forge_db(forge_db)
-    now_ts = _ts_pt(2026, 11, 24, 10, 0)
+    now_ts = _ts_pt(_BASE_DAY.year, _BASE_DAY.month, _BASE_DAY.day, 10, 0)
 
     # 1. _parse_brief_edit_modal_time handles ISO, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM AM/PM, and date-only
     assert live_forge._parse_brief_edit_modal_time("2026-12-03T10:30:00-08:00") == "2026-12-03T10:30:00-08:00"
@@ -883,7 +889,7 @@ def test_brief_edit_and_dismiss_modals_integration(
                     "attendees": ["clinic@example.org"],
                 },
                 "reason": "Found reminder in email.",
-                "expires_at": "2026-11-26T18:00:00-08:00",
+                "expires_at": f"{_day(2).isoformat()}T18:00:00-08:00",
                 "from_session": f"intake/gmail/{pid}",
                 "urgent": False,
             },
@@ -1001,7 +1007,7 @@ def test_brief_edit_and_dismiss_modals_integration(
                 "end": "2026-12-04T15:30:00-08:00",
             },
             "reason": "Calendar sync.",
-            "expires_at": "2026-11-27T18:00:00-08:00",
+            "expires_at": f"{_day(3).isoformat()}T18:00:00-08:00",
             "from_session": "intake/gmail/route-1",
             "urgent": False,
         },
@@ -1017,7 +1023,7 @@ def test_brief_edit_and_dismiss_modals_integration(
                 "end": "2026-12-04T08:00:00-08:00",
             },
             "reason": "Proposed early check-in.",
-            "expires_at": "2026-11-27T18:00:00-08:00",
+            "expires_at": f"{_day(3).isoformat()}T18:00:00-08:00",
             "from_session": "intake/gmail/route-2",
             "urgent": False,
         },
@@ -1124,7 +1130,7 @@ def test_brief_option_b_silent_dismiss_and_edit_modal_routing(
     cfg = _write_gate_config(tmp_path, dry_run=True)
     forge_db = tmp_path / "forge.db"
     live_forge.init_forge_db(forge_db)
-    now_ts = _ts_pt(2026, 11, 24, 12, 0)
+    now_ts = _ts_pt(_BASE_DAY.year, _BASE_DAY.month, _BASE_DAY.day, 12, 0)
 
     for pid, title in (
         ("prop-optb-dismiss", "Optional Webinar"),
@@ -1141,7 +1147,7 @@ def test_brief_option_b_silent_dismiss_and_edit_modal_routing(
                     "end": "2026-12-05T11:30:00-08:00",
                 },
                 "reason": "Extracted from email.",
-                "expires_at": "2026-11-28T18:00:00-08:00",
+                "expires_at": f"{_day(4).isoformat()}T18:00:00-08:00",
                 "from_session": f"intake/gmail/{pid}",
                 "urgent": False,
             },
@@ -1261,7 +1267,7 @@ def test_end_to_end_gmail_create_draft_forge_approve_edited_tamper_and_split_oau
     cfg = _write_gate_config(tmp_path, dry_run=False, write_token_path=write_token_path)
     forge_db = tmp_path / "forge.db"
     forge.init_forge_db(forge_db)
-    now_ts = _ts_pt(2026, 11, 24, 10, 0)
+    now_ts = _ts_pt(_BASE_DAY.year, _BASE_DAY.month, _BASE_DAY.day, 10, 0)
 
     http_calls: list[dict[str, Any]] = []
 
@@ -1329,7 +1335,7 @@ def test_end_to_end_gmail_create_draft_forge_approve_edited_tamper_and_split_oau
                 "thread_id": "thr-game-1",
             },
             "reason": "Coach asked for arrival time.",
-            "expires_at": "2026-11-28T18:00:00-08:00",
+            "expires_at": f"{_day(4).isoformat()}T18:00:00-08:00",
             "from_session": "intake/gmail/thr-game-1",
             "urgent": False,
         },
@@ -1345,7 +1351,7 @@ def test_end_to_end_gmail_create_draft_forge_approve_edited_tamper_and_split_oau
                 "body": "Initial body text.",
             },
             "reason": "Prepare vendor follow-up.",
-            "expires_at": "2026-11-28T18:00:00-08:00",
+            "expires_at": f"{_day(4).isoformat()}T18:00:00-08:00",
             "from_session": "intake/gmail/thr-vendor-1",
             "urgent": False,
         },
@@ -1361,7 +1367,7 @@ def test_end_to_end_gmail_create_draft_forge_approve_edited_tamper_and_split_oau
                 "body": "Please clarify line 3.",
             },
             "reason": "Verify invoice line item.",
-            "expires_at": "2026-11-28T18:00:00-08:00",
+            "expires_at": f"{_day(4).isoformat()}T18:00:00-08:00",
             "from_session": "intake/gmail/thr-fin-1",
             "urgent": False,
         },

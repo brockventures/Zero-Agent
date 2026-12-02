@@ -75,7 +75,7 @@ _IGNORE_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _VERDICT_IGNORE_RE = re.compile(
-    r"^(?:\*{0,2})(?:VERDICT|OUTCOME|DECISION|ACTION)(?:\*{0,2})\s*:\s*(?:\*{0,2})(?:IGNORE|\[?NO_REPLY\]?)\b",
+    r"^(?:\*{0,2})(?:VERDICT|OUTCOME|DECISION|ACTION)\s*(?:\*{0,2}\s*:\s*\*{0,2}|:\s*\*{0,2})\s*(?:IGNORE|\[?NO_REPLY\]?)\b",
     re.IGNORECASE,
 )
 _KIND_PREFIX_RE = re.compile(
@@ -83,7 +83,7 @@ _KIND_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _VERDICT_KIND_RE = re.compile(
-    r"^(?:\*{0,2})(?:VERDICT|OUTCOME|DECISION|ACTION)(?:\*{0,2})\s*:\s*(?:\*{0,2})(INFORM|PROPOSE|TASK|DISPATCH_TASK)\b",
+    r"^(?:\*{0,2})(?:VERDICT|OUTCOME|DECISION|ACTION)\s*(?:\*{0,2}\s*:\s*\*{0,2}|:\s*\*{0,2})\s*(INFORM|PROPOSE|TASK|DISPATCH_TASK)\b",
     re.IGNORECASE,
 )
 _URGENT_WORD_RE = re.compile(r"(?<!not\s)\burgent\b", re.IGNORECASE)
