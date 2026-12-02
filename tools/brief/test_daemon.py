@@ -1630,3 +1630,11 @@ def test_should_deliver_response_bold_outcome_ignore():
     for text in ("**Outcome:** Ignore (silent in #brief).", "**Outcome: Ignore**", "Outcome: Ignore"):
         assert should_deliver_response(text) == (False, "ignore")
     assert should_deliver_response("**Outcome:** Inform\nhi") == (True, "inform")
+
+
+def test_should_deliver_response_ignored_phrasing():
+    from tools.brief.daemon import should_deliver_response
+
+    assert should_deliver_response("Ignored (non-actionable newsletter; staying silent in `#brief`).") == (False, "ignore")
+    assert should_deliver_response("Ignore: noise") == (False, "ignore")
+    assert should_deliver_response("**Wealthfront Login Alert**\nNew sign-in.")[0] is True

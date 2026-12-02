@@ -71,11 +71,15 @@ _DAILY_REVIEW_HOUR_PT = 18
 _NO_GATE_STORE = object()
 
 _IGNORE_PREFIX_RE = re.compile(
-    r"^(?:\*{0,2})(?:IGNORE|\[NO_REPLY\]|NO_REPLY)(?:\*{0,2})(?:[:\s\-!.]|$)",
+    r"^(?:\*{0,2})(?:IGNORED?|\[NO_REPLY\]|NO_REPLY)(?:\*{0,2})(?:[:\s\-!.(]|$)",
     re.IGNORECASE,
 )
 _VERDICT_IGNORE_RE = re.compile(
     r"^(?:\*{0,2})(?:VERDICT|OUTCOME|DECISION|ACTION)\s*(?:\*{0,2}\s*:\s*\*{0,2}|:\s*\*{0,2})\s*(?:IGNORE|\[?NO_REPLY\]?)\b",
+    re.IGNORECASE,
+)
+_SILENT_PHRASE_RE = re.compile(
+    r"\b(?:staying|stay|remaining|remain|kept|keeping|stays)\s+(?:completely\s+)?silent\b|\bsilent\s+in\s+`?#brief",
     re.IGNORECASE,
 )
 _KIND_PREFIX_RE = re.compile(
@@ -209,6 +213,8 @@ def should_deliver_response(response_text: str) -> tuple[bool, str]:
 
     upper = text.upper()
     if "[NO_REPLY]" in upper:
+        return False, "ignore"
+    if _SILENT_PHRASE_RE.search(text[:400]) and len(text) < 600:
         return False, "ignore"
     if _IGNORE_PREFIX_RE.match(text) or _VERDICT_IGNORE_RE.match(text):
         return False, "ignore"
