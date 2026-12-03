@@ -812,6 +812,196 @@ def _human_scroll_and_dwell(page: Any, min_dwell_sec: float, max_dwell_sec: floa
     return dwell_sec
 
 
+def _normalize_comment_url(
+    raw_url: str,
+    fallback_thread_url: str,
+    comment_id: str,
+) -> Optional[str]:
+    """Normalize a Reddit comment permalink or relative path to https://www.reddit.com/..."""
+    clean = (raw_url or "").strip()
+    if clean:
+        if clean.startswith("/"):
+            return f"https://www.reddit.com{clean}"
+        return re.sub(
+            r"^https?://(?:www\.|old\.|new\.|sh\.|m\.)?reddit\.com",
+            "https://www.reddit.com",
+            clean,
+        )
+    bare_id = (comment_id or "").strip().removeprefix("t1_")
+    if bare_id and fallback_thread_url:
+        base = (
+            re.sub(
+                r"^https?://(?:www\.|old\.|new\.|sh\.|m\.)?reddit\.com",
+                "https://www.reddit.com",
+                fallback_thread_url.strip(),
+            )
+            .split("?", 1)[0]
+            .split("#", 1)[0]
+            .rstrip("/")
+        )
+        if base:
+            return f"{base}/{bare_id}/"
+    return None
+
+
+def _verify_ra_zero_session(page: Any) -> Tuple[bool, Optional[str], Optional[str]]:
+    """Verify the active Reddit session in the browser is u/RA_Zero via /api/me.json."""
+    me_res = page.evaluate(
+        """async () => {
+            try {
+                const meRes = await fetch('/api/me.json', {credentials: 'include'});
+                if (!meRes || !meRes.ok) {
+                    return {error: `Failed to verify active Reddit session (/api/me.json HTTP ${meRes ? meRes.status : 'err'})`};
+                }
+                const meJson = await meRes.json();
+                const activeUser = String(meJson?.data?.name || '').trim();
+                if (activeUser.toLowerCase() !== 'ra_zero') {
+                    return {
+                        error: `Active session is not u/RA_Zero (found: ${activeUser || 'logged_out'})`,
+                        active_user: activeUser || null
+                    };
+                }
+                return {ok: true, active_user: activeUser};
+            } catch (e) {
+                return {error: String(e)};
+            }
+        }"""
+    )
+    if not isinstance(me_res, dict):
+        return False, None, "Unexpected non-dict response from Reddit"
+    if me_res.get("error"):
+        return False, me_res.get("active_user"), str(me_res["error"])
+    active_user = str(me_res.get("active_user") or "").strip()
+    if active_user.lower() != "ra_zero":
+        return (
+            False,
+            active_user or None,
+            f"Active session is not u/RA_Zero (found: {active_user or 'logged_out'})",
+        )
+    return True, active_user, None
+
+
+def _locate_comment_form_and_textarea(
+    page: Any,
+    target_thing_id: str,
+) -> Tuple[Any, Any, Optional[str]]:
+    """Locate the old.reddit.com comment form and textarea for a t3_* post or t1_* comment."""
+    if target_thing_id.startswith("t3_"):
+        forms = page.locator("form.usertext:not(.child *):not(.sitetable *)")
+        count = forms.count()
+        if count == 0:
+            return (
+                None,
+                None,
+                f"Top-level comment form not found for {target_thing_id} (thread may be locked or archived)",
+            )
+        form = forms.first
+        if count > 1:
+            for idx in range(count):
+                candidate = forms.nth(idx)
+                try:
+                    if candidate.is_visible():
+                        form = candidate
+                        break
+                except Exception:
+                    pass
+        textarea = form.locator("textarea[name='text']").first
+        if textarea.count() == 0 or not textarea.is_visible():
+            return (
+                None,
+                None,
+                f"Top-level comment textarea not found or hidden for {target_thing_id}",
+            )
+        return form, textarea, None
+
+    parent_thing = page.locator(f".thing[data-fullname='{target_thing_id}']").first
+    if parent_thing.count() == 0:
+        return None, None, f"Parent comment {target_thing_id} not found on page"
+
+    reply_btn = parent_thing.locator(
+        ":scope > .entry a[onclick*='reply'], :scope > .entry .reply-button a"
+    ).first
+    if reply_btn.count() == 0:
+        return None, None, f"Reply button not found for {target_thing_id}"
+
+    reply_btn.click()
+    form = parent_thing.locator(":scope > .child form.usertext").first
+    textarea = form.locator("textarea[name='text']").first
+    try:
+        textarea.wait_for(state="visible", timeout=5000)
+    except Exception:
+        return None, None, f"Inline reply textarea did not appear for {target_thing_id}"
+    if textarea.count() == 0 or not textarea.is_visible():
+        return None, None, f"Inline reply textarea missing or hidden for {target_thing_id}"
+    return form, textarea, None
+
+
+def _wait_for_comment_submit_result(
+    page: Any,
+    form: Any,
+    existing_ids: List[str],
+    target_url: str,
+    captured_api_res: List[Dict[str, Any]],
+    max_polls: int = 24,
+    poll_interval_sec: float = 0.5,
+) -> Tuple[str, Optional[str], Optional[Dict[str, Any]], Optional[str]]:
+    """Poll briefly after clicking Save for a new .thing.comment, .status.error, or /api/comment response."""
+    for _ in range(max_polls):
+        dom_hit = page.evaluate(
+            """(existingIds) => {
+                const seen = new Set(existingIds || []);
+                const nodes = Array.from(document.querySelectorAll('.thing.comment[data-fullname]'));
+                const fresh = nodes.filter(el => {
+                    const fn = el.getAttribute('data-fullname');
+                    return fn && !seen.has(fn);
+                });
+                if (!fresh.length) return null;
+                const own = fresh.find(el => String(el.getAttribute('data-author') || '').toLowerCase() === 'ra_zero') || fresh[0];
+                const fullname = own.getAttribute('data-fullname') || '';
+                const bylink = own.querySelector('a.bylink, a[data-event-action="permalink"]');
+                const href = bylink ? (bylink.getAttribute('href') || bylink.href || '') : '';
+                return {comment_id: fullname, permalink: href};
+            }""",
+            existing_ids,
+        )
+        if isinstance(dom_hit, dict) and dom_hit.get("comment_id"):
+            cid = str(dom_hit["comment_id"]).strip()
+            curl = _normalize_comment_url(str(dom_hit.get("permalink") or ""), target_url, cid)
+            return cid, curl, dom_hit, None
+
+        for err_sel in (".status.error", ".usertext-edit .error"):
+            try:
+                err_loc = form.locator(err_sel).first
+                if err_loc.count() > 0 and err_loc.is_visible():
+                    err_text = (err_loc.inner_text() or "").strip()
+                    if err_text:
+                        return "", None, None, f"Reddit UI error: {err_text}"
+            except Exception:
+                pass
+
+        if captured_api_res:
+            api_entry = captured_api_res[-1]
+            status = api_entry.get("status")
+            data = api_entry.get("data")
+            if isinstance(status, int) and status >= 400:
+                return "", None, data if isinstance(data, dict) else None, f"Reddit HTTP {status}"
+            if isinstance(data, dict):
+                errors = data.get("json", {}).get("errors", [])
+                if errors:
+                    return "", None, data, f"Reddit API errors: {errors}"
+                things = data.get("json", {}).get("data", {}).get("things", [])
+                thing_data = things[0].get("data", {}) if things and isinstance(things[0], dict) else {}
+                cid = str(thing_data.get("name") or thing_data.get("id") or "").strip()
+                perm = str(thing_data.get("permalink") or "").strip()
+                if cid:
+                    curl = _normalize_comment_url(perm, target_url, cid)
+                    return cid, curl, data, None
+
+        time.sleep(poll_interval_sec)
+
+    return "", None, None, "Timed out waiting for newly created Reddit comment or error status"
+
+
 def post_reddit_comment_human_paced(
     thread_url: str,
     thing_id: str,
@@ -822,7 +1012,7 @@ def post_reddit_comment_human_paced(
     dry_run: bool = False,
     force_pixel: bool = False,
 ) -> Dict[str, Any]:
-    """Load a Reddit thread in Pixel 8 Pro Chrome Beta (u/RA_Zero), scroll/dwell like a human, verify active user is u/RA_Zero, and submit a comment without voting."""
+    """Load a Reddit thread in Pixel 8 Pro Chrome Beta (u/RA_Zero), scroll/dwell, verify active user, and submit via UI typing + Save click."""
     target_url = _normalize_old_reddit_url(thread_url)
     target_thing_id = (thing_id or "").strip()
     comment_text = (text or "").strip()
@@ -847,6 +1037,13 @@ def post_reddit_comment_human_paced(
 
     from playwright.sync_api import sync_playwright
 
+    dwell_sec = 0.0
+    active_user: Optional[str] = None
+    comment_id = ""
+    comment_url: Optional[str] = None
+    submit_response: Optional[Dict[str, Any]] = None
+    submit_err: Optional[str] = None
+
     with pixel_session(force=force_pixel, browser="chrome_beta") as cdp_url:
         with sync_playwright() as p:
             browser = p.chromium.connect_over_cdp(cdp_url)
@@ -861,53 +1058,85 @@ def post_reddit_comment_human_paced(
 
                 dwell_sec = _human_scroll_and_dwell(page, min_dwell_sec=min_dwell_sec, max_dwell_sec=max_dwell_sec)
 
-                submit_res = page.evaluate(
-                    """async ({thing_id, text}) => {
-                        try {
-                            const meRes = await fetch('/api/me.json', {credentials: 'include'});
-                            if (!meRes || !meRes.ok) {
-                                return {error: `Failed to verify active Reddit session (/api/me.json HTTP ${meRes ? meRes.status : 'err'})`};
-                            }
-                            const meJson = await meRes.json();
-                            const activeUser = String(meJson?.data?.name || '').trim();
-                            if (activeUser.toLowerCase() !== 'ra_zero') {
-                                return {
-                                    error: `Active session is not u/RA_Zero (found: ${activeUser || 'logged_out'})`,
-                                    active_user: activeUser || null
-                                };
-                            }
-                            const uh = (
-                                meJson?.data?.modhash ||
-                                document.querySelector('input[name="uh"]')?.value ||
-                                (window.reddit && window.reddit.modhash) ||
-                                ''
-                            );
-                            if (!uh) {
-                                return {error: 'Missing modhash (u/RA_Zero session may be expired or logged out)'};
-                            }
-                            const params = new URLSearchParams({
-                                uh,
-                                thing_id,
-                                text,
-                                api_type: 'json'
-                            });
-                            const r = await fetch('/api/comment', {
-                                method: 'POST',
-                                headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                                body: params.toString(),
-                                credentials: 'include'
-                            });
-                            if (!r.ok) {
-                                return {error: `HTTP ${r.status}`};
-                            }
-                            const resJson = await r.json();
-                            return {...resJson, active_user: activeUser};
-                        } catch (e) {
-                            return {error: String(e)};
-                        }
-                    }""",
-                    {"thing_id": target_thing_id, "text": comment_text},
+                ok_user, active_user, user_err = _verify_ra_zero_session(page)
+                if not ok_user:
+                    return {
+                        "ok": False,
+                        "error": user_err or "Active session is not u/RA_Zero",
+                        "dwell_sec": round(dwell_sec, 2),
+                    }
+
+                form, textarea, form_err = _locate_comment_form_and_textarea(page, target_thing_id)
+                if form_err or form is None or textarea is None:
+                    return {
+                        "ok": False,
+                        "error": form_err or f"Comment form/textarea not found for {target_thing_id}",
+                        "dwell_sec": round(dwell_sec, 2),
+                    }
+
+                existing_raw = page.evaluate(
+                    "() => Array.from(document.querySelectorAll('.thing.comment[data-fullname]'))"
+                    ".map(el => el.getAttribute('data-fullname')).filter(Boolean)"
                 )
+                existing_ids = list(dict.fromkeys(existing_raw)) if isinstance(existing_raw, list) else []
+
+                textarea.click()
+                time.sleep(random.uniform(0.25, 0.6))
+                delay_ms = (
+                    random.randint(30, 55)
+                    if len(comment_text) <= 450
+                    else max(10, min(30, 20000 // max(1, len(comment_text))))
+                )
+                type_timeout_ms = max(30000, len(comment_text) * delay_ms + 20000)
+                textarea.press_sequentially(comment_text, delay=delay_ms, timeout=type_timeout_ms)
+                time.sleep(random.uniform(0.35, 0.85))
+
+                save_btn = form.locator("button[type='submit'].save").first
+                if save_btn.count() == 0 or not save_btn.is_visible():
+                    return {
+                        "ok": False,
+                        "error": "Save button (button[type='submit'].save) missing or hidden on comment form",
+                        "dwell_sec": round(dwell_sec, 2),
+                    }
+
+                captured_api_res: List[Dict[str, Any]] = []
+
+                def _on_response(resp: Any) -> None:
+                    try:
+                        if "/api/comment" in str(getattr(resp, "url", "")):
+                            status = getattr(resp, "status", None)
+                            data = None
+                            try:
+                                data = resp.json()
+                            except Exception:
+                                data = None
+                            captured_api_res.append({"status": status, "data": data})
+                    except Exception:
+                        pass
+
+                listener_attached = False
+                if hasattr(page, "on"):
+                    try:
+                        page.on("response", _on_response)
+                        listener_attached = True
+                    except Exception:
+                        listener_attached = False
+
+                try:
+                    save_btn.click()
+                    comment_id, comment_url, submit_response, submit_err = _wait_for_comment_submit_result(
+                        page=page,
+                        form=form,
+                        existing_ids=existing_ids,
+                        target_url=target_url,
+                        captured_api_res=captured_api_res,
+                    )
+                finally:
+                    if listener_attached and hasattr(page, "remove_listener"):
+                        try:
+                            page.remove_listener("response", _on_response)
+                        except Exception:
+                            pass
             finally:
                 try:
                     if context is not None:
@@ -916,31 +1145,26 @@ def post_reddit_comment_human_paced(
                     pass
                 browser.close()
 
-    if not isinstance(submit_res, dict):
-        return {"ok": False, "error": "Unexpected non-dict response from Reddit", "dwell_sec": round(dwell_sec, 2)}
-    if submit_res.get("error"):
-        return {"ok": False, "error": str(submit_res["error"]), "dwell_sec": round(dwell_sec, 2)}
-
-    errors = submit_res.get("json", {}).get("errors", [])
-    if errors:
-        return {"ok": False, "error": f"Reddit API errors: {errors}", "response": submit_res, "dwell_sec": round(dwell_sec, 2)}
-
-    things = submit_res.get("json", {}).get("data", {}).get("things", [])
-    thing_data = things[0].get("data", {}) if things and isinstance(things[0], dict) else {}
-    comment_id = thing_data.get("name") or thing_data.get("id") or ""
-    permalink = thing_data.get("permalink") or ""
-    comment_url = f"https://www.reddit.com{permalink}" if permalink else None
+    if submit_err:
+        out_err: Dict[str, Any] = {
+            "ok": False,
+            "error": submit_err,
+            "dwell_sec": round(dwell_sec, 2),
+        }
+        if submit_response is not None:
+            out_err["response"] = submit_response
+        return out_err
 
     return {
         "ok": True,
         "browser": "chrome_beta",
-        "account": submit_res.get("active_user") or "RA_Zero",
+        "account": active_user or "RA_Zero",
         "thread_url": target_url,
         "thing_id": target_thing_id,
         "comment_id": comment_id,
         "comment_url": comment_url,
         "dwell_sec": round(dwell_sec, 2),
-        "response": submit_res,
+        "response": submit_response,
     }
 
 

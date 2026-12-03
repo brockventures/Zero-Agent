@@ -573,40 +573,175 @@ def test_post_reddit_comment_human_paced(tmp_path: Path) -> None:
     assert dry_res["dry_run"] is True
     assert dry_res["browser"] == "chrome_beta"
 
-    mock_page = MagicMock()
-    eval_calls = []
+    class FakeLocator:
+        def __init__(self, key: str, registry: dict[str, FakeLocator]) -> None:
+            self.key = key
+            self.registry = registry
+            self.exists = True
+            self.visible = True
+            self.text = ""
+            self.clicked = False
+            self.typed_calls: list[tuple[str, dict]] = []
+            self.wait_for_calls: list[dict] = []
+            self.on_click_fn = None
 
-    def fake_evaluate(script, arg=None):
-        eval_calls.append((script, arg))
-        if "scrollBy" in script:
+        @property
+        def first(self) -> FakeLocator:
+            return self
+
+        def nth(self, _idx: int) -> FakeLocator:
+            return self
+
+        def count(self) -> int:
+            return 1 if self.exists else 0
+
+        def is_visible(self) -> bool:
+            return self.visible
+
+        def inner_text(self) -> str:
+            return self.text
+
+        def wait_for(self, **kwargs) -> None:
+            self.wait_for_calls.append(kwargs)
+            if not self.exists or not self.visible:
+                raise TimeoutError(f"Locator {self.key} not visible")
+
+        def click(self) -> None:
+            self.clicked = True
+            if self.on_click_fn:
+                self.on_click_fn()
+
+        def press_sequentially(self, text: str, **kwargs) -> None:
+            self.typed_calls.append((text, kwargs))
+
+        def locator(self, selector: str) -> FakeLocator:
+            full_key = f"{self.key} >> {selector}"
+            if full_key not in self.registry:
+                self.registry[full_key] = FakeLocator(full_key, self.registry)
+            return self.registry[full_key]
+
+    def _build_ui_harness(
+        *,
+        active_user_payload: dict | None = None,
+        dom_comment_after_save: dict | None = None,
+        status_error_text: str = "",
+        top_form_exists: bool = True,
+        parent_thing_exists: bool = True,
+        reply_btn_exists: bool = True,
+        inline_textarea_visible: bool = True,
+        api_response_payload: dict | None = None,
+    ):
+        registry: dict[str, FakeLocator] = {}
+        eval_calls: list[tuple[str, object]] = []
+        listeners: dict[str, list] = {}
+        saved = {"clicked": False}
+
+        def _get_loc(selector: str) -> FakeLocator:
+            if selector not in registry:
+                registry[selector] = FakeLocator(selector, registry)
+            return registry[selector]
+
+        # Pre-wire top-level form, inline reply form, error spans, and Save button
+        top_form = _get_loc("form.usertext:not(.child *):not(.sitetable *)")
+        top_form.exists = top_form_exists
+        top_textarea = top_form.locator("textarea[name='text']")
+        top_textarea.exists = top_form_exists
+        top_save = top_form.locator("button[type='submit'].save")
+        top_err = top_form.locator(".status.error")
+        top_err.exists = False
+        top_err.visible = False
+        top_usertext_err = top_form.locator(".usertext-edit .error")
+        top_usertext_err.exists = False
+        top_usertext_err.visible = False
+
+        parent_thing = _get_loc(".thing[data-fullname='t1_parent123']")
+        parent_thing.exists = parent_thing_exists
+        reply_btn = parent_thing.locator(":scope > .entry a[onclick*='reply'], :scope > .entry .reply-button a")
+        reply_btn.exists = reply_btn_exists
+        inline_form = parent_thing.locator(":scope > .child form.usertext")
+        inline_form.exists = False
+        inline_textarea = inline_form.locator("textarea[name='text']")
+        inline_textarea.exists = False
+        inline_textarea.visible = inline_textarea_visible
+        inline_save = inline_form.locator("button[type='submit'].save")
+        inline_err = inline_form.locator(".status.error")
+        inline_err.exists = False
+        inline_err.visible = False
+        inline_usertext_err = inline_form.locator(".usertext-edit .error")
+        inline_usertext_err.exists = False
+        inline_usertext_err.visible = False
+
+        def _open_inline_form() -> None:
+            inline_form.exists = True
+            inline_textarea.exists = True
+            inline_textarea.visible = inline_textarea_visible
+
+        reply_btn.on_click_fn = _open_inline_form
+
+        def _trigger_save() -> None:
+            saved["clicked"] = True
+            if status_error_text:
+                for err_loc in (top_err, inline_err):
+                    err_loc.exists = True
+                    err_loc.visible = True
+                    err_loc.text = status_error_text
+            if api_response_payload is not None:
+                resp = MagicMock()
+                resp.url = "https://old.reddit.com/api/comment"
+                resp.status = 200
+                resp.json.return_value = api_response_payload
+                for cb in listeners.get("response", []):
+                    cb(resp)
+
+        top_save.on_click_fn = _trigger_save
+        inline_save.on_click_fn = _trigger_save
+
+        def fake_evaluate(script, arg=None):
+            eval_calls.append((script, arg))
+            if "scrollBy" in script:
+                return None
+            if "/api/me.json" in script:
+                return active_user_payload or {"ok": True, "active_user": "RA_Zero"}
+            if "querySelectorAll('.thing.comment[data-fullname]')" in script and arg is None:
+                return ["t1_existing1"]
+            if "querySelectorAll('.thing.comment[data-fullname]')" in script and arg is not None:
+                if saved["clicked"] and dom_comment_after_save is not None:
+                    return dom_comment_after_save
+                return None
             return None
-        return {
-            "active_user": "RA_Zero",
-            "json": {
-                "errors": [],
-                "data": {
-                    "things": [
-                        {
-                            "data": {
-                                "name": "t1_new999",
-                                "permalink": "/r/ResidentAgents/comments/1xbzkxr/tips/new999/",
-                            }
-                        }
-                    ]
-                },
-            },
-        }
 
-    mock_page.evaluate.side_effect = fake_evaluate
-    mock_context = MagicMock()
-    mock_context.pages = [mock_page]
-    mock_browser = MagicMock()
-    mock_browser.contexts = [mock_context]
-    mock_pw = MagicMock()
-    mock_pw.chromium.connect_over_cdp.return_value = mock_browser
-    mock_cm = MagicMock()
-    mock_cm.__enter__.return_value = mock_pw
-    mock_cm.__exit__.return_value = False
+        mock_page = MagicMock()
+        mock_page.evaluate.side_effect = fake_evaluate
+        mock_page.locator.side_effect = _get_loc
+        mock_page.on.side_effect = lambda ev, cb: listeners.setdefault(ev, []).append(cb)
+        mock_page.remove_listener.side_effect = lambda ev, cb: listeners.get(ev, []).remove(cb) if cb in listeners.get(ev, []) else None
+
+        mock_context = MagicMock()
+        mock_context.pages = [mock_page]
+        mock_browser = MagicMock()
+        mock_browser.contexts = [mock_context]
+        mock_pw = MagicMock()
+        mock_pw.chromium.connect_over_cdp.return_value = mock_browser
+        mock_cm = MagicMock()
+        mock_cm.__enter__.return_value = mock_pw
+        mock_cm.__exit__.return_value = False
+        mock_pw_mod = types.ModuleType("playwright")
+        mock_sync_api = types.ModuleType("playwright.sync_api")
+        mock_sync_api.sync_playwright = MagicMock(return_value=mock_cm)
+        mock_pw_mod.sync_api = mock_sync_api
+        return {
+            "pw_mod": mock_pw_mod,
+            "sync_api": mock_sync_api,
+            "pw": mock_pw,
+            "browser": mock_browser,
+            "page": mock_page,
+            "eval_calls": eval_calls,
+            "top_textarea": top_textarea,
+            "top_save": top_save,
+            "reply_btn": reply_btn,
+            "inline_textarea": inline_textarea,
+            "inline_save": inline_save,
+        }
 
     session_calls = []
 
@@ -615,13 +750,15 @@ def test_post_reddit_comment_human_paced(tmp_path: Path) -> None:
         session_calls.append({"force": force, "browser": browser})
         yield "http://127.0.0.1:9223"
 
+    # 1. Top-level t3_* UI typing + Save click happy path
     sleeps = []
-    mock_pw_mod = types.ModuleType("playwright")
-    mock_sync_api = types.ModuleType("playwright.sync_api")
-    mock_sync_api.sync_playwright = MagicMock(return_value=mock_cm)
-    mock_pw_mod.sync_api = mock_sync_api
-
-    with patch.dict(sys.modules, {"playwright": mock_pw_mod, "playwright.sync_api": mock_sync_api}), patch(
+    h1 = _build_ui_harness(
+        dom_comment_after_save={
+            "comment_id": "t1_new999",
+            "permalink": "/r/ResidentAgents/comments/1xbzkxr/tips/new999/",
+        }
+    )
+    with patch.dict(sys.modules, {"playwright": h1["pw_mod"], "playwright.sync_api": h1["sync_api"]}), patch(
         "tools.resident_agents_watcher.pixel_session", side_effect=fake_pixel_session
     ), patch("tools.resident_agents_watcher.close_extra_tabs") as mock_close_tabs, patch(
         "tools.resident_agents_watcher.time.sleep", side_effect=lambda s: sleeps.append(s)
@@ -642,40 +779,65 @@ def test_post_reddit_comment_human_paced(tmp_path: Path) -> None:
     assert res["comment_url"] == "https://www.reddit.com/r/ResidentAgents/comments/1xbzkxr/tips/new999/"
     assert 12.0 <= res["dwell_sec"] <= 25.0
 
-    # Verify Pixel 8 Pro Chrome Beta session used over CDP
     assert session_calls == [{"force": True, "browser": "chrome_beta"}]
-    mock_pw.chromium.connect_over_cdp.assert_called_once_with("http://127.0.0.1:9223")
+    h1["pw"].chromium.connect_over_cdp.assert_called_once_with("http://127.0.0.1:9223")
     assert mock_close_tabs.call_count >= 1
-    mock_page.goto.assert_called_once_with(
+    h1["page"].goto.assert_called_once_with(
         "https://old.reddit.com/r/ResidentAgents/comments/1xbzkxr/tips/",
         timeout=30000,
         wait_until="domcontentloaded",
     )
 
-    # Verify organic scroll calls, active-account verification, reading dwell delay, and zero /api/vote calls
-    scroll_calls = [c for c in eval_calls if "scrollBy" in c[0]]
-    submit_calls = [c for c in eval_calls if "api/comment" in c[0]]
+    scroll_calls = [c for c in h1["eval_calls"] if "scrollBy" in c[0]]
+    me_calls = [c for c in h1["eval_calls"] if "/api/me.json" in c[0]]
+    raw_post_calls = [c for c in h1["eval_calls"] if "/api/comment" in c[0] or "/api/vote" in c[0]]
     assert len(scroll_calls) >= 3
-    assert len(submit_calls) == 1
-    assert "/api/me.json" in submit_calls[0][0]
-    assert "ra_zero" in submit_calls[0][0]
-    assert "/api/vote" not in submit_calls[0][0]
-    assert 12.0 - 1e-6 <= sum(sleeps[1:]) <= 25.0 + 1e-6
-    mock_browser.close.assert_called_once()
+    assert len(me_calls) == 1
+    assert "ra_zero" in me_calls[0][0]
+    assert raw_post_calls == []
+    assert h1["top_textarea"].clicked is True
+    assert len(h1["top_textarea"].typed_calls) == 1
+    assert h1["top_textarea"].typed_calls[0][0] == "Concrete pattern -> fix -> question?"
+    assert h1["top_textarea"].typed_calls[0][1]["delay"] >= 30
+    assert h1["top_save"].clicked is True
+    assert 12.0 - 1e-6 <= sum(sleeps[1 : 1 + len(scroll_calls)]) <= 25.0 + 1e-6
+    h1["browser"].close.assert_called_once()
 
-    # Verify wrong-account guard aborts without posting if Chrome Beta is not logged into u/RA_Zero
-    def fake_evaluate_wrong_account(script, arg=None):
-        if "scrollBy" in script:
-            return None
-        return {
+    # 2. Inline comment reply (t1_*) opens reply form, types, clicks Save, and extracts comment
+    h2 = _build_ui_harness(
+        dom_comment_after_save={
+            "comment_id": "t1_reply777",
+            "permalink": "https://old.reddit.com/r/ResidentAgents/comments/1xbzkxr/tips/reply777/",
+        }
+    )
+    with patch.dict(sys.modules, {"playwright": h2["pw_mod"], "playwright.sync_api": h2["sync_api"]}), patch(
+        "tools.resident_agents_watcher.pixel_session", side_effect=fake_pixel_session
+    ), patch("tools.resident_agents_watcher.close_extra_tabs"), patch(
+        "tools.resident_agents_watcher.time.sleep"
+    ):
+        reply_res = post_reddit_comment_human_paced(
+            thread_url="https://www.reddit.com/r/ResidentAgents/comments/1xbzkxr/tips/",
+            thing_id="t1_parent123",
+            text="Agree on isolating each worktree.",
+        )
+
+    assert reply_res["ok"] is True
+    assert reply_res["comment_id"] == "t1_reply777"
+    assert reply_res["comment_url"] == "https://www.reddit.com/r/ResidentAgents/comments/1xbzkxr/tips/reply777/"
+    assert h2["reply_btn"].clicked is True
+    assert h2["inline_textarea"].clicked is True
+    assert h2["inline_textarea"].typed_calls[0][0] == "Agree on isolating each worktree."
+    assert h2["inline_save"].clicked is True
+    h2["browser"].close.assert_called_once()
+
+    # 3. Wrong-account guard aborts without touching any comment form
+    h3 = _build_ui_harness(
+        active_user_payload={
             "error": "Active session is not u/RA_Zero (found: prime416)",
             "active_user": "prime416",
         }
-
-    mock_page.evaluate.side_effect = fake_evaluate_wrong_account
-    mock_browser.close.reset_mock()
-
-    with patch.dict(sys.modules, {"playwright": mock_pw_mod, "playwright.sync_api": mock_sync_api}), patch(
+    )
+    with patch.dict(sys.modules, {"playwright": h3["pw_mod"], "playwright.sync_api": h3["sync_api"]}), patch(
         "tools.resident_agents_watcher.pixel_session", side_effect=fake_pixel_session
     ), patch("tools.resident_agents_watcher.close_extra_tabs"), patch(
         "tools.resident_agents_watcher.time.sleep"
@@ -688,7 +850,95 @@ def test_post_reddit_comment_human_paced(tmp_path: Path) -> None:
 
     assert wrong_res["ok"] is False
     assert "Active session is not u/RA_Zero" in wrong_res["error"]
-    mock_browser.close.assert_called_once()
+    assert h3["top_textarea"].clicked is False
+    assert h3["top_save"].clicked is False
+    h3["browser"].close.assert_called_once()
+
+    # 4. Missing top-level form/textarea returns error cleanly
+    h4 = _build_ui_harness(top_form_exists=False)
+    with patch.dict(sys.modules, {"playwright": h4["pw_mod"], "playwright.sync_api": h4["sync_api"]}), patch(
+        "tools.resident_agents_watcher.pixel_session", side_effect=fake_pixel_session
+    ), patch("tools.resident_agents_watcher.close_extra_tabs"), patch(
+        "tools.resident_agents_watcher.time.sleep"
+    ):
+        missing_res = post_reddit_comment_human_paced(
+            thread_url="https://www.reddit.com/r/ResidentAgents/comments/1xbzkxr/tips/",
+            thing_id="t3_1xbzkxr",
+            text="Thread locked test",
+        )
+
+    assert missing_res["ok"] is False
+    assert "not found" in missing_res["error"].lower()
+    h4["browser"].close.assert_called_once()
+
+    # 5. Missing reply button for t1_* returns error cleanly
+    h5 = _build_ui_harness(reply_btn_exists=False)
+    with patch.dict(sys.modules, {"playwright": h5["pw_mod"], "playwright.sync_api": h5["sync_api"]}), patch(
+        "tools.resident_agents_watcher.pixel_session", side_effect=fake_pixel_session
+    ), patch("tools.resident_agents_watcher.close_extra_tabs"), patch(
+        "tools.resident_agents_watcher.time.sleep"
+    ):
+        missing_reply_res = post_reddit_comment_human_paced(
+            thread_url="https://www.reddit.com/r/ResidentAgents/comments/1xbzkxr/tips/",
+            thing_id="t1_parent123",
+            text="Missing reply button test",
+        )
+
+    assert missing_reply_res["ok"] is False
+    assert "reply button not found" in missing_reply_res["error"].lower()
+    h5["browser"].close.assert_called_once()
+
+    # 6. Reddit .status.error span displayed after Save returns error cleanly
+    h6 = _build_ui_harness(status_error_text="you are doing that too much. try again in 5 minutes.")
+    with patch.dict(sys.modules, {"playwright": h6["pw_mod"], "playwright.sync_api": h6["sync_api"]}), patch(
+        "tools.resident_agents_watcher.pixel_session", side_effect=fake_pixel_session
+    ), patch("tools.resident_agents_watcher.close_extra_tabs"), patch(
+        "tools.resident_agents_watcher.time.sleep"
+    ):
+        err_res = post_reddit_comment_human_paced(
+            thread_url="https://www.reddit.com/r/ResidentAgents/comments/1xbzkxr/tips/",
+            thing_id="t3_1xbzkxr",
+            text="Rate limit test",
+        )
+
+    assert err_res["ok"] is False
+    assert "you are doing that too much" in err_res["error"].lower()
+    h6["browser"].close.assert_called_once()
+
+    # 7. Network /api/comment response fallback extracts comment_id and comment_url when DOM lags
+    h7 = _build_ui_harness(
+        dom_comment_after_save=None,
+        api_response_payload={
+            "json": {
+                "errors": [],
+                "data": {
+                    "things": [
+                        {
+                            "data": {
+                                "name": "t1_net888",
+                                "permalink": "/r/ResidentAgents/comments/1xbzkxr/tips/net888/",
+                            }
+                        }
+                    ]
+                },
+            }
+        },
+    )
+    with patch.dict(sys.modules, {"playwright": h7["pw_mod"], "playwright.sync_api": h7["sync_api"]}), patch(
+        "tools.resident_agents_watcher.pixel_session", side_effect=fake_pixel_session
+    ), patch("tools.resident_agents_watcher.close_extra_tabs"), patch(
+        "tools.resident_agents_watcher.time.sleep"
+    ):
+        net_res = post_reddit_comment_human_paced(
+            thread_url="https://www.reddit.com/r/ResidentAgents/comments/1xbzkxr/tips/",
+            thing_id="t3_1xbzkxr",
+            text="Fallback response extraction test",
+        )
+
+    assert net_res["ok"] is True
+    assert net_res["comment_id"] == "t1_net888"
+    assert net_res["comment_url"] == "https://www.reddit.com/r/ResidentAgents/comments/1xbzkxr/tips/net888/"
+    h7["browser"].close.assert_called_once()
 
 
 def test_seeding_dwell_and_no_auto_vote_in_poll() -> None:
