@@ -1059,9 +1059,11 @@ class TestRunNightlyPipeline:
                     output_dir=str(out_dir),
                     dry_run=False,
                     history_file=hist_file,
+                    backoff_base_seconds=0.0,
                 )
 
             assert result["success"] is False
+            assert result["retryable_capacity_error"] is True
             manifest = result["manifest"]
             assert manifest["slot_details"]["morning"]["valid"] is False
             assert "API quota exceeded" in manifest["slot_details"]["morning"]["error"]
@@ -1161,6 +1163,96 @@ class TestRunNightlyPipeline:
             assert "Persistent timeout" in manifest["slot_details"]["morning"]["error"]
             mock_deploy.assert_not_called()
             assert len(hdwa.load_theme_history(hist_file)) == 0
+
+    def test_run_nightly_pipeline_capacity_backoff_sleep_called(self) -> None:
+        """Verify 503 capacity errors trigger exponential backoff sleep and set retryable_capacity_error."""
+        with TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            out_dir = tmp_path / "output"
+            hist_file = tmp_path / "history.json"
+
+            attempts = {"morning": 0, "afternoon": 0, "evening": 0}
+
+            def fake_gen(prompt: str, **kwargs: Any) -> dict[str, Any]:
+                image_name = kwargs.get("image_name", "")
+                slot = "morning" if "morning" in image_name else ("afternoon" if "afternoon" in image_name else "evening")
+                attempts[slot] += 1
+                if slot == "morning":
+                    return {
+                        "success": False,
+                        "error": "Error 503: No capacity available for model",
+                        "retryable_capacity_error": True,
+                    }
+                target_p = out_dir / f"{image_name}.jpg"
+                target_p.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 100)
+                return {"success": True, "path": str(target_p)}
+
+            fake_check = MagicMock(return_value={
+                "valid": True,
+                "width": 1920,
+                "height": 1080,
+                "format": "JPEG",
+                "size_kb": 200.0,
+            })
+
+            with (
+                patch.object(hdwa, "generate_image_subscription", side_effect=fake_gen),
+                patch.object(hdwa, "check_image", fake_check),
+                patch.object(hdwa, "deploy_to_host2") as mock_deploy,
+                patch.object(hdwa.time, "sleep") as mock_sleep,
+            ):
+                result = hdwa.run_nightly_pipeline(
+                    target_date="2026-11-20",
+                    theme="studio_ghibli_gouache",
+                    output_dir=str(out_dir),
+                    dry_run=False,
+                    history_file=hist_file,
+                    max_retries=2,
+                    backoff_base_seconds=10.0,
+                )
+
+            assert result["success"] is False
+            assert result["retryable_capacity_error"] is True
+            assert attempts["morning"] == 3
+            assert mock_sleep.call_count == 2
+            for call in mock_sleep.call_args_list:
+                assert call[0][0] > 0.0
+            morning_detail = result["manifest"]["slot_details"]["morning"]
+            assert morning_detail["valid"] is False
+            assert morning_detail["retryable_capacity_error"] is True
+            assert "503" in morning_detail["error"]
+            mock_deploy.assert_not_called()
+
+    def test_run_nightly_pipeline_non_capacity_error_skips_backoff_sleep(self) -> None:
+        """Verify non-capacity errors retry without backoff sleep and mark retryable_capacity_error=False."""
+        with TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            out_dir = tmp_path / "output"
+            hist_file = tmp_path / "history.json"
+
+            with (
+                patch.object(
+                    hdwa,
+                    "generate_image_subscription",
+                    return_value={"success": False, "error": "Invalid prompt argument", "retryable_capacity_error": False},
+                ),
+                patch.object(hdwa, "deploy_to_host2"),
+                patch.object(hdwa.time, "sleep") as mock_sleep,
+            ):
+                result = hdwa.run_nightly_pipeline(
+                    target_date="2026-11-20",
+                    theme="studio_ghibli_gouache",
+                    output_dir=str(out_dir),
+                    dry_run=False,
+                    history_file=hist_file,
+                    max_retries=1,
+                    backoff_base_seconds=30.0,
+                )
+
+            assert result["success"] is False
+            assert result["retryable_capacity_error"] is False
+            assert result["manifest"]["slot_details"]["morning"]["retryable_capacity_error"] is False
+            mock_sleep.assert_not_called()
 
     def test_run_nightly_pipeline_same_date_theme_locking(self) -> None:
         """Verify resume on same date locks selected theme from existing manifest."""
@@ -1707,6 +1799,24 @@ class TestMainCLI:
         assert kwargs["max_retries"] == 4
         assert kwargs["force"] is True
 
+    def test_main_backoff_base_seconds_flag(self) -> None:
+        """Verify main() parses and passes --backoff-base-seconds."""
+        test_argv = [
+            "hearth_daily_weather_art.py",
+            "--dry-run",
+            "--target-date", "2026-11-20",
+            "--backoff-base-seconds", "12.5",
+        ]
+        with (
+            patch("sys.argv", test_argv),
+            patch.object(hdwa, "run_nightly_pipeline", return_value={"success": True}) as mock_pipeline,
+        ):
+            ret = hdwa.main()
+
+        assert ret == 0
+        _, kwargs = mock_pipeline.call_args
+        assert kwargs["backoff_base_seconds"] == 12.5
+
 
 # ===========================================================================
 # 10. Sidecar Wrapper & Scheduler Integration Tests
@@ -1849,6 +1959,241 @@ class TestSidecarWrapperAndScheduler:
             )
             assert ok is False
             assert mock_log.call_args.kwargs["status"] == "error"
+
+    def test_run_hearth_weather_art_surfaces_slot_details_503_reason(self) -> None:
+        """Verify run_hearth_weather_art extracts failed slot names and 503 reason from slot_details."""
+        from tools import sidecars
+
+        fake_res = {
+            "success": False,
+            "target_date": "2026-11-20",
+            "theme": "Studio Ghibli Gouache",
+            "retryable_capacity_error": True,
+            "manifest": {
+                "slots": {
+                    "morning": "/static/ui/assets/weather-packs/ghibli_rosie_isaac_eve/daily_2026-11-20_morning.jpg",
+                    "afternoon": "/static/ui/assets/weather-packs/ghibli_rosie_isaac_eve/daily_2026-11-20_afternoon.jpg",
+                    "evening": "/static/ui/assets/weather-packs/ghibli_rosie_isaac_eve/daily_2026-11-20_evening.jpg",
+                },
+                "slot_details": {
+                    "morning": {"valid": True},
+                    "afternoon": {
+                        "valid": False,
+                        "error": "Error 503: No capacity available for model",
+                        "retryable_capacity_error": True,
+                    },
+                    "evening": {"valid": True},
+                },
+            },
+            "deploy": {"deployed": False},
+        }
+
+        with TemporaryDirectory() as tmp_dir:
+            sched_file = Path(tmp_dir) / "schedule.json"
+            with patch("tools.hearth_daily_weather_art.run_nightly_pipeline", return_value=fake_res):
+                ok, alert, res = sidecars.run_hearth_weather_art(
+                    target_date="2026-11-20",
+                    retry_attempt=2,
+                    schedule_file=sched_file,
+                )
+
+        assert ok is False
+        assert "afternoon" in alert
+        assert "morning" not in alert
+        assert "evening" not in alert
+        assert "503" in alert
+        assert "capacity" in alert.lower()
+        assert res == fake_res
+
+    def test_run_hearth_weather_art_schedules_deferred_retry_on_capacity_error(self) -> None:
+        """Verify retry_attempt 0 and 1 schedule a 45-minute one_shot job and stay silent."""
+        from tools import sidecars
+
+        fake_res = {
+            "success": False,
+            "target_date": "2026-11-20",
+            "theme": "Studio Ghibli Gouache",
+            "retryable_capacity_error": True,
+            "manifest": {
+                "slots": {
+                    "morning": "/static/ui/assets/weather-packs/ghibli_rosie_isaac_eve/daily_2026-11-20_morning.jpg",
+                },
+                "slot_details": {
+                    "morning": {
+                        "valid": False,
+                        "error": "503 RESOURCE_EXHAUSTED: No capacity available",
+                        "retryable_capacity_error": True,
+                    },
+                },
+            },
+            "deploy": {"deployed": False},
+        }
+
+        with TemporaryDirectory() as tmp_dir:
+            sched_file = Path(tmp_dir) / "schedule.json"
+            sched_file.write_text(
+                json.dumps([{"id": "other_job", "name": "Other Job", "enabled": True}]),
+                encoding="utf-8",
+            )
+
+            with (
+                patch("tools.hearth_daily_weather_art.run_nightly_pipeline", return_value=fake_res),
+                patch.object(sidecars.time, "time", return_value=1700000000.0),
+            ):
+                ok0, msg0, out0 = sidecars.run_hearth_weather_art(
+                    target_date="2026-11-20",
+                    retry_attempt=0,
+                    schedule_file=sched_file,
+                )
+
+            assert ok0 is True
+            assert msg0 == ""
+            assert out0["deferred_retry_scheduled"] is True
+            assert out0["retry_attempt"] == 1
+
+            jobs = json.loads(sched_file.read_text(encoding="utf-8"))
+            assert len(jobs) == 2
+            retry_jobs = [j for j in jobs if j["id"] == "hearth_daily_weather_art_retry_2026-11-20"]
+            assert len(retry_jobs) == 1
+            rj = retry_jobs[0]
+            assert rj["enabled"] is True
+            assert rj["schedule_type"] == "one_shot"
+            assert rj["next_run_ts"] == 1700000000.0 + 2700
+            assert rj["target_ts"] == 1700000000.0 + 2700
+            assert "sidecars.py hearth_weather_art --target-date 2026-11-20 --retry-attempt 1" in rj["prompt"]
+
+            # Second deferred retry (retry_attempt=1 -> schedules attempt 2 via upsert)
+            with (
+                patch("tools.hearth_daily_weather_art.run_nightly_pipeline", return_value=fake_res),
+                patch.object(sidecars.time, "time", return_value=1700003000.0),
+            ):
+                ok1, msg1, out1 = sidecars.run_hearth_weather_art(
+                    target_date="2026-11-20",
+                    retry_attempt=1,
+                    schedule_file=sched_file,
+                )
+
+            assert ok1 is True
+            assert msg1 == ""
+            assert out1["deferred_retry_scheduled"] is True
+            assert out1["retry_attempt"] == 2
+
+            jobs2 = json.loads(sched_file.read_text(encoding="utf-8"))
+            assert len(jobs2) == 2
+            rj2 = next(j for j in jobs2 if j["id"] == "hearth_daily_weather_art_retry_2026-11-20")
+            assert rj2["next_run_ts"] == 1700003000.0 + 2700
+            assert "--retry-attempt 2" in rj2["prompt"]
+
+    def test_run_hearth_weather_art_emits_alert_on_exhausted_or_non_capacity(self) -> None:
+        """Verify alert is emitted when retry_attempt >= 2 or on non-capacity errors without scheduling."""
+        from tools import sidecars
+
+        with TemporaryDirectory() as tmp_dir:
+            sched_file = Path(tmp_dir) / "schedule.json"
+            sched_file.write_text("[]", encoding="utf-8")
+
+            cap_res = {
+                "success": False,
+                "target_date": "2026-11-20",
+                "theme": "Studio Ghibli Gouache",
+                "retryable_capacity_error": True,
+                "manifest": {
+                    "slots": {"evening": "/static/daily_2026-11-20_evening.jpg"},
+                    "slot_details": {
+                        "evening": {
+                            "valid": False,
+                            "error": "503 No capacity available",
+                            "retryable_capacity_error": True,
+                        },
+                    },
+                },
+                "deploy": {"deployed": False},
+            }
+
+            with patch("tools.hearth_daily_weather_art.run_nightly_pipeline", return_value=cap_res):
+                ok_exhausted, alert_exhausted, _ = sidecars.run_hearth_weather_art(
+                    target_date="2026-11-20",
+                    retry_attempt=2,
+                    schedule_file=sched_file,
+                )
+
+            assert ok_exhausted is False
+            assert "evening" in alert_exhausted
+            assert "503" in alert_exhausted
+            assert json.loads(sched_file.read_text(encoding="utf-8")) == []
+
+            non_cap_res = {
+                "success": False,
+                "target_date": "2026-11-20",
+                "theme": "Studio Ghibli Gouache",
+                "retryable_capacity_error": False,
+                "manifest": {
+                    "slots": {"morning": "/static/daily_2026-11-20_morning.jpg"},
+                    "slot_details": {
+                        "morning": {
+                            "valid": False,
+                            "error": "Corrupted image bytes on disk",
+                            "retryable_capacity_error": False,
+                        },
+                    },
+                },
+                "deploy": {"deployed": False},
+            }
+
+            with patch("tools.hearth_daily_weather_art.run_nightly_pipeline", return_value=non_cap_res):
+                ok_non_cap, alert_non_cap, _ = sidecars.run_hearth_weather_art(
+                    target_date="2026-11-20",
+                    retry_attempt=0,
+                    schedule_file=sched_file,
+                )
+
+            assert ok_non_cap is False
+            assert "morning" in alert_non_cap
+            assert "Corrupted image bytes on disk" in alert_non_cap
+            assert json.loads(sched_file.read_text(encoding="utf-8")) == []
+
+    def test_run_hearth_weather_art_cleans_up_pending_retry_on_success(self) -> None:
+        """Verify successful run removes any pending one_shot deferred retry entry for that date."""
+        from tools import sidecars
+
+        fake_ok_res = {
+            "success": True,
+            "target_date": "2026-11-20",
+            "theme": "Studio Ghibli Gouache",
+            "manifest": {
+                "slots": {
+                    "morning": "/static/daily_2026-11-20_morning.jpg",
+                    "afternoon": "/static/daily_2026-11-20_afternoon.jpg",
+                    "evening": "/static/daily_2026-11-20_evening.jpg",
+                },
+                "slot_details": {
+                    "morning": {"valid": True, "reused": True},
+                    "afternoon": {"valid": True, "reused": False},
+                    "evening": {"valid": True, "reused": False},
+                },
+            },
+            "deploy": {"deployed": True, "message": "Synced 4 files"},
+        }
+
+        with TemporaryDirectory() as tmp_dir:
+            sched_file = Path(tmp_dir) / "schedule.json"
+            sched_file.write_text(
+                json.dumps([
+                    {"id": "keep_me", "enabled": True},
+                    {"id": "hearth_daily_weather_art_retry_2026-11-20", "enabled": True, "schedule_type": "one_shot"},
+                ]),
+                encoding="utf-8",
+            )
+            with patch("tools.hearth_daily_weather_art.run_nightly_pipeline", return_value=fake_ok_res):
+                ok, summary, _ = sidecars.run_hearth_weather_art(
+                    target_date="2026-11-20",
+                    schedule_file=sched_file,
+                )
+
+            assert ok is True
+            assert "morning (cached)" in summary
+            remaining = json.loads(sched_file.read_text(encoding="utf-8"))
+            assert [j["id"] for j in remaining] == ["keep_me"]
 
 
 # ===========================================================================

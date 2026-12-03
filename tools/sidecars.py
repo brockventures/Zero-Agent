@@ -32,6 +32,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -2602,15 +2603,164 @@ def run_usage_telemetry_audit(days: int | float = 7, dry_run: bool = False, test
         return False, f"⚠️ Usage telemetry audit error: {e}", {"error": str(e)}
 
 
+MAX_HEARTH_WEATHER_DEFERRED_RETRIES = 2
+HEARTH_WEATHER_DEFERRED_RETRY_DELAY_SECONDS = 45 * 60
+HEARTH_WEATHER_CHANNEL_ID = 1544953275877556334
+
+
+def _load_schedule_entries(schedule_file: Path) -> list[dict]:
+    """Load schedule entries list from schedule_file if present and valid."""
+    if not schedule_file.exists():
+        return []
+    try:
+        data = json.loads(schedule_file.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+    except Exception as e:
+        log.warning("Could not parse schedule file %s: %s", schedule_file, e)
+    return []
+
+
+def _write_schedule_entries(schedule_file: Path, jobs: list[dict]) -> None:
+    """Atomically write schedule entries list to schedule_file."""
+    schedule_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = schedule_file.with_name(
+        f"{schedule_file.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+    )
+    try:
+        tmp_path.write_text(json.dumps(jobs, indent=2), encoding="utf-8")
+        tmp_path.replace(schedule_file)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def _upsert_hearth_weather_retry_job(
+    *,
+    resolved_date: str,
+    retry_attempt: int,
+    schedule_file: Path,
+    theme: str | None = None,
+    force: bool = False,
+) -> dict:
+    """Upsert a 45-minute one-shot deferred recovery job in schedule.json."""
+    next_attempt = retry_attempt + 1
+    retry_job_id = f"hearth_daily_weather_art_retry_{resolved_date}"
+    retry_ts = float(time.time() + HEARTH_WEATHER_DEFERRED_RETRY_DELAY_SECONDS)
+
+    cmd = (
+        f"python3 /workspace/tools/sidecars.py hearth_weather_art "
+        f"--target-date {shlex.quote(str(resolved_date))} --retry-attempt {next_attempt}"
+    )
+    if theme:
+        cmd += f" --theme {shlex.quote(str(theme))}"
+    if force:
+        cmd += " --force"
+
+    retry_job = {
+        "id": retry_job_id,
+        "name": f"Hearth Daily Weather Art Deferred Retry ({resolved_date}, attempt {next_attempt})",
+        "enabled": True,
+        "schedule_type": "one_shot",
+        "target_ts": retry_ts,
+        "next_run_ts": retry_ts,
+        "channel_id": HEARTH_WEATHER_CHANNEL_ID,
+        "prompt": (
+            f"Run deferred Hearth weather art recovery retry "
+            f"(attempt {next_attempt}/{MAX_HEARTH_WEATHER_DEFERRED_RETRIES}) "
+            f"for {resolved_date} via silent sidecar: {cmd}. "
+            "Silent background sidecar (silent on success or further deferred retry, alert only on final failure)."
+        ),
+        "catchup_if_missed": True,
+        "catchup_window_seconds": 1800,
+        "retry_attempt": next_attempt,
+        "target_date": resolved_date,
+    }
+
+    jobs = _load_schedule_entries(schedule_file)
+    replaced = False
+    for idx, job in enumerate(jobs):
+        if job.get("id") == retry_job_id:
+            jobs[idx] = retry_job
+            replaced = True
+            break
+    if not replaced:
+        jobs.append(retry_job)
+    _write_schedule_entries(schedule_file, jobs)
+    return retry_job
+
+
+def _cleanup_hearth_weather_retry_job(resolved_date: str, schedule_file: Path) -> None:
+    """Remove any pending one-shot deferred retry entry for resolved_date after success."""
+    if not schedule_file.exists():
+        return
+    retry_job_id = f"hearth_daily_weather_art_retry_{resolved_date}"
+    jobs = _load_schedule_entries(schedule_file)
+    if not any(job.get("id") == retry_job_id for job in jobs):
+        return
+    filtered = [job for job in jobs if job.get("id") != retry_job_id]
+    try:
+        _write_schedule_entries(schedule_file, filtered)
+    except Exception as e:
+        log.warning("Failed cleaning up deferred retry job %s: %s", retry_job_id, e)
+
+
+def _format_hearth_weather_slot_failures(manifest: dict, res: dict) -> str:
+    """Extract per-slot failure reasons from slot_details (falling back to dict slots)."""
+    try:
+        from tools.gemini_image import is_capacity_or_rate_limit_error
+    except ImportError:
+        from gemini_image import is_capacity_or_rate_limit_error
+
+    raw_details = manifest.get("slot_details") if isinstance(manifest, dict) else None
+    raw_slots = manifest.get("slots") if isinstance(manifest, dict) else None
+
+    slot_meta: dict[str, dict] = {}
+    if isinstance(raw_details, dict) and raw_details:
+        slot_meta = {k: v for k, v in raw_details.items() if isinstance(v, dict)}
+    elif isinstance(raw_slots, dict):
+        slot_meta = {k: v for k, v in raw_slots.items() if isinstance(v, dict)}
+
+    failed_parts: list[str] = []
+    has_details = False
+    for slot_name, detail in slot_meta.items():
+        if detail.get("valid", False):
+            continue
+        raw_err = " ".join(str(detail.get("error") or "").split())
+        is_cap = bool(detail.get("retryable_capacity_error")) or is_capacity_or_rate_limit_error(raw_err)
+        if raw_err:
+            has_details = True
+            snippet = raw_err[:157] + "..." if len(raw_err) > 160 else raw_err
+            if is_cap:
+                failed_parts.append(f"{slot_name} (capacity/rate-limit: {snippet})")
+            else:
+                failed_parts.append(f"{slot_name} ({snippet})")
+        elif is_cap:
+            has_details = True
+            failed_parts.append(f"{slot_name} (capacity/rate-limit)")
+        else:
+            failed_parts.append(slot_name)
+
+    if failed_parts:
+        sep = "; " if has_details else ", "
+        return f"Generation failed for slots: {sep.join(failed_parts)}"
+    if res.get("retryable_capacity_error"):
+        return "Capacity/rate-limit error during image generation"
+    return "Image generation failed"
+
+
 def run_hearth_weather_art(
     target_date: str | None = None,
     theme: str | None = None,
     force: bool = False,
+    retry_attempt: int = 0,
+    schedule_file: Path | None = None,
 ) -> tuple[bool, str, dict]:
     """Execute nightly Hearth dynamic weather art pipeline as a silent sidecar."""
     try:
         from tools.hearth_daily_weather_art import run_nightly_pipeline
 
+        sched_path = Path(schedule_file) if schedule_file is not None else (DATA_DIR / "schedule.json")
         res = run_nightly_pipeline(
             target_date=target_date,
             theme=theme,
@@ -2623,12 +2773,16 @@ def run_hearth_weather_art(
         theme_name = res.get("theme", theme or "unknown")
 
         if is_success and is_deployed:
+            _cleanup_hearth_weather_retry_job(str(resolved_date), sched_path)
             manifest = res.get("manifest", {})
+            slot_details = manifest.get("slot_details", {}) if isinstance(manifest, dict) else {}
             slots = manifest.get("slots", {}) if isinstance(manifest, dict) else {}
             slots_summary = []
             for slot_name in ("morning", "afternoon", "evening"):
-                slot_data = slots.get(slot_name, {})
-                reused_str = " (cached)" if slot_data.get("reused") else ""
+                detail = slot_details.get(slot_name) if isinstance(slot_details, dict) else None
+                slot_data = detail if isinstance(detail, dict) else slots.get(slot_name, {})
+                is_reused = slot_data.get("reused") if hasattr(slot_data, "get") else False
+                reused_str = " (cached)" if is_reused else ""
                 slots_summary.append(f"{slot_name}{reused_str}")
             slots_str = ", ".join(slots_summary) if slots_summary else "morning, afternoon, evening"
             summary = (
@@ -2637,21 +2791,31 @@ def run_hearth_weather_art(
             )
             return True, summary, res
 
-        err_msg = ""
         if not is_success:
-            manifest = res.get("manifest", {})
-            slots = manifest.get("slots", {}) if isinstance(manifest, dict) else {}
-            failed_slots = [
-                s for s, d in slots.items() if isinstance(d, dict) and not d.get("valid", False)
-            ]
-            err_msg = (
-                f"Generation failed for slots: {', '.join(failed_slots)}"
-                if failed_slots
-                else "Image generation failed"
-            )
+            if res.get("retryable_capacity_error") is True and retry_attempt < MAX_HEARTH_WEATHER_DEFERRED_RETRIES:
+                _upsert_hearth_weather_retry_job(
+                    resolved_date=str(resolved_date),
+                    retry_attempt=retry_attempt,
+                    schedule_file=sched_path,
+                    theme=theme,
+                    force=force,
+                )
+                return (
+                    True,
+                    "",
+                    {
+                        **res,
+                        "deferred_retry_scheduled": True,
+                        "retry_attempt": retry_attempt + 1,
+                    },
+                )
+            manifest = res.get("manifest", {}) if isinstance(res, dict) else {}
+            err_msg = _format_hearth_weather_slot_failures(manifest, res)
         elif not is_deployed:
             deploy_msg = deploy_info.get("message", "unknown deployment error")
             err_msg = f"Deployment to Host 2 failed: {deploy_msg}"
+        else:
+            err_msg = "Image generation failed"
 
         alert = f"⚠️ **Hearth Daily Weather Art Failure** ({resolved_date}): {err_msg}"
         return False, alert, res
@@ -3584,11 +3748,22 @@ if __name__ == "__main__":
         force = "--force" in sys.argv or "-f" in sys.argv
         target_date = None
         theme = None
+        retry_attempt = 0
         for i, arg in enumerate(sys.argv):
             if arg in ("--date", "--target-date") and i + 1 < len(sys.argv):
                 target_date = sys.argv[i + 1]
             elif arg in ("--theme", "-m") and i + 1 < len(sys.argv):
                 theme = sys.argv[i + 1]
+            elif arg == "--retry-attempt" and i + 1 < len(sys.argv):
+                try:
+                    retry_attempt = max(0, int(sys.argv[i + 1]))
+                except ValueError:
+                    retry_attempt = 0
+            elif arg.startswith("--retry-attempt="):
+                try:
+                    retry_attempt = max(0, int(arg.split("=", 1)[1]))
+                except ValueError:
+                    retry_attempt = 0
         ok, rep, _ = run_sidecar_job(
             "hearth_daily_weather_art",
             "Nightly Hearth Weather Art Generator",
@@ -3596,6 +3771,7 @@ if __name__ == "__main__":
             target_date=target_date,
             theme=theme,
             force=force,
+            retry_attempt=retry_attempt,
         )
         if rep:
             print(rep)

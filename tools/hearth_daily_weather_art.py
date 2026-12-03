@@ -26,6 +26,7 @@ import random
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Self
@@ -39,11 +40,19 @@ for _p in ["/workspace", "/workspace/tools", str(Path(__file__).resolve().parent
 try:
     from tools import nas_config
     from tools.deliver_image import check_image
-    from tools.gemini_image import generate_image_subscription
+    from tools.gemini_image import (
+        compute_backoff_delay,
+        generate_image_subscription,
+        is_capacity_or_rate_limit_error,
+    )
 except ImportError:
     import nas_config
     from deliver_image import check_image
-    from gemini_image import generate_image_subscription
+    from gemini_image import (
+        compute_backoff_delay,
+        generate_image_subscription,
+        is_capacity_or_rate_limit_error,
+    )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("hearth_weather_art")
@@ -57,6 +66,7 @@ DEFAULT_SCHEDULE_FILE = DATA_DIR / "schedule.json"
 
 DEFAULT_IMAGE_TIMEOUT = 240
 DEFAULT_MAX_RETRIES = 2
+DEFAULT_BACKOFF_BASE_SECONDS = 30.0
 
 HEARTH_REMOTE_REL_PATH = "hearth/web/static/ui/assets/weather-packs/ghibli_rosie_isaac_eve"
 
@@ -1649,6 +1659,7 @@ def run_nightly_pipeline(
     timeout: int = DEFAULT_IMAGE_TIMEOUT,
     max_retries: int = DEFAULT_MAX_RETRIES,
     force: bool = False,
+    backoff_base_seconds: float = DEFAULT_BACKOFF_BASE_SECONDS,
 ) -> dict[str, Any]:
     """Execute the nightly weather art pipeline end-to-end."""
     out_dir = Path(output_dir) if output_dir else DEFAULT_OUTPUT_DIR
@@ -1729,6 +1740,7 @@ def run_nightly_pipeline(
     manifest_slots: dict[str, Any] = {}
     generated_image_paths: list[Path] = []
     pipeline_success = True
+    any_retryable_capacity_error = False
 
     # Check whether existing manifest matches target date and selected theme for slot reuse
     manifest_matches_context = (
@@ -1815,6 +1827,7 @@ def run_nightly_pipeline(
         # Generate image with per-slot retries
         success = False
         last_error = ""
+        last_retryable_capacity = False
         total_attempts = 1 + max(0, max_retries)
 
         for attempt in range(1, total_attempts + 1):
@@ -1838,7 +1851,22 @@ def run_nightly_pipeline(
 
             if not gen_res.get("success"):
                 last_error = gen_res.get("error") or "Unknown generation error"
+                last_retryable_capacity = bool(
+                    gen_res.get("retryable_capacity_error")
+                    or is_capacity_or_rate_limit_error(last_error)
+                )
                 log.warning("Attempt %d/%d failed for %s slot: %s", attempt, total_attempts, slot_name, last_error)
+                if last_retryable_capacity and attempt < total_attempts:
+                    delay = compute_backoff_delay(attempt, base_seconds=backoff_base_seconds)
+                    if delay > 0:
+                        log.info(
+                            "Capacity/rate-limit error on %s slot (attempt %d/%d); backing off %.1fs before retry",
+                            slot_name,
+                            attempt,
+                            total_attempts,
+                            delay,
+                        )
+                        time.sleep(delay)
                 continue
 
             produced_path = Path(gen_res["path"])
@@ -1846,6 +1874,7 @@ def run_nightly_pipeline(
             chk = check_image(produced_path)
             if not chk.get("valid"):
                 last_error = chk.get("error") or "Image validation failed"
+                last_retryable_capacity = is_capacity_or_rate_limit_error(last_error)
                 log.warning(
                     "Validation for attempt %d/%d failed for %s (%s): %s",
                     attempt,
@@ -1872,8 +1901,12 @@ def run_nightly_pipeline(
 
         if not success:
             log.error("All %d attempts failed for %s slot: %s", total_attempts, slot_name, last_error)
+            slot_cap_err = bool(last_retryable_capacity or is_capacity_or_rate_limit_error(last_error))
             slot_manifest_entry["error"] = last_error
+            slot_manifest_entry["retryable_capacity_error"] = slot_cap_err
             pipeline_success = False
+            if slot_cap_err:
+                any_retryable_capacity_error = True
 
         manifest_slots[slot_name] = slot_manifest_entry
 
@@ -1945,6 +1978,7 @@ def run_nightly_pipeline(
         "allow_on_holiday": bool(holiday_info),
         "holiday": holiday_info["name"] if holiday_info else None,
         "birthday": birthday_info["name"] if birthday_info else None,
+        "retryable_capacity_error": any_retryable_capacity_error,
     }
 
 
@@ -1962,6 +1996,7 @@ def main() -> int:
     parser.add_argument("--no-deploy", action="store_true", help="Generate images locally without deploying to Host 2")
     parser.add_argument("--timeout", type=int, default=DEFAULT_IMAGE_TIMEOUT, help="Per-slot image generation timeout in seconds (default 240)")
     parser.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES, help="Maximum retry attempts per failed slot (default 2)")
+    parser.add_argument("--backoff-base-seconds", type=float, default=DEFAULT_BACKOFF_BASE_SECONDS, help="Base delay in seconds for exponential backoff on capacity errors (default 30.0)")
     parser.add_argument("--force", action="store_true", help="Force regeneration of slots even if valid existing cards exist")
     parser.add_argument("--install-schedule", action="store_true", help="Register daily 6:30 PM PT job in schedule.json")
 
@@ -1984,6 +2019,7 @@ def main() -> int:
         timeout=args.timeout,
         max_retries=args.max_retries,
         force=args.force,
+        backoff_base_seconds=args.backoff_base_seconds,
     )
 
     print(json.dumps(res, indent=2))

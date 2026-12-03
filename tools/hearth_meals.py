@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: EXE001
 """Hearth Dynamic Meals CLI, Scheduling Synthesizer & Studio Ghibli Meal Card Art Generator.
 
 Manages dynamic dinner feed synthesis and overrides for Hearth's mealie.ics feed on Host 2:
@@ -56,6 +57,8 @@ ART_KINDS = ("leftovers", "delivery", "dining_out")
 
 DEFAULT_LOCAL_ART_DIR = Path("/workspace/data/hearth_meal_art")
 DEFAULT_IMAGE_TIMEOUT = 240
+DEFAULT_CAPACITY_RETRIES = 2
+DEFAULT_BACKOFF_BASE_SECONDS = 30.0
 
 DINING_KEYWORDS_RE = re.compile(
     r"\b(?:"
@@ -647,6 +650,8 @@ def generate_meal_art(
     no_deploy: bool = False,
     dry_run: bool = False,
     timeout: int = DEFAULT_IMAGE_TIMEOUT,
+    capacity_retries: int | None = None,
+    backoff_base_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Generate 3 cozy Studio Ghibli watercolor meal card images and upload to Host 2."""
     out_dir = Path(output_dir) if output_dir else DEFAULT_LOCAL_ART_DIR
@@ -689,6 +694,8 @@ def generate_meal_art(
 
         if not generated_ok:
             log.info("Generating Studio Ghibli meal art for %s -> %s", kind, target_path)
+            eff_capacity_retries = DEFAULT_CAPACITY_RETRIES if capacity_retries is None else capacity_retries
+            eff_backoff_base = DEFAULT_BACKOFF_BASE_SECONDS if backoff_base_seconds is None else backoff_base_seconds
             gen_res = generate_image_subscription(
                 prompt=prompt,
                 aspect_ratio="16:9",
@@ -696,6 +703,8 @@ def generate_meal_art(
                 output_dir=str(out_dir),
                 exact_filename=True,
                 timeout=timeout,
+                capacity_retries=eff_capacity_retries,
+                backoff_base_seconds=eff_backoff_base,
             )
             if not gen_res.get("success"):
                 log.warning(

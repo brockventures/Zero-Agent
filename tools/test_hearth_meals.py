@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: EXE001
 """Unit tests for tools/hearth_meals.py using RFC 5737 mock data only."""
 
 from __future__ import annotations
@@ -352,6 +353,95 @@ class TestCLIRemoteOperations(unittest.TestCase):
                 for kind in ("leftovers", "delivery", "dining_out"):
                     self.assertTrue(res["cards"][kind]["valid"])
                     self.assertTrue(res["cards"][kind]["deployed"])
+
+    def test_generate_art_passes_capacity_retries_and_backoff(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            captured_calls = []
+
+            def fake_gen_sub(prompt, aspect_ratio, image_name, output_dir, **kwargs):
+                captured_calls.append(kwargs)
+                p = Path(output_dir) / f"{image_name}.jpg"
+                p.write_bytes(b"\xff\xd8\xff\xe0MOCKJPEG")
+                return {"success": True, "path": str(p), "model": "subscription:test"}
+
+            def fake_check_img(path):
+                return {"valid": True, "width": 1280, "height": 720, "size_kb": 120, "format": "JPEG"}
+
+            with (
+                patch.object(hearth_meals, "generate_image_subscription", side_effect=fake_gen_sub),
+                patch.object(hearth_meals, "check_image", side_effect=fake_check_img),
+            ):
+                res = hearth_meals.generate_meal_art(output_dir=tmpdir, force=True, no_deploy=True)
+
+            self.assertTrue(res["success"])
+            self.assertEqual(len(captured_calls), 3)
+            for kw in captured_calls:
+                self.assertEqual(kw["capacity_retries"], 2)
+                self.assertEqual(kw["backoff_base_seconds"], 30.0)
+
+    def test_generate_art_backoff_sleep_on_503_and_skip_on_non_capacity(self):
+        gemini_mod = sys.modules[hearth_meals.generate_image_subscription.__module__]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            attempts = {"leftovers": 0, "delivery": 0, "dining_out": 0}
+
+            def fake_attempt(*, clean_name, out_file, **kwargs):
+                attempts[clean_name] += 1
+                if clean_name == "leftovers" and attempts[clean_name] == 1:
+                    return {
+                        "success": False,
+                        "error": "Error 503: RESOURCE_EXHAUSTED",
+                        "retryable_capacity_error": True,
+                    }
+                out_file.write_bytes(b"\xff\xd8\xff\xe0MOCKJPEG")
+                return {"success": True, "path": str(out_file), "model": "subscription:test"}
+
+            def fake_check_img(path):
+                return {"valid": True, "width": 1280, "height": 720, "size_kb": 120, "format": "JPEG"}
+
+            with (
+                patch.object(gemini_mod, "_run_subscription_attempt", side_effect=fake_attempt),
+                patch.object(gemini_mod.time, "sleep") as mock_sleep,
+                patch.object(hearth_meals, "DEFAULT_BACKOFF_BASE_SECONDS", 10.0),
+                patch.object(hearth_meals, "check_image", side_effect=fake_check_img),
+                patch.object(hearth_meals, "generate_image_api") as mock_api,
+            ):
+                res = hearth_meals.generate_meal_art(output_dir=tmpdir, force=True, no_deploy=True)
+
+            self.assertTrue(res["success"])
+            self.assertEqual(attempts["leftovers"], 2)
+            self.assertEqual(mock_sleep.call_count, 1)
+            self.assertGreater(mock_sleep.call_args[0][0], 0.0)
+            mock_api.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            def fake_non_capacity_attempt(*, clean_name, out_file, **kwargs):
+                return {
+                    "success": False,
+                    "error": "Invalid prompt argument",
+                    "retryable_capacity_error": False,
+                }
+
+            def fake_api_fallback(*, image_name, output_dir, **kwargs):
+                p = Path(output_dir) / f"{image_name}.jpg"
+                p.write_bytes(b"\xff\xd8\xff\xe0MOCKJPEG")
+                return {"success": True, "path": str(p), "model": "api:test"}
+
+            def fake_check_img(path):
+                return {"valid": True, "width": 1280, "height": 720, "size_kb": 120, "format": "JPEG"}
+
+            with (
+                patch.object(gemini_mod, "_run_subscription_attempt", side_effect=fake_non_capacity_attempt),
+                patch.object(gemini_mod.time, "sleep") as mock_sleep,
+                patch.object(hearth_meals, "DEFAULT_BACKOFF_BASE_SECONDS", 10.0),
+                patch.object(hearth_meals, "generate_image_api", side_effect=fake_api_fallback) as mock_api,
+                patch.object(hearth_meals, "check_image", side_effect=fake_check_img),
+            ):
+                res = hearth_meals.generate_meal_art(output_dir=tmpdir, force=True, no_deploy=True)
+
+            self.assertTrue(res["success"])
+            mock_sleep.assert_not_called()
+            self.assertEqual(mock_api.call_count, 3)
 
 
 if __name__ == "__main__":
