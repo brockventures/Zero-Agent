@@ -21,17 +21,20 @@ Features:
 
 import argparse
 import base64
+import contextlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence
+from typing import Any
 
 import requests
 
@@ -79,7 +82,7 @@ DEFAULT_GHIBLI_PACK_STYLE = (
     "no floating UI, no watermarks, no overlaid typography"
 )
 
-HEARTH_HOLIDAY_SCENES: Dict[str, tuple[str, ...]] = {
+HEARTH_HOLIDAY_SCENES: dict[str, tuple[str, ...]] = {
     "thanksgiving": (
         (
             "Crisp golden-hour Thanksgiving morning along a sunlit brick garden lane beside a mossy stone wall "
@@ -153,7 +156,7 @@ HEARTH_HOLIDAY_SCENES: Dict[str, tuple[str, ...]] = {
     ),
 }
 
-HEARTH_HOLIDAY_LEGACY_STATES: Dict[str, tuple[str, ...]] = {
+HEARTH_HOLIDAY_LEGACY_STATES: dict[str, tuple[str, ...]] = {
     "thanksgiving": (
         "cold_puffer",
         "cool_evening",
@@ -223,31 +226,25 @@ def get_gemini_api_key() -> str:
 
     secrets_env = Path("/secrets/env.json")
     if secrets_env.exists():
-        try:
-            with open(secrets_env, "r", encoding="utf-8") as f:
-                d = json.load(f)
-                if "GEMINI_API_KEY" in d and d["GEMINI_API_KEY"].strip():
-                    return d["GEMINI_API_KEY"].strip()
-        except Exception:
-            pass
+        with contextlib.suppress(OSError, json.JSONDecodeError, TypeError, ValueError):
+            d = json.loads(secrets_env.read_text(encoding="utf-8"))
+            if "GEMINI_API_KEY" in d and d["GEMINI_API_KEY"].strip():
+                return d["GEMINI_API_KEY"].strip()
 
     workspace_env = Path("/workspace/.env")
     if workspace_env.exists():
-        try:
-            with open(workspace_env, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if line.startswith("GEMINI_API_KEY="):
-                        k = line.split("=", 1)[1].strip().strip('"').strip("'")
-                        if k:
-                            return k
-        except Exception:
-            pass
+        with contextlib.suppress(OSError, ValueError):
+            for line in workspace_env.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("GEMINI_API_KEY="):
+                    k = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if k:
+                        return k
 
     raise RuntimeError("GEMINI_API_KEY not found in environment, /secrets/env.json, or /workspace/.env")
 
 
-def resolve_output_dir(custom_dir: Optional[str] = None) -> Path:
+def resolve_output_dir(custom_dir: str | None = None) -> Path:
     """Resolve output directory: custom -> active brain session -> /workspace/data/images/."""
     if custom_dir:
         p = Path(custom_dir)
@@ -271,8 +268,8 @@ def _is_paid_api_allowed(allow_paid_api: bool = False) -> bool:
 
 def check_and_record_paid_budget(
     budget_file: Path = BUDGET_STATE_FILE,
-    daily_limit: Optional[int] = None,
-) -> Dict[str, Any]:
+    daily_limit: int | None = None,
+) -> dict[str, Any]:
     """
     Enforce a hard daily budget cap on paid Gemini API image calls.
     Prevents runaway loops or unapproved multi-image batch jobs from exhausting billing.
@@ -293,7 +290,7 @@ def check_and_record_paid_budget(
             raw_ts = data.get("timestamps", [])
             if isinstance(raw_ts, list):
                 timestamps = [float(t) for t in raw_ts if isinstance(t, (int, float)) and float(t) > window_start]
-        except Exception:
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
             timestamps = []
 
     if len(timestamps) >= daily_limit:
@@ -308,11 +305,9 @@ def check_and_record_paid_budget(
         }
 
     timestamps.append(now)
-    try:
+    with contextlib.suppress(OSError):
         budget_file.parent.mkdir(parents=True, exist_ok=True)
         budget_file.write_text(json.dumps({"timestamps": timestamps}, indent=2), encoding="utf-8")
-    except Exception:
-        pass
 
     return {
         "allowed": True,
@@ -321,38 +316,86 @@ def check_and_record_paid_budget(
     }
 
 
+_CAPACITY_ERROR_RE = re.compile(
+    r"(?:\b(?:503|429)\b"
+    r"|\bunavailable\b"
+    r"|\bresource[\s_-]?exhausted\b"
+    r"|no[\s_-]?capacity[\s_-]?available"
+    r"|rate[\s_-]?limit(?:ed|ing)?"
+    r"|quota[\s_-]?exceeded"
+    r"|too[\s_-]?many[\s_-]?requests"
+    r"|\boverloaded\b)",
+    re.IGNORECASE,
+)
+
+
+def is_capacity_or_rate_limit_error(error_text: str) -> bool:
+    """Return True if error_text matches transient capacity, quota, or rate-limit markers."""
+    if not error_text or not isinstance(error_text, str):
+        return False
+    return bool(_CAPACITY_ERROR_RE.search(error_text))
+
+
+def compute_backoff_delay(
+    attempt: int,
+    base_seconds: float = 30.0,
+    max_seconds: float = 300.0,
+    jitter_ratio: float = 0.25,
+) -> float:
+    """Compute capped exponential backoff (base * 2**(attempt-1)) with bounded random jitter."""
+    if base_seconds <= 0.0 or max_seconds <= 0.0:
+        return 0.0
+    eff_attempt = max(1, int(attempt))
+    capped = min(float(max_seconds), float(base_seconds) * (2 ** (eff_attempt - 1)))
+    bounded_jitter = max(0.0, min(1.0, float(jitter_ratio)))
+    if bounded_jitter == 0.0:
+        return capped
+    return capped * random.uniform(1.0 - bounded_jitter, 1.0 + bounded_jitter)
+
+
 def _find_extracted_or_recent_image(
     stdout_text: str,
     out_file: Path,
     start_time: float,
     search_dirs: list[Path],
-    preferred_stem: Optional[str] = None,
-) -> Optional[Path]:
+    preferred_stem: str | None = None,
+) -> Path | None:
     """Locate the generated image file from destination, stdout paths, or recent brain/output artifacts."""
-    if out_file.exists() and out_file.is_file() and out_file.stat().st_size > 0:
-        if out_file.stat().st_mtime >= (start_time - 2.0):
-            return out_file
+    if (
+        out_file.exists()
+        and out_file.is_file()
+        and out_file.stat().st_size > 0
+        and out_file.stat().st_mtime >= (start_time - 2.0)
+    ):
+        return out_file
 
     # Check paths mentioned in agy stdout
     path_matches = re.findall(r"(/[^\s\"'`<>()\[\]]+\.(?:jpg|jpeg|png|webp))", stdout_text, flags=re.IGNORECASE)
     for raw_match in path_matches:
         candidate = Path(raw_match)
-        if candidate.exists() and candidate.is_file() and candidate.stat().st_size > 0:
-            if candidate.resolve() != out_file.resolve() or candidate.stat().st_mtime >= (start_time - 2.0):
-                return candidate
+        if (
+            candidate.exists()
+            and candidate.is_file()
+            and candidate.stat().st_size > 0
+            and (candidate.resolve() != out_file.resolve() or candidate.stat().st_mtime >= (start_time - 2.0))
+        ):
+            return candidate
 
     # Scan search directories for newly created image files
     recent_candidates: list[Path] = []
     for sdir in search_dirs:
         if not sdir.exists():
             continue
-        try:
+        with contextlib.suppress(OSError):
             for item in sdir.rglob("*"):
-                if item.is_file() and not item.name.startswith(".") and item.suffix.lower() in IMAGE_EXTENSIONS:
-                    if item.stat().st_mtime >= (start_time - 2.0) and item.stat().st_size > 0:
-                        recent_candidates.append(item)
-        except Exception:
-            continue
+                if (
+                    item.is_file()
+                    and not item.name.startswith(".")
+                    and item.suffix.lower() in IMAGE_EXTENSIONS
+                    and item.stat().st_mtime >= (start_time - 2.0)
+                    and item.stat().st_size > 0
+                ):
+                    recent_candidates.append(item)
 
     if recent_candidates:
         if preferred_stem:
@@ -365,39 +408,38 @@ def _find_extracted_or_recent_image(
     return None
 
 
-def generate_image_subscription(
-    prompt: str,
-    aspect_ratio: str = "1:1",
-    image_name: str = "image",
-    output_dir: Optional[str] = None,
-    timeout: int = 90,
-    reference_image: Optional[str] = None,
-    exact_filename: bool = False,
-) -> Dict[str, Any]:
-    """
-    Generate an image using the Antigravity CLI subscription (`agy` built-in
-    `image-generator` subagent / `--model=gemini-4-hydrogen-medium`) at $0 API cost,
-    copy/move the resulting artifact to `out_file`, and validate with `check_image()`.
-    """
-    out_dir = resolve_output_dir(output_dir)
-    clean_name, out_file = _resolve_target_file(out_dir, image_name, exact_filename=exact_filename)
+def _extract_subscription_error_detail(proc: subprocess.CompletedProcess[str]) -> str:
+    """Build a bounded diagnostic snippet, preserving capacity-error text if present."""
+    combined_output = "\n".join(
+        part.strip() for part in (proc.stderr, proc.stdout) if part and part.strip()
+    )
+    if not combined_output:
+        return f"exit code {proc.returncode}"
+    if len(combined_output) <= 300:
+        return combined_output
+    cap_match = _CAPACITY_ERROR_RE.search(combined_output)
+    if cap_match and cap_match.start() >= 250:
+        snippet_start = max(0, cap_match.start() - 100)
+        return combined_output[snippet_start : snippet_start + 300]
+    return combined_output[:300]
 
-    staging_token = f"{clean_name}_{int(time.time() * 1000)}_{os.getpid()}_{threading.get_ident()}"
+
+def _run_subscription_attempt(
+    *,
+    sub_model: str,
+    aspect_ratio: str,
+    full_prompt: str,
+    ref_clause: str,
+    clean_name: str,
+    out_dir: Path,
+    out_file: Path,
+    timeout: int,
+    exact_filename: bool,
+    attempt: int,
+) -> dict[str, Any]:
+    """Execute one Antigravity CLI subscription generation attempt."""
+    staging_token = f"{clean_name}_{int(time.time() * 1000)}_{os.getpid()}_{threading.get_ident()}_{attempt}"
     staging_file = out_dir / f"staging_{staging_token}{out_file.suffix}" if exact_filename else out_file
-
-    ratio_guidance = ASPECT_RATIO_PROMPTS.get(aspect_ratio.strip())
-    full_prompt = prompt.strip()
-    if ratio_guidance and ratio_guidance.lower() not in full_prompt.lower():
-        full_prompt = f"{full_prompt}, {ratio_guidance}"
-
-    ref_clause = ""
-    if reference_image:
-        ref_path = Path(reference_image)
-        if ref_path.exists() and ref_path.is_file():
-            ref_clause = f" Reference image path for conditioning: {ref_path.resolve()}."
-
-    sub_model = SUBSCRIPTION_MODEL if SUBSCRIPTION_MODEL != MODEL_TIER_IMAGE else get_tier_model("image")
-
     agy_image_name = staging_token if exact_filename else clean_name
     agy_prompt = (
         f"Invoke the image-generator subagent to generate an image "
@@ -422,22 +464,29 @@ def generate_image_subscription(
             capture_output=True,
             text=True,
             timeout=timeout,
+            check=False,
         )
     except subprocess.TimeoutExpired:
-        staging_file.unlink(missing_ok=True) if exact_filename else None
+        if exact_filename:
+            staging_file.unlink(missing_ok=True)
+        err_msg = f"Antigravity subscription image generation timed out after {timeout}s"
         return {
             "success": False,
-            "error": f"Antigravity subscription image generation timed out after {timeout}s",
+            "error": err_msg,
             "model": f"subscription:{sub_model}",
             "prompt": full_prompt,
+            "retryable_capacity_error": is_capacity_or_rate_limit_error(err_msg),
         }
-    except Exception as e:
-        staging_file.unlink(missing_ok=True) if exact_filename else None
+    except Exception as e:  # noqa: BLE001
+        if exact_filename:
+            staging_file.unlink(missing_ok=True)
+        err_msg = f"Failed to invoke Antigravity CLI ('agy') for subscription image generation: {e}"
         return {
             "success": False,
-            "error": f"Failed to invoke Antigravity CLI ('agy') for subscription image generation: {e}",
+            "error": err_msg,
             "model": f"subscription:{sub_model}",
             "prompt": full_prompt,
+            "retryable_capacity_error": is_capacity_or_rate_limit_error(err_msg),
         }
 
     stdout_str = (proc.stdout or "") + "\n" + (proc.stderr or "")
@@ -455,48 +504,56 @@ def generate_image_subscription(
         preferred_stem=agy_image_name,
     )
     if not found_path:
-        err_detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()[:300]
+        err_detail = _extract_subscription_error_detail(proc)
+        err_msg = f"Antigravity subscription generation produced no image artifact on disk: {err_detail}"
         return {
             "success": False,
-            "error": f"Antigravity subscription generation produced no image artifact on disk: {err_detail}",
+            "error": err_msg,
             "model": f"subscription:{sub_model}",
             "prompt": full_prompt,
+            "retryable_capacity_error": is_capacity_or_rate_limit_error(err_msg),
         }
 
     if found_path.resolve() != staging_file.resolve():
         try:
             shutil.copy2(found_path, staging_file)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
+            err_msg = f"Failed to copy generated artifact {found_path} to {staging_file}: {e}"
             return {
                 "success": False,
-                "error": f"Failed to copy generated artifact {found_path} to {staging_file}: {e}",
+                "error": err_msg,
                 "path": str(found_path),
                 "model": f"subscription:{sub_model}",
                 "prompt": full_prompt,
+                "retryable_capacity_error": is_capacity_or_rate_limit_error(err_msg),
             }
 
     v_info = check_image(staging_file)
     if not v_info.get("valid"):
         if exact_filename:
             staging_file.unlink(missing_ok=True)
+        err_msg = f"Image written to disk failed verification: {v_info.get('error')}"
         return {
             "success": False,
-            "error": f"Image written to disk failed verification: {v_info.get('error')}",
+            "error": err_msg,
             "path": str(out_file),
             "model": f"subscription:{sub_model}",
             "prompt": full_prompt,
+            "retryable_capacity_error": is_capacity_or_rate_limit_error(err_msg),
         }
 
     if staging_file.resolve() != out_file.resolve():
         try:
             os.replace(staging_file, out_file)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             staging_file.unlink(missing_ok=True)
+            err_msg = f"Failed to finalize staged image {staging_file} to {out_file}: {e}"
             return {
                 "success": False,
-                "error": f"Failed to finalize staged image {staging_file} to {out_file}: {e}",
+                "error": err_msg,
                 "model": f"subscription:{sub_model}",
                 "prompt": full_prompt,
+                "retryable_capacity_error": is_capacity_or_rate_limit_error(err_msg),
             }
 
     mime_type = "image/png" if out_file.suffix.lower() == ".png" else "image/jpeg"
@@ -515,16 +572,73 @@ def generate_image_subscription(
     }
 
 
+def generate_image_subscription(
+    prompt: str,
+    aspect_ratio: str = "1:1",
+    image_name: str = "image",
+    output_dir: str | None = None,
+    timeout: int = 90,
+    reference_image: str | None = None,
+    exact_filename: bool = False,
+    capacity_retries: int = 0,
+    backoff_base_seconds: float = 30.0,
+) -> dict[str, Any]:
+    """
+    Generate an image using the Antigravity CLI subscription (`agy` built-in
+    `image-generator` subagent / `--model=gemini-4-hydrogen-medium`) at $0 API cost,
+    copy/move the resulting artifact to `out_file`, and validate with `check_image()`.
+    """
+    out_dir = resolve_output_dir(output_dir)
+    clean_name, out_file = _resolve_target_file(out_dir, image_name, exact_filename=exact_filename)
+
+    ratio_guidance = ASPECT_RATIO_PROMPTS.get(aspect_ratio.strip())
+    full_prompt = prompt.strip()
+    if ratio_guidance and ratio_guidance.lower() not in full_prompt.lower():
+        full_prompt = f"{full_prompt}, {ratio_guidance}"
+
+    ref_clause = ""
+    if reference_image:
+        ref_path = Path(reference_image)
+        if ref_path.exists() and ref_path.is_file():
+            ref_clause = f" Reference image path for conditioning: {ref_path.resolve()}."
+
+    sub_model = SUBSCRIPTION_MODEL if SUBSCRIPTION_MODEL != MODEL_TIER_IMAGE else get_tier_model("image")
+    max_attempts = 1 + max(0, int(capacity_retries))
+
+    last_result: dict[str, Any] = {}
+    for attempt in range(1, max_attempts + 1):
+        last_result = _run_subscription_attempt(
+            sub_model=sub_model,
+            aspect_ratio=aspect_ratio,
+            full_prompt=full_prompt,
+            ref_clause=ref_clause,
+            clean_name=clean_name,
+            out_dir=out_dir,
+            out_file=out_file,
+            timeout=timeout,
+            exact_filename=exact_filename,
+            attempt=attempt,
+        )
+        if last_result.get("success") or not last_result.get("retryable_capacity_error"):
+            return last_result
+        if attempt < max_attempts:
+            delay = compute_backoff_delay(attempt, base_seconds=backoff_base_seconds)
+            if delay > 0.0:
+                time.sleep(delay)
+
+    return last_result
+
+
 def generate_image_api(
     prompt: str,
     aspect_ratio: str = "1:1",
     image_name: str = "image",
-    output_dir: Optional[str] = None,
+    output_dir: str | None = None,
     timeout: int = 30,
-    reference_image: Optional[str] = None,
+    reference_image: str | None = None,
     allow_paid_api: bool = False,
     exact_filename: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Generate an image. By default routes through the $0 Antigravity CLI subscription
     (`generate_image_subscription`). Only touches `https://generativelanguage.googleapis.com`
@@ -544,11 +658,13 @@ def generate_image_api(
 
     budget_check = check_and_record_paid_budget()
     if not budget_check["allowed"]:
+        err_msg = budget_check["error"]
         return {
             "success": False,
-            "error": budget_check["error"],
+            "error": err_msg,
             "prompt": prompt.strip(),
             "billing_mode": "paid_api_blocked",
+            "retryable_capacity_error": is_capacity_or_rate_limit_error(err_msg),
         }
 
     api_key = get_gemini_api_key()
@@ -608,11 +724,13 @@ def generate_image_api(
 
                             v_info = check_image(out_file)
                             if not v_info["valid"]:
+                                err_msg = f"Image written to disk failed verification: {v_info.get('error')}"
                                 return {
                                     "success": False,
-                                    "error": f"Image written to disk failed verification: {v_info.get('error')}",
+                                    "error": err_msg,
                                     "path": str(out_file),
                                     "model": model,
+                                    "retryable_capacity_error": is_capacity_or_rate_limit_error(err_msg),
                                 }
 
                             return {
@@ -633,13 +751,15 @@ def generate_image_api(
                 last_error = f"Model {model} HTTP {resp.status_code}: {resp.text[:250]}"
         except requests.exceptions.Timeout:
             last_error = f"Model {model} timed out after {timeout}s"
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             last_error = f"Model {model} error: {e}"
 
+    err_msg = f"All Gemini image models failed. Last error: {last_error}"
     return {
         "success": False,
-        "error": f"All Gemini image models failed. Last error: {last_error}",
+        "error": err_msg,
         "prompt": full_prompt,
+        "retryable_capacity_error": is_capacity_or_rate_limit_error(err_msg),
     }
 
 
@@ -668,7 +788,7 @@ def build_hearth_birthday_prompt(
     slot: str,
     celebrant_description: str,
     cast_description: str,
-    age: Optional[int] = None,
+    age: int | None = None,
     season_hint: str = "cozy winter",
     style_prompt: str = DEFAULT_GHIBLI_PACK_STYLE,
 ) -> str:
@@ -752,14 +872,14 @@ def generate_hearth_holiday_pack(
     cast_description: str,
     holidays: Sequence[str] = ("thanksgiving", "christmas", "winter_solstice", "new_years"),
     variants_per_holiday: int = 3,
-    birthday_specs: Optional[Sequence[Dict[str, Any]]] = None,
-    reference_image: Optional[str] = None,
+    birthday_specs: Sequence[dict[str, Any]] | None = None,
+    reference_image: str | None = None,
     skip_existing: bool = False,
     sync_legacy_states: bool = True,
     max_workers: int = 3,
     timeout: int = 120,
     allow_paid_api: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Generate and verify Studio Ghibli holiday multi-variant (`holiday_<key>_v1..vN.jpg`)
     and optional birthday (`birthday_<key>_<slot>.jpg`) cards in `pack_dir`.
@@ -768,7 +888,7 @@ def generate_hearth_holiday_pack(
     target_dir.mkdir(parents=True, exist_ok=True)
     count = max(1, int(variants_per_holiday))
 
-    jobs: list[Dict[str, Any]] = []
+    jobs: list[dict[str, Any]] = []
     skipped: list[str] = []
 
     for h_key in holidays:
@@ -805,10 +925,10 @@ def generate_hearth_holiday_pack(
             )
             jobs.append({"kind": "birthday", "key": b_key, "stem": stem, "prompt": prompt})
 
-    generated: list[Dict[str, Any]] = []
-    failures: list[Dict[str, Any]] = []
+    generated: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
 
-    def _run_job(job: Dict[str, Any]) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    def _run_job(job: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         res = generate_image_api(
             prompt=job["prompt"],
             aspect_ratio="16:9",

@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tools.bridge_models import get_tier_model
 from tools.gemini_image import (
     HEARTH_HOLIDAY_LEGACY_STATES,
     HEARTH_HOLIDAY_SCENES,
@@ -22,10 +23,12 @@ from tools.gemini_image import (
     build_hearth_birthday_prompt,
     build_hearth_holiday_prompt,
     check_and_record_paid_budget,
+    compute_backoff_delay,
     generate_hearth_holiday_pack,
     generate_image_api,
     generate_image_subscription,
     get_gemini_api_key,
+    is_capacity_or_rate_limit_error,
     sync_legacy_holiday_states,
 )
 
@@ -96,15 +99,16 @@ class TestGeminiImage(unittest.TestCase):
                 timeout=30,
             )
 
+            expected_model = get_tier_model("image")
             self.assertTrue(res["success"])
             self.assertEqual(res["billing_mode"], "subscription")
-            self.assertEqual(res["model"], "subscription:gemini-4-argon-low")
+            self.assertEqual(res["model"], f"subscription:{expected_model}")
             self.assertIn("16:9", res["prompt"])
             self.assertTrue(Path(res["path"]).exists())
             mock_run.assert_called_once()
             called_cmd = mock_run.call_args[0][0]
             self.assertEqual(called_cmd[0], "agy")
-            self.assertIn("--model=gemini-4-argon-low", called_cmd)
+            self.assertIn(f"--model={expected_model}", called_cmd)
             self.assertNotIn("--agent=image-generator", called_cmd)
             self.assertTrue(any("image-generator" in arg for arg in called_cmd))
 
@@ -330,7 +334,7 @@ class TestGeminiImage(unittest.TestCase):
                 self.assertTrue(exact_filename)
                 self.assertFalse(allow_paid_api)
                 out_path = Path(output_dir) / f"{image_name}.jpg"
-                out_path.write_bytes(f"jpeg_bytes_for_{image_name}".encode("utf-8"))
+                out_path.write_bytes(f"jpeg_bytes_for_{image_name}".encode())
                 return {
                     "success": True,
                     "path": str(out_path),
@@ -396,6 +400,204 @@ class TestGeminiImage(unittest.TestCase):
             p = Path(tmpdir)
             self.assertEqual(sync_legacy_holiday_states(p, "unknown_key"), [])
             self.assertEqual(sync_legacy_holiday_states(p, "christmas"), [])
+
+    def test_is_capacity_or_rate_limit_error_positive_and_negative(self):
+        positive_cases = [
+            "UNAVAILABLE (code 503): No capacity available for model gemini-3.1-flash-image",
+            "Model gemini-3.1-flash-image HTTP 503: Service Unavailable",
+            "HTTP 429: Too Many Requests",
+            "RESOURCE_EXHAUSTED: Quota exceeded for metric",
+            "No capacity available right now",
+            "Rate limit hit for user",
+            "quota exceeded for project",
+            "too many requests, please slow down",
+            "Backend model is OVERLOADED",
+            "status unavailable",
+        ]
+        for err in positive_cases:
+            with self.subTest(err=err):
+                self.assertTrue(is_capacity_or_rate_limit_error(err))
+
+        negative_cases = [
+            "",
+            "   ",
+            "Antigravity subscription image generation timed out after 90s",
+            "Model gemini-3.1-flash-image HTTP 400: Invalid argument",
+            "Model gemini-3.1-flash-image HTTP 401: Unauthorized",
+            "Image written to disk failed verification: file too small",
+            "Paid Gemini Image API daily budget exceeded (5/5 calls in last 24h).",
+            "exit code 1",
+        ]
+        for err in negative_cases:
+            with self.subTest(err=err):
+                self.assertFalse(is_capacity_or_rate_limit_error(err))
+        self.assertFalse(is_capacity_or_rate_limit_error(None))  # type: ignore[arg-type]
+
+    def test_compute_backoff_delay_bounds_capping_and_zero_base(self):
+        self.assertEqual(compute_backoff_delay(1, base_seconds=0.0), 0.0)
+        self.assertEqual(compute_backoff_delay(2, base_seconds=-5.0), 0.0)
+        self.assertEqual(compute_backoff_delay(1, base_seconds=30.0, max_seconds=0.0), 0.0)
+
+        # Deterministic with zero jitter
+        self.assertEqual(compute_backoff_delay(0, base_seconds=30.0, max_seconds=300.0, jitter_ratio=0.0), 30.0)
+        self.assertEqual(compute_backoff_delay(1, base_seconds=30.0, max_seconds=300.0, jitter_ratio=0.0), 30.0)
+        self.assertEqual(compute_backoff_delay(2, base_seconds=30.0, max_seconds=300.0, jitter_ratio=0.0), 60.0)
+        self.assertEqual(compute_backoff_delay(4, base_seconds=30.0, max_seconds=300.0, jitter_ratio=0.0), 240.0)
+        self.assertEqual(compute_backoff_delay(5, base_seconds=30.0, max_seconds=300.0, jitter_ratio=0.0), 300.0)
+
+        # Bounded random jitter in [1 - jitter_ratio, 1 + jitter_ratio]
+        for attempt, expected_cap in ((1, 30.0), (2, 60.0), (6, 300.0)):
+            for _ in range(25):
+                delay = compute_backoff_delay(attempt, base_seconds=30.0, max_seconds=300.0, jitter_ratio=0.25)
+                self.assertGreaterEqual(delay, expected_cap * 0.75)
+                self.assertLessEqual(delay, expected_cap * 1.25)
+
+    @patch("tools.gemini_image.time.sleep")
+    @patch("subprocess.run")
+    def test_generate_image_subscription_retryable_capacity_flag_and_default_no_retry(self, mock_run, mock_sleep):
+        mock_proc = MagicMock()
+        mock_proc.returncode = 1
+        mock_proc.stdout = "UNAVAILABLE (code 503): No capacity available for model gemini-3.1-flash-image"
+        mock_proc.stderr = "CLI warning preamble"
+        mock_run.return_value = mock_proc
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            res = generate_image_subscription(
+                prompt="Cozy rainy morning",
+                output_dir=tmpdir,
+                timeout=30,
+            )
+
+        self.assertFalse(res["success"])
+        self.assertTrue(res["retryable_capacity_error"])
+        self.assertIn("503", res["error"])
+        mock_run.assert_called_once()
+        mock_sleep.assert_not_called()
+
+    @patch("tools.gemini_image.time.sleep")
+    @patch("subprocess.run")
+    def test_generate_image_subscription_non_capacity_error_not_retried(self, mock_run, mock_sleep):
+        mock_proc = MagicMock()
+        mock_proc.returncode = 1
+        mock_proc.stdout = ""
+        mock_proc.stderr = "Invalid prompt syntax"
+        mock_run.return_value = mock_proc
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            res = generate_image_subscription(
+                prompt="Invalid",
+                output_dir=tmpdir,
+                timeout=30,
+                capacity_retries=2,
+                backoff_base_seconds=10.0,
+            )
+
+        self.assertFalse(res["success"])
+        self.assertFalse(res["retryable_capacity_error"])
+        mock_run.assert_called_once()
+        mock_sleep.assert_not_called()
+
+    @patch("tools.gemini_image.time.sleep")
+    @patch("subprocess.run")
+    @patch("tools.gemini_image.check_image")
+    def test_generate_image_subscription_opt_in_capacity_retries_succeeds(self, mock_check, mock_run, mock_sleep):
+        mock_check.return_value = {
+            "valid": True,
+            "width": 1280,
+            "height": 720,
+            "size_bytes": 42000,
+            "size_kb": 41.0,
+        }
+
+        fail_503 = MagicMock()
+        fail_503.returncode = 1
+        fail_503.stdout = "UNAVAILABLE (code 503): No capacity available for model gemini-3.1-flash-image"
+        fail_503.stderr = ""
+
+        fail_429 = MagicMock()
+        fail_429.returncode = 1
+        fail_429.stdout = ""
+        fail_429.stderr = "HTTP 429 RESOURCE_EXHAUSTED"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_img = Path(tmpdir) / "recovered.jpg"
+            src_img.write_bytes(b"recovered_bytes")
+
+            ok_proc = MagicMock()
+            ok_proc.returncode = 0
+            ok_proc.stdout = f"{src_img}\n"
+            ok_proc.stderr = ""
+
+            mock_run.side_effect = [fail_503, fail_429, ok_proc]
+
+            out_dir = Path(tmpdir) / "out"
+            with patch("tools.gemini_image.random.uniform", return_value=1.0):
+                res = generate_image_subscription(
+                    prompt="Sunny cottage garden",
+                    aspect_ratio="16:9",
+                    image_name="weather_card",
+                    output_dir=str(out_dir),
+                    timeout=30,
+                    capacity_retries=2,
+                    backoff_base_seconds=5.0,
+                )
+
+        self.assertTrue(res["success"])
+        self.assertEqual(mock_run.call_count, 3)
+        self.assertEqual([call.args[0] for call in mock_sleep.call_args_list], [5.0, 10.0])
+
+    @patch("tools.gemini_image.time.sleep")
+    @patch("subprocess.run")
+    def test_generate_image_subscription_opt_in_capacity_retries_exhausted(self, mock_run, mock_sleep):
+        fail_503 = MagicMock()
+        fail_503.returncode = 1
+        fail_503.stdout = "UNAVAILABLE (code 503): No capacity available"
+        fail_503.stderr = ""
+        mock_run.return_value = fail_503
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch("tools.gemini_image.random.uniform", return_value=1.0):
+            res = generate_image_subscription(
+                prompt="Stormy evening",
+                output_dir=tmpdir,
+                timeout=30,
+                capacity_retries=2,
+                backoff_base_seconds=5.0,
+            )
+
+        self.assertFalse(res["success"])
+        self.assertTrue(res["retryable_capacity_error"])
+        self.assertEqual(mock_run.call_count, 3)
+        self.assertEqual([call.args[0] for call in mock_sleep.call_args_list], [5.0, 10.0])
+
+    @patch("requests.post")
+    @patch("tools.gemini_image.check_and_record_paid_budget", return_value={"allowed": True, "used_24h": 1, "daily_limit": 5})
+    @patch("tools.gemini_image.get_gemini_api_key", return_value="AIzaSyMockKey")
+    def test_generate_image_api_failure_propagates_retryable_capacity_error(self, mock_key, mock_budget, mock_post):
+        resp_429 = MagicMock()
+        resp_429.status_code = 429
+        resp_429.text = "RESOURCE_EXHAUSTED: Too many requests"
+        mock_post.return_value = resp_429
+
+        res_cap = generate_image_api(
+            prompt="Test prompt",
+            output_dir="/tmp",
+            allow_paid_api=True,
+        )
+        self.assertFalse(res_cap["success"])
+        self.assertTrue(res_cap["retryable_capacity_error"])
+
+        resp_400 = MagicMock()
+        resp_400.status_code = 400
+        resp_400.text = "Invalid argument"
+        mock_post.return_value = resp_400
+
+        res_bad = generate_image_api(
+            prompt="Test prompt",
+            output_dir="/tmp",
+            allow_paid_api=True,
+        )
+        self.assertFalse(res_bad["success"])
+        self.assertFalse(res_bad["retryable_capacity_error"])
 
 
 if __name__ == "__main__":
