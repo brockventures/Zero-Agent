@@ -23,7 +23,14 @@ from tools.brief.config import (
     touch_heartbeat,
 )
 from tools.brief.queue import BriefQueue
-from tools.brief.watchdog import check_brief_health, post_brief_alert, run_watchdog
+from tools.brief.watchdog import (
+    check_brief_health,
+    clear_webhook_cache,
+    dispatch_brief_discord_message,
+    post_brief_alert,
+    resolve_or_create_brief_webhook,
+    run_watchdog,
+)
 
 
 def _make_cfg(tmp_path: Path, *, dry_run: bool = True) -> BriefConfig:
@@ -162,10 +169,15 @@ def test_post_brief_alert_live_discord_request(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    clear_webhook_cache()
+    monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
     state_path = tmp_path / "watchdog_alert_state.json"
     captured: list[dict[str, Any]] = []
 
     class _FakeResp:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
         def __enter__(self) -> Self:
             return self
 
@@ -173,7 +185,7 @@ def test_post_brief_alert_live_discord_request(
             return None
 
         def read(self) -> bytes:
-            return b'{"id": "999"}'
+            return json.dumps(self._payload).encode("utf-8")
 
     def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
         headers = {k.lower(): v for k, v in req.header_items()}
@@ -186,29 +198,209 @@ def test_post_brief_alert_live_discord_request(
                 "timeout": timeout,
             }
         )
-        return _FakeResp()
+        if req.get_method() == "GET":
+            return _FakeResp(
+                [
+                    {"id": "111", "type": 2, "name": "BRIEF"},
+                    {"id": "777", "type": 1, "name": "brief", "token": "wh-alert-tok"},
+                ]
+            )
+        return _FakeResp({"id": "999"})
 
     monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-bot-token")
     monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
 
-    long_msg = "Check https://example.com/runbook " + ("x" * 2200)
-    sent = post_brief_alert(
-        long_msg,
-        channel_id=DEFAULT_CHANNEL_ID,
-        dry_run=False,
-        state_path=state_path,
-        cooldown_seconds=1800,
-        now=1795500000.0,
-    )
-    assert sent is True
-    assert len(captured) == 1
-    req_info = captured[0]
-    assert req_info["method"] == "POST"
-    assert req_info["url"] == f"https://discord.com/api/v10/channels/{DEFAULT_CHANNEL_ID}/messages"
-    assert req_info["headers"]["authorization"] == "Bot test-bot-token"
-    content = req_info["body"]["content"]
-    assert "<https://example.com/runbook>" in content
-    assert len(content) <= 1900
+    try:
+        long_msg = "Check https://example.com/runbook " + ("x" * 2200)
+        sent = post_brief_alert(
+            long_msg,
+            channel_id=DEFAULT_CHANNEL_ID,
+            dry_run=False,
+            state_path=state_path,
+            cooldown_seconds=1800,
+            now=1795500000.0,
+        )
+        assert sent is True
+        assert len(captured) == 2
+        assert captured[0]["method"] == "GET"
+        assert captured[0]["url"] == f"https://discord.com/api/v10/channels/{DEFAULT_CHANNEL_ID}/webhooks"
+        assert captured[0]["headers"]["authorization"] == "Bot test-bot-token"
+
+        req_info = captured[1]
+        assert req_info["method"] == "POST"
+        assert req_info["url"] == "https://discord.com/api/v10/webhooks/777/wh-alert-tok?wait=true"
+        assert "authorization" not in req_info["headers"]
+        assert req_info["body"]["username"] == "BRIEF"
+        content = req_info["body"]["content"]
+        assert "<https://example.com/runbook>" in content
+        assert len(content) <= 1900
+
+        state_text = state_path.read_text(encoding="utf-8")
+        assert "wh-alert-tok" not in state_text
+        assert "webhooks/777" not in state_text
+    finally:
+        clear_webhook_cache()
+
+
+def test_discord_webhook_resolution_cache_override_retry_and_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import urllib.error
+
+    clear_webhook_cache()
+    monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-bot-token")
+
+    class _FakeResp:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(self._payload).encode("utf-8")
+
+    def _http_err(url: str, code: int) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError(url, code, f"HTTP {code}", {}, io.BytesIO(b"{}"))
+
+    try:
+        # 1. Auto-create when GET returns empty, then reuse in-memory cache on 2nd call
+        calls_1: list[tuple[str, str]] = []
+
+        def _urlopen_create(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            method = req.get_method()
+            calls_1.append((method, req.full_url))
+            if method == "GET":
+                return _FakeResp([])
+            if method == "POST" and req.full_url.endswith("/webhooks"):
+                assert json.loads(req.data.decode("utf-8")) == {"name": "BRIEF"}
+                return _FakeResp({"id": "wh-new-1", "token": "tok-new-1"})
+            return _FakeResp({"id": "msg-1"})
+
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_create)
+        assert dispatch_brief_discord_message(12345, "hello 1", secrets_path=None) is True
+        assert dispatch_brief_discord_message(12345, "hello 2", secrets_path=None) is True
+        assert [m for m, _ in calls_1] == ["GET", "POST", "POST", "POST"]
+        assert calls_1[2][1] == "https://discord.com/api/v10/webhooks/wh-new-1/tok-new-1?wait=true"
+        assert calls_1[3][1] == "https://discord.com/api/v10/webhooks/wh-new-1/tok-new-1?wait=true"
+
+        # 2. HTTP 404 on stale cached webhook evicts cache, recreates webhook, and retries once
+        calls_2: list[tuple[str, str]] = []
+
+        def _urlopen_404_retry(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            method = req.get_method()
+            calls_2.append((method, req.full_url))
+            if method == "POST" and "/webhooks/wh-new-1/" in req.full_url:
+                raise _http_err(req.full_url, 404)
+            if method == "GET":
+                return _FakeResp([])
+            if method == "POST" and req.full_url.endswith("/webhooks"):
+                return _FakeResp({"id": "wh-recreated-2", "token": "tok-recreated-2"})
+            return _FakeResp({"id": "msg-2"})
+
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_404_retry)
+        assert dispatch_brief_discord_message(12345, "retry me", secrets_path=None) is True
+        assert calls_2 == [
+            ("POST", "https://discord.com/api/v10/webhooks/wh-new-1/tok-new-1?wait=true"),
+            ("GET", "https://discord.com/api/v10/channels/12345/webhooks"),
+            ("POST", "https://discord.com/api/v10/channels/12345/webhooks"),
+            ("POST", "https://discord.com/api/v10/webhooks/wh-recreated-2/tok-recreated-2?wait=true"),
+        ]
+
+        # 3. HTTP 403 on webhook lookup falls back gracefully to bot-token /channels/{id}/messages
+        clear_webhook_cache()
+        calls_3: list[tuple[str, str]] = []
+
+        def _urlopen_403_fallback(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            method = req.get_method()
+            calls_3.append((method, req.full_url))
+            if method == "GET" and req.full_url.endswith("/webhooks"):
+                raise _http_err(req.full_url, 403)
+            return _FakeResp({"id": "msg-bot-fallback"})
+
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_403_fallback)
+        assert dispatch_brief_discord_message(12345, "fallback", secrets_path=None) is True
+        assert calls_3 == [
+            ("GET", "https://discord.com/api/v10/channels/12345/webhooks"),
+            ("POST", "https://discord.com/api/v10/channels/12345/messages"),
+        ]
+
+        # 4. BRIEF_DISCORD_WEBHOOK_URL override from secrets_path / env bypasses GET/POST creation
+        clear_webhook_cache()
+        secrets_file = tmp_path / "env.json"
+        secrets_file.write_text(
+            json.dumps(
+                {
+                    "BRIEF_DISCORD_WEBHOOK_URL": "https://discord.com/api/webhooks/static-1/static-tok",
+                }
+            ),
+            encoding="utf-8",
+        )
+        calls_4: list[tuple[str, str]] = []
+
+        def _urlopen_override(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            calls_4.append((req.get_method(), req.full_url))
+            return _FakeResp({"id": "msg-override"})
+
+        monkeypatch.delenv("DISCORD_BOT_TOKEN", raising=False)
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_override)
+        assert dispatch_brief_discord_message(12345, "via secret override", secrets_path=secrets_file) is True
+        assert calls_4 == [
+            ("POST", "https://discord.com/api/webhooks/static-1/static-tok?wait=true"),
+        ]
+
+        # Invalid override is ignored
+        monkeypatch.setenv("BRIEF_DISCORD_WEBHOOK_URL", "https://evil.example.com/webhooks/1/2")
+        assert resolve_or_create_brief_webhook(12345, bot_token="", secrets_path=None) is None
+
+        # 5. run_watchdog passes config webhook identity and writes zero credentials into state_dir
+        clear_webhook_cache()
+        monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-bot-token")
+        wd_calls: list[tuple[str, str, Any]] = []
+
+        def _urlopen_wd(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            wd_calls.append((req.get_method(), req.full_url, body))
+            if req.get_method() == "GET":
+                return _FakeResp([{"id": "wh-wd", "type": 1, "name": "BRIEF Watchdog", "token": "tok-wd"}])
+            return _FakeResp({"id": "msg-wd"})
+
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_wd)
+        cfg = _make_cfg(tmp_path / "wd_live", dry_run=False)
+        cfg.webhook_name = "BRIEF Watchdog"
+        cfg.webhook_avatar_url = "https://example.com/wd.png"
+        queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+        queue.init_db()
+        t0 = 1795500000.0
+        touch_heartbeat(cfg.heartbeats_dir, "router", now=t0 - 500.0)
+
+        wd_res = run_watchdog(cfg, queue, dry_run=False, now=t0, secrets_path=None)
+        assert wd_res["healthy"] is False
+        assert wd_res["alert_dispatched"] is True
+        assert len(wd_calls) == 2
+        assert wd_calls[1][1] == "https://discord.com/api/v10/webhooks/wh-wd/tok-wd?wait=true"
+        assert wd_calls[1][2]["username"] == "BRIEF Watchdog"
+        assert wd_calls[1][2]["avatar_url"] == "https://example.com/wd.png"
+
+        for path in cfg.state_dir.rglob("*"):
+            if path.is_file():
+                text = path.read_text(encoding="utf-8", errors="ignore")
+                assert "tok-wd" not in text
+                assert "webhooks/wh-wd" not in text
+    finally:
+        clear_webhook_cache()
 
 
 def test_run_watchdog_dedupes_ongoing_incident_across_minutes(tmp_path: Path) -> None:

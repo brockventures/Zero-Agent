@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -44,11 +45,16 @@ _MAX_ALERT_CHARS = 1900
 _BARE_URL_RE = re.compile(r"(?<!<)(https?://[^\s<>]+)")
 
 _KNOWN_COMPONENTS = ("gmail_watcher", "calendar_watcher", "router")
+_WEBHOOK_CACHE_LOCK = threading.Lock()
+_WEBHOOK_URL_CACHE: dict[tuple[int, str], str] = {}
 
 __all__ = [
     "check_brief_health",
+    "clear_webhook_cache",
+    "dispatch_brief_discord_message",
     "main",
     "post_brief_alert",
+    "resolve_or_create_brief_webhook",
     "run_watchdog",
 ]
 
@@ -88,6 +94,312 @@ def _resolve_discord_bot_token(secrets_path: Path | str | None = DEFAULT_SECRETS
     if not isinstance(payload, dict):
         return ""
     return str(payload.get("DISCORD_BOT_TOKEN") or "").strip()
+
+
+def _resolve_discord_webhook_url_override(
+    secrets_path: Path | str | None = DEFAULT_SECRETS_PATH,
+) -> str:
+    env_url = os.environ.get("BRIEF_DISCORD_WEBHOOK_URL", "").strip()
+    if env_url:
+        return env_url
+    if secrets_path is None:
+        return ""
+    path = Path(secrets_path)
+    if not path.is_file():
+        return ""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    return str(payload.get("BRIEF_DISCORD_WEBHOOK_URL") or "").strip()
+
+
+def _is_valid_discord_webhook_url(url: str) -> bool:
+    candidate = str(url or "").strip()
+    if not candidate or any(ch.isspace() for ch in candidate):
+        return False
+    if not candidate.startswith("https://discord.com/api/"):
+        return False
+    parsed = urllib.parse.urlsplit(candidate)
+    return (
+        parsed.scheme == "https"
+        and parsed.netloc == "discord.com"
+        and parsed.path.startswith("/api/")
+        and len(parsed.path) > len("/api/")
+    )
+
+
+def clear_webhook_cache() -> None:
+    """Clear the in-memory Discord webhook URL cache."""
+    with _WEBHOOK_CACHE_LOCK:
+        _WEBHOOK_URL_CACHE.clear()
+
+
+def resolve_or_create_brief_webhook(
+    channel_id: int,
+    *,
+    bot_token: str,
+    webhook_name: str = "BRIEF",
+    secrets_path: Path | str | None = DEFAULT_SECRETS_PATH,
+    timeout: float = 15.0,
+    force_refresh: bool = False,
+) -> str | None:
+    """Resolve an existing incoming Discord webhook or create one on the trusted gate side."""
+    override = _resolve_discord_webhook_url_override(secrets_path=secrets_path)
+    if override:
+        if _is_valid_discord_webhook_url(override):
+            return override
+        logger.warning(
+            "Ignoring invalid BRIEF_DISCORD_WEBHOOK_URL override; expected https://discord.com/api/..."
+        )
+
+    clean_name = str(webhook_name or "").strip() or "BRIEF"
+    cache_key = (int(channel_id), clean_name.lower())
+    if not force_refresh:
+        with _WEBHOOK_CACHE_LOCK:
+            cached = _WEBHOOK_URL_CACHE.get(cache_key)
+        if cached:
+            return cached
+
+    clean_token = str(bot_token or "").strip()
+    if not clean_token:
+        logger.warning("DISCORD_BOT_TOKEN not configured; cannot resolve BRIEF webhook.")
+        return None
+
+    list_url = f"{_DISCORD_API_BASE}/channels/{int(channel_id)}/webhooks"
+    get_req = urllib.request.Request(
+        list_url,
+        headers={
+            "Authorization": f"Bot {clean_token}",
+            "User-Agent": _DISCORD_USER_AGENT,
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(get_req, timeout=timeout) as resp:
+            raw_list = resp.read().decode("utf-8")
+        hooks = json.loads(raw_list) if raw_list.strip() else []
+    except (
+        urllib.error.HTTPError,
+        urllib.error.URLError,
+        OSError,
+        TimeoutError,
+        json.JSONDecodeError,
+        ValueError,
+    ) as exc:
+        logger.warning("Failed to list Discord webhooks for channel %s: %s", channel_id, exc)
+        return None
+
+    if isinstance(hooks, list):
+        for hook in hooks:
+            if not isinstance(hook, dict):
+                continue
+            hook_type = hook.get("type", 1)
+            if hook_type not in (1, "1", None):
+                continue
+            hook_name = str(hook.get("name") or "").strip()
+            hook_id = str(hook.get("id") or "").strip()
+            hook_token = str(hook.get("token") or "").strip()
+            if hook_name.lower() == clean_name.lower() and hook_id and hook_token:
+                webhook_url = f"{_DISCORD_API_BASE}/webhooks/{hook_id}/{hook_token}"
+                with _WEBHOOK_CACHE_LOCK:
+                    _WEBHOOK_URL_CACHE[cache_key] = webhook_url
+                return webhook_url
+
+    create_req = urllib.request.Request(
+        list_url,
+        data=json.dumps({"name": clean_name}).encode("utf-8"),
+        headers={
+            "Authorization": f"Bot {clean_token}",
+            "Content-Type": "application/json",
+            "User-Agent": _DISCORD_USER_AGENT,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(create_req, timeout=timeout) as resp:
+            raw_created = resp.read().decode("utf-8")
+        created = json.loads(raw_created) if raw_created.strip() else {}
+    except (
+        urllib.error.HTTPError,
+        urllib.error.URLError,
+        OSError,
+        TimeoutError,
+        json.JSONDecodeError,
+        ValueError,
+    ) as exc:
+        logger.warning("Failed to create Discord webhook in channel %s: %s", channel_id, exc)
+        return None
+
+    if not isinstance(created, dict):
+        logger.warning("Unexpected Discord webhook creation response in channel %s.", channel_id)
+        return None
+
+    hook_id = str(created.get("id") or "").strip()
+    hook_token = str(created.get("token") or "").strip()
+    if not hook_id or not hook_token:
+        logger.warning("Created Discord webhook missing id/token in channel %s.", channel_id)
+        return None
+
+    webhook_url = f"{_DISCORD_API_BASE}/webhooks/{hook_id}/{hook_token}"
+    with _WEBHOOK_CACHE_LOCK:
+        _WEBHOOK_URL_CACHE[cache_key] = webhook_url
+    return webhook_url
+
+
+def _append_wait_true(webhook_url: str) -> str:
+    if "?" not in webhook_url:
+        return f"{webhook_url}?wait=true"
+    if "wait=" in webhook_url:
+        return webhook_url
+    return f"{webhook_url}&wait=true"
+
+
+def _post_discord_webhook_message(
+    webhook_url: str,
+    payload: Mapping[str, Any],
+    *,
+    timeout: float = 15.0,
+) -> tuple[bool, int | None]:
+    req = urllib.request.Request(
+        _append_wait_true(webhook_url),
+        data=json.dumps(dict(payload)).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": _DISCORD_USER_AGENT,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+        return True, None
+    except urllib.error.HTTPError as exc:
+        logger.warning("Failed to post BRIEF webhook message (%s): %s", exc.code, exc)
+        return False, int(exc.code)
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        logger.warning("Failed to post BRIEF webhook message: %s", exc)
+        return False, None
+
+
+def _post_discord_bot_message(
+    channel_id: int,
+    content: str,
+    *,
+    bot_token: str,
+    timeout: float = 15.0,
+) -> bool:
+    if not bot_token:
+        logger.warning("DISCORD_BOT_TOKEN not configured; cannot deliver BRIEF message.")
+        return False
+    url = f"{_DISCORD_API_BASE}/channels/{int(channel_id)}/messages"
+    body = json.dumps({"content": content}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bot {bot_token}",
+            "Content-Type": "application/json",
+            "User-Agent": _DISCORD_USER_AGENT,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+        return True
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, TimeoutError) as exc:
+        logger.warning("Failed to deliver BRIEF message to channel %s: %s", channel_id, exc)
+        return False
+
+
+def dispatch_brief_discord_message(
+    channel_id: int,
+    content: str,
+    *,
+    secrets_path: Path | str | None = DEFAULT_SECRETS_PATH,
+    use_webhook: bool = True,
+    webhook_name: str = "BRIEF",
+    webhook_avatar_url: str = "",
+    timeout: float = 15.0,
+) -> bool:
+    """Post a message to #brief via dedicated webhook with bot-token fallback."""
+    bot_token = _resolve_discord_bot_token(secrets_path=secrets_path)
+    if not use_webhook:
+        return _post_discord_bot_message(
+            channel_id,
+            content,
+            bot_token=bot_token,
+            timeout=timeout,
+        )
+
+    clean_name = str(webhook_name or "").strip() or "BRIEF"
+    clean_avatar = str(webhook_avatar_url or "").strip()
+    payload: dict[str, Any] = {
+        "content": content,
+        "username": clean_name,
+    }
+    if clean_avatar:
+        payload["avatar_url"] = clean_avatar
+
+    raw_override = _resolve_discord_webhook_url_override(secrets_path=secrets_path)
+    has_static_override = bool(raw_override and _is_valid_discord_webhook_url(raw_override))
+    if raw_override and not has_static_override:
+        logger.warning(
+            "Ignoring invalid BRIEF_DISCORD_WEBHOOK_URL override; expected https://discord.com/api/..."
+        )
+
+    webhook_url = (
+        raw_override
+        if has_static_override
+        else resolve_or_create_brief_webhook(
+            channel_id,
+            bot_token=bot_token,
+            webhook_name=clean_name,
+            secrets_path=secrets_path,
+            timeout=timeout,
+            force_refresh=False,
+        )
+    )
+    if webhook_url:
+        ok, status_code = _post_discord_webhook_message(
+            webhook_url,
+            payload,
+            timeout=timeout,
+        )
+        if ok:
+            return True
+        if status_code in (401, 404) and not has_static_override:
+            cache_key = (int(channel_id), clean_name.lower())
+            with _WEBHOOK_CACHE_LOCK:
+                _WEBHOOK_URL_CACHE.pop(cache_key, None)
+            refreshed_url = resolve_or_create_brief_webhook(
+                channel_id,
+                bot_token=bot_token,
+                webhook_name=clean_name,
+                secrets_path=secrets_path,
+                timeout=timeout,
+                force_refresh=True,
+            )
+            if refreshed_url:
+                retry_ok, _ = _post_discord_webhook_message(
+                    refreshed_url,
+                    payload,
+                    timeout=timeout,
+                )
+                if retry_ok:
+                    return True
+
+    if not bot_token:
+        return False
+    return _post_discord_bot_message(
+        channel_id,
+        content,
+        bot_token=bot_token,
+        timeout=timeout,
+    )
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -454,8 +766,11 @@ def post_brief_alert(
     now: float | None = None,
     secrets_path: Path | str | None = DEFAULT_SECRETS_PATH,
     timeout: float = 15.0,
+    use_webhook: bool = True,
+    webhook_name: str = "BRIEF",
+    webhook_avatar_url: str = "",
 ) -> bool:
-    """Post a plain-text alert to #brief via Discord REST API v10 with cooldown dedupe."""
+    """Post a plain-text alert to #brief via Discord webhook/REST API with cooldown dedupe."""
     formatted = _format_plain_alert(message, max_chars=_MAX_ALERT_CHARS)
     if not formatted:
         return False
@@ -480,30 +795,16 @@ def post_brief_alert(
         if (now_ts - last_sent) < float(cooldown_seconds):
             return False
 
-    if not dry_run:
-        token = _resolve_discord_bot_token(secrets_path=secrets_path)
-        if not token:
-            logger.warning("DISCORD_BOT_TOKEN not configured; cannot post BRIEF alert.")
-            return False
-
-        url = f"{_DISCORD_API_BASE}/channels/{int(channel_id)}/messages"
-        body = json.dumps({"content": formatted}).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={
-                "Authorization": f"Bot {token}",
-                "Content-Type": "application/json",
-                "User-Agent": _DISCORD_USER_AGENT,
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                resp.read()
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError, TimeoutError) as exc:
-            logger.warning("Failed to post BRIEF alert to channel %s: %s", channel_id, exc)
-            return False
+    if not dry_run and not dispatch_brief_discord_message(
+        int(channel_id),
+        formatted,
+        secrets_path=secrets_path,
+        use_webhook=use_webhook,
+        webhook_name=webhook_name,
+        webhook_avatar_url=webhook_avatar_url,
+        timeout=timeout,
+    ):
+        return False
 
     retention = max(float(cooldown_seconds) * 2.0, 86400.0)
     pruned: dict[str, dict[str, Any]] = {}
@@ -605,6 +906,9 @@ def run_watchdog(
         dedupe_key=dedupe_key,
         now=now_ts,
         secrets_path=secrets_path,
+        use_webhook=config.use_webhook,
+        webhook_name=config.webhook_name,
+        webhook_avatar_url=config.webhook_avatar_url,
     )
     return {
         "healthy": False,

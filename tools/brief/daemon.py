@@ -13,8 +13,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
@@ -47,8 +45,8 @@ from tools.brief.timer_runner import enqueue_daily_review, enqueue_morning_brief
 from tools.brief.watchdog import (
     _atomic_write_json,
     _format_pt_timestamp,
-    _resolve_discord_bot_token,
     _wrap_urls_in_angles,
+    dispatch_brief_discord_message,
     run_watchdog,
 )
 from tools.brief.watchers import CalendarWatcher, CursorStore, GmailWatcher
@@ -61,8 +59,6 @@ from tools.daemon_singleton import (
 
 logger = logging.getLogger(__name__)
 
-_DISCORD_API_BASE = "https://discord.com/api/v10"
-_DISCORD_USER_AGENT = "DiscordBot (https://github.com/brockventures/Zero-Agent, 1.0)"
 _MAX_DISCORD_CHARS = 1950
 _WATCHDOG_INTERVAL_SECONDS = 900.0
 _MAX_ROUTER_DRAIN_PER_TICK = 50
@@ -509,35 +505,15 @@ class BriefDeliveryGate:
             return bool(self._post_fn(int(self.config.channel_id), content))
         if self.config.dry_run:
             return True
-
-        token = _resolve_discord_bot_token(secrets_path=self.secrets_path)
-        if not token:
-            logger.warning("DISCORD_BOT_TOKEN not configured; cannot deliver BRIEF message.")
-            return False
-
-        url = f"{_DISCORD_API_BASE}/channels/{int(self.config.channel_id)}/messages"
-        body = json.dumps({"content": content}).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={
-                "Authorization": f"Bot {token}",
-                "Content-Type": "application/json",
-                "User-Agent": _DISCORD_USER_AGENT,
-            },
-            method="POST",
+        return dispatch_brief_discord_message(
+            int(self.config.channel_id),
+            content,
+            secrets_path=self.secrets_path,
+            use_webhook=self.config.use_webhook,
+            webhook_name=self.config.webhook_name,
+            webhook_avatar_url=self.config.webhook_avatar_url,
+            timeout=self.timeout,
         )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                resp.read()
-            return True
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError, TimeoutError) as exc:
-            logger.warning(
-                "Failed to deliver BRIEF message to channel %s: %s",
-                self.config.channel_id,
-                exc,
-            )
-            return False
 
     def deliver(
         self,

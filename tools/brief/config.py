@@ -179,6 +179,9 @@ class BriefConfig:
 
     # [channel]
     channel_id: int = DEFAULT_CHANNEL_ID
+    use_webhook: bool = True
+    webhook_name: str = "BRIEF"
+    webhook_avatar_url: str = ""
 
     # [owner]
     allowlisted_emails: list[str] = field(default_factory=list)
@@ -256,6 +259,9 @@ class BriefConfig:
                 f"expected one of {sorted(VALID_RUNTIME_MODES)}"
             )
         self.runtime_mode = normalized_mode
+        self.use_webhook = bool(self.use_webhook)
+        self.webhook_name = str(self.webhook_name or "").strip() or "BRIEF"
+        self.webhook_avatar_url = str(self.webhook_avatar_url or "").strip()
         self.state_dir = Path(self.state_dir)
         self.memory_dir = Path(self.memory_dir)
         self.prompts_dir = Path(self.prompts_dir)
@@ -423,6 +429,8 @@ class BriefConfig:
         calendar = data.get("calendar", {})
         if not isinstance(runtime, dict):
             runtime = {}
+        if not isinstance(channel, dict):
+            channel = {}
         if not isinstance(polling, dict):
             polling = {}
         if not isinstance(filtering, dict):
@@ -490,6 +498,9 @@ class BriefConfig:
         return cls(
             runtime_mode=str(raw_runtime_mode),
             channel_id=int(channel.get("channel_id", DEFAULT_CHANNEL_ID)),
+            use_webhook=bool(channel.get("use_webhook", True)),
+            webhook_name=str(channel.get("webhook_name", "BRIEF") or "BRIEF"),
+            webhook_avatar_url=str(channel.get("webhook_avatar_url") or ""),
             allowlisted_emails=_merge_unique_emails(toml_emails, env_emails, secret_emails),
             vip_senders=vip_emails,
             gmail_interval_seconds=int(polling.get("gmail_interval_seconds", 120)),

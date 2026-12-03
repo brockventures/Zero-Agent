@@ -45,6 +45,7 @@ from tools.brief.daemon import (
 from tools.brief.harness import DryRunHarness
 from tools.brief.queue import BriefQueue
 from tools.brief.router import BriefRouter
+from tools.brief.watchdog import clear_webhook_cache
 from tools.brief.watchers import CursorStore
 from tools.daemon_singleton import acquire_singleton_lock, release_singleton_lock
 
@@ -414,10 +415,15 @@ def test_delivery_gate_daily_proactive_cap_and_live_discord_post(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    clear_webhook_cache()
+    monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
     cfg = _make_cfg(tmp_path, dry_run=False, max_proactive=2)
     captured: list[dict[str, Any]] = []
 
     class _FakeResp:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
         def __enter__(self) -> Self:
             return self
 
@@ -425,46 +431,158 @@ def test_delivery_gate_daily_proactive_cap_and_live_discord_post(
             return None
 
         def read(self) -> bytes:
-            return b'{"id": "101"}'
+            return json.dumps(self._payload).encode("utf-8")
 
     def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+        method = req.get_method()
+        headers = {k.lower(): v for k, v in req.header_items()}
+        body = json.loads(req.data.decode("utf-8")) if req.data else None
         captured.append(
             {
+                "method": method,
                 "url": req.full_url,
-                "headers": {k.lower(): v for k, v in req.header_items()},
-                "body": json.loads(req.data.decode("utf-8")),
+                "headers": headers,
+                "body": body,
                 "timeout": timeout,
             }
         )
-        return _FakeResp()
+        if method == "GET" and req.full_url.endswith(f"/channels/{DEFAULT_CHANNEL_ID}/webhooks"):
+            return _FakeResp([])
+        if method == "POST" and req.full_url.endswith(f"/channels/{DEFAULT_CHANNEL_ID}/webhooks"):
+            return _FakeResp({"id": "wh-daemon-1", "token": "wh-daemon-tok-1"})
+        if method == "POST" and "/webhooks/wh-daemon-1/wh-daemon-tok-1" in req.full_url:
+            return _FakeResp({"id": "101"})
+        raise AssertionError(f"Unexpected Discord request: {method} {req.full_url}")
 
     monkeypatch.setenv("DISCORD_BOT_TOKEN", "brief-test-token")
     monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
 
-    gate = BriefDeliveryGate(cfg)
-    day1 = _pt_ts(2026, 11, 24, 10, 0)
+    try:
+        gate = BriefDeliveryGate(cfg)
+        day1 = _pt_ts(2026, 11, 24, 10, 0)
 
-    assert gate.deliver("INFORM: First https://example.com/1", now=day1)["delivered"] is True
-    assert gate.deliver("INFORM: Second", now=day1 + 10.0)["delivered"] is True
-    capped = gate.deliver("INFORM: Third should be capped", now=day1 + 20.0)
-    assert capped["delivered"] is False
-    assert capped["status"] == "suppressed_budget"
-    assert capped["budget_used"] == 2
-    assert capped["budget_limit"] == 2
+        assert gate.deliver("INFORM: First https://example.com/1", now=day1)["delivered"] is True
+        assert gate.deliver("INFORM: Second", now=day1 + 10.0)["delivered"] is True
+        capped = gate.deliver("INFORM: Third should be capped", now=day1 + 20.0)
+        assert capped["delivered"] is False
+        assert capped["status"] == "suppressed_budget"
+        assert capped["budget_used"] == 2
+        assert capped["budget_limit"] == 2
 
-    # Urgent and owner-initiated messages still deliver when budget is exhausted.
-    assert gate.deliver("URGENT: Server down", now=day1 + 30.0)["delivered"] is True
-    assert gate.deliver("Reply to owner", owner_initiated=True, now=day1 + 40.0)["delivered"] is True
-    assert len(captured) == 4
-    assert captured[0]["url"].endswith(f"/channels/{DEFAULT_CHANNEL_ID}/messages")
-    assert captured[0]["headers"]["authorization"] == "Bot brief-test-token"
-    assert "<https://example.com/1>" in captured[0]["body"]["content"]
+        # Urgent and owner-initiated messages still deliver when budget is exhausted.
+        assert gate.deliver("URGENT: Server down", now=day1 + 30.0)["delivered"] is True
+        assert gate.deliver("Reply to owner", owner_initiated=True, now=day1 + 40.0)["delivered"] is True
 
-    # Budget is tracked per PT day and resets next day.
-    budget_json = json.loads(delivery_budget_path(cfg).read_text(encoding="utf-8"))
-    assert budget_json["days"]["2026-11-24"]["proactive_sent"] == 2
-    day2 = _pt_ts(2026, 11, 25, 9, 0)
-    assert gate.deliver("INFORM: Next day works", now=day2)["delivered"] is True
+        # 1 GET /webhooks + 1 POST /webhooks + 4 cached webhook message POSTs.
+        assert len(captured) == 6
+        assert captured[0]["method"] == "GET"
+        assert captured[0]["headers"]["authorization"] == "Bot brief-test-token"
+        assert captured[1]["method"] == "POST"
+        assert captured[1]["url"].endswith(f"/channels/{DEFAULT_CHANNEL_ID}/webhooks")
+        assert captured[1]["body"] == {"name": "BRIEF"}
+
+        webhook_posts = [c for c in captured if "/webhooks/wh-daemon-1/" in c["url"]]
+        assert len(webhook_posts) == 4
+        assert webhook_posts[0]["url"] == "https://discord.com/api/v10/webhooks/wh-daemon-1/wh-daemon-tok-1?wait=true"
+        assert "authorization" not in webhook_posts[0]["headers"]
+        assert webhook_posts[0]["body"]["username"] == "BRIEF"
+        assert "<https://example.com/1>" in webhook_posts[0]["body"]["content"]
+
+        # Budget is tracked per PT day and resets next day (still using cached webhook).
+        budget_json = json.loads(delivery_budget_path(cfg).read_text(encoding="utf-8"))
+        assert budget_json["days"]["2026-11-24"]["proactive_sent"] == 2
+        day2 = _pt_ts(2026, 11, 25, 9, 0)
+        assert gate.deliver("INFORM: Next day works", now=day2)["delivered"] is True
+        assert len(captured) == 7
+
+        # Zero webhook URLs/tokens persisted inside state_dir.
+        for path in cfg.state_dir.rglob("*"):
+            if path.is_file():
+                text = path.read_text(encoding="utf-8", errors="ignore")
+                assert "wh-daemon-tok-1" not in text
+                assert "webhooks/wh-daemon-1" not in text
+    finally:
+        clear_webhook_cache()
+
+
+def test_delivery_gate_use_webhook_false_custom_identity_and_shortcuts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clear_webhook_cache()
+    monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "brief-test-token")
+
+    # 1. post_fn and dry_run shortcuts never touch urlopen
+    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("urlopen must not be called for post_fn or dry_run")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_urlopen)
+
+    sent_via_fn: list[tuple[int, str]] = []
+    fn_gate = BriefDeliveryGate(
+        _make_cfg(tmp_path / "fn", dry_run=False),
+        post_fn=lambda ch, msg: sent_via_fn.append((ch, msg)) or True,
+    )
+    assert fn_gate._dispatch_discord("via post_fn") is True
+    assert sent_via_fn == [(DEFAULT_CHANNEL_ID, "via post_fn")]
+
+    dry_gate = BriefDeliveryGate(_make_cfg(tmp_path / "dry", dry_run=True))
+    assert dry_gate._dispatch_discord("via dry_run") is True
+
+    # 2. use_webhook=False posts directly via bot token to /channels/{id}/messages
+    captured: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(self._payload).encode("utf-8")
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+        del timeout
+        method = req.get_method()
+        headers = {k.lower(): v for k, v in req.header_items()}
+        body = json.loads(req.data.decode("utf-8")) if req.data else None
+        captured.append({"method": method, "url": req.full_url, "headers": headers, "body": body})
+        if method == "GET" and "/webhooks" in req.full_url:
+            return _FakeResp([{"id": "wh-c1", "type": 1, "name": "BRIEF Ops", "token": "tok-c1"}])
+        return _FakeResp({"id": "msg-1"})
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    try:
+        no_wh_cfg = _make_cfg(tmp_path / "nowh", dry_run=False)
+        no_wh_cfg.use_webhook = False
+        no_wh_gate = BriefDeliveryGate(no_wh_cfg)
+        assert no_wh_gate._dispatch_discord("direct bot post") is True
+        assert len(captured) == 1
+        assert captured[0]["url"].endswith(f"/channels/{DEFAULT_CHANNEL_ID}/messages")
+        assert captured[0]["headers"]["authorization"] == "Bot brief-test-token"
+        assert captured[0]["body"] == {"content": "direct bot post"}
+
+        # 3. Custom webhook_name and webhook_avatar_url forwarded cleanly
+        custom_cfg = _make_cfg(tmp_path / "custom", dry_run=False)
+        custom_cfg.webhook_name = "BRIEF Ops"
+        custom_cfg.webhook_avatar_url = "https://example.com/brief-avatar.png"
+        custom_gate = BriefDeliveryGate(custom_cfg)
+        assert custom_gate._dispatch_discord("custom identity") is True
+        assert len(captured) == 3
+        assert captured[2]["url"] == "https://discord.com/api/v10/webhooks/wh-c1/tok-c1?wait=true"
+        assert captured[2]["body"] == {
+            "content": "custom identity",
+            "username": "BRIEF Ops",
+            "avatar_url": "https://example.com/brief-avatar.png",
+        }
+    finally:
+        clear_webhook_cache()
 
 
 def test_daemon_runner_kill_switch_pauses_cleanly(tmp_path: Path) -> None:

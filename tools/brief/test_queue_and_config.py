@@ -781,3 +781,59 @@ def test_config_calendar_fields_defaults_normalization_and_clamping(
     swapped = BriefConfig(prep_lead_min_minutes=65, prep_lead_max_minutes=45)
     assert swapped.prep_lead_min_minutes == 65
     assert swapped.prep_lead_max_minutes == 65
+
+
+def test_config_channel_webhook_defaults_and_normalization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("BRIEF_OWNER_EMAILS", raising=False)
+    defaults_cfg = BriefConfig()
+    assert defaults_cfg.use_webhook is True
+    assert defaults_cfg.webhook_name == "BRIEF"
+    assert defaults_cfg.webhook_avatar_url == ""
+
+    # __post_init__ normalizes blank/whitespace names and coerces bool
+    normalized_cfg = BriefConfig(
+        use_webhook=0,  # type: ignore[arg-type]
+        webhook_name="   ",
+        webhook_avatar_url="  https://example.com/brief.png  ",
+    )
+    assert normalized_cfg.use_webhook is False
+    assert normalized_cfg.webhook_name == "BRIEF"
+    assert normalized_cfg.webhook_avatar_url == "https://example.com/brief.png"
+
+    # Legacy TOML without webhook keys keeps defaults
+    legacy_toml = tmp_path / "legacy_channel.toml"
+    legacy_toml.write_text("[channel]\nchannel_id = 123456\n", encoding="utf-8")
+    legacy_cfg = BriefConfig.load(
+        config_path=legacy_toml,
+        state_dir=tmp_path / "s_ch_legacy",
+        memory_dir=tmp_path / "m_ch_legacy",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert legacy_cfg.channel_id == 123456
+    assert legacy_cfg.use_webhook is True
+    assert legacy_cfg.webhook_name == "BRIEF"
+    assert legacy_cfg.webhook_avatar_url == ""
+
+    # Explicit [channel] webhook settings load and normalize cleanly
+    custom_toml = tmp_path / "custom_channel.toml"
+    custom_toml.write_text(
+        "[channel]\n"
+        "channel_id = 987654\n"
+        "use_webhook = false\n"
+        'webhook_name = "  BRIEF Digest  "\n'
+        'webhook_avatar_url = "  https://example.com/avatar.png  "\n',
+        encoding="utf-8",
+    )
+    custom_cfg = BriefConfig.load(
+        config_path=custom_toml,
+        state_dir=tmp_path / "s_ch_custom",
+        memory_dir=tmp_path / "m_ch_custom",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert custom_cfg.channel_id == 987654
+    assert custom_cfg.use_webhook is False
+    assert custom_cfg.webhook_name == "BRIEF Digest"
+    assert custom_cfg.webhook_avatar_url == "https://example.com/avatar.png"
