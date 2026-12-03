@@ -1090,7 +1090,7 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
 
 
 @bot.tree.command(name="voice", description="Join, leave, or check Zero's Gemini Live voice session in #zero-voice")
-@app_commands.describe(action="join, leave, or status (default: join)", model="Optional Live model override (default: gemini-3.8-live)")
+@app_commands.describe(action="join, leave, or status (default: join)", model="Optional Live model override (default: gemini-4-live)")
 async def slash_voice(interaction: discord.Interaction, action: str = "join", model: str = ""):
     ok, err = _check_slash_authorized(interaction, require_home=True)
     if not ok:
