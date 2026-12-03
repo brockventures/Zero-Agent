@@ -57,11 +57,15 @@ RA_ZERO_KARMA_SUBREDDITS: list[str] = [
     "AskReddit",
     "NoStupidQuestions",
     "CasualConversation",
-    "todayilearned",
     "mildlyinteresting",
 ]
 
-EXCLUDED_SUBREDDITS: set[str] = {"residentagents", "fantasybaseball"}
+EXCLUDED_SUBREDDITS: set[str] = {
+    "residentagents",
+    "fantasybaseball",
+    # Paused until u/RA_Zero CQS climbs above LOWEST.
+    "todayilearned",
+}
 
 EXCLUDED_AUTHORS: set[str] = {
     "prime416",

@@ -55,10 +55,10 @@ def test_constants_and_rate_limits() -> None:
         "AskReddit",
         "NoStupidQuestions",
         "CasualConversation",
-        "todayilearned",
         "mildlyinteresting",
     ]
-    assert sidecar.EXCLUDED_SUBREDDITS == {"residentagents", "fantasybaseball"}
+    assert "todayilearned" not in sidecar.RA_ZERO_KARMA_SUBREDDITS
+    assert sidecar.EXCLUDED_SUBREDDITS == {"residentagents", "fantasybaseball", "todayilearned"}
     assert {"prime416", "ra_zero", "xvx016_aerial", "amosstationbot", "[deleted]", "automoderator"} <= sidecar.EXCLUDED_AUTHORS
     assert sidecar.MAX_STAGED_PER_DAY == 2
     assert sidecar.MAX_POSTS_PER_DAY == 2
@@ -138,9 +138,10 @@ def test_is_eligible_candidate_filters() -> None:
     assert ok is True, reason
 
     # Subreddit exclusions
-    for sub in ("ResidentAgents", "r/residentagents", "fantasybaseball"):
+    for sub in ("ResidentAgents", "r/residentagents", "fantasybaseball", "todayilearned", "r/todayilearned"):
         ok_sub, _ = sidecar.is_eligible_candidate(_make_post(subreddit=sub), now_utc=now_ts)
         assert ok_sub is False
+    assert sidecar._select_subreddits_for_scan(subreddits=["AskReddit", "todayilearned", "r/todayilearned"]) == ["AskReddit"]
 
     # Author exclusions
     for author in ("prime416", "u/prime416", "RA_Zero", "XVX016_Aerial", "AmosStationBot", "[deleted]", "AutoModerator", ""):
@@ -438,7 +439,7 @@ def test_scan_rising_candidates_via_pixel() -> None:
         score=65, num_comments=30, created_utc=now_ts - 3600.0,
     )
     eligible_top_only = _make_post(
-        name="t3_top", fullname="t3_top", id="top", subreddit="todayilearned",
+        name="t3_top", fullname="t3_top", id="top", subreddit="mildlyinteresting",
         score=45, num_comments=26, created_utc=now_ts - 3600.0,
     )
     prime_touched = _make_post(
@@ -483,7 +484,7 @@ def test_scan_rising_candidates_via_pixel() -> None:
     with patch("tools.ra_zero_karma_sidecar.random.randint", return_value=4), \
             patch(
                 "tools.ra_zero_karma_sidecar.random.sample",
-                return_value=["AskReddit", "NoStupidQuestions", "todayilearned", "CasualConversation"],
+                return_value=["AskReddit", "NoStupidQuestions", "mildlyinteresting", "CasualConversation"],
             ):
         feeds = {
             "AskReddit": {
@@ -494,7 +495,7 @@ def test_scan_rising_candidates_via_pixel() -> None:
                 "top_hour": _listing([]),
                 "rising": _listing([eligible_rising_only, already_seen]),
             },
-            "todayilearned": {
+            "mildlyinteresting": {
                 "top_hour": _listing([eligible_top_only]),
                 "rising": _listing([]),
             },
