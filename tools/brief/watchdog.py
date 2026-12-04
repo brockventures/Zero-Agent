@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
+import io
 import json
 import logging
 import math
 import os
 import re
 import sqlite3
+import struct
 import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -55,10 +59,12 @@ __all__ = [
     "check_brief_health",
     "clear_webhook_cache",
     "dispatch_brief_discord_message",
+    "generate_brief_avatar_png",
     "main",
     "post_brief_alert",
     "resolve_or_create_brief_webhook",
     "run_watchdog",
+    "set_brief_webhook_avatar",
 ]
 
 
@@ -300,18 +306,190 @@ def _post_discord_webhook_message(
         return False, None
 
 
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    chunk = chunk_type + data
+    return struct.pack(">I", len(data)) + chunk + struct.pack(">I", zlib.crc32(chunk) & 0xFFFFFFFF)
+
+
+def _generate_brief_avatar_png_pure(size: int = 256) -> bytes:
+    """Pure-Python PNG fallback producing a 256x256 dark-slate badge with gold/white 'B' emblem."""
+    slate = (15, 23, 42, 255)
+    gold = (212, 160, 23, 255)
+    white = (248, 250, 252, 255)
+    transparent = (0, 0, 0, 0)
+
+    margin = 12
+    radius = 48
+    border = 5
+    inner_min = margin + border
+    inner_max = size - 1 - margin - border
+
+    def _in_rounded_rect(x: int, y: int, x0: int, y0: int, x1: int, y1: int, r: int) -> bool:
+        if x < x0 or x > x1 or y < y0 or y > y1:
+            return False
+        cx = x0 + r if x < x0 + r else min(x, x1 - r)
+        cy = y0 + r if y < y0 + r else min(y, y1 - r)
+        return (x - cx) ** 2 + (y - cy) ** 2 <= r * r
+
+    rows = bytearray()
+    for y in range(size):
+        rows.append(0)
+        for x in range(size):
+            if not _in_rounded_rect(x, y, margin, margin, size - 1 - margin, size - 1 - margin, radius):
+                rgba = transparent
+            elif (
+                not _in_rounded_rect(
+                    x, y, inner_min, inner_min, inner_max, inner_max, max(8, radius - border)
+                )
+                or _in_rounded_rect(x, y, 72, 60, 92, 196, 6)
+            ):
+                rgba = gold
+            elif (
+                _in_rounded_rect(x, y, 88, 60, 172, 129, 32)
+                and not _in_rounded_rect(x, y, 108, 80, 150, 109, 14)
+            ) or (
+                _in_rounded_rect(x, y, 88, 123, 180, 196, 36)
+                and not _in_rounded_rect(x, y, 108, 143, 158, 176, 16)
+            ):
+                rgba = white
+            else:
+                rgba = slate
+            rows.extend(rgba)
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(rows), level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def generate_brief_avatar_png() -> bytes:
+    """Generate a crisp 256x256 minimalist dark-slate BRIEF badge PNG with gold/white emblem."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return _generate_brief_avatar_png_pure(256)
+
+    scale = 2
+    canvas_size = 256 * scale
+    slate = (15, 23, 42, 255)
+    gold = (212, 160, 23, 255)
+    white = (248, 250, 252, 255)
+
+    img = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    # Outer dark-slate rounded badge with subtle gold perimeter accent.
+    draw.rounded_rectangle(
+        [24, 24, canvas_size - 24, canvas_size - 24],
+        radius=96,
+        fill=slate,
+        outline=gold,
+        width=10,
+    )
+    # Geometric 'B' emblem: white bowls + crisp gold left spine.
+    draw.rounded_rectangle([176, 120, 344, 258], radius=66, fill=white)
+    draw.rounded_rectangle([176, 246, 360, 392], radius=72, fill=white)
+    draw.rounded_rectangle([208, 160, 300, 218], radius=26, fill=slate)
+    draw.rounded_rectangle([208, 286, 316, 352], radius=32, fill=slate)
+    draw.rounded_rectangle([144, 120, 188, 392], radius=12, fill=gold)
+
+    final_img = img.resize((256, 256), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    final_img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _extract_webhook_id_from_url(webhook_url: str) -> str | None:
+    parsed = urllib.parse.urlsplit(str(webhook_url or "").strip())
+    parts = [part for part in parsed.path.split("/") if part]
+    if "webhooks" not in parts:
+        return None
+    idx = parts.index("webhooks")
+    if idx + 1 >= len(parts):
+        return None
+    webhook_id = parts[idx + 1].strip()
+    return webhook_id or None
+
+
+def set_brief_webhook_avatar(
+    channel_id: int,
+    image_bytes: bytes | None = None,
+    *,
+    secrets_path: Path | str | None = DEFAULT_SECRETS_PATH,
+    webhook_name: str = "BRIEF",
+    timeout: float = 15.0,
+) -> bool:
+    """Resolve the channel's BRIEF webhook and PATCH its avatar via Bot auth."""
+    bot_token = _resolve_discord_bot_token(secrets_path=secrets_path)
+    if not bot_token:
+        logger.warning("DISCORD_BOT_TOKEN not configured; cannot update BRIEF webhook avatar.")
+        return False
+
+    webhook_url = resolve_or_create_brief_webhook(
+        channel_id,
+        bot_token=bot_token,
+        webhook_name=webhook_name,
+        secrets_path=secrets_path,
+        timeout=timeout,
+    )
+    if not webhook_url:
+        return False
+
+    webhook_id = _extract_webhook_id_from_url(webhook_url)
+    if not webhook_id:
+        logger.warning("Could not extract webhook_id from resolved BRIEF webhook URL.")
+        return False
+
+    png_bytes = generate_brief_avatar_png() if image_bytes is None else bytes(image_bytes)
+    if not png_bytes:
+        logger.warning("Empty avatar image bytes; skipping BRIEF webhook avatar update.")
+        return False
+
+    encoded = base64.b64encode(png_bytes).decode("ascii")
+    patch_url = f"{_DISCORD_API_BASE}/webhooks/{webhook_id}"
+    body = json.dumps({"avatar": f"data:image/png;base64,{encoded}"}).encode("utf-8")
+    req = urllib.request.Request(
+        patch_url,
+        data=body,
+        headers={
+            "Authorization": f"Bot {bot_token}",
+            "Content-Type": "application/json",
+            "User-Agent": _DISCORD_USER_AGENT,
+        },
+        method="PATCH",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+        return True
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, TimeoutError) as exc:
+        logger.warning("Failed to update BRIEF webhook avatar for webhook %s: %s", webhook_id, exc)
+        return False
+
+
 def _post_discord_bot_message(
     channel_id: int,
     content: str,
     *,
     bot_token: str,
+    embeds: Sequence[Mapping[str, Any]] | None = None,
     timeout: float = 15.0,
 ) -> bool:
     if not bot_token:
         logger.warning("DISCORD_BOT_TOKEN not configured; cannot deliver BRIEF message.")
         return False
     url = f"{_DISCORD_API_BASE}/channels/{int(channel_id)}/messages"
-    body = json.dumps({"content": content}).encode("utf-8")
+    embed_list = [dict(e) for e in embeds] if embeds else []
+    payload: dict[str, Any] = {}
+    if content or not embed_list:
+        payload["content"] = content
+    if embed_list:
+        payload["embeds"] = embed_list
+    body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=body,
@@ -339,6 +517,7 @@ def dispatch_brief_discord_message(
     use_webhook: bool = True,
     webhook_name: str = "BRIEF",
     webhook_avatar_url: str = "",
+    embeds: Sequence[Mapping[str, Any]] | None = None,
     timeout: float = 15.0,
 ) -> bool:
     """Post a message to #brief via dedicated webhook with bot-token fallback."""
@@ -348,15 +527,20 @@ def dispatch_brief_discord_message(
             channel_id,
             content,
             bot_token=bot_token,
+            embeds=embeds,
             timeout=timeout,
         )
 
     clean_name = str(webhook_name or "").strip() or "BRIEF"
     clean_avatar = str(webhook_avatar_url or "").strip()
+    embed_list = [dict(e) for e in embeds] if embeds else []
     payload: dict[str, Any] = {
-        "content": content,
         "username": clean_name,
     }
+    if content or not embed_list:
+        payload["content"] = content
+    if embed_list:
+        payload["embeds"] = embed_list
     if clean_avatar:
         payload["avatar_url"] = clean_avatar
 
@@ -414,6 +598,7 @@ def dispatch_brief_discord_message(
         channel_id,
         content,
         bot_token=bot_token,
+        embeds=embeds,
         timeout=timeout,
     )
 

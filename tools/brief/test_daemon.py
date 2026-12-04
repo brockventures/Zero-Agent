@@ -25,8 +25,12 @@ from tools.brief.config import (
     write_receipt_spool_atomic,
 )
 from tools.brief.daemon import (
+    BRIEF_EMBED_COLORS,
     BriefDaemonRunner,
     BriefDeliveryGate,
+    _format_discord_message,
+    build_brief_discord_embed,
+    classify_brief_category,
     deferred_deliveries_path,
     delivery_budget_path,
     drain_outbox_spool,
@@ -493,7 +497,12 @@ def test_delivery_gate_daily_proactive_cap_and_live_discord_post(
         assert webhook_posts[0]["url"] == "https://discord.com/api/v10/webhooks/wh-daemon-1/wh-daemon-tok-1?wait=true"
         assert "authorization" not in webhook_posts[0]["headers"]
         assert webhook_posts[0]["body"]["username"] == "BRIEF"
-        assert "<https://example.com/1>" in webhook_posts[0]["body"]["content"]
+        assert "content" not in webhook_posts[0]["body"]
+        assert len(webhook_posts[0]["body"]["embeds"]) == 1
+        assert "<https://example.com/1>" in webhook_posts[0]["body"]["embeds"][0]["description"]
+        assert webhook_posts[0]["body"]["embeds"][0]["color"] == BRIEF_EMBED_COLORS["BRIEF"]
+        assert webhook_posts[0]["body"]["embeds"][0]["footer"]["text"] == "BRIEF \u2022 Nov 24, 10:00 AM PT"
+        assert webhook_posts[2]["body"]["embeds"][0]["color"] == BRIEF_EMBED_COLORS["Urgent"]
 
         # Budget is tracked per PT day and resets next day (still using cached webhook).
         budget_json = json.loads(delivery_budget_path(cfg).read_text(encoding="utf-8"))
@@ -1903,4 +1912,165 @@ def test_daemon_run_timers_passes_calendar_client_and_evening_radar_idempotency(
     degraded_res = runner_no_client._run_timers(_pt_ts(2026, 11, 26, 18, 5))
     assert degraded_res["morning_brief"] is not None
     assert degraded_res["evening_radar"] is not None
+
+
+def test_format_discord_message_cleans_backtick_timestamps_and_preserves_code() -> None:
+    raw = (
+        "Meeting at `8:05am`, pickup at `5pm`, and dentist at `8:00 AM PT`.\n"
+        "Window `8:30am - 9:15am PT` or `14:30`.\n"
+        "Keep `intake/gmail/t1`, `python3 tools/brief/cli.py --port 8080`, "
+        "`localhost:8080`, `500`, and https://example.com/path.\n"
+        "```\n`8:05am`\n```"
+    )
+    formatted = _format_discord_message(raw)
+    assert "**8:05am**" in formatted
+    assert "**5pm**" in formatted
+    assert "**8:00 AM**" in formatted
+    assert "8:00 AM PT" not in formatted
+    assert "**8:30am - 9:15am**" in formatted
+    assert "**14:30**" in formatted
+    assert "`intake/gmail/t1`" in formatted
+    assert "`python3 tools/brief/cli.py --port 8080`" in formatted
+    assert "`localhost:8080`" in formatted
+    assert "`500`" in formatted
+    assert "<https://example.com/path>" in formatted
+    assert "```\n`8:05am`\n```" in formatted
+
+
+def test_classify_brief_category_and_build_embed_structure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Category / accent color mapping across all 7 categories.
+    assert classify_brief_category("Action needed", urgent=True) == ("Urgent", 0xEF4444)
+    assert classify_brief_category(
+        "Prep for standup",
+        tag="intake/calendar/ev-1",
+        event={"source": "calendar", "external_id": "prep:ev-1:2026-12-03"},
+    ) == ("Urgent", 0xEF4444)
+    assert classify_brief_category(
+        "Morning brief with Amazon delivery and school dropoff",
+        tag="timer/morning-brief",
+    ) == ("Morning Brief", 0xD4A017)
+    assert classify_brief_category(
+        "Your Amazon package was delivered to porch",
+        tag="intake/gmail/pkg-1",
+    ) == ("Deliveries", 0x14B8A6)
+    assert classify_brief_category(
+        "Konstella: Early dismissal Friday at 1:30 PM",
+        tag="intake/gmail/school-1",
+    ) == ("School & Family", 0xF59E0B)
+    assert classify_brief_category(
+        "Evening Radar",
+        tag="timer/evening-radar",
+    ) == ("Tasks & Radar", 0xF97316)
+    assert classify_brief_category(
+        "Daily Review",
+        tag="internal/review",
+    ) == ("Tasks & Radar", 0xF97316)
+    assert classify_brief_category(
+        "TASK: Follow up on permit",
+        tag="intake/gmail/t1",
+        kind="task",
+    ) == ("Tasks & Radar", 0xF97316)
+    assert classify_brief_category(
+        "Note from neighbor regarding follow-ups in order to plan BBQ",
+        tag="intake/gmail/t2",
+    ) == ("Inbox", 0x8B5CF6)
+    assert classify_brief_category(
+        "Here is your requested summary.",
+        tag="intake/discord/brief",
+    ) == ("BRIEF", 0x3B82F6)
+
+    # 2. Heading promotion and PT footer formatting.
+    t_pt = _pt_ts(2026, 12, 3, 9, 5)
+    mb_embed = build_brief_discord_embed(
+        "## Morning Brief — Thu Dec 3\n\n- **8:05am** School dropoff",
+        tag="timer/morning-brief",
+        now=t_pt,
+    )
+    assert mb_embed["title"] == "Morning Brief — Thu Dec 3"
+    assert mb_embed["description"] == "- **8:05am** School dropoff"
+    assert mb_embed["color"] == 0xD4A017
+    assert mb_embed["footer"] == {"text": "BRIEF \u2022 Dec 3, 9:05 AM PT"}
+
+    bold_embed = build_brief_discord_embed(
+        "**Wealthfront Login Alert**\nNew sign-in detected.",
+        tag="intake/gmail/sec-1",
+        now=t_pt,
+    )
+    assert bold_embed["title"] == "Wealthfront Login Alert"
+    assert bold_embed["description"] == "New sign-in detected."
+    assert bold_embed["color"] == 0x8B5CF6
+
+    inline_bold_embed = build_brief_discord_embed(
+        "**Item 1** and **Item 2**\nDetails here.",
+        tag="intake/gmail/msg-1",
+        now=t_pt,
+    )
+    assert inline_bold_embed["title"] == "Inbox"
+    assert inline_bold_embed["description"] == "**Item 1** and **Item 2**\nDetails here."
+
+    long_heading = "# " + ("A" * 300) + "\n" + ("B" * 4200)
+    capped_embed = build_brief_discord_embed(long_heading, now=t_pt)
+    assert len(capped_embed["title"]) == 256
+    assert capped_embed["title"].endswith("...")
+    assert len(capped_embed["description"]) == 4096
+    assert capped_embed["description"].endswith("...")
+
+    # 3. Live deferred flush also dispatches color-coded embed via webhook.
+    clear_webhook_cache()
+    monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "flush-test-token")
+    posted: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(self._payload).encode("utf-8")
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+        del timeout
+        if req.get_method() == "GET":
+            return _FakeResp([{"id": "wh-fl", "type": 1, "name": "BRIEF", "token": "tok-fl"}])
+        posted.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp({"id": "msg-fl"})
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    try:
+        cfg = _make_cfg(tmp_path / "flush_live", dry_run=False, max_proactive=5)
+        gate = BriefDeliveryGate(cfg)
+        night_ts = _pt_ts(2026, 12, 2, 23, 30)
+        morning_ts = _pt_ts(2026, 12, 3, 7, 15)
+        defer_res = gate.deliver(
+            "## Package Shipped\nArriving at `5pm` via UPS.",
+            tag="intake/gmail/pkg-99",
+            event={"id": 99, "source": "gmail", "sender": "ship@example.com"},
+            now=night_ts,
+        )
+        assert defer_res["status"] == "deferred_quiet_hours"
+        assert posted == []
+
+        flush_res = gate.flush_deferred(now=morning_ts)
+        assert flush_res["flushed"] == 1
+        assert len(posted) == 1
+        assert "content" not in posted[0]
+        assert posted[0]["embeds"] == [
+            {
+                "title": "Package Shipped",
+                "description": "Arriving at **5pm** via UPS.",
+                "color": 0x14B8A6,
+                "footer": {"text": "BRIEF \u2022 Dec 3, 7:15 AM PT"},
+            }
+        ]
+    finally:
+        clear_webhook_cache()
 

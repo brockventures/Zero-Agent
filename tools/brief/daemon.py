@@ -71,6 +71,42 @@ _DAILY_REVIEW_HOUR_PT = 18
 _EVENING_RADAR_HOUR_PT = 18
 _NO_GATE_STORE = object()
 
+BRIEF_EMBED_COLORS: dict[str, int] = {
+    "Urgent": 0xEF4444,
+    "Morning Brief": 0xD4A017,
+    "Deliveries": 0x14B8A6,
+    "School & Family": 0xF59E0B,
+    "Tasks & Radar": 0xF97316,
+    "Inbox": 0x8B5CF6,
+    "BRIEF": 0x3B82F6,
+}
+
+_TIME_ATOM = (
+    r"(?:(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*(?:[ap]\.?m\.?)"
+    r"|(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*(?:[ap]\.?m\.?))?)"
+)
+_BACKTICK_TIME_INNER_RE = re.compile(
+    rf"^\s*({_TIME_ATOM}(?:\s*[-–—]\s*{_TIME_ATOM})?)(?:\s+(?:PT|PST|PDT))?\s*$",
+    re.IGNORECASE,
+)
+_BACKTICK_OR_FENCE_RE = re.compile(r"```[\s\S]*?```|(?<!`)`([^`\n]+)`(?!`)")
+_MD_HEADING_LINE_RE = re.compile(r"^#{1,3}\s+(.+?)\s*$")
+_STANDALONE_BOLD_LINE_RE = re.compile(r"^\*\*([^*]+(?:\*(?!\*)[^*]+)*)\*\*$")
+_DELIVERY_SIGNAL_RE = re.compile(
+    r"(?<![-\w])(?:"
+    r"shipping|shipped|delivery|delivered|out for delivery|amazon|ups|fedex|usps|dhl|ontrac"
+    r"|package|parcel|shipment|tracking\s+(?:number|#|link|info|id)"
+    r"|your\s+order|order\s+(?:confirmed|placed|shipped|delivered|#\d+)"
+    r")(?![-\w])",
+    re.IGNORECASE,
+)
+_SCHOOL_FAMILY_RE = re.compile(
+    r"(?<![-\w])(?:"
+    r"konstella|famly|rcsdk8|school|pto|pta|classroom|dismissal|preschool|elementary|daycare|family"
+    r")(?![-\w])",
+    re.IGNORECASE,
+)
+
 _IGNORE_PREFIX_RE = re.compile(
     r"^(?:\*{0,2})(?:IGNORED?|\[NO_REPLY\]|NO_REPLY)(?:\*{0,2})(?:[:\s\-!.(]|$)",
     re.IGNORECASE,
@@ -231,6 +267,21 @@ def should_deliver_response(response_text: str) -> tuple[bool, str]:
     return True, "summary"
 
 
+def _replace_backtick_timestamps(text: str) -> str:
+    """Convert backtick-wrapped clock timestamps (`8:05am`, `8:00 AM PT`) to bold (`**8:05am**`)."""
+
+    def _sub(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        if inner is None:
+            return match.group(0)
+        time_match = _BACKTICK_TIME_INNER_RE.match(inner)
+        if not time_match:
+            return match.group(0)
+        return f"**{time_match.group(1).strip()}**"
+
+    return _BACKTICK_OR_FENCE_RE.sub(_sub, text)
+
+
 def _format_discord_message(response_text: str, max_chars: int = _MAX_DISCORD_CHARS) -> str:
     text = str(response_text or "").strip()
     if text.startswith("{") and text.endswith("}"):
@@ -247,10 +298,148 @@ def _format_discord_message(response_text: str, max_chars: int = _MAX_DISCORD_CH
                 prefix = f"{prefix} `{session}`"
             text = f"{prefix} {summary}".strip()
 
-    wrapped = _wrap_urls_in_angles(text)
+    cleaned = _replace_backtick_timestamps(text)
+    wrapped = _wrap_urls_in_angles(cleaned)
     if len(wrapped) <= max_chars:
         return wrapped
     return wrapped[: max_chars - 3].rstrip() + "..."
+
+
+def _truncate_embed_text(text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return text
+    if max_len <= 3:
+        return text[:max_len]
+    return text[: max_len - 3].rstrip() + "..."
+
+
+def classify_brief_category(
+    response_text: str,
+    *,
+    tag: str = "",
+    event: Mapping[str, Any] | None = None,
+    kind: str = "",
+    urgent: bool = False,
+) -> tuple[str, int]:
+    """Classify a BRIEF message into `(category_label, discord_embed_color)`."""
+    ev = event or {}
+    clean_tag = str(tag or "").strip().lower()
+    clean_kind = str(kind or "").strip().lower()
+    source = str(ev.get("source") or "").strip().lower()
+    sender = str(ev.get("sender") or "").strip().lower()
+    body = str(ev.get("body") or "").strip().lower()
+    external_id = str(ev.get("external_id") or "").strip().lower()
+    text_lower = str(response_text or "").strip().lower()
+
+    is_prep = bool(
+        external_id.startswith("prep:")
+        or "[prep reminder" in body
+        or ev.get("imminent") is True
+        or clean_tag.startswith("timer/prep")
+        or (
+            clean_tag.startswith("intake/calendar/")
+            and any(
+                tok in text_lower or tok in body
+                for tok in ("prep", "starts in", "starting in")
+            )
+        )
+    )
+    if urgent or is_prep:
+        return ("Urgent", BRIEF_EMBED_COLORS["Urgent"])
+
+    if (
+        clean_tag.startswith("timer/morning-brief")
+        or str(ev.get("type") or "").strip().lower() == "morning_brief"
+    ):
+        return ("Morning Brief", BRIEF_EMBED_COLORS["Morning Brief"])
+
+    if (
+        clean_tag == "internal/review"
+        or clean_tag.startswith(("internal/review/", "timer/evening-radar"))
+        or str(ev.get("type") or "").strip().lower() in {"evening_radar", "daily_review"}
+    ):
+        return ("Tasks & Radar", BRIEF_EMBED_COLORS["Tasks & Radar"])
+
+    if _is_response_urgent(response_text, urgent=False):
+        return ("Urgent", BRIEF_EMBED_COLORS["Urgent"])
+
+    combined = "\n".join(part for part in (clean_tag, sender, body, text_lower) if part)
+    if _DELIVERY_SIGNAL_RE.search(combined):
+        return ("Deliveries", BRIEF_EMBED_COLORS["Deliveries"])
+
+    if _SCHOOL_FAMILY_RE.search(combined):
+        return ("School & Family", BRIEF_EMBED_COLORS["School & Family"])
+
+    if clean_kind == "task":
+        return ("Tasks & Radar", BRIEF_EMBED_COLORS["Tasks & Radar"])
+
+    if clean_tag.startswith("intake/gmail/") or source == "gmail":
+        return ("Inbox", BRIEF_EMBED_COLORS["Inbox"])
+
+    return ("BRIEF", BRIEF_EMBED_COLORS["BRIEF"])
+
+
+def build_brief_discord_embed(
+    formatted_text: str,
+    *,
+    tag: str = "",
+    event: Mapping[str, Any] | None = None,
+    kind: str = "",
+    urgent: bool = False,
+    tz_name: str = "America/Los_Angeles",
+    now: float | datetime | None = None,
+) -> dict[str, Any]:
+    """Build a category color-coded Discord embed card with PT footer."""
+    category_label, color = classify_brief_category(
+        formatted_text,
+        tag=tag,
+        event=event,
+        kind=kind,
+        urgent=urgent,
+    )
+
+    raw_text = str(formatted_text or "").strip()
+    lines = raw_text.splitlines()
+    first_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if line.strip():
+            first_idx = idx
+            break
+
+    title = category_label
+    description = raw_text
+
+    if first_idx is not None:
+        first_line = lines[first_idx].strip()
+        heading_match = _MD_HEADING_LINE_RE.match(first_line)
+        bold_match = _STANDALONE_BOLD_LINE_RE.match(first_line)
+        extracted_title: str | None = None
+        if heading_match:
+            candidate = heading_match.group(1).strip()
+            inner_bold = _STANDALONE_BOLD_LINE_RE.match(candidate)
+            if inner_bold:
+                candidate = inner_bold.group(1).strip()
+            if candidate:
+                extracted_title = candidate
+        elif bold_match:
+            candidate = bold_match.group(1).strip()
+            if candidate:
+                extracted_title = candidate
+
+        if extracted_title is not None:
+            title = extracted_title
+            description = "\n".join(lines[first_idx + 1 :]).strip()
+
+    dt = _resolve_tz_datetime(now, tz_name=tz_name)
+    tz_label = "PT" if tz_name == "America/Los_Angeles" else (dt.tzname() or "PT")
+    footer_text = f"BRIEF \u2022 {dt.strftime('%b %-d, %-I:%M %p')} {tz_label}"
+
+    return {
+        "title": _truncate_embed_text(title, 256),
+        "description": _truncate_embed_text(description, 4096),
+        "color": color,
+        "footer": {"text": footer_text},
+    }
 
 
 def _is_response_urgent(
@@ -505,18 +694,25 @@ class BriefDeliveryGate:
     def _save_deferred_unlocked(self, items: list[dict[str, Any]]) -> None:
         _atomic_write_json(deferred_deliveries_path(self.config), {"items": items})
 
-    def _dispatch_discord(self, content: str) -> bool:
+    def _dispatch_discord(
+        self,
+        content: str,
+        *,
+        embeds: Sequence[Mapping[str, Any]] | None = None,
+    ) -> bool:
         if self._post_fn is not None:
             return bool(self._post_fn(int(self.config.channel_id), content))
         if self.config.dry_run:
             return True
+        dispatch_content = "" if embeds else content
         return dispatch_brief_discord_message(
             int(self.config.channel_id),
-            content,
+            dispatch_content,
             secrets_path=self.secrets_path,
             use_webhook=self.config.use_webhook,
             webhook_name=self.config.webhook_name,
             webhook_avatar_url=self.config.webhook_avatar_url,
+            embeds=embeds,
             timeout=self.timeout,
         )
 
@@ -589,6 +785,9 @@ class BriefDeliveryGate:
                             "tag": tag,
                             "event_id": (event or {}).get("id"),
                             "source": event_source,
+                            "sender": str((event or {}).get("sender") or ""),
+                            "external_id": str((event or {}).get("external_id") or ""),
+                            "urgent": bool(is_urgent),
                             "content": formatted,
                             "queued_at": now_ts,
                             "queued_at_pt": _format_pt_timestamp(
@@ -622,7 +821,16 @@ class BriefDeliveryGate:
                     "budget_limit": limit,
                 }
 
-            sent = self._dispatch_discord(formatted)
+            embed = build_brief_discord_embed(
+                formatted,
+                tag=tag,
+                event=event,
+                kind=kind,
+                urgent=is_urgent,
+                tz_name=self.config.timezone,
+                now=now_ts,
+            )
+            sent = self._dispatch_discord(formatted, embeds=[embed])
             if not sent:
                 return {
                     "delivered": False,
@@ -688,11 +896,28 @@ class BriefDeliveryGate:
                     remaining.extend(items[idx:])
                     break
 
-                content = _wrap_urls_in_angles(str(item.get("content") or "").strip())
+                content = _wrap_urls_in_angles(
+                    _replace_backtick_timestamps(str(item.get("content") or "").strip())
+                )
                 if not content:
                     continue
 
-                if not self._dispatch_discord(content):
+                deferred_event: dict[str, Any] = {
+                    "id": item.get("event_id"),
+                    "source": item.get("source"),
+                    "sender": item.get("sender"),
+                    "external_id": item.get("external_id"),
+                }
+                embed = build_brief_discord_embed(
+                    content,
+                    tag=str(item.get("tag") or ""),
+                    event=deferred_event,
+                    kind=str(item.get("kind") or ""),
+                    urgent=bool(item.get("urgent", False)),
+                    tz_name=self.config.timezone,
+                    now=now_ts,
+                )
+                if not self._dispatch_discord(content, embeds=[embed]):
                     failed += 1
                     stopped_reason = "send_failed"
                     remaining.extend(items[idx:])
@@ -812,7 +1037,16 @@ def drain_outbox_spool(
                     _archive_spool_file(entry, archive_dir)
                     summary["archived"] += 1
                     continue
-                if not delivery_gate._dispatch_discord(formatted):
+                alert_embed = build_brief_discord_embed(
+                    formatted,
+                    tag=tag or "internal/alert",
+                    event=event,
+                    kind="alert",
+                    urgent=True,
+                    tz_name=delivery_gate.config.timezone,
+                    now=now,
+                )
+                if not delivery_gate._dispatch_discord(formatted, embeds=[alert_embed]):
                     summary["errors"].append(f"{entry.name}: alert dispatch failed")
                     continue
                 summary["delivered"] += 1
@@ -1134,6 +1368,7 @@ class BriefDaemonRunner:
             "source": outcome.get("source"),
         }
         for key in (
+            "external_id",
             "sender",
             "trusted",
             "body",
@@ -1151,6 +1386,7 @@ class BriefDaemonRunner:
             and (
                 "sender" not in event_dict
                 or "trusted" not in event_dict
+                or "external_id" not in event_dict
                 or (
                     str(event_dict.get("source") or "").strip().lower() == "calendar"
                     and "body" not in event_dict
@@ -1168,13 +1404,14 @@ class BriefDaemonRunner:
                 try:
                     with self.queue._tx() as conn:
                         fetched = conn.execute(
-                            "SELECT id, source, sender, trusted, body FROM events WHERE id = ?",
+                            "SELECT id, source, external_id, sender, trusted, body FROM events WHERE id = ?",
                             (int(ev_id),),
                         ).fetchone()
                     if fetched is not None:
                         row = {
                             "id": fetched["id"],
                             "source": fetched["source"],
+                            "external_id": fetched["external_id"],
                             "sender": fetched["sender"],
                             "trusted": bool(fetched["trusted"]),
                             "body": fetched["body"],
@@ -1182,7 +1419,7 @@ class BriefDaemonRunner:
                 except Exception:  # noqa: BLE001
                     row = None
             if isinstance(row, Mapping):
-                for key in ("source", "sender", "trusted", "body"):
+                for key in ("source", "external_id", "sender", "trusted", "body"):
                     if key not in event_dict and row.get(key) is not None:
                         event_dict[key] = row.get(key)
         return event_dict

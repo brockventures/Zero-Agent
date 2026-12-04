@@ -24,12 +24,15 @@ from tools.brief.config import (
 )
 from tools.brief.queue import BriefQueue
 from tools.brief.watchdog import (
+    _generate_brief_avatar_png_pure,
     check_brief_health,
     clear_webhook_cache,
     dispatch_brief_discord_message,
+    generate_brief_avatar_png,
     post_brief_alert,
     resolve_or_create_brief_webhook,
     run_watchdog,
+    set_brief_webhook_avatar,
 )
 
 
@@ -1839,4 +1842,166 @@ def test_cli_evening_radar_and_timer_runner_subcommands(
     assert rc_tr == 0
     tr_out = json.loads(capsys.readouterr().out)
     assert tr_out["evening_radar"] is not None
+
+
+def test_dispatch_brief_discord_message_embeds_webhook_and_bot_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import urllib.error
+
+    clear_webhook_cache()
+    monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "embed-bot-token")
+
+    class _FakeResp:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(self._payload).encode("utf-8")
+
+    sample_embed = {
+        "title": "Morning Brief",
+        "description": "Today starts at **8:05am**.",
+        "color": 0xD4A017,
+        "footer": {"text": "BRIEF \u2022 Dec 3, 7:00 AM PT"},
+    }
+
+    try:
+        # 1. Webhook dispatch with embeds and empty content omits "content" key.
+        wh_requests: list[tuple[str, str, dict[str, Any] | None]] = []
+
+        def _urlopen_wh(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            wh_requests.append((req.get_method(), req.full_url, body))
+            if req.get_method() == "GET":
+                return _FakeResp([{"id": "wh-emb-1", "type": 1, "name": "BRIEF", "token": "tok-emb-1"}])
+            return _FakeResp({"id": "msg-emb-1"})
+
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_wh)
+        assert dispatch_brief_discord_message(
+            54321,
+            "",
+            secrets_path=None,
+            embeds=[sample_embed],
+        ) is True
+        assert wh_requests[-1][0] == "POST"
+        assert wh_requests[-1][2] == {
+            "username": "BRIEF",
+            "embeds": [sample_embed],
+        }
+
+        # Webhook dispatch with non-empty content + embeds includes both.
+        assert dispatch_brief_discord_message(
+            54321,
+            "Heads up",
+            secrets_path=None,
+            embeds=[sample_embed],
+        ) is True
+        assert wh_requests[-1][2] == {
+            "username": "BRIEF",
+            "content": "Heads up",
+            "embeds": [sample_embed],
+        }
+
+        # 2. Bot-token fallback (403 on webhook list) forwards embeds and omits blank content.
+        clear_webhook_cache()
+        fb_requests: list[tuple[str, str, dict[str, str], dict[str, Any] | None]] = []
+
+        def _urlopen_fb(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            headers = {k.lower(): v for k, v in req.header_items()}
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            fb_requests.append((req.get_method(), req.full_url, headers, body))
+            if req.get_method() == "GET":
+                raise urllib.error.HTTPError(
+                    req.full_url, 403, "Forbidden", {}, io.BytesIO(b"{}")
+                )
+            return _FakeResp({"id": "msg-bot-emb"})
+
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_fb)
+        assert dispatch_brief_discord_message(
+            54321,
+            "",
+            secrets_path=None,
+            embeds=[sample_embed],
+        ) is True
+        assert fb_requests[-1][1] == "https://discord.com/api/v10/channels/54321/messages"
+        assert fb_requests[-1][2]["authorization"] == "Bot embed-bot-token"
+        assert fb_requests[-1][3] == {"embeds": [sample_embed]}
+    finally:
+        clear_webhook_cache()
+
+
+def test_generate_brief_avatar_png_and_set_brief_webhook_avatar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    import struct
+
+    clear_webhook_cache()
+    monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
+
+    # 1. Both Pillow-backed and pure-Python PNG generators produce valid 256x256 PNGs.
+    for png_bytes in (generate_brief_avatar_png(), _generate_brief_avatar_png_pure()):
+        assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        ihdr_len = struct.unpack(">I", png_bytes[8:12])[0]
+        assert ihdr_len == 13
+        assert png_bytes[12:16] == b"IHDR"
+        width, height = struct.unpack(">II", png_bytes[16:24])
+        assert (width, height) == (256, 256)
+
+    # 2. Missing bot token returns False cleanly without network calls.
+    monkeypatch.delenv("DISCORD_BOT_TOKEN", raising=False)
+    assert set_brief_webhook_avatar(12345, secrets_path=None) is False
+
+    # 3. Valid bot token resolves webhook_id and PATCHes /webhooks/{id} with base64 data URI.
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "avatar-bot-token")
+    requests_made: list[tuple[str, str, dict[str, str], dict[str, Any] | None]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(self._payload).encode("utf-8")
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+        del timeout
+        headers = {k.lower(): v for k, v in req.header_items()}
+        body = json.loads(req.data.decode("utf-8")) if req.data else None
+        requests_made.append((req.get_method(), req.full_url, headers, body))
+        if req.get_method() == "GET":
+            return _FakeResp([{"id": "987654321", "type": 1, "name": "BRIEF", "token": "tok-av"}])
+        return _FakeResp({"id": "987654321", "avatar": "hash-abc"})
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    try:
+        assert set_brief_webhook_avatar(12345, secrets_path=None) is True
+        assert len(requests_made) == 2
+        patch_method, patch_url, patch_headers, patch_body = requests_made[1]
+        assert patch_method == "PATCH"
+        assert patch_url == "https://discord.com/api/v10/webhooks/987654321"
+        assert patch_headers["authorization"] == "Bot avatar-bot-token"
+        assert isinstance(patch_body, dict)
+        avatar_uri = patch_body["avatar"]
+        assert avatar_uri.startswith("data:image/png;base64,")
+        decoded = base64.b64decode(avatar_uri.split(",", 1)[1])
+        assert decoded.startswith(b"\x89PNG\r\n\x1a\n")
+    finally:
+        clear_webhook_cache()
 
