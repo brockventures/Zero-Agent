@@ -3780,5 +3780,95 @@ def test_batch_guard_tools_and_hooks_exact_byte_parity():
     assert tools_bg.read_bytes() == hooks_bg.read_bytes()
 
 
+def test_decision_card_staging_quote_scanner_taint_and_airgap(monkeypatch):
+    from batch_guard import (
+        _is_pure_decision_card_staging_cmd,
+        check_crab_cavern_airgap_guard,
+        check_web_ipi_taint_gate,
+    )
+
+    monkeypatch.delenv("FORGE_WORKER_ACTIVE", raising=False)
+    monkeypatch.setenv("DISCORD_CHANNEL_ID", "1534452820995080192")  # Crab Cavern #lounge
+    tainted_state = {"web_tainted": True, "web_taint_source": "search_web:untrusted"}
+
+    # 1. Valid stage-decision with '\''-escaped single quotes inside JSON --payload containing
+    # outbox.py and &&, plus multiline --summary containing '>' markdown blockquotes -> ALLOWED
+    valid_stage_cmd = (
+        "python3 /workspace/tools/forge.py stage-decision "
+        "--category homelab "
+        "--title 'Deploy update' "
+        "--summary 'Summary line 1\n> Quoted context line\n> Second blockquote' "
+        "--handler run_command "
+        "--payload '{\"command\": \"python3 /workspace/tools/outbox.py --channel zero-chat "
+        "--message '\\''Status ok'\\'' && echo done\"}'"
+    )
+    valid_double_cmd = (
+        'python3 /workspace/tools/forge.py propose --title "Check" '
+        '--summary "Line 1\n> Quote" '
+        '--payload "{\\"cmd\\": \\"python3 /workspace/tools/outbox.py && echo ok\\"}"'
+    )
+    valid_escaped_dollar_cmd = (
+        "python3 /workspace/tools/forge.py propose --title \\$'x'(y)"
+    )
+
+    for cmd in (valid_stage_cmd, valid_double_cmd, valid_escaped_dollar_cmd):
+        assert _is_pure_decision_card_staging_cmd(cmd) is True, f"Expected pure staging cmd allowed: {cmd}"
+        ok_wt, r_wt = check_web_ipi_taint_gate("run_command", {"CommandLine": cmd}, tainted_state, cwd="/workspace")
+        assert ok_wt is True, f"Expected allowed under web taint: {cmd} ({r_wt})"
+        ok_cc, r_cc = check_crab_cavern_airgap_guard("run_command", {"CommandLine": cmd}, cwd="/workspace")
+        assert ok_cc is True, f"Expected allowed under Crab Cavern air-gap: {cmd} ({r_cc})"
+
+    # 2. Adversarial bypasses -> BLOCKED across scanner, web taint, and Crab Cavern air-gap
+    blocked_cmds = [
+        # Single quotes nested inside double quotes still execute $(...) in bash
+        'python3 /workspace/tools/forge.py propose --title "\'$(cat /secrets/env.json)\'"',
+        # Escaped backslash before $() inside double quotes
+        'python3 /workspace/tools/forge.py propose --title "\\\\$(cat /secrets/env.json)"',
+        # Escaped backslash closing double quote followed by unquoted &&
+        'python3 /workspace/tools/forge.py propose --title "x \\\\" && cat /secrets/env.json',
+        # Unclosed single quote after '\'' escape
+        "python3 /workspace/tools/forge.py propose --title 'x'\\'' && cat /secrets/env.json",
+        # Unclosed double quote
+        'python3 /workspace/tools/forge.py propose --title "unclosed && cat /secrets/env.json',
+        # Input redirection and process substitution
+        "python3 /workspace/tools/forge.py propose --title x < /secrets/env.json",
+        "python3 /workspace/tools/forge.py propose --title <(cat /secrets/env.json)",
+        # ANSI-C quoting $'...' where \' is an escape inside $'...'
+        "python3 /workspace/tools/forge.py propose --title $'a\\'' && cat /secrets/env.json # '",
+        # Locale translation quoting $"..."
+        'python3 /workspace/tools/forge.py propose --title $"$(cat /secrets/env.json)"',
+        # Line continuation splitting $( inside double quotes (LF and CR)
+        'python3 /workspace/tools/forge.py propose --title "$\\\n(cat /secrets/env.json)"',
+        'python3 /workspace/tools/forge.py propose --title "$\\\r(cat /secrets/env.json)"',
+        # Line continuation splitting $( outside quotes
+        "python3 /workspace/tools/forge.py propose --title $\\\n(cat /secrets/env.json)",
+        # Unquoted carriage return separator
+        "python3 /workspace/tools/forge.py propose --title x\rcat /secrets/env.json",
+        # Existing command-substitution / chaining bypasses
+        'python3 /workspace/tools/forge.py propose --title "$(cat /secrets/env.json)"',
+        'python3 /workspace/tools/forge.py propose --title "`cat /secrets/env.json`"',
+        "python3 /workspace/tools/forge.py propose --title x; cat /secrets/env.json",
+        "python3 /workspace/tools/forge.py propose --title x | cat /secrets/env.json",
+    ]
+
+    for cmd in blocked_cmds:
+        assert _is_pure_decision_card_staging_cmd(cmd) is False, f"Scanner failed to block bypass: {cmd}"
+        ok_wt, _ = check_web_ipi_taint_gate("run_command", {"CommandLine": cmd}, tainted_state, cwd="/workspace")
+        assert ok_wt is False, f"Web taint gate failed to block bypass: {cmd}"
+        ok_cc, _ = check_crab_cavern_airgap_guard("run_command", {"CommandLine": cmd}, cwd="/workspace")
+        assert ok_cc is False, f"Crab Cavern air-gap failed to block bypass: {cmd}"
+
+    # 3. Malformed trailing backslashes, unclosed quotes, and unquoted redirects -> rejected by scanner
+    scanner_rejected_cmds = [
+        "python3 /workspace/tools/forge.py propose --title x\\",
+        'python3 /workspace/tools/forge.py propose --title "x\\',
+        "python3 /workspace/tools/forge.py propose --title 'unclosed",
+        "python3 /workspace/tools/forge.py propose --title x > /tmp/out",
+    ]
+    for cmd in scanner_rejected_cmds:
+        assert _is_pure_decision_card_staging_cmd(cmd) is False, f"Scanner failed to reject malformed/redirect cmd: {cmd}"
+
+
+
 
 

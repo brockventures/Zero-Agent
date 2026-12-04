@@ -2209,11 +2209,66 @@ def _is_pure_decision_card_staging_cmd(cmd: str) -> bool:
         stripped,
     ):
         return False
-    outside_single = re.sub(r"'(?:[^']*)'", "''", stripped)
-    if re.search(r"(?<!\\)\$\(|(?<!\\)`", outside_single):
+
+    in_single = False
+    in_double = False
+    unquoted_chars: list[str] = []
+    i = 0
+    n = len(stripped)
+
+    while i < n:
+        ch = stripped[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+                unquoted_chars.append(" ")
+            i += 1
+        elif in_double:
+            if ch == "\\":
+                if i + 1 >= n:
+                    return False
+                if stripped[i + 1] in ("\n", "\r"):
+                    return False
+                i += 2
+            elif ch == '"':
+                in_double = False
+                unquoted_chars.append(" ")
+                i += 1
+            elif ch == "`":
+                return False
+            elif ch == "$" and i + 1 < n and stripped[i + 1] == "(":
+                return False
+            else:
+                i += 1
+        else:
+            if ch == "\\":
+                if i + 1 >= n:
+                    return False
+                if stripped[i + 1] in ("\n", "\r"):
+                    i += 2
+                else:
+                    unquoted_chars.append(" ")
+                    i += 2
+            elif ch == "$":
+                if i + 1 < n and stripped[i + 1] in ("'", '"'):
+                    return False
+                unquoted_chars.append(ch)
+                i += 1
+            elif ch == "'":
+                in_single = True
+                i += 1
+            elif ch == '"':
+                in_double = True
+                i += 1
+            else:
+                unquoted_chars.append(ch)
+                i += 1
+
+    if in_single or in_double:
         return False
-    unquoted = re.sub(r"'(?:[^']*)'|\"(?:\\.|[^\"\\])*\"", "''", stripped)
-    if any(sep in unquoted for sep in ("&&", "||", ";", "|", "\n", "`", "$(", ">", "<(", "&")):
+
+    unquoted = "".join(unquoted_chars)
+    if any(sep in unquoted for sep in ("&&", "||", ";", "|", "\n", "\r", "`", "$(", ">", "<", "&")):
         return False
     return True
 
