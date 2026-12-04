@@ -21,6 +21,17 @@ DEFAULT_SECRETS_PATH = Path("/secrets/env.json")
 DEFAULT_READONLY_TOKEN_PATH = Path("/secrets/brief_readonly_token.json")
 DEFAULT_GATE_WRITE_TOKEN_PATH = Path("/secrets/brief_write_token.json")
 DEFAULT_PERSONAL_TASKS_PATH = Path("/workspace/data/tasks.json")
+DEFAULT_REMINDERS_PATH = Path("/workspace/data/reminders.json")
+DEFAULT_BIRTHDAYS_CSV_PATH = Path("/workspace/data/google_contacts_birthdays.csv")
+DEFAULT_FRIENDS_CSV_PATH = Path("/workspace/data/friends_and_family_master.csv")
+DEFAULT_FRIENDS_MD_PATH = Path("/workspace/memory/private/private_friends_and_family.md")
+DEFAULT_MARKETING_PROTECTED_SENDERS: tuple[str, ...] = (
+    "roy cloud",
+    "konstella",
+    "famly",
+    "powerschool",
+    "homeroom",
+)
 DEFAULT_PROMPTS_DIR = Path(__file__).resolve().parents[2] / "prompts" / "brief"
 VALID_RUNTIME_MODES = frozenset({"all", "reader", "gate"})
 _SAFE_SPOOL_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -153,6 +164,44 @@ def _parse_calendar_id_list(raw: Any) -> list[str]:
     return result
 
 
+def _parse_protected_senders(raw: Any) -> list[str]:
+    if raw is None:
+        return list(DEFAULT_MARKETING_PROTECTED_SENDERS)
+    items: list[str]
+    if isinstance(raw, str):
+        items = raw.split(",")
+    elif isinstance(raw, (list, tuple, set)):
+        items = [str(item) for item in raw]
+    else:
+        return list(DEFAULT_MARKETING_PROTECTED_SENDERS)
+
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        cleaned = " ".join(str(item or "").split()).strip().lower()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return result
+
+
+def _resolve_optional_path(
+    primary_section: Mapping[str, Any],
+    fallback_section: Mapping[str, Any],
+    key: str,
+    default_path: Path,
+    *,
+    is_isolated: bool,
+) -> Path | None:
+    if key in primary_section:
+        raw = str(primary_section.get(key) or "").strip()
+        return Path(raw) if raw else None
+    if key in fallback_section:
+        raw = str(fallback_section.get(key) or "").strip()
+        return Path(raw) if raw else None
+    return None if is_isolated else default_path
+
+
 def _load_secrets_owner_emails(secrets_path: Path | None) -> list[str]:
     if secrets_path is None or not secrets_path.exists():
         return []
@@ -245,6 +294,42 @@ class BriefConfig:
     prep_lead_max_minutes: int = 60
     enable_prep_triggers: bool = True
 
+    # [timers]
+    enable_evening_radar: bool = True
+    evening_radar_hour_pt: int = 18
+    evening_radar_include_inbox: bool = True
+    evening_radar_unread_days: int = 7
+    evening_radar_max_unread: int = 25
+    enable_marketing_sweep: bool = True
+    marketing_sweep_hour_pt: int = 20
+    marketing_sweep_weekday: int = 6
+    marketing_sweep_interval_days: int = 14
+    marketing_sweep_lookback_days: int = 15
+    marketing_protected_senders: list[str] = field(
+        default_factory=lambda: list(DEFAULT_MARKETING_PROTECTED_SENDERS)
+    )
+    enable_dated_reminders: bool = True
+    dated_reminders_hour_pt: int = 9
+    reminders_path: Path | None = None
+    enable_weekly_digest: bool = True
+    weekly_digest_hour_pt: int = 20
+    weekly_digest_weekday: int = 6
+    weekly_digest_lookahead_days: int = 7
+    weekly_digest_renewal_days: int = 30
+    birthdays_csv_path: Path | None = None
+    enable_birthday_reminder: bool = True
+    birthday_reminder_hour_pt: int = 7
+    enable_social_review: bool = True
+    social_review_hour_pt: int = 20
+    social_review_weekday: int = 6
+    social_review_lookback_days: int = 7
+    enable_core_friends_reminder: bool = True
+    core_friends_hour_pt: int = 9
+    core_friends_day_of_month: int = 1
+    core_friends_stale_weeks: int = 8
+    friends_csv_path: Path | None = None
+    friends_md_path: Path | None = None
+
     # Runtime filesystem directories
     state_dir: Path = DEFAULT_STATE_DIR
     memory_dir: Path = DEFAULT_MEMORY_DIR
@@ -297,6 +382,44 @@ class BriefConfig:
             int(self.prep_lead_max_minutes),
         )
         self.enable_prep_triggers = bool(self.enable_prep_triggers)
+        self.enable_evening_radar = bool(self.enable_evening_radar)
+        self.evening_radar_hour_pt = max(0, min(23, int(self.evening_radar_hour_pt)))
+        self.evening_radar_include_inbox = bool(self.evening_radar_include_inbox)
+        self.evening_radar_unread_days = max(1, int(self.evening_radar_unread_days))
+        self.evening_radar_max_unread = max(1, int(self.evening_radar_max_unread))
+        self.enable_marketing_sweep = bool(self.enable_marketing_sweep)
+        self.marketing_sweep_hour_pt = max(0, min(23, int(self.marketing_sweep_hour_pt)))
+        self.marketing_sweep_weekday = max(0, min(6, int(self.marketing_sweep_weekday)))
+        self.marketing_sweep_interval_days = max(1, int(self.marketing_sweep_interval_days))
+        self.marketing_sweep_lookback_days = max(1, int(self.marketing_sweep_lookback_days))
+        self.marketing_protected_senders = _parse_protected_senders(
+            self.marketing_protected_senders
+        )
+        self.enable_dated_reminders = bool(self.enable_dated_reminders)
+        self.dated_reminders_hour_pt = max(0, min(23, int(self.dated_reminders_hour_pt)))
+        if self.reminders_path is not None:
+            self.reminders_path = Path(self.reminders_path)
+        self.enable_weekly_digest = bool(self.enable_weekly_digest)
+        self.weekly_digest_hour_pt = max(0, min(23, int(self.weekly_digest_hour_pt)))
+        self.weekly_digest_weekday = max(0, min(6, int(self.weekly_digest_weekday)))
+        self.weekly_digest_lookahead_days = max(1, int(self.weekly_digest_lookahead_days))
+        self.weekly_digest_renewal_days = max(1, int(self.weekly_digest_renewal_days))
+        if self.birthdays_csv_path is not None:
+            self.birthdays_csv_path = Path(self.birthdays_csv_path)
+        self.enable_birthday_reminder = bool(self.enable_birthday_reminder)
+        self.birthday_reminder_hour_pt = max(0, min(23, int(self.birthday_reminder_hour_pt)))
+        self.enable_social_review = bool(self.enable_social_review)
+        self.social_review_hour_pt = max(0, min(23, int(self.social_review_hour_pt)))
+        self.social_review_weekday = max(0, min(6, int(self.social_review_weekday)))
+        self.social_review_lookback_days = max(1, int(self.social_review_lookback_days))
+        self.enable_core_friends_reminder = bool(self.enable_core_friends_reminder)
+        self.core_friends_hour_pt = max(0, min(23, int(self.core_friends_hour_pt)))
+        self.core_friends_day_of_month = max(1, min(31, int(self.core_friends_day_of_month)))
+        self.core_friends_stale_weeks = max(1, int(self.core_friends_stale_weeks))
+        if self.friends_csv_path is not None:
+            self.friends_csv_path = Path(self.friends_csv_path)
+        if self.friends_md_path is not None:
+            self.friends_md_path = Path(self.friends_md_path)
 
     @property
     def db_path(self) -> Path:
@@ -309,6 +432,10 @@ class BriefConfig:
     @property
     def cursors_path(self) -> Path:
         return self.state_dir / "cursors.json"
+
+    @property
+    def marketing_sweep_state_path(self) -> Path:
+        return self.state_dir / "marketing_sweep_state.json"
 
     @property
     def heartbeats_dir(self) -> Path:
@@ -427,6 +554,8 @@ class BriefConfig:
         tasks = data.get("tasks", {})
         dismissals = data.get("dismissals", {})
         calendar = data.get("calendar", {})
+        timers = data.get("timers", {})
+        social = data.get("social", {})
         if not isinstance(runtime, dict):
             runtime = {}
         if not isinstance(channel, dict):
@@ -445,6 +574,10 @@ class BriefConfig:
             dismissals = {}
         if not isinstance(calendar, dict):
             calendar = {}
+        if not isinstance(timers, dict):
+            timers = {}
+        if not isinstance(social, dict):
+            social = {}
 
         toml_emails = _parse_email_list(owner.get("allowlisted_emails", []))
         vip_emails = _parse_email_list(owner.get("vip_senders", []))
@@ -485,15 +618,42 @@ class BriefConfig:
             "default_calendar_id",
             gate.get("gate_default_calendar_id", "primary"),
         )
-        if "personal_tasks_path" in tasks:
-            raw_personal_tasks = str(tasks.get("personal_tasks_path") or "").strip()
-            personal_tasks_path: Path | None = (
-                Path(raw_personal_tasks) if raw_personal_tasks else None
-            )
-        elif state_dir is None and memory_dir is None and config_path is None:
-            personal_tasks_path = DEFAULT_PERSONAL_TASKS_PATH
-        else:
-            personal_tasks_path = None
+        is_isolated = state_dir is not None or memory_dir is not None or config_path is not None
+        personal_tasks_path = _resolve_optional_path(
+            tasks,
+            timers,
+            "personal_tasks_path",
+            DEFAULT_PERSONAL_TASKS_PATH,
+            is_isolated=is_isolated,
+        )
+        reminders_path = _resolve_optional_path(
+            timers,
+            tasks,
+            "reminders_path",
+            DEFAULT_REMINDERS_PATH,
+            is_isolated=is_isolated,
+        )
+        birthdays_csv_path = _resolve_optional_path(
+            timers,
+            social,
+            "birthdays_csv_path",
+            DEFAULT_BIRTHDAYS_CSV_PATH,
+            is_isolated=is_isolated,
+        )
+        friends_csv_path = _resolve_optional_path(
+            timers,
+            social,
+            "friends_csv_path",
+            DEFAULT_FRIENDS_CSV_PATH,
+            is_isolated=is_isolated,
+        )
+        friends_md_path = _resolve_optional_path(
+            timers,
+            social,
+            "friends_md_path",
+            DEFAULT_FRIENDS_MD_PATH,
+            is_isolated=is_isolated,
+        )
 
         return cls(
             runtime_mode=str(raw_runtime_mode),
@@ -550,6 +710,42 @@ class BriefConfig:
             prep_lead_min_minutes=int(calendar.get("prep_lead_min_minutes", 45)),
             prep_lead_max_minutes=int(calendar.get("prep_lead_max_minutes", 60)),
             enable_prep_triggers=bool(calendar.get("enable_prep_triggers", True)),
+            enable_evening_radar=bool(timers.get("enable_evening_radar", True)),
+            evening_radar_hour_pt=int(timers.get("evening_radar_hour_pt", 18)),
+            evening_radar_include_inbox=bool(timers.get("evening_radar_include_inbox", True)),
+            evening_radar_unread_days=int(timers.get("evening_radar_unread_days", 7)),
+            evening_radar_max_unread=int(timers.get("evening_radar_max_unread", 25)),
+            enable_marketing_sweep=bool(timers.get("enable_marketing_sweep", True)),
+            marketing_sweep_hour_pt=int(timers.get("marketing_sweep_hour_pt", 20)),
+            marketing_sweep_weekday=int(timers.get("marketing_sweep_weekday", 6)),
+            marketing_sweep_interval_days=int(timers.get("marketing_sweep_interval_days", 14)),
+            marketing_sweep_lookback_days=int(timers.get("marketing_sweep_lookback_days", 15)),
+            marketing_protected_senders=_parse_protected_senders(
+                timers.get("marketing_protected_senders")
+            ),
+            enable_dated_reminders=bool(timers.get("enable_dated_reminders", True)),
+            dated_reminders_hour_pt=int(timers.get("dated_reminders_hour_pt", 9)),
+            reminders_path=reminders_path,
+            enable_weekly_digest=bool(timers.get("enable_weekly_digest", True)),
+            weekly_digest_hour_pt=int(timers.get("weekly_digest_hour_pt", 20)),
+            weekly_digest_weekday=int(timers.get("weekly_digest_weekday", 6)),
+            weekly_digest_lookahead_days=int(timers.get("weekly_digest_lookahead_days", 7)),
+            weekly_digest_renewal_days=int(timers.get("weekly_digest_renewal_days", 30)),
+            birthdays_csv_path=birthdays_csv_path,
+            enable_birthday_reminder=bool(timers.get("enable_birthday_reminder", True)),
+            birthday_reminder_hour_pt=int(timers.get("birthday_reminder_hour_pt", 7)),
+            enable_social_review=bool(timers.get("enable_social_review", True)),
+            social_review_hour_pt=int(timers.get("social_review_hour_pt", 20)),
+            social_review_weekday=int(timers.get("social_review_weekday", 6)),
+            social_review_lookback_days=int(timers.get("social_review_lookback_days", 7)),
+            enable_core_friends_reminder=bool(
+                timers.get("enable_core_friends_reminder", True)
+            ),
+            core_friends_hour_pt=int(timers.get("core_friends_hour_pt", 9)),
+            core_friends_day_of_month=int(timers.get("core_friends_day_of_month", 1)),
+            core_friends_stale_weeks=int(timers.get("core_friends_stale_weeks", 8)),
+            friends_csv_path=friends_csv_path,
+            friends_md_path=friends_md_path,
             state_dir=resolved_state,
             memory_dir=resolved_memory,
             prompts_dir=resolved_prompts,

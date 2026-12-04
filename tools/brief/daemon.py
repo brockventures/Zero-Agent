@@ -44,6 +44,7 @@ from tools.brief.router import BriefRouter
 from tools.brief.timer_runner import (
     enqueue_daily_review,
     enqueue_evening_radar,
+    enqueue_marketing_sweep,
     enqueue_morning_brief,
 )
 from tools.brief.watchdog import (
@@ -362,6 +363,12 @@ def classify_brief_category(
 
     if _is_response_urgent(response_text, urgent=False):
         return ("Urgent", BRIEF_EMBED_COLORS["Urgent"])
+
+    if (
+        clean_tag.startswith("timer/marketing-sweep")
+        or str(ev.get("type") or "").strip().lower() == "marketing_sweep"
+    ):
+        return ("Inbox", BRIEF_EMBED_COLORS["Inbox"])
 
     combined = "\n".join(part for part in (clean_tag, sender, body, text_lower) if part)
     if _DELIVERY_SIGNAL_RE.search(combined):
@@ -1271,6 +1278,7 @@ class BriefDaemonRunner:
         self._last_morning_brief_date: str | None = None
         self._last_daily_review_date: str | None = None
         self._last_evening_radar_date: str | None = None
+        self._last_marketing_sweep_date: str | None = None
 
     @staticmethod
     def _is_due(last_run: float | None, interval_seconds: float, now_ts: float) -> bool:
@@ -1285,6 +1293,11 @@ class BriefDaemonRunner:
         cal_client = (
             getattr(self.calendar_watcher, "client", None)
             if self.calendar_watcher is not None
+            else None
+        )
+        gmail_client = (
+            getattr(self.gmail_watcher, "client", None)
+            if self.gmail_watcher is not None
             else None
         )
 
@@ -1304,7 +1317,11 @@ class BriefDaemonRunner:
             except Exception:
                 logger.exception("BRIEF daemon morning_brief enqueue error")
 
-        if dt.hour >= _EVENING_RADAR_HOUR_PT and self._last_evening_radar_date != date_str:
+        if (
+            self.config.enable_evening_radar
+            and dt.hour >= self.config.evening_radar_hour_pt
+            and self._last_evening_radar_date != date_str
+        ):
             try:
                 ev_id = enqueue_evening_radar(
                     self.queue,
@@ -1312,6 +1329,8 @@ class BriefDaemonRunner:
                     tz_name=self.config.timezone,
                     config=self.config,
                     calendar_client=cal_client,
+                    gmail_client=gmail_client,
+                    include_inbox=self.config.evening_radar_include_inbox,
                 )
                 self._last_evening_radar_date = date_str
                 enqueued["evening_radar"] = ev_id
@@ -1339,6 +1358,25 @@ class BriefDaemonRunner:
                 enqueued["daily_review"] = ev_id
             except Exception:
                 logger.exception("BRIEF daemon daily_review enqueue error")
+
+        if (
+            self.config.enable_marketing_sweep
+            and dt.weekday() == self.config.marketing_sweep_weekday
+            and dt.hour >= self.config.marketing_sweep_hour_pt
+            and self._last_marketing_sweep_date != date_str
+        ):
+            try:
+                ev_id = enqueue_marketing_sweep(
+                    self.queue,
+                    now=now_ts,
+                    tz_name=self.config.timezone,
+                    config=self.config,
+                    gmail_client=gmail_client,
+                )
+                self._last_marketing_sweep_date = date_str
+                enqueued["marketing_sweep"] = ev_id
+            except Exception:
+                logger.exception("BRIEF daemon marketing_sweep enqueue error")
 
         return enqueued
 

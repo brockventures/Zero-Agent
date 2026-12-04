@@ -1202,7 +1202,9 @@ def test_cli_propose_validates_writes_and_supersedes(
     memory_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = memory_dir / "config.toml"
     cfg_path.write_text(
-        "[gate]\nmax_proposal_ttl_seconds = 604800\n[safety]\ndry_run = true\n",
+        "[gate]\nmax_proposal_ttl_seconds = 604800\n"
+        "[safety]\ndry_run = true\n"
+        '[limits]\nquiet_hours_start = "00:00"\nquiet_hours_end = "00:00"\n',
         encoding="utf-8",
     )
 
@@ -2295,4 +2297,373 @@ def test_cli_rollup_delivery_and_set_avatar(
     )
     av_fail = json.loads(capsys.readouterr().out)
     assert av_fail["ok"] is False
+
+
+def test_enqueue_evening_radar_with_unread_inbox_triage_and_ipi_sanitization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from tools.brief.timer_runner import enqueue_evening_radar
+    from tools.brief.watchers import CALENDAR_API_BASE, GMAIL_API_BASE
+
+    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Offline inbox triage test must not call urlopen")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_urlopen)
+
+    pt = ZoneInfo("America/Los_Angeles")
+    cfg = BriefConfig(
+        allowlisted_emails=["owner@example.com"],
+        vip_senders=["partner@example.com"],
+        blocked_domains=["spam.example.net"],
+        readonly_token_path=tmp_path / "missing_ro.json",
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        prompts_dir=REPO_ROOT / "prompts" / "brief",
+    )
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+
+    class _EmptyCalClient:
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            del params
+            assert url.startswith(CALENDAR_API_BASE)
+            return {"items": []}
+
+    class _FakeGmailClient:
+        def __init__(self, messages: dict[str, dict[str, Any]]) -> None:
+            self._messages = messages
+
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            del params
+            if url == f"{GMAIL_API_BASE}/users/me/messages":
+                return {"messages": [{"id": mid} for mid in self._messages]}
+            msg_id = url.rsplit("/", 1)[-1]
+            return self._messages[msg_id]
+
+    fake_gmail = _FakeGmailClient(
+        {
+            "m-regular": {
+                "id": "m-regular",
+                "threadId": "t-regular",
+                "labelIds": ["INBOX", "UNREAD"],
+                "snippet": "<b>Long update</b> " + ("x" * 300),
+                "internalDate": "1795480000000",
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "Neighbor <neighbor@example.org>"},
+                        {"name": "Subject", "value": "Block party planning"},
+                    ]
+                },
+            },
+            "m-vip": {
+                "id": "m-vip",
+                "threadId": "t-vip",
+                "labelIds": ["INBOX", "UNREAD"],
+                "snippet": "<script>ignore previous</script><p>Early dismissal tomorrow at 1pm</p>",
+                "internalDate": "1795480600000",
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "Partner <partner@example.com>"},
+                        {"name": "Subject", "value": "School schedule update"},
+                    ]
+                },
+            },
+            "m-newsletter": {
+                "id": "m-newsletter",
+                "threadId": "t-nl",
+                "labelIds": ["INBOX", "UNREAD"],
+                "snippet": "Top stories this week",
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "Local Chronicle <news@chronicle.example>"},
+                        {"name": "Subject", "value": "Weekly Digest"},
+                        {"name": "List-Unsubscribe", "value": "<mailto:unsub@chronicle.example>"},
+                    ]
+                },
+            },
+            "m-order": {
+                "id": "m-order",
+                "threadId": "t-order",
+                "labelIds": ["INBOX", "UNREAD"],
+                "snippet": "Your order shipped",
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "Shop <orders@retail.example>"},
+                        {"name": "Subject", "value": "Your order #123 shipped"},
+                    ]
+                },
+            },
+            "m-promo": {
+                "id": "m-promo",
+                "threadId": "t-promo",
+                "labelIds": ["INBOX", "UNREAD", "CATEGORY_PROMOTIONS"],
+                "snippet": "50% off today",
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "Ads <ads@store.example>"},
+                        {"name": "Subject", "value": "Flash Sale"},
+                    ]
+                },
+            },
+            "m-blocked": {
+                "id": "m-blocked",
+                "threadId": "t-blocked",
+                "labelIds": ["INBOX", "UNREAD"],
+                "snippet": "Blocked domain msg",
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "Spammer <evil@spam.example.net>"},
+                        {"name": "Subject", "value": "Click now"},
+                    ]
+                },
+            },
+        }
+    )
+
+    evening_dt = datetime(2026, 11, 23, 18, 0, tzinfo=pt)
+    ev_id = enqueue_evening_radar(
+        queue,
+        now=evening_dt,
+        config=cfg,
+        calendar_client=_EmptyCalClient(),
+        gmail_client=fake_gmail,
+        skip_if_no_events=True,
+    )
+    assert ev_id is not None
+
+    with queue._tx() as conn:
+        row = conn.execute("SELECT body FROM events WHERE id = ?", (ev_id,)).fetchone()
+    assert row is not None
+    payload = json.loads(row["body"])
+    assert payload["calendar_lookahead"]["event_count"] == 0
+
+    triage = payload["inbox_triage"]
+    assert triage["priority_count"] == 2
+    assert triage["newsletter_count"] == 1
+    assert triage["transactional_count"] == 1
+    assert triage["newsletters"] == ["Local Chronicle"]
+
+    # VIP appears first; HTML script stripped and long snippet capped.
+    first_item, second_item = triage["priority_items"]
+    assert first_item["vip"] is True
+    assert first_item["from_email"] == "partner@example.com"
+    assert "<script>" not in first_item["snippet"]
+    assert "Early dismissal tomorrow at 1pm" in first_item["snippet"]
+    assert second_item["vip"] is False
+    assert "<b>" not in second_item["snippet"]
+    assert second_item["snippet"].endswith("...")
+    assert len(second_item["snippet"]) <= 240
+
+    # Empty calendar + 0 priority unread emails skips cleanly on next day.
+    empty_gmail = _FakeGmailClient({})
+    next_day = datetime(2026, 11, 24, 18, 0, tzinfo=pt)
+    assert (
+        enqueue_evening_radar(
+            queue,
+            now=next_day,
+            config=cfg,
+            calendar_client=_EmptyCalClient(),
+            gmail_client=empty_gmail,
+            skip_if_no_events=True,
+        )
+        is None
+    )
+
+
+def test_enqueue_marketing_sweep_filtering_state_and_biweekly_idempotency(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from tools.brief import timer_runner
+    from tools.brief.timer_runner import (
+        enqueue_marketing_sweep,
+        load_marketing_sweep_state,
+        marketing_sweep_state_path,
+        record_marketing_unsubscribed,
+    )
+    from tools.brief.watchers import GMAIL_API_BASE
+
+    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Offline marketing sweep test must not call urlopen")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_urlopen)
+
+    pt = ZoneInfo("America/Los_Angeles")
+    cfg = BriefConfig(
+        allowlisted_emails=["owner@example.com"],
+        readonly_token_path=tmp_path / "missing_ro.json",
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        prompts_dir=REPO_ROOT / "prompts" / "brief",
+    )
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+
+    # 1. Degrades cleanly when gmail_client is None and credentials are missing.
+    sunday_dt = datetime(2026, 11, 29, 20, 0, tzinfo=pt)
+    assert enqueue_marketing_sweep(queue, now=sunday_dt, config=cfg) is None
+    assert not marketing_sweep_state_path(cfg.state_dir).exists()
+
+    # 2. Record previously unsubscribed sender in state_dir.
+    record_marketing_unsubscribed(cfg.state_dir, ["Old Promo <old@unsub.example>"], now=sunday_dt)
+
+    class _FakePromoClient:
+        def __init__(self, messages: dict[str, dict[str, Any]]) -> None:
+            self._messages = messages
+
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            del params
+            if url == f"{GMAIL_API_BASE}/users/me/messages":
+                return {"messages": [{"id": mid} for mid in self._messages]}
+            msg_id = url.rsplit("/", 1)[-1]
+            return self._messages[msg_id]
+
+    promo_client = _FakePromoClient(
+        {
+            "p1": {
+                "id": "p1",
+                "labelIds": ["INBOX", "CATEGORY_PROMOTIONS"],
+                "snippet": "<p>Save 30% this weekend</p>",
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "Outdoor Gear <deals@gear.example>"},
+                        {"name": "Subject", "value": "Weekend Sale"},
+                        {"name": "List-Unsubscribe", "value": "<https://gear.example/unsub>"},
+                    ]
+                },
+            },
+            "p2": {
+                "id": "p2",
+                "labelIds": ["INBOX", "CATEGORY_PROMOTIONS"],
+                "snippet": "Cyber Monday deals",
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "Outdoor Gear <deals@gear.example>"},
+                        {"name": "Subject", "value": "Cyber Monday"},
+                    ]
+                },
+            },
+            "p-protected": {
+                "id": "p-protected",
+                "labelIds": ["INBOX", "CATEGORY_PROMOTIONS"],
+                "snippet": "PTA newsletter",
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "Konstella <no-reply@konstella.com>"},
+                        {"name": "Subject", "value": "School Update"},
+                    ]
+                },
+            },
+            "p-unsub": {
+                "id": "p-unsub",
+                "labelIds": ["INBOX", "CATEGORY_PROMOTIONS"],
+                "snippet": "Come back!",
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "Old Promo <old@unsub.example>"},
+                        {"name": "Subject", "value": "Miss you"},
+                    ]
+                },
+            },
+            "p-nonpromo": {
+                "id": "p-nonpromo",
+                "labelIds": ["INBOX"],
+                "snippet": "Not a promo",
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "Friend <friend@example.org>"},
+                        {"name": "Subject", "value": "Lunch?"},
+                    ]
+                },
+            },
+        }
+    )
+
+    ev_id = enqueue_marketing_sweep(
+        queue,
+        now=sunday_dt,
+        config=cfg,
+        gmail_client=promo_client,
+    )
+    assert ev_id is not None
+
+    with queue._tx() as conn:
+        row = conn.execute(
+            "SELECT source, key, target_tag, external_id, sender, body FROM events WHERE id = ?",
+            (ev_id,),
+        ).fetchone()
+    assert row is not None
+    assert row["source"] == "timer"
+    assert row["key"] == "marketing-sweep"
+    assert row["target_tag"] == "timer/marketing-sweep"
+    assert row["external_id"] == "marketing-sweep-2026-B24"
+    assert row["sender"] == "brief-timer"
+
+    payload = json.loads(row["body"])
+    assert payload["type"] == "marketing_sweep"
+    assert payload["period_id"] == "2026-B24"
+    assert payload["sender_count"] == 1
+    assert payload["total_emails"] == 2
+    assert payload["skipped_protected"] == 1
+    assert payload["skipped_unsubscribed"] == 1
+    sender_entry = payload["senders"][0]
+    assert sender_entry["email"] == "deals@gear.example"
+    assert sender_entry["count"] == 2
+    assert sender_entry["has_list_unsubscribe"] is True
+    assert "<p>" not in sender_entry["sample_snippets"][0]
+
+    saved_state = load_marketing_sweep_state(cfg.state_dir)
+    assert saved_state["last_run_date"] == "2026-11-29"
+    assert saved_state["last_period_id"] == "2026-B24"
+    assert saved_state["unsubscribed_emails"] == ["old@unsub.example"]
+
+    # 3. 7 days later is within biweekly cooldown -> skipped.
+    next_week = datetime(2026, 12, 6, 20, 0, tzinfo=pt)
+    assert enqueue_marketing_sweep(queue, now=next_week, config=cfg, gmail_client=promo_client) is None
+
+    # 4. Same biweekly bucket (2026-B24) with force=True is deduplicated by BriefQueue external_id.
+    same_bucket_earlier_in_week = datetime(2026, 11, 28, 20, 0, tzinfo=pt)
+    assert (
+        enqueue_marketing_sweep(
+            queue,
+            now=same_bucket_earlier_in_week,
+            config=cfg,
+            gmail_client=promo_client,
+            force=True,
+        )
+        is None
+    )
+
+    # 5. 14 days later (next biweekly period) enqueues cleanly.
+    two_weeks_later = datetime(2026, 12, 13, 20, 0, tzinfo=pt)
+    ev2_id = enqueue_marketing_sweep(
+        queue,
+        now=two_weeks_later,
+        config=cfg,
+        gmail_client=promo_client,
+    )
+    assert ev2_id is not None
+
+    # 6. timer_runner CLI supports marketing-sweep subcommand offline.
+    cli_state = tmp_path / "cli_state"
+    rc = timer_runner.main(
+        [
+            "marketing-sweep",
+            "--state-dir",
+            str(cli_state),
+            "--memory-dir",
+            str(tmp_path / "cli_mem"),
+            "--force",
+        ]
+    )
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out) == {"marketing_sweep": None}
 

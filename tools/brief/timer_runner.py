@@ -12,8 +12,9 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from datetime import UTC, date, datetime
+from email.utils import parseaddr
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -22,7 +23,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from tools.brief.config import BriefConfig
+from tools.brief.config import DEFAULT_MARKETING_PROTECTED_SENDERS, BriefConfig
 from tools.brief.queue import BriefQueue
 from tools.brief.tasks import (
     merge_personal_tasks_into_scan,
@@ -32,13 +33,20 @@ from tools.brief.tasks import (
 from tools.brief.watchers import (
     CALENDAR_API_BASE,
     DEFAULT_GOOGLE_OAUTH_PATH,
+    GMAIL_API_BASE,
     GoogleReadonlyApiClient,
+    _extract_email_set,
     _extract_html_text,
+    _extract_http_status,
     _format_calendar_when,
     _format_pt_timestamp,
     _format_utc_iso,
     _is_self_declined,
+    _normalize_email,
+    _normalize_headers_map,
     _parse_calendar_iso_datetime,
+    _parse_gmail_received_at,
+    classify_gmail_filter,
 )
 
 logger = logging.getLogger(__name__)
@@ -110,14 +118,20 @@ def _build_task_scan(
     return base_scan
 
 
-def _format_description_snippet(raw: Any, *, max_chars: int = 240) -> str:
+def _clean_capped_text(raw: Any, *, max_chars: int = 240) -> str:
     text = str(raw or "").strip()
     if not text:
         return ""
-    cleaned = _extract_html_text(text)
+    cleaned = " ".join(_extract_html_text(text).split()).strip()
     if len(cleaned) <= max_chars:
         return cleaned
+    if max_chars <= 3:
+        return cleaned[:max_chars]
     return cleaned[: max(0, max_chars - 3)].rstrip() + "..."
+
+
+def _format_description_snippet(raw: Any, *, max_chars: int = 240) -> str:
+    return _clean_capped_text(raw, max_chars=max_chars)
 
 
 def _resolve_event_sort_key(
@@ -151,15 +165,21 @@ def delivery_rollup_path(state_dir: Path | str) -> Path:
 
 
 @contextlib.contextmanager
-def _rollup_lock(state_dir: Path) -> Iterator[None]:
+def _state_file_lock(state_dir: Path, lock_name: str) -> Iterator[None]:
     state_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = state_dir / ".delivery_rollup.lock"
+    lock_path = state_dir / lock_name
     with lock_path.open("a+", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
             yield
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def _rollup_lock(state_dir: Path) -> Iterator[None]:
+    with _state_file_lock(state_dir, ".delivery_rollup.lock"):
+        yield
 
 
 def _atomic_write_rollup_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -384,6 +404,284 @@ def _normalize_lookahead_event(
     }
 
 
+def _resolve_readonly_api_client(
+    explicit_client: Any | None,
+    config: BriefConfig | None,
+    *,
+    label: str,
+) -> Any | None:
+    if explicit_client is not None:
+        return explicit_client
+    if config is None:
+        return None
+    readonly_path = Path(config.readonly_token_path)
+    has_credentials = readonly_path.is_file() or (
+        bool(config.allow_shared_readonly_fallback)
+        and DEFAULT_GOOGLE_OAUTH_PATH.is_file()
+    )
+    if not has_credentials:
+        return None
+    try:
+        return GoogleReadonlyApiClient(config=config)
+    except Exception:
+        logger.warning(
+            "BRIEF %s failed to initialize read-only Google API client",
+            label,
+            exc_info=True,
+        )
+        return None
+
+
+def _gmail_list_messages(
+    client: Any,
+    *,
+    query: str,
+    max_results: int,
+) -> list[Mapping[str, Any]]:
+    capped_max = max(1, int(max_results))
+    url = f"{GMAIL_API_BASE}/users/me/messages"
+    page_token: str | None = None
+    seen_tokens: set[str] = set()
+    stubs: list[Mapping[str, Any]] = []
+
+    while len(stubs) < capped_max:
+        remaining = capped_max - len(stubs)
+        params: dict[str, Any] = {
+            "q": query,
+            "maxResults": remaining,
+        }
+        if page_token:
+            params["pageToken"] = page_token
+
+        if hasattr(client, "get"):
+            page = client.get(url, params=params)
+        elif hasattr(client, "list_messages"):
+            page = client.list_messages(
+                q=query,
+                max_results=remaining,
+                page_token=page_token,
+            )
+        else:
+            raise TypeError("gmail_client must expose get() or list_messages()")
+
+        if not isinstance(page, Mapping):
+            break
+        raw_msgs = page.get("messages") or ()
+        for item in raw_msgs:
+            if isinstance(item, Mapping):
+                stubs.append(item)
+                if len(stubs) >= capped_max:
+                    break
+
+        next_page = str(page.get("nextPageToken") or "").strip()
+        if not next_page or next_page in seen_tokens or len(stubs) >= capped_max:
+            break
+        seen_tokens.add(next_page)
+        page_token = next_page
+
+    return stubs
+
+
+def _gmail_get_message(client: Any, msg_id: str) -> Mapping[str, Any] | None:
+    encoded_id = urllib.parse.quote(msg_id, safe="")
+    url = f"{GMAIL_API_BASE}/users/me/messages/{encoded_id}"
+    try:
+        if hasattr(client, "get"):
+            msg = client.get(url, params={"format": "metadata"})
+        elif hasattr(client, "get_message"):
+            msg = client.get_message(msg_id)
+        else:
+            raise TypeError("gmail_client must expose get() or get_message()")
+    except Exception as exc:
+        if _extract_http_status(exc) == 404:
+            return None
+        raise
+    return msg if isinstance(msg, Mapping) else None
+
+
+def _parse_sender_display_and_email(raw_from: str) -> tuple[str, str]:
+    parsed_name, parsed_addr = parseaddr(str(raw_from or "").strip())
+    addr = _normalize_email(parsed_addr or raw_from)
+    name = _clean_capped_text(
+        parsed_name.strip().strip('"').strip("'"),
+        max_chars=80,
+    )
+    return (name or addr or "(unknown)", addr)
+
+
+_ACTIONABLE_TRIAGE_KEYWORDS = (
+    "ready for store pickup",
+    "ready for pickup",
+    "action required",
+    "library notice",
+    "due back",
+    "enrollment confirmation",
+    "finish creating",
+    "complete your account",
+    "invitation",
+    "rsvp",
+    "appointment",
+    "urgent",
+    "early dismissal",
+    "school",
+)
+_NEWSLETTER_TRIAGE_KEYWORDS = (
+    "newsletter",
+    "digest",
+    "roundup",
+    "chronicle",
+    "weekly",
+    "bulletin",
+    "recnews",
+    "edition",
+)
+_TRANSACTIONAL_TRIAGE_KEYWORDS = (
+    "amazon",
+    "order",
+    "delivery",
+    "shipping",
+    "shipped",
+    "delivered",
+    "receipt",
+    "invoice",
+    "payment received",
+    "tracking",
+)
+_PROMO_ALWAYS_DROP_LABELS = frozenset({"SENT", "DRAFT", "TRASH", "SPAM"})
+
+
+def fetch_unread_inbox_triage(
+    *,
+    now_ts: float,
+    tz_name: str = "America/Los_Angeles",
+    unread_days: int = 7,
+    max_messages: int = 25,
+    config: BriefConfig | None = None,
+    gmail_client: Any | None = None,
+) -> dict[str, Any] | None:
+    """Fetch and sanitize priority unread inbox items using BRIEF's read-only Gmail client."""
+    client = _resolve_readonly_api_client(gmail_client, config, label="inbox_triage")
+    if client is None:
+        return None
+
+    effective_tz = tz_name or (config.timezone if config is not None else "America/Los_Angeles")
+    effective_days = max(1, int(unread_days))
+    effective_max = max(1, int(max_messages))
+    query = f"in:inbox is:unread newer_than:{effective_days}d"
+
+    try:
+        stubs = _gmail_list_messages(client, query=query, max_results=effective_max)
+    except Exception:
+        logger.warning("BRIEF unread inbox triage list failed", exc_info=True)
+        return None
+
+    allowlisted = list(config.allowlisted_emails) if config is not None else []
+    vip_senders = list(config.vip_senders) if config is not None else []
+    auto_allow = list(config.automated_domain_allowlist) if config is not None else []
+    blocked_domains = list(config.blocked_domains) if config is not None else []
+    vip_set = _extract_email_set(vip_senders)
+
+    scanned_count = 0
+    priority_items: list[dict[str, Any]] = []
+    newsletters: list[str] = []
+    seen_newsletters: set[str] = set()
+    transactional_count = 0
+
+    for stub in stubs[:effective_max]:
+        msg_id = str(stub.get("id") or "").strip()
+        if not msg_id:
+            continue
+        if isinstance(stub.get("payload"), Mapping):
+            msg: Mapping[str, Any] | None = stub
+        else:
+            try:
+                msg = _gmail_get_message(client, msg_id)
+            except Exception:
+                logger.warning("BRIEF unread inbox triage failed for message %s", msg_id, exc_info=True)
+                continue
+        if msg is None:
+            continue
+
+        scanned_count += 1
+        labels = msg.get("labelIds") or []
+        payload = msg.get("payload") if isinstance(msg.get("payload"), Mapping) else {}
+        raw_headers = payload.get("headers") or []
+        header_map = _normalize_headers_map(raw_headers)
+        sender_raw = header_map.get("from", "").strip()
+
+        mode, _reason = classify_gmail_filter(
+            labels,
+            raw_headers,
+            sender_raw,
+            allowlisted,
+            allowlisted_emails=allowlisted,
+            vip_senders=vip_senders,
+            automated_domain_allowlist=auto_allow,
+            blocked_domains=blocked_domains,
+        )
+        if mode == "drop":
+            continue
+
+        sender_display, sender_addr = _parse_sender_display_and_email(sender_raw)
+        is_vip = bool(sender_addr and sender_addr in vip_set)
+        subject = _clean_capped_text(
+            header_map.get("subject", "(no subject)") or "(no subject)",
+            max_chars=160,
+        ) or "(no subject)"
+        snippet = _clean_capped_text(msg.get("snippet") or "", max_chars=240)
+        received_ts = _parse_gmail_received_at(msg, header_map, now_ts)
+        received_pt = _format_pt_timestamp(received_ts, tz_name=effective_tz)
+
+        s_low = sender_raw.lower()
+        sub_low = subject.lower()
+        snip_low = snippet.lower()
+        is_actionable = is_vip or any(
+            kw in sub_low or kw in snip_low for kw in _ACTIONABLE_TRIAGE_KEYWORDS
+        )
+
+        if not is_actionable and any(
+            kw in s_low or kw in sub_low for kw in _NEWSLETTER_TRIAGE_KEYWORDS
+        ):
+            nl_key = sender_display.lower()
+            if nl_key and nl_key not in seen_newsletters and len(newsletters) < 15:
+                seen_newsletters.add(nl_key)
+                newsletters.append(sender_display)
+            continue
+
+        if not is_actionable and any(
+            kw in s_low or kw in sub_low for kw in _TRANSACTIONAL_TRIAGE_KEYWORDS
+        ):
+            transactional_count += 1
+            continue
+
+        priority_items.append(
+            {
+                "id": str(msg.get("id") or msg_id).strip(),
+                "thread_id": str(msg.get("threadId") or msg_id).strip(),
+                "from": sender_display,
+                "from_email": sender_addr,
+                "subject": subject,
+                "snippet": snippet,
+                "received_pt": received_pt,
+                "vip": is_vip,
+            }
+        )
+
+    priority_items.sort(key=lambda item: (0 if item["vip"] else 1))
+    capped_priority = priority_items[:15]
+
+    return {
+        "query": query,
+        "lookback_days": effective_days,
+        "scanned_count": scanned_count,
+        "priority_count": len(capped_priority),
+        "newsletter_count": len(newsletters),
+        "transactional_count": transactional_count,
+        "priority_items": capped_priority,
+        "newsletters": newsletters,
+    }
+
+
 def fetch_calendar_lookahead(
     *,
     now_ts: float,
@@ -400,22 +698,9 @@ def fetch_calendar_lookahead(
     effective_tz = tz_name or (config.timezone if config is not None else "America/Los_Angeles")
     effective_horizon = max(0, int(horizon_hours))
 
-    client = calendar_client
+    client = _resolve_readonly_api_client(calendar_client, config, label="lookahead")
     if client is None:
-        if config is None:
-            return None
-        readonly_path = Path(config.readonly_token_path)
-        has_credentials = readonly_path.is_file() or (
-            bool(config.allow_shared_readonly_fallback)
-            and DEFAULT_GOOGLE_OAUTH_PATH.is_file()
-        )
-        if not has_credentials:
-            return None
-        try:
-            client = GoogleReadonlyApiClient(config=config)
-        except Exception:
-            logger.warning("BRIEF lookahead failed to initialize read-only calendar client", exc_info=True)
-            return None
+        return None
 
     if config is not None:
         primary_ids = [str(cid).strip() for cid in config.calendar_ids if str(cid).strip()]
@@ -579,10 +864,12 @@ def enqueue_evening_radar(
     tz_name: str = "America/Los_Angeles",
     config: BriefConfig | None = None,
     calendar_client: Any | None = None,
+    gmail_client: Any | None = None,
     lookahead_hours: int = 30,
+    include_inbox: bool | None = None,
     skip_if_no_events: bool = True,
 ) -> int | None:
-    """Enqueue today's evening calendar radar timer event idempotently (zero LLM calls)."""
+    """Enqueue today's evening calendar + unread inbox triage radar idempotently (zero LLM calls)."""
     effective_tz = tz_name or (config.timezone if config is not None else "America/Los_Angeles")
     dt = _resolve_pt_datetime(now, tz_name=effective_tz)
     date_str = dt.strftime("%Y-%m-%d")
@@ -595,12 +882,42 @@ def enqueue_evening_radar(
         config=config,
         calendar_client=calendar_client,
     )
-    if (
-        skip_if_no_events
-        and calendar_lookahead is not None
+
+    should_include_inbox = (
+        bool(config.evening_radar_include_inbox if config is not None else True)
+        if include_inbox is None
+        else bool(include_inbox)
+    )
+    inbox_triage: dict[str, Any] | None = None
+    if should_include_inbox:
+        unread_days = config.evening_radar_unread_days if config is not None else 7
+        max_unread = config.evening_radar_max_unread if config is not None else 25
+        inbox_triage = fetch_unread_inbox_triage(
+            now_ts=ts,
+            tz_name=effective_tz,
+            unread_days=unread_days,
+            max_messages=max_unread,
+            config=config,
+            gmail_client=gmail_client,
+        )
+
+    cal_is_empty = (
+        calendar_lookahead is not None
         and int(calendar_lookahead.get("event_count") or 0) == 0
-    ):
-        return None
+    )
+    inbox_is_empty = (
+        inbox_triage is not None
+        and int(inbox_triage.get("priority_count") or 0) == 0
+    )
+    has_priority_inbox = (
+        inbox_triage is not None
+        and int(inbox_triage.get("priority_count") or 0) > 0
+    )
+    if skip_if_no_events:
+        if cal_is_empty and not has_priority_inbox:
+            return None
+        if calendar_lookahead is None and inbox_is_empty:
+            return None
 
     payload_dict: dict[str, Any] = {
         "type": "evening_radar",
@@ -609,6 +926,8 @@ def enqueue_evening_radar(
     }
     if calendar_lookahead is not None:
         payload_dict["calendar_lookahead"] = calendar_lookahead
+    if inbox_triage is not None:
+        payload_dict["inbox_triage"] = inbox_triage
 
     payload = json.dumps(payload_dict, sort_keys=True)
     return queue.enqueue_event(
@@ -620,6 +939,425 @@ def enqueue_evening_radar(
         body=payload,
         received_at=ts,
     )
+
+
+def marketing_sweep_state_path(state_dir: Path | str) -> Path:
+    """Return the path to the atomic marketing sweep state file inside `state_dir`."""
+    return Path(state_dir) / "marketing_sweep_state.json"
+
+
+def _normalize_marketing_state_unlocked(raw_data: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "last_run_date": "",
+        "last_period_id": "",
+        "unsubscribed_emails": [],
+        "protected_senders": [],
+        "last_senders": [],
+    }
+    if not isinstance(raw_data, Mapping):
+        return base
+
+    last_run_date = str(raw_data.get("last_run_date") or "").strip()
+    last_period_id = str(raw_data.get("last_period_id") or "").strip()
+
+    unsub_seen: set[str] = set()
+    unsub_emails: list[str] = []
+    for item in raw_data.get("unsubscribed_emails") or ():
+        norm = _normalize_email(str(item))
+        if norm and norm not in unsub_seen:
+            unsub_seen.add(norm)
+            unsub_emails.append(norm)
+
+    prot_seen: set[str] = set()
+    prot_senders: list[str] = []
+    for item in raw_data.get("protected_senders") or ():
+        cleaned = " ".join(str(item or "").split()).strip().lower()
+        if cleaned and cleaned not in prot_seen:
+            prot_seen.add(cleaned)
+            prot_senders.append(cleaned)
+
+    last_senders = [
+        dict(entry)
+        for entry in (raw_data.get("last_senders") or ())
+        if isinstance(entry, Mapping)
+    ]
+
+    return {
+        "last_run_date": last_run_date,
+        "last_period_id": last_period_id,
+        "unsubscribed_emails": unsub_emails,
+        "protected_senders": prot_senders,
+        "last_senders": last_senders,
+    }
+
+
+def _read_marketing_state_unlocked(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return _normalize_marketing_state_unlocked(None)
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return _normalize_marketing_state_unlocked(None)
+        return _normalize_marketing_state_unlocked(json.loads(raw))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return _normalize_marketing_state_unlocked(None)
+
+
+def load_marketing_sweep_state(state_dir: Path | str) -> dict[str, Any]:
+    """Load marketing sweep state atomically from `state_dir/marketing_sweep_state.json`."""
+    resolved_dir = Path(state_dir)
+    path = marketing_sweep_state_path(resolved_dir)
+    if not path.is_file():
+        return _normalize_marketing_state_unlocked(None)
+    with _state_file_lock(resolved_dir, ".marketing_sweep_state.lock"):
+        return _read_marketing_state_unlocked(path)
+
+
+def record_marketing_unsubscribed(
+    state_dir: Path | str,
+    emails: Iterable[str],
+    *,
+    now: float | datetime | None = None,
+    tz_name: str = "America/Los_Angeles",
+) -> dict[str, Any]:
+    """Atomically record unsubscribed promotional sender emails inside `state_dir`."""
+    resolved_dir = Path(state_dir)
+    path = marketing_sweep_state_path(resolved_dir)
+    dt = _resolve_pt_datetime(now, tz_name=tz_name or "America/Los_Angeles")
+    ts = dt.timestamp()
+    ts_pt = _format_pt_timestamp(ts, tz_name=tz_name or "America/Los_Angeles")
+
+    with _state_file_lock(resolved_dir, ".marketing_sweep_state.lock"):
+        state = _read_marketing_state_unlocked(path)
+        existing = set(state["unsubscribed_emails"])
+        updated_list = list(state["unsubscribed_emails"])
+        for raw in emails:
+            norm = _normalize_email(str(raw))
+            if norm and norm not in existing:
+                existing.add(norm)
+                updated_list.append(norm)
+        state["unsubscribed_emails"] = updated_list
+        state["updated_at"] = ts
+        state["updated_at_pt"] = ts_pt
+        _atomic_write_rollup_json(path, state)
+        return dict(state)
+
+
+def record_marketing_protected_senders(
+    state_dir: Path | str,
+    patterns: Iterable[str],
+) -> dict[str, Any]:
+    """Atomically record protected sender substring patterns inside `state_dir`."""
+    resolved_dir = Path(state_dir)
+    path = marketing_sweep_state_path(resolved_dir)
+
+    with _state_file_lock(resolved_dir, ".marketing_sweep_state.lock"):
+        state = _read_marketing_state_unlocked(path)
+        existing = set(state["protected_senders"])
+        updated_list = list(state["protected_senders"])
+        for raw in patterns:
+            cleaned = " ".join(str(raw or "").split()).strip().lower()
+            if cleaned and cleaned not in existing:
+                existing.add(cleaned)
+                updated_list.append(cleaned)
+        state["protected_senders"] = updated_list
+        _atomic_write_rollup_json(path, state)
+        return dict(state)
+
+
+def resolve_biweekly_period_id(
+    now: float | datetime | None = None,
+    *,
+    tz_name: str = "America/Los_Angeles",
+) -> str:
+    """Return a deterministic biweekly ISO bucket identifier (e.g., `2026-B24`)."""
+    dt = _resolve_pt_datetime(now, tz_name=tz_name)
+    iso_year, iso_week, _ = dt.isocalendar()
+    bucket = (iso_week - 1) // 2 + 1
+    return f"{iso_year}-B{bucket:02d}"
+
+
+def is_marketing_sweep_due(
+    state_dir: Path | str,
+    now: float | datetime | None = None,
+    *,
+    tz_name: str = "America/Los_Angeles",
+    interval_days: int = 14,
+) -> bool:
+    """Return True if enough days have elapsed since the previous marketing sweep."""
+    state = load_marketing_sweep_state(state_dir)
+    last_raw = str(state.get("last_run_date") or "").strip()
+    if not last_raw:
+        return True
+    try:
+        last_date = date.fromisoformat(last_raw)
+    except ValueError:
+        return True
+    dt = _resolve_pt_datetime(now, tz_name=tz_name)
+    eff_interval = max(1, int(interval_days))
+    min_days = max(1, eff_interval - 2) if eff_interval >= 4 else eff_interval
+    return (dt.date() - last_date).days >= min_days
+
+
+def fetch_marketing_promotions(
+    *,
+    now_ts: float,
+    tz_name: str = "America/Los_Angeles",
+    lookback_days: int = 15,
+    max_messages: int = 50,
+    max_senders: int = 25,
+    protected_senders: Iterable[str] | None = None,
+    unsubscribed_emails: Iterable[str] | None = None,
+    config: BriefConfig | None = None,
+    gmail_client: Any | None = None,
+) -> dict[str, Any] | None:
+    """Scan Gmail `CATEGORY_PROMOTIONS` via read-only client and group sanitized senders."""
+    client = _resolve_readonly_api_client(gmail_client, config, label="marketing_sweep")
+    if client is None:
+        return None
+
+    del tz_name, now_ts
+    effective_lookback = max(1, int(lookback_days))
+    effective_max_msgs = max(1, int(max_messages))
+    effective_max_senders = max(1, int(max_senders))
+    query = f"category:promotions newer_than:{effective_lookback}d"
+
+    try:
+        stubs = _gmail_list_messages(client, query=query, max_results=effective_max_msgs)
+    except Exception:
+        logger.warning("BRIEF marketing sweep list failed", exc_info=True)
+        return None
+
+    own_set = _extract_email_set(config.allowlisted_emails if config is not None else ())
+    unsub_set = _extract_email_set(unsubscribed_emails)
+
+    prot_patterns: list[str] = []
+    seen_prot: set[str] = set()
+    config_prot = (
+        config.marketing_protected_senders
+        if config is not None
+        else DEFAULT_MARKETING_PROTECTED_SENDERS
+    )
+    for src in (config_prot, protected_senders or ()):
+        for pat in src:
+            cleaned = " ".join(str(pat or "").split()).strip().lower()
+            if cleaned and cleaned not in seen_prot:
+                seen_prot.add(cleaned)
+                prot_patterns.append(cleaned)
+
+    counts: dict[str, dict[str, Any]] = {}
+    scanned_count = 0
+    matched_promo_count = 0
+    skipped_protected = 0
+    skipped_unsubscribed = 0
+
+    for stub in stubs[:effective_max_msgs]:
+        msg_id = str(stub.get("id") or "").strip()
+        if not msg_id:
+            continue
+        if isinstance(stub.get("payload"), Mapping):
+            msg: Mapping[str, Any] | None = stub
+        else:
+            try:
+                msg = _gmail_get_message(client, msg_id)
+            except Exception:
+                logger.warning("BRIEF marketing sweep failed for message %s", msg_id, exc_info=True)
+                continue
+        if msg is None:
+            continue
+
+        scanned_count += 1
+        has_labels = "labelIds" in msg
+        labels = msg.get("labelIds") or []
+        label_set = {str(lbl).strip().upper() for lbl in labels if str(lbl).strip()}
+        if any(lbl in label_set for lbl in _PROMO_ALWAYS_DROP_LABELS):
+            continue
+        if has_labels and "CATEGORY_PROMOTIONS" not in label_set:
+            continue
+
+        payload = msg.get("payload") if isinstance(msg.get("payload"), Mapping) else {}
+        raw_headers = payload.get("headers") or []
+        header_map = _normalize_headers_map(raw_headers)
+        sender_raw = header_map.get("from", "").strip()
+        if not sender_raw:
+            continue
+
+        sender_display, sender_addr = _parse_sender_display_and_email(sender_raw)
+        if not sender_addr or sender_addr in own_set:
+            continue
+
+        s_low = f"{sender_raw} {sender_display} {sender_addr}".lower()
+        if any(pat in s_low for pat in prot_patterns):
+            skipped_protected += 1
+            continue
+        if sender_addr in unsub_set:
+            skipped_unsubscribed += 1
+            continue
+
+        matched_promo_count += 1
+        subject = _clean_capped_text(header_map.get("subject") or "", max_chars=120)
+        snippet = _clean_capped_text(msg.get("snippet") or "", max_chars=160)
+        has_list_unsub = bool(header_map.get("list-unsubscribe", "").strip())
+
+        entry = counts.get(sender_addr)
+        if entry is None:
+            entry = {
+                "name": sender_display,
+                "email": sender_addr,
+                "count": 0,
+                "has_list_unsubscribe": has_list_unsub,
+                "sample_subjects": [],
+                "sample_snippets": [],
+            }
+            counts[sender_addr] = entry
+        entry["count"] += 1
+        entry["has_list_unsubscribe"] = bool(entry["has_list_unsubscribe"] or has_list_unsub)
+        if subject and subject not in entry["sample_subjects"] and len(entry["sample_subjects"]) < 3:
+            entry["sample_subjects"].append(subject)
+        if snippet and snippet not in entry["sample_snippets"] and len(entry["sample_snippets"]) < 2:
+            entry["sample_snippets"].append(snippet)
+
+    senders = sorted(
+        counts.values(),
+        key=lambda s: (-int(s["count"]), str(s["name"]).lower(), str(s["email"])),
+    )[:effective_max_senders]
+
+    return {
+        "query": query,
+        "lookback_days": effective_lookback,
+        "scanned_count": scanned_count,
+        "matched_promo_count": matched_promo_count,
+        "skipped_protected": skipped_protected,
+        "skipped_unsubscribed": skipped_unsubscribed,
+        "sender_count": len(senders),
+        "total_emails": sum(int(s["count"]) for s in senders),
+        "senders": senders,
+    }
+
+
+def enqueue_marketing_sweep(
+    queue: BriefQueue,
+    now: float | datetime | None = None,
+    *,
+    tz_name: str = "America/Los_Angeles",
+    config: BriefConfig | None = None,
+    gmail_client: Any | None = None,
+    state_dir: Path | str | None = None,
+    lookback_days: int | None = None,
+    interval_days: int | None = None,
+    protected_senders: Iterable[str] | None = None,
+    force: bool = False,
+    skip_if_empty: bool = True,
+) -> int | None:
+    """Enqueue the biweekly promotional email sweep timer event idempotently (zero LLM calls)."""
+    effective_tz = tz_name or (config.timezone if config is not None else "America/Los_Angeles")
+    dt = _resolve_pt_datetime(now, tz_name=effective_tz)
+    date_str = dt.strftime("%Y-%m-%d")
+    ts = dt.timestamp()
+
+    resolved_state_dir: Path | None = (
+        Path(state_dir)
+        if state_dir is not None
+        else (config.state_dir if config is not None else None)
+    )
+    effective_interval = max(
+        1,
+        int(
+            interval_days
+            if interval_days is not None
+            else (config.marketing_sweep_interval_days if config is not None else 14)
+        ),
+    )
+    effective_lookback = max(
+        1,
+        int(
+            lookback_days
+            if lookback_days is not None
+            else (config.marketing_sweep_lookback_days if config is not None else 15)
+        ),
+    )
+
+    if (
+        not force
+        and resolved_state_dir is not None
+        and not is_marketing_sweep_due(
+            resolved_state_dir,
+            now=dt,
+            tz_name=effective_tz,
+            interval_days=effective_interval,
+        )
+    ):
+        return None
+
+    state = (
+        load_marketing_sweep_state(resolved_state_dir)
+        if resolved_state_dir is not None
+        else _normalize_marketing_state_unlocked(None)
+    )
+    merged_protected: list[str] = list(state.get("protected_senders") or [])
+    if protected_senders is not None:
+        merged_protected.extend(protected_senders)
+
+    promo_scan = fetch_marketing_promotions(
+        now_ts=ts,
+        tz_name=effective_tz,
+        lookback_days=effective_lookback,
+        protected_senders=merged_protected,
+        unsubscribed_emails=state.get("unsubscribed_emails") or (),
+        config=config,
+        gmail_client=gmail_client,
+    )
+    if promo_scan is None:
+        return None
+
+    period_id = resolve_biweekly_period_id(dt, tz_name=effective_tz)
+    senders = list(promo_scan.get("senders") or [])
+
+    if skip_if_empty and not senders:
+        if resolved_state_dir is not None:
+            path = marketing_sweep_state_path(resolved_state_dir)
+            with _state_file_lock(resolved_state_dir, ".marketing_sweep_state.lock"):
+                current = _read_marketing_state_unlocked(path)
+                current["last_run_date"] = date_str
+                current["last_period_id"] = period_id
+                current["last_senders"] = []
+                _atomic_write_rollup_json(path, current)
+        return None
+
+    payload_dict: dict[str, Any] = {
+        "type": "marketing_sweep",
+        "date": date_str,
+        "period_id": period_id,
+        "triggered_at_pt": f"{dt.strftime('%Y-%m-%d %H:%M')} PT",
+        "lookback_days": effective_lookback,
+        "scanned_count": promo_scan["scanned_count"],
+        "skipped_protected": promo_scan["skipped_protected"],
+        "skipped_unsubscribed": promo_scan["skipped_unsubscribed"],
+        "sender_count": len(senders),
+        "total_emails": promo_scan["total_emails"],
+        "senders": senders,
+    }
+    payload = json.dumps(payload_dict, sort_keys=True)
+    ev_id = queue.enqueue_event(
+        source="timer",
+        key="marketing-sweep",
+        target_tag="timer/marketing-sweep",
+        external_id=f"marketing-sweep-{period_id}",
+        sender="brief-timer",
+        body=payload,
+        received_at=ts,
+    )
+
+    if ev_id is not None and resolved_state_dir is not None:
+        path = marketing_sweep_state_path(resolved_state_dir)
+        with _state_file_lock(resolved_state_dir, ".marketing_sweep_state.lock"):
+            current = _read_marketing_state_unlocked(path)
+            current["last_run_date"] = date_str
+            current["last_period_id"] = period_id
+            current["last_senders"] = senders
+            _atomic_write_rollup_json(path, current)
+
+    return ev_id
 
 
 def enqueue_daily_review(
@@ -721,12 +1459,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Enqueue scheduled BRIEF timer events.")
     parser.add_argument(
         "kind",
-        choices=("morning-brief", "daily-review", "evening-radar", "both"),
+        choices=("morning-brief", "daily-review", "evening-radar", "marketing-sweep", "both"),
         help="Which timer event to enqueue.",
     )
     parser.add_argument("--config", type=Path, default=None, help="Optional BriefConfig TOML path.")
     parser.add_argument("--state-dir", type=Path, default=None, help="Override state directory.")
     parser.add_argument("--memory-dir", type=Path, default=None, help="Override memory directory.")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force periodic timer evaluation (bypass interval checks where supported).",
+    )
     args = parser.parse_args(argv)
 
     cfg = BriefConfig.load(
@@ -771,6 +1514,15 @@ def main(argv: list[str] | None = None) -> int:
             now=now_ts,
             tz_name=cfg.timezone,
             config=cfg,
+            include_inbox=cfg.evening_radar_include_inbox,
+        )
+    if args.kind == "marketing-sweep":
+        enqueued["marketing_sweep"] = enqueue_marketing_sweep(
+            queue,
+            now=now_ts,
+            tz_name=cfg.timezone,
+            config=cfg,
+            force=bool(args.force),
         )
 
     print(json.dumps(enqueued, sort_keys=True))

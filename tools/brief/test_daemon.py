@@ -2074,3 +2074,183 @@ def test_classify_brief_category_and_build_embed_structure(
     finally:
         clear_webhook_cache()
 
+
+def test_daemon_run_timers_nightly_triage_and_marketing_sweep_config_and_category(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.brief.watchers import CALENDAR_API_BASE, GMAIL_API_BASE
+
+    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Offline timer test must not call urllib.request.urlopen")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_urlopen)
+
+    # 1. BriefConfig [timers] parsing and test-isolation rules for optional paths.
+    iso_toml = tmp_path / "timers.toml"
+    custom_reminders = tmp_path / "reminders.json"
+    iso_toml.write_text(
+        "[timers]\n"
+        "enable_evening_radar = true\n"
+        "evening_radar_hour_pt = 19\n"
+        "evening_radar_include_inbox = true\n"
+        "enable_marketing_sweep = true\n"
+        "marketing_sweep_hour_pt = 20\n"
+        "marketing_sweep_weekday = 6\n"
+        "marketing_sweep_interval_days = 14\n"
+        'marketing_protected_senders = ["Konstella", "School Alert"]\n'
+        f'reminders_path = "{custom_reminders}"\n',
+        encoding="utf-8",
+    )
+    cfg = BriefConfig.load(
+        config_path=iso_toml,
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert cfg.evening_radar_hour_pt == 19
+    assert cfg.marketing_sweep_hour_pt == 20
+    assert cfg.marketing_sweep_weekday == 6
+    assert cfg.marketing_protected_senders == ["konstella", "school alert"]
+    assert cfg.reminders_path == custom_reminders
+    assert cfg.birthdays_csv_path is None
+    assert cfg.friends_csv_path is None
+    assert cfg.friends_md_path is None
+
+    # Isolated load without explicit paths never leaks host /workspace/data paths.
+    plain_cfg = BriefConfig.load(
+        state_dir=tmp_path / "plain_state",
+        memory_dir=tmp_path / "plain_mem",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert plain_cfg.reminders_path is None
+    assert plain_cfg.personal_tasks_path is None
+
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+
+    class _FakeCalClient:
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            del params
+            assert url.startswith(CALENDAR_API_BASE)
+            return {"items": []}
+
+    class _FakeGmailClient:
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            query = str((params or {}).get("q") or "")
+            if url == f"{GMAIL_API_BASE}/users/me/messages":
+                if "category:promotions" in query:
+                    return {"messages": [{"id": "promo-1"}]}
+                return {"messages": [{"id": "unread-1"}]}
+            if url.endswith("/unread-1"):
+                return {
+                    "id": "unread-1",
+                    "threadId": "t-u1",
+                    "labelIds": ["INBOX", "UNREAD"],
+                    "snippet": "Reminder to sign permission slip",
+                    "payload": {
+                        "headers": [
+                            {"name": "From", "value": "Teacher <teacher@school.example>"},
+                            {"name": "Subject", "value": "Permission Slip Due"},
+                        ]
+                    },
+                }
+            if url.endswith("/promo-1"):
+                return {
+                    "id": "promo-1",
+                    "labelIds": ["INBOX", "CATEGORY_PROMOTIONS"],
+                    "snippet": "20% off sale",
+                    "payload": {
+                        "headers": [
+                            {"name": "From", "value": "Store <deals@store.example>"},
+                            {"name": "Subject", "value": "Weekend Promo"},
+                        ]
+                    },
+                }
+            return {}
+
+    class _FakeCalWatcher:
+        def __init__(self, client: Any) -> None:
+            self.client = client
+
+        def poll_once(self) -> dict[str, Any]:
+            return {"status": "ok", "enqueued": 0}
+
+    class _FakeGmailWatcher:
+        def __init__(self, client: Any) -> None:
+            self.client = client
+
+        def poll_once(self) -> dict[str, Any]:
+            return {"status": "ok", "enqueued": 0}
+
+    runner = BriefDaemonRunner(
+        cfg,
+        queue=queue,
+        gmail_watcher=_FakeGmailWatcher(_FakeGmailClient()),  # type: ignore[arg-type]
+        calendar_watcher=_FakeCalWatcher(_FakeCalClient()),  # type: ignore[arg-type]
+        router=BriefRouter(cfg, queue=queue, harness=DryRunHarness()),
+        delivery_gate=BriefDeliveryGate(cfg, post_fn=lambda _ch, _msg: True),
+        watchdog_fn=lambda _c, _q, **_kw: {"healthy": True},
+    )
+
+    # 2. Saturday 20:05 PT: evening_radar fires (hour >= 19), marketing_sweep does NOT (weekday != Sunday).
+    sat_res = runner._run_timers(_pt_ts(2026, 11, 28, 20, 5))
+    assert sat_res["evening_radar"] is not None
+    assert "marketing_sweep" not in sat_res
+    with queue._tx() as conn:
+        er_body = json.loads(
+            conn.execute("SELECT body FROM events WHERE id = ?", (sat_res["evening_radar"],)).fetchone()["body"]
+        )
+    assert er_body["inbox_triage"]["priority_count"] == 1
+
+    # 3. Sunday 19:59 PT: marketing_sweep not due until 20:00 PT.
+    sun_early = runner._run_timers(_pt_ts(2026, 11, 29, 19, 59))
+    assert "marketing_sweep" not in sun_early
+
+    # 4. Sunday 20:05 PT (pre-22:00 quiet hours): marketing_sweep fires once.
+    sun_2005 = _pt_ts(2026, 11, 29, 20, 5)
+    assert is_quiet_hours(cfg, sun_2005) is False
+    sun_due = runner._run_timers(sun_2005)
+    ms_ev_id = sun_due["marketing_sweep"]
+    assert ms_ev_id is not None
+
+    with queue._tx() as conn:
+        ms_row = conn.execute(
+            "SELECT target_tag, external_id, body FROM events WHERE id = ?",
+            (ms_ev_id,),
+        ).fetchone()
+    assert ms_row is not None
+    assert ms_row["target_tag"] == "timer/marketing-sweep"
+    assert ms_row["external_id"] == "marketing-sweep-2026-B24"
+    ms_payload = json.loads(ms_row["body"])
+    assert ms_payload["type"] == "marketing_sweep"
+    assert ms_payload["sender_count"] == 1
+
+    # 5. Subsequent ticks & simulated daemon restart in same period stay deduplicated.
+    assert runner._run_timers(_pt_ts(2026, 11, 29, 20, 30)) == {}
+    runner._last_marketing_sweep_date = None
+    assert runner._run_timers(_pt_ts(2026, 11, 29, 21, 0))["marketing_sweep"] is None
+
+    # 6. Category classification maps marketing_sweep to Inbox even if body mentions orders.
+    assert classify_brief_category(
+        "Biweekly Marketing Report: Store order deals",
+        tag="timer/marketing-sweep",
+        event={"type": "marketing_sweep"},
+    ) == ("Inbox", BRIEF_EMBED_COLORS["Inbox"])
+    assert classify_brief_category(
+        "Promo digest",
+        event={"type": "marketing_sweep"},
+    ) == ("Inbox", BRIEF_EMBED_COLORS["Inbox"])
+
+    # 7. Pre-quiet-hours marketing_sweep delivers immediately via BriefDeliveryGate.
+    sent: list[tuple[int, str]] = []
+    gate = BriefDeliveryGate(cfg, post_fn=lambda ch, msg: sent.append((ch, msg)) or True)
+    deliv = gate.deliver(
+        "## Biweekly Marketing Report\n1. Store — 1 email",
+        tag="timer/marketing-sweep",
+        event={"id": ms_ev_id, "source": "timer", "external_id": "marketing-sweep-2026-B24"},
+        now=sun_2005,
+    )
+    assert deliv["delivered"] is True
+    assert len(sent) == 1
+
