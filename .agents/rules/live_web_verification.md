@@ -1,6 +1,7 @@
 ---
-trigger: always_on
-description: "Requires Turn-1 live web, status, and version verification before multi-turn local debugging of external services, upstream regressions, or software versions, while preserving zero-tool and local-only fast-paths."
+trigger: model_decision
+description: >-
+  Apply whenever external service/API failures, third-party package/CLI/SDK/Docker versions, or upstream regressions/changelogs are in scope, requiring a Turn-1 live web check before local debugging.
 ---
 
 # Turn-1 Live Web Verification Invariant

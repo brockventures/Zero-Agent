@@ -1,7 +1,7 @@
 ---
-trigger: always_on
-glob: "*"
-description: Strict protocol forbidding silent skill abandonment, swallowed tool failures, or ungrounded downgrades when skills or APIs encounter errors.
+trigger: model_decision
+description: >-
+  Apply whenever executing an established Skill, sourcing third-party web/asset targets, or handling tool/API errors (403, 429, 503, timeouts, anti-bot blocks) requiring failover and explicit disclosure.
 ---
 
 # Skill Execution Integrity & Failure Disclosure Protocol
