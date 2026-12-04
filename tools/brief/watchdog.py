@@ -42,7 +42,10 @@ logger = logging.getLogger(__name__)
 _DISCORD_API_BASE = "https://discord.com/api/v10"
 _DISCORD_USER_AGENT = "DiscordBot (https://github.com/brockventures/Zero-Agent, 1.0)"
 _MAX_ALERT_CHARS = 1900
-_BARE_URL_RE = re.compile(r"(?<!<)(https?://[^\s<>]+)")
+_MD_LINK_OR_URL_RE = re.compile(
+    r"(\[[^\]]+\]\()(<)?(https?://(?:[^\s<>()]|\([^\s<>()]*\))+)(>)?(\))"
+    r"|(?<!<)(https?://[^\s<>]+)"
+)
 
 _KNOWN_COMPONENTS = ("gmail_watcher", "calendar_watcher", "router")
 _WEBHOOK_CACHE_LOCK = threading.Lock()
@@ -68,7 +71,20 @@ def _format_pt_timestamp(ts: float | None, tz_name: str = "America/Los_Angeles")
 
 
 def _wrap_urls_in_angles(text: str) -> str:
-    return _BARE_URL_RE.sub(r"<\1>", text)
+    def _replace(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            return f"{match.group(1)}<{match.group(3)}>{match.group(5)}"
+        url = match.group(6)
+        trailing = ""
+        while url and url[-1] in ".,;:!?":
+            trailing = url[-1] + trailing
+            url = url[:-1]
+        while url.endswith(")") and url.count(")") > url.count("("):
+            trailing = ")" + trailing
+            url = url[:-1]
+        return f"<{url}>{trailing}"
+
+    return _MD_LINK_OR_URL_RE.sub(_replace, text)
 
 
 def _format_plain_alert(message: str, max_chars: int = _MAX_ALERT_CHARS) -> str:
