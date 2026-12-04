@@ -42,11 +42,14 @@ from tools.brief.harness import DryRunHarness
 from tools.brief.queue import BriefQueue
 from tools.brief.router import BriefRouter
 from tools.brief.timer_runner import (
+    enqueue_birthday_reminder,
+    enqueue_core_friends_reconnect,
     enqueue_daily_review,
     enqueue_dated_reminders,
     enqueue_evening_radar,
     enqueue_marketing_sweep,
     enqueue_morning_brief,
+    enqueue_social_last_seen_review,
     enqueue_weekly_proactive_digest,
 )
 from tools.brief.watchdog import (
@@ -380,6 +383,26 @@ def classify_brief_category(
         or str(ev.get("type") or "").strip().lower() == "marketing_sweep"
     ):
         return ("Inbox", BRIEF_EMBED_COLORS["Inbox"])
+
+    if (
+        clean_tag.startswith(
+            (
+                "timer/birthday-reminder",
+                "timer/social-last-seen",
+                "timer/core-friends-reconnect",
+            )
+        )
+        or external_id.startswith(
+            (
+                "birthday-reminder-",
+                "social-last-seen-",
+                "core-friends-reconnect-",
+            )
+        )
+        or str(ev.get("type") or "").strip().lower()
+        in {"birthday_reminder", "social_last_seen_review", "core_friends_reconnect"}
+    ):
+        return ("School & Family", BRIEF_EMBED_COLORS["School & Family"])
 
     combined = "\n".join(part for part in (clean_tag, sender, body, text_lower) if part)
     if _DELIVERY_SIGNAL_RE.search(combined):
@@ -1292,6 +1315,9 @@ class BriefDaemonRunner:
         self._last_evening_radar_date: str | None = None
         self._last_marketing_sweep_date: str | None = None
         self._last_weekly_digest_date: str | None = None
+        self._last_birthday_reminder_date: str | None = None
+        self._last_social_review_week: str | None = None
+        self._last_core_friends_month: str | None = None
 
     @staticmethod
     def _is_due(last_run: float | None, interval_seconds: float, now_ts: float) -> bool:
@@ -1435,6 +1461,82 @@ class BriefDaemonRunner:
                 enqueued["weekly_proactive_digest"] = ev_id
             except Exception:
                 logger.exception("BRIEF daemon weekly_proactive_digest enqueue error")
+
+        friends_csv_path = getattr(self.config, "friends_csv_path", None)
+        birthdays_csv_path = getattr(self.config, "birthdays_csv_path", None)
+        bday_hour = int(getattr(self.config, "birthday_reminder_hour_pt", 7))
+        bday_min = int(
+            getattr(self.config, "birthday_reminder_minute_pt", 15 if bday_hour == 7 else 0)
+        )
+        if (
+            bool(getattr(self.config, "enable_birthday_reminder", True))
+            and (friends_csv_path is not None or birthdays_csv_path is not None)
+            and (dt.hour, dt.minute) >= (bday_hour, bday_min)
+            and self._last_birthday_reminder_date != date_str
+        ):
+            try:
+                ev_id = enqueue_birthday_reminder(
+                    self.queue,
+                    now=now_ts,
+                    tz_name=self.config.timezone,
+                    friends_csv_path=friends_csv_path,
+                    birthdays_csv_path=birthdays_csv_path,
+                    config=self.config,
+                )
+                self._last_birthday_reminder_date = date_str
+                enqueued["birthday_reminder"] = ev_id
+            except Exception:
+                logger.exception("BRIEF daemon birthday_reminder enqueue error")
+
+        iso_year, iso_week, _ = dt.isocalendar()
+        week_id = f"{iso_year}-W{iso_week:02d}"
+        social_hour = int(getattr(self.config, "social_review_hour_pt", 20))
+        social_min = int(
+            getattr(self.config, "social_review_minute_pt", 30 if social_hour == 20 else 0)
+        )
+        if (
+            bool(getattr(self.config, "enable_social_review", True))
+            and friends_csv_path is not None
+            and dt.weekday() == int(getattr(self.config, "social_review_weekday", 6))
+            and (dt.hour, dt.minute) >= (social_hour, social_min)
+            and self._last_social_review_week != week_id
+        ):
+            try:
+                ev_id = enqueue_social_last_seen_review(
+                    self.queue,
+                    now=now_ts,
+                    tz_name=self.config.timezone,
+                    friends_csv_path=friends_csv_path,
+                    config=self.config,
+                    calendar_client=cal_client,
+                    lookback_days=int(getattr(self.config, "social_review_lookback_days", 7)),
+                )
+                self._last_social_review_week = week_id
+                enqueued["social_last_seen_review"] = ev_id
+            except Exception:
+                logger.exception("BRIEF daemon social_last_seen_review enqueue error")
+
+        month_id = dt.strftime("%Y-%m")
+        if (
+            bool(getattr(self.config, "enable_core_friends_reminder", True))
+            and friends_csv_path is not None
+            and dt.day == int(getattr(self.config, "core_friends_day_of_month", 1))
+            and dt.hour >= int(getattr(self.config, "core_friends_hour_pt", 9))
+            and self._last_core_friends_month != month_id
+        ):
+            try:
+                ev_id = enqueue_core_friends_reconnect(
+                    self.queue,
+                    now=now_ts,
+                    tz_name=self.config.timezone,
+                    friends_csv_path=friends_csv_path,
+                    stale_weeks=int(getattr(self.config, "core_friends_stale_weeks", 8)),
+                    config=self.config,
+                )
+                self._last_core_friends_month = month_id
+                enqueued["core_friends_reconnect"] = ev_id
+            except Exception:
+                logger.exception("BRIEF daemon core_friends_reconnect enqueue error")
 
         return enqueued
 

@@ -2435,3 +2435,378 @@ def test_daemon_run_timers_dated_reminders_and_weekly_proactive_digest(
     assert deliv["delivered"] is True
     assert len(sent) == 1
 
+
+def test_daemon_run_timers_social_nudges_and_category_mapping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.brief.timer_runner import (
+        enqueue_birthday_reminder,
+        enqueue_core_friends_reconnect,
+        enqueue_social_last_seen_review,
+    )
+    from tools.brief.watchers import CALENDAR_API_BASE
+
+    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Offline social timer test must not call urllib.request.urlopen")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_urlopen)
+
+    friends_csv = tmp_path / "friends_and_family_master.csv"
+    friends_csv.write_text(
+        "Name,Birthday,Phone Number,Email Address,Physical Address,Last Seen,Core,Out of Town,Partner,Notes & Connections\n"
+        "Taylor Example,1988-12-01,555-010-1000,taylor@example.com,100 Oak St,2026-09-01,TRUE,FALSE,Jordan Example,College friend\n"
+        "Jordan Example,1989-04-12,555-010-1001,jordan@example.com,100 Oak St,2026-09-01,TRUE,FALSE,Taylor Example,\n"
+        "Sam Example,1990-12-06,555-010-2000,sam@example.com,200 Pine St,2026-11-28,TRUE,FALSE,,Board game group\n"
+        "Casey Remote,1985-03-22,555-010-3000,casey@example.com,300 Elm St,2026-01-01,TRUE,TRUE,,Out of town\n"
+        "Pat Casual,1987-07-19,555-010-4000,pat@example.com,400 Maple St,2026-05-01,FALSE,FALSE,,Not core\n",
+        encoding="utf-8",
+    )
+    birthdays_csv = tmp_path / "google_contacts_birthdays.csv"
+    birthdays_csv.write_text(
+        "Name,Birthday,Phone Number\n"
+        "Taylor Example,--12-01,555-010-1000\n"
+        "Morgan Contact,12-01,555-010-5000\n",
+        encoding="utf-8",
+    )
+
+    timers_toml = tmp_path / "social_timers.toml"
+    timers_toml.write_text(
+        "[timers]\n"
+        "enable_evening_radar = false\n"
+        "enable_marketing_sweep = false\n"
+        "enable_dated_reminders = false\n"
+        "enable_weekly_digest = false\n"
+        "enable_birthday_reminder = true\n"
+        "birthday_reminder_hour_pt = 7\n"
+        "enable_social_review = true\n"
+        "social_review_hour_pt = 20\n"
+        "social_review_weekday = 6\n"
+        "social_review_lookback_days = 7\n"
+        "enable_core_friends_reminder = true\n"
+        "core_friends_hour_pt = 9\n"
+        "core_friends_day_of_month = 1\n"
+        "core_friends_stale_weeks = 8\n"
+        f'friends_csv_path = "{friends_csv}"\n'
+        f'birthdays_csv_path = "{birthdays_csv}"\n',
+        encoding="utf-8",
+    )
+    cfg = BriefConfig.load(
+        config_path=timers_toml,
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert cfg.enable_birthday_reminder is True
+    assert cfg.enable_social_review is True
+    assert cfg.enable_core_friends_reminder is True
+    assert cfg.friends_csv_path == friends_csv
+
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+
+    # 1. Clean degradation when files are absent or criteria don't match.
+    assert (
+        enqueue_birthday_reminder(
+            queue,
+            now=_pt_ts(2026, 12, 2, 7, 15),
+            friends_csv_path=tmp_path / "missing.csv",
+        )
+        is None
+    )
+    assert (
+        enqueue_social_last_seen_review(
+            queue,
+            now=_pt_ts(2026, 12, 6, 20, 30),
+            friends_csv_path=tmp_path / "missing.csv",
+        )
+        is None
+    )
+    assert (
+        enqueue_core_friends_reconnect(
+            queue,
+            now=_pt_ts(2026, 12, 1, 9, 0),
+            friends_csv_path=tmp_path / "missing.csv",
+        )
+        is None
+    )
+
+    # 2. Fake calendar client returns an outing with Sam Example on 2026-12-05 plus a routine dentist visit.
+    class _FakeCalClient:
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            del params
+            assert url.startswith(CALENDAR_API_BASE)
+            return {
+                "items": [
+                    {
+                        "id": "soc-1",
+                        "summary": "Dinner with Sam Example",
+                        "location": "Downtown Bistro",
+                        "start": {"dateTime": "2026-12-05T19:00:00-08:00"},
+                        "end": {"dateTime": "2026-12-05T21:00:00-08:00"},
+                    },
+                    {
+                        "id": "skip-1",
+                        "summary": "Dentist appointment with Pat Casual",
+                        "start": {"dateTime": "2026-12-04T10:00:00-08:00"},
+                        "end": {"dateTime": "2026-12-04T11:00:00-08:00"},
+                    },
+                ]
+            }
+
+    class _FakeCalWatcher:
+        def __init__(self, client: Any) -> None:
+            self.client = client
+
+        def poll_once(self) -> dict[str, Any]:
+            return {"status": "ok", "enqueued": 0}
+
+    class _NoopGmailWatcher:
+        def poll_once(self) -> dict[str, Any]:
+            return {"status": "ok", "enqueued": 0}
+
+    runner = BriefDaemonRunner(
+        cfg,
+        queue=queue,
+        gmail_watcher=_NoopGmailWatcher(),  # type: ignore[arg-type]
+        calendar_watcher=_FakeCalWatcher(_FakeCalClient()),  # type: ignore[arg-type]
+        router=BriefRouter(cfg, queue=queue, harness=DryRunHarness()),
+        delivery_gate=BriefDeliveryGate(cfg, post_fn=lambda _ch, _msg: True),
+        watchdog_fn=lambda _c, _q, **_kw: {"healthy": True},
+    )
+
+    # 3. Dec 1 @ 07:14 PT: birthday_reminder waits until 07:15 PT; core_friends waits until 09:00 PT.
+    early_dec1 = runner._run_timers(_pt_ts(2026, 12, 1, 7, 14))
+    assert "birthday_reminder" not in early_dec1
+    assert "core_friends_reconnect" not in early_dec1
+
+    # 4. Dec 1 @ 07:15 PT: birthday_reminder fires once (deduped across friends + contacts CSV).
+    dec1_0715 = runner._run_timers(_pt_ts(2026, 12, 1, 7, 15))
+    bday_ev_id = dec1_0715["birthday_reminder"]
+    assert bday_ev_id is not None
+    assert "core_friends_reconnect" not in dec1_0715
+    with queue._tx() as conn:
+        bday_row = conn.execute(
+            "SELECT target_tag, external_id, body FROM events WHERE id = ?",
+            (bday_ev_id,),
+        ).fetchone()
+    assert bday_row is not None
+    assert bday_row["target_tag"] == "timer/birthday-reminder"
+    assert bday_row["external_id"] == "birthday-reminder-2026-12-01"
+    bday_payload = json.loads(bday_row["body"])
+    assert bday_payload["type"] == "birthday_reminder"
+    assert [b["name"] for b in bday_payload["birthdays"]] == [
+        "Taylor Example",
+        "Morgan Contact",
+    ]
+    assert bday_payload["birthdays"][0]["partner"] == "Jordan Example"
+
+    # 5. Dec 1 @ 09:00 PT: core_friends_reconnect fires once for Taylor & Jordan Example (couple-merged).
+    dec1_0900 = runner._run_timers(_pt_ts(2026, 12, 1, 9, 0))
+    assert "birthday_reminder" not in dec1_0900
+    core_ev_id = dec1_0900["core_friends_reconnect"]
+    assert core_ev_id is not None
+    with queue._tx() as conn:
+        core_row = conn.execute(
+            "SELECT target_tag, external_id, body FROM events WHERE id = ?",
+            (core_ev_id,),
+        ).fetchone()
+    assert core_row is not None
+    assert core_row["target_tag"] == "timer/core-friends-reconnect"
+    assert core_row["external_id"] == "core-friends-reconnect-2026-12"
+    core_payload = json.loads(core_row["body"])
+    assert core_payload["type"] == "core_friends_reconnect"
+    assert core_payload["count"] == 1
+    assert core_payload["friends"][0]["display_name"] == "Taylor & Jordan Example"
+
+    # Simulated restart on Dec 1 stays deduplicated via BriefQueue external_id.
+    runner._last_birthday_reminder_date = None
+    runner._last_core_friends_month = None
+    restart_dec1 = runner._run_timers(_pt_ts(2026, 12, 1, 10, 0))
+    assert restart_dec1["birthday_reminder"] is None
+    assert restart_dec1["core_friends_reconnect"] is None
+
+    # 6. Sunday Dec 6 @ 20:29 PT: social_last_seen_review waits until 20:30 PT (birthday fires at 20:29 for Sam Example).
+    sun_2029 = runner._run_timers(_pt_ts(2026, 12, 6, 20, 29))
+    assert sun_2029["birthday_reminder"] is not None
+    assert "social_last_seen_review" not in sun_2029
+
+    # 7. Sunday Dec 6 @ 20:30 PT: social_last_seen_review fires once for Sam Example.
+    sun_2030 = runner._run_timers(_pt_ts(2026, 12, 6, 20, 30))
+    soc_ev_id = sun_2030["social_last_seen_review"]
+    assert soc_ev_id is not None
+    with queue._tx() as conn:
+        soc_row = conn.execute(
+            "SELECT target_tag, external_id, body FROM events WHERE id = ?",
+            (soc_ev_id,),
+        ).fetchone()
+    assert soc_row is not None
+    assert soc_row["target_tag"] == "timer/social-last-seen"
+    assert soc_row["external_id"] == "social-last-seen-2026-W49"
+    soc_payload = json.loads(soc_row["body"])
+    assert soc_payload["type"] == "social_last_seen_review"
+    assert [c["name"] for c in soc_payload["candidates"]] == ["Sam Example"]
+    assert soc_payload["candidates"][0]["proposed_last_seen"] == "2026-12-05"
+
+    # Simulated restart on Sunday Dec 6 stays deduplicated via BriefQueue external_id.
+    runner._last_social_review_week = None
+    assert runner._run_timers(_pt_ts(2026, 12, 6, 21, 0))["social_last_seen_review"] is None
+
+    # 8. Injected providers work cleanly (including SMS 2FA redaction & provider overrides).
+    prov_bday_id = enqueue_birthday_reminder(
+        queue,
+        now=_pt_ts(2026, 12, 10, 7, 15),
+        data_provider=lambda _d: [{"name": "Provider Person", "phone": "555-0199"}],
+    )
+    assert prov_bday_id is not None
+    assert (
+        enqueue_birthday_reminder(
+            queue,
+            now=_pt_ts(2026, 12, 10, 7, 16),
+            data_provider=lambda _d: [{"name": "Provider Person", "phone": "555-0199"}],
+        )
+        is None
+    )
+
+    sms_soc_id = enqueue_social_last_seen_review(
+        queue,
+        now=_pt_ts(2026, 12, 13, 20, 30),
+        friends_csv_path=friends_csv,
+        calendar_events_provider=lambda _days: [],
+        text_messages_provider=lambda _days: (
+            [
+                {
+                    "SenderName": "Sam Example",
+                    "SenderNumber": "555-010-2000",
+                    "ConversationID": "c1",
+                    "IsFromMe": False,
+                    "TimestampMS": int(_pt_ts(2026, 12, 12, 14, 0) * 1000),
+                    "Body": "Your verification code is 123456",
+                }
+            ],
+            {},
+        ),
+    )
+    assert sms_soc_id is not None
+    with queue._tx() as conn:
+        sms_payload = json.loads(
+            conn.execute("SELECT body FROM events WHERE id = ?", (sms_soc_id,)).fetchone()["body"]
+        )
+    assert "[REDACTED 2FA]" in sms_payload["candidates"][0]["event_summary"]
+
+    prov_core_id = enqueue_core_friends_reconnect(
+        queue,
+        now=_pt_ts(2027, 1, 1, 9, 0),
+        data_provider=lambda _d, _w: [{"display_name": "Alex & Robin Example", "days_ago": 70}],
+    )
+    assert prov_core_id is not None
+    assert (
+        enqueue_core_friends_reconnect(
+            queue,
+            now=_pt_ts(2027, 1, 1, 10, 0),
+            data_provider=lambda _d, _w: [{"display_name": "Alex & Robin Example", "days_ago": 70}],
+        )
+        is None
+    )
+
+    # 9. Embed category classification maps all 3 social timers to School & Family.
+    for tag_name, ext_id, ev_type, sample_text in (
+        (
+            "timer/birthday-reminder",
+            "birthday-reminder-2026-12-01",
+            "birthday_reminder",
+            "Birthday Alert: order a gift",
+        ),
+        (
+            "timer/social-last-seen",
+            "social-last-seen-2026-W49",
+            "social_last_seen_review",
+            "Weekly Social & Last Seen Review",
+        ),
+        (
+            "timer/core-friends-reconnect",
+            "core-friends-reconnect-2026-12",
+            "core_friends_reconnect",
+            "Monthly Core Friend Social Planning Check",
+        ),
+    ):
+        assert classify_brief_category(sample_text, tag=tag_name) == (
+            "School & Family",
+            BRIEF_EMBED_COLORS["School & Family"],
+        )
+        assert classify_brief_category(
+            sample_text,
+            event={"external_id": ext_id, "type": ev_type},
+        ) == ("School & Family", BRIEF_EMBED_COLORS["School & Family"])
+
+
+def test_disable_legacy_schedule_jobs_idempotent_and_valid_json(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from tools.brief import timer_runner
+    from tools.brief.timer_runner import (
+        LEGACY_SUPERSEDED_SCHEDULE_JOB_IDS,
+        disable_legacy_schedule_jobs,
+    )
+
+    assert len(LEGACY_SUPERSEDED_SCHEDULE_JOB_IDS) == 7
+    assert set(LEGACY_SUPERSEDED_SCHEDULE_JOB_IDS) == {
+        "nightly_triage",
+        "marketing_sweep",
+        "dated_reminders",
+        "weekly_proactive_digest",
+        "daily_birthday_reminder",
+        "weekly_social_last_seen_review",
+        "monthly_core_friends_reconnect",
+    }
+
+    schedule_file = tmp_path / "schedule.json"
+    initial_jobs = [
+        {"id": "heartbeat_sweep", "name": "Heartbeat", "enabled": True},
+        *[
+            {"id": jid, "name": jid, "enabled": True, "schedule_type": "daily"}
+            for jid in LEGACY_SUPERSEDED_SCHEDULE_JOB_IDS
+        ],
+        {"id": "already_off", "name": "Already Off", "enabled": False},
+    ]
+    schedule_file.write_text(json.dumps(initial_jobs, indent=2) + "\n", encoding="utf-8")
+
+    # 1. First pass disables all 7 legacy jobs and leaves unrelated jobs unchanged.
+    res1 = disable_legacy_schedule_jobs(schedule_file)
+    assert res1["changed"] is True
+    assert set(res1["disabled"]) == set(LEGACY_SUPERSEDED_SCHEDULE_JOB_IDS)
+    assert res1["already_disabled"] == []
+    assert res1["missing"] == []
+    assert res1["total_jobs"] == 9
+
+    updated_jobs = json.loads(schedule_file.read_text(encoding="utf-8"))
+    by_id = {entry["id"]: entry for entry in updated_jobs}
+    assert by_id["heartbeat_sweep"]["enabled"] is True
+    assert by_id["already_off"]["enabled"] is False
+    for jid in LEGACY_SUPERSEDED_SCHEDULE_JOB_IDS:
+        assert by_id[jid]["enabled"] is False
+
+    # 2. Second pass is strictly idempotent (no file rewrite).
+    mtime_before = schedule_file.stat().st_mtime_ns
+    res2 = disable_legacy_schedule_jobs(schedule_file)
+    mtime_after = schedule_file.stat().st_mtime_ns
+    assert res2["changed"] is False
+    assert res2["disabled"] == []
+    assert set(res2["already_disabled"]) == set(LEGACY_SUPERSEDED_SCHEDULE_JOB_IDS)
+    assert mtime_before == mtime_after
+
+    # 3. CLI invocation works cleanly against explicit --schedule-path.
+    rc = timer_runner.main(
+        ["disable-legacy-schedule", "--schedule-path", str(schedule_file)]
+    )
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["changed"] is False
+    assert set(cli_out["already_disabled"]) == set(LEGACY_SUPERSEDED_SCHEDULE_JOB_IDS)
+
+    # 4. Missing file raises FileNotFoundError.
+    with pytest.raises(FileNotFoundError):
+        disable_legacy_schedule_jobs(tmp_path / "nonexistent_schedule.json")
+
+

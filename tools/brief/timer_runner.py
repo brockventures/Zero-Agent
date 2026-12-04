@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import csv
 import fcntl
+import inspect
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parseaddr
 from pathlib import Path
@@ -26,6 +29,7 @@ if str(_REPO_ROOT) not in sys.path:
 from tools.brief.config import DEFAULT_MARKETING_PROTECTED_SENDERS, BriefConfig
 from tools.brief.queue import BriefQueue
 from tools.brief.tasks import (
+    _parse_month_day,
     merge_personal_tasks_into_scan,
     scan_dated_reminders,
     scan_personal_tasks,
@@ -685,23 +689,17 @@ def fetch_unread_inbox_triage(
     }
 
 
-def fetch_calendar_lookahead(
+def _fetch_calendar_window_items(
     *,
-    now_ts: float,
+    start_ts: float,
+    end_ts: float,
     tz_name: str,
-    horizon_hours: int,
     config: BriefConfig | None = None,
     calendar_client: Any | None = None,
-) -> dict[str, Any] | None:
-    """Fetch and normalize upcoming calendar events across configured calendars.
-
-    Degrades gracefully (returns None without hitting the network) when
-    `calendar_client` is None and read-only OAuth credentials are unavailable.
-    """
-    effective_tz = tz_name or (config.timezone if config is not None else "America/Los_Angeles")
-    effective_horizon = max(0, int(horizon_hours))
-
-    client = _resolve_readonly_api_client(calendar_client, config, label="lookahead")
+    label: str = "lookahead",
+) -> tuple[list[str], list[tuple[str, bool, Mapping[str, Any]]]] | None:
+    """Fetch raw non-cancelled, non-declined calendar events over `[start_ts, end_ts]`."""
+    client = _resolve_readonly_api_client(calendar_client, config, label=label)
     if client is None:
         return None
 
@@ -715,13 +713,11 @@ def fetch_calendar_lookahead(
     context_set = set(context_ids)
     calendar_ids = list(dict.fromkeys([*primary_ids, *context_ids])) or ["primary"]
 
-    start_ts = float(now_ts)
-    end_ts = start_ts + (float(effective_horizon) * 3600.0)
-    time_min = _format_utc_iso(datetime.fromtimestamp(start_ts, tz=UTC))
-    time_max = _format_utc_iso(datetime.fromtimestamp(end_ts, tz=UTC))
+    time_min = _format_utc_iso(datetime.fromtimestamp(float(start_ts), tz=UTC))
+    time_max = _format_utc_iso(datetime.fromtimestamp(float(end_ts), tz=UTC))
 
     calendars_scanned: list[str] = []
-    collected: list[tuple[tuple[float, int, str], dict[str, Any]]] = []
+    collected: list[tuple[str, bool, Mapping[str, Any]]] = []
 
     for cal_id in calendar_ids:
         encoded_cal = urllib.parse.quote(cal_id, safe="")
@@ -767,7 +763,7 @@ def fetch_calendar_lookahead(
                 seen_tokens.add(next_page)
                 page_token = next_page
         except Exception:
-            logger.warning("BRIEF calendar lookahead failed for calendar %s", cal_id, exc_info=True)
+            logger.warning("BRIEF calendar %s failed for calendar %s", label, cal_id, exc_info=True)
             continue
 
         calendars_scanned.append(cal_id)
@@ -777,17 +773,53 @@ def fetch_calendar_lookahead(
                 continue
             if _is_self_declined(ev):
                 continue
-            normalized = _normalize_lookahead_event(
-                ev,
-                cal_id=cal_id,
-                is_context_calendar=is_ctx,
-                tz_name=effective_tz,
-            )
-            sort_key = _resolve_event_sort_key(ev, effective_tz)
-            collected.append((sort_key, normalized))
+            collected.append((cal_id, is_ctx, ev))
 
     if not calendars_scanned:
         return None
+    return (calendars_scanned, collected)
+
+
+def fetch_calendar_lookahead(
+    *,
+    now_ts: float,
+    tz_name: str,
+    horizon_hours: int,
+    config: BriefConfig | None = None,
+    calendar_client: Any | None = None,
+) -> dict[str, Any] | None:
+    """Fetch and normalize upcoming calendar events across configured calendars.
+
+    Degrades gracefully (returns None without hitting the network) when
+    `calendar_client` is None and read-only OAuth credentials are unavailable.
+    """
+    effective_tz = tz_name or (config.timezone if config is not None else "America/Los_Angeles")
+    effective_horizon = max(0, int(horizon_hours))
+
+    start_ts = float(now_ts)
+    end_ts = start_ts + (float(effective_horizon) * 3600.0)
+    window_res = _fetch_calendar_window_items(
+        start_ts=start_ts,
+        end_ts=end_ts,
+        tz_name=effective_tz,
+        config=config,
+        calendar_client=calendar_client,
+        label="lookahead",
+    )
+    if window_res is None:
+        return None
+
+    calendars_scanned, raw_items = window_res
+    collected: list[tuple[tuple[float, int, str], dict[str, Any]]] = []
+    for cal_id, is_ctx, ev in raw_items:
+        normalized = _normalize_lookahead_event(
+            ev,
+            cal_id=cal_id,
+            is_context_calendar=is_ctx,
+            tz_name=effective_tz,
+        )
+        sort_key = _resolve_event_sort_key(ev, effective_tz)
+        collected.append((sort_key, normalized))
 
     collected.sort(key=lambda pair: (*pair[0], pair[1]["calendar_id"], pair[1]["event_id"]))
     events = [pair[1] for pair in collected]
@@ -1813,6 +1845,753 @@ def enqueue_weekly_proactive_digest(
     )
 
 
+LEGACY_SUPERSEDED_SCHEDULE_JOB_IDS: tuple[str, ...] = (
+    "nightly_triage",
+    "marketing_sweep",
+    "dated_reminders",
+    "weekly_proactive_digest",
+    "daily_birthday_reminder",
+    "weekly_social_last_seen_review",
+    "monthly_core_friends_reconnect",
+)
+
+
+def _invoke_provider(provider: Callable[..., Any], *args: Any) -> Any:
+    try:
+        sig = inspect.signature(provider)
+    except (TypeError, ValueError):
+        return provider(*args)
+    params = list(sig.parameters.values())
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return provider(*args)
+    positional = [
+        p
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return provider(*args[: len(positional)])
+
+
+def _read_csv_rows(csv_path: Path | str | None) -> list[dict[str, str]]:
+    if csv_path is None:
+        return []
+    path = Path(csv_path)
+    if not path.is_file():
+        return []
+    try:
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            return [dict(row) for row in csv.DictReader(handle)]
+    except (OSError, csv.Error, ValueError):
+        logger.warning("Failed reading CSV at %s", path, exc_info=True)
+        return []
+
+
+def _scan_today_birthdays(
+    *,
+    target_date: date,
+    friends_csv_path: Path | str | None = None,
+    birthdays_csv_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    target_md = (target_date.month, target_date.day)
+    results: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+
+    friends_rows = _read_csv_rows(friends_csv_path)
+    if friends_rows:
+        try:
+            from tools.birthday_reminder import find_partner as _find_bday_partner
+        except (ImportError, OSError, RuntimeError, ValueError):
+            _find_bday_partner = None
+
+        for row in friends_rows:
+            name = " ".join(str(row.get("Name") or "").split()).strip()
+            md = _parse_month_day(row.get("Birthday"))
+            if not name or md != target_md:
+                continue
+            key = name.lower()
+            if key in seen_names:
+                continue
+            seen_names.add(key)
+
+            raw_partner = str(row.get("Partner") or "").strip()
+            partner = re.sub(r"\(.*?\)", "", raw_partner).strip() if raw_partner else ""
+            if not partner and _find_bday_partner is not None:
+                try:
+                    partner = str(_find_bday_partner(row, friends_rows) or "").strip()
+                except (TypeError, ValueError, KeyError, AttributeError, re.error):
+                    partner = ""
+
+            results.append(
+                {
+                    "name": name,
+                    "birthday": str(row.get("Birthday") or "").strip(),
+                    "partner": partner,
+                    "phone": str(row.get("Phone Number") or "").strip(),
+                    "notes": _clean_capped_text(
+                        row.get("Notes & Connections") or "",
+                        max_chars=240,
+                    ),
+                    "source": "friends_csv",
+                }
+            )
+
+    contacts_rows = _read_csv_rows(birthdays_csv_path)
+    for row in contacts_rows:
+        name = " ".join(str(row.get("Name") or "").split()).strip()
+        md = _parse_month_day(row.get("Birthday"))
+        if not name or md != target_md:
+            continue
+        key = name.lower()
+        if key in seen_names:
+            continue
+        seen_names.add(key)
+        results.append(
+            {
+                "name": name,
+                "birthday": str(row.get("Birthday") or "").strip(),
+                "partner": "",
+                "phone": str(row.get("Phone Number") or "").strip(),
+                "notes": "",
+                "source": "contacts_csv",
+            }
+        )
+
+    return results
+
+
+def enqueue_birthday_reminder(
+    queue: BriefQueue,
+    now: float | datetime | None = None,
+    *,
+    tz_name: str = "America/Los_Angeles",
+    friends_csv_path: Path | str | None = None,
+    birthdays_csv_path: Path | str | None = None,
+    config: BriefConfig | None = None,
+    data_provider: Callable[..., Sequence[Mapping[str, Any]]] | None = None,
+    skip_if_empty: bool = True,
+) -> int | None:
+    """Enqueue today's birthday reminder event idempotently (zero LLM calls)."""
+    effective_tz = tz_name or (getattr(config, "timezone", None) or "America/Los_Angeles")
+    dt = _resolve_pt_datetime(now, tz_name=effective_tz)
+    date_str = dt.strftime("%Y-%m-%d")
+    ts = dt.timestamp()
+
+    if data_provider is not None:
+        raw_entries = _invoke_provider(data_provider, dt.date()) or ()
+        birthdays: list[dict[str, Any]] = []
+        for entry in raw_entries:
+            if not isinstance(entry, Mapping):
+                continue
+            name = " ".join(str(entry.get("name") or entry.get("Name") or "").split()).strip()
+            if not name:
+                continue
+            birthdays.append(
+                {
+                    "name": name,
+                    "birthday": str(entry.get("birthday") or entry.get("Birthday") or "").strip(),
+                    "partner": str(entry.get("partner") or entry.get("Partner") or "").strip(),
+                    "phone": str(entry.get("phone") or entry.get("Phone Number") or "").strip(),
+                    "notes": _clean_capped_text(
+                        entry.get("notes") or entry.get("Notes & Connections") or "",
+                        max_chars=240,
+                    ),
+                    "source": str(entry.get("source") or "provider").strip(),
+                }
+            )
+    else:
+        resolved_friends_csv = (
+            friends_csv_path
+            if friends_csv_path is not None
+            else (getattr(config, "friends_csv_path", None) if config is not None else None)
+        )
+        resolved_birthdays_csv = (
+            birthdays_csv_path
+            if birthdays_csv_path is not None
+            else (getattr(config, "birthdays_csv_path", None) if config is not None else None)
+        )
+        birthdays = _scan_today_birthdays(
+            target_date=dt.date(),
+            friends_csv_path=resolved_friends_csv,
+            birthdays_csv_path=resolved_birthdays_csv,
+        )
+
+    if skip_if_empty and not birthdays:
+        return None
+
+    payload_dict: dict[str, Any] = {
+        "type": "birthday_reminder",
+        "date": date_str,
+        "display_date": dt.strftime("%A, %B %d"),
+        "triggered_at_pt": f"{dt.strftime('%Y-%m-%d %H:%M')} PT",
+        "count": len(birthdays),
+        "birthdays": birthdays,
+    }
+    payload = json.dumps(payload_dict, sort_keys=True)
+    return queue.enqueue_event(
+        source="timer",
+        key="birthday-reminder",
+        target_tag="timer/birthday-reminder",
+        external_id=f"birthday-reminder-{date_str}",
+        sender="brief-timer",
+        body=payload,
+        received_at=ts,
+    )
+
+
+def _extract_event_date_iso(ev: Mapping[str, Any]) -> str:
+    raw_start = ev.get("start")
+    if isinstance(raw_start, Mapping):
+        raw_val = str(raw_start.get("dateTime") or raw_start.get("date") or "").strip()
+    else:
+        raw_val = str(raw_start or "").strip()
+    return raw_val[:10] if len(raw_val) >= 10 else ""
+
+
+def _extract_event_attendee_tokens(ev: Mapping[str, Any]) -> list[str]:
+    raw_attendees = ev.get("attendees")
+    if not isinstance(raw_attendees, list):
+        return []
+    tokens: list[str] = []
+    for att in raw_attendees:
+        if isinstance(att, Mapping):
+            val = str(att.get("displayName") or att.get("email") or "").strip()
+        else:
+            val = str(att or "").strip()
+        if val:
+            tokens.append(val)
+    return tokens
+
+
+def _scan_social_last_seen_candidates(
+    *,
+    contacts: list[dict[str, str]],
+    events: Sequence[Mapping[str, Any]],
+    messages: Sequence[Mapping[str, Any]],
+    conv_participants: Mapping[str, Any],
+    now_dt: datetime,
+) -> list[dict[str, Any]]:
+    if not contacts:
+        return []
+
+    from tools.social_last_seen_review import (
+        HOUSEHOLD_MEMBERS,
+        ROUTINE_SKIP_KEYWORDS,
+        build_contact_indexes,
+        is_date_newer,
+        normalize_phone,
+    )
+
+    phone_map, _email_map, name_map = build_contact_indexes(contacts)
+    detected_by_person: dict[str, dict[str, Any]] = {}
+
+    def _record_interaction(
+        person_dict: Mapping[str, Any],
+        event_date: str,
+        source: str,
+        summary: str,
+        location: str = "",
+    ) -> None:
+        name = str(person_dict.get("Name") or "").strip()
+        if not name or name in HOUSEHOLD_MEMBERS:
+            return
+        curr_last_seen = str(person_dict.get("Last Seen") or "").strip() or "-"
+        entry = detected_by_person.get(name)
+        if entry is None:
+            entry = {
+                "name": name,
+                "current_last_seen": curr_last_seen,
+                "latest_date": event_date,
+                "interactions": [],
+            }
+            detected_by_person[name] = entry
+        entry["latest_date"] = max(entry["latest_date"], event_date)
+        entry["interactions"].append(
+            {
+                "date": event_date,
+                "source": source,
+                "summary": summary,
+                "location": location,
+            }
+        )
+
+    skip_re = re.compile(
+        r"\b(?:" + "|".join(re.escape(kw) for kw in ROUTINE_SKIP_KEYWORDS) + r")\b",
+        re.IGNORECASE,
+    )
+
+    for ev in events:
+        if not isinstance(ev, Mapping):
+            continue
+        summary = " ".join(str(ev.get("summary") or "").split()).strip()
+        desc = _clean_capped_text(
+            ev.get("description") or ev.get("description_snippet") or "",
+            max_chars=240,
+        )
+        loc = " ".join(str(ev.get("location") or "").split()).strip()
+        attendees = _extract_event_attendee_tokens(ev)
+        event_date = _extract_event_date_iso(ev)
+        if not event_date:
+            continue
+        full_text = f"{summary} {desc} {loc} {' '.join(attendees)}".lower()
+        if skip_re.search(full_text):
+            continue
+
+        for person in contacts:
+            name = str(person.get("Name") or "").strip()
+            if not name or name in HOUSEHOLD_MEMBERS:
+                continue
+            name_clean = re.sub(r"\(.*?\)", "", name).strip().lower()
+            name_clean = name_clean.replace("née allen", "").replace("'", "").strip()
+            tokens = [t for t in name_clean.split() if len(t) > 2]
+            email_addr = str(person.get("Email Address") or "").strip().lower()
+            matched = bool(
+                (name_clean and name_clean in full_text)
+                or (len(tokens) >= 2 and all(t in full_text for t in tokens))
+                or (email_addr and email_addr in full_text)
+            )
+            if matched:
+                _record_interaction(
+                    person,
+                    event_date,
+                    "Calendar",
+                    summary or "Calendar Event",
+                    location=loc,
+                )
+
+    msg_aggregates: dict[tuple[str, str], dict[str, Any]] = {}
+    for msg in messages:
+        if not isinstance(msg, Mapping):
+            continue
+        sname = str(msg.get("SenderName") or "").strip()
+        snum = normalize_phone(str(msg.get("SenderNumber") or ""))
+        cid = str(msg.get("ConversationID") or "")
+        is_from_me = bool(msg.get("IsFromMe", False))
+        ts_ms = msg.get("TimestampMS") or 0
+        msg_dt = (
+            datetime.fromtimestamp(float(ts_ms) / 1000.0, tz=now_dt.tzinfo)
+            if ts_ms
+            else now_dt
+        )
+        msg_date = msg_dt.strftime("%Y-%m-%d")
+        body = str(msg.get("Body") or "").strip()
+        if re.search(r"\b\d{4,8}\b", body) and any(
+            w in body.lower() for w in ("code", "verification", "pin", "sudo")
+        ):
+            body = "[REDACTED 2FA]"
+
+        matched_contacts: list[dict[str, str]] = []
+        if not is_from_me:
+            if snum in phone_map:
+                matched_contacts.append(phone_map[snum])
+            elif sname:
+                sname_clean = re.sub(r"\(.*?\)", "", sname).strip().lower()
+                for cname_clean, contact in name_map.items():
+                    cname_tokens = [tok for tok in cname_clean.split() if len(tok) > 2]
+                    if cname_clean in sname_clean or (
+                        len(cname_tokens) >= 2 and all(tok in sname_clean for tok in cname_tokens)
+                    ):
+                        matched_contacts.append(contact)
+                        break
+        else:
+            thread_info = conv_participants.get(cid)
+            if isinstance(thread_info, Mapping):
+                for part in thread_info.get("participants") or ():
+                    if not isinstance(part, Mapping):
+                        continue
+                    pnum = normalize_phone(str(part.get("number") or ""))
+                    pname = str(part.get("name") or "").strip()
+                    if pnum in phone_map:
+                        matched_contacts.append(phone_map[pnum])
+                    elif pname:
+                        pname_clean = re.sub(r"\(.*?\)", "", pname).strip().lower()
+                        for cname_clean, contact in name_map.items():
+                            cname_tokens = [tok for tok in cname_clean.split() if len(tok) > 2]
+                            if cname_clean in pname_clean or (
+                                len(cname_tokens) >= 2
+                                and all(tok in pname_clean for tok in cname_tokens)
+                            ):
+                                matched_contacts.append(contact)
+                                break
+
+        for person in matched_contacts:
+            pname = str(person.get("Name") or "").strip()
+            if not pname or pname in HOUSEHOLD_MEMBERS:
+                continue
+            key = (pname, msg_date)
+            agg = msg_aggregates.get(key)
+            if agg is None:
+                agg = {"person": person, "date": msg_date, "count": 0, "sample": ""}
+                msg_aggregates[key] = agg
+            agg["count"] += 1
+            if body and not agg["sample"] and not body.startswith("http"):
+                agg["sample"] = _clean_capped_text(body, max_chars=80)
+
+    for (_pname, msg_date), agg in msg_aggregates.items():
+        sample_txt = f': "{agg["sample"]}"' if agg["sample"] else ""
+        cnt_txt = f" ({agg['count']} msgs)" if agg["count"] > 1 else ""
+        _record_interaction(
+            agg["person"],
+            msg_date,
+            "Text Message",
+            f"Text message exchange{cnt_txt}{sample_txt}",
+        )
+
+    candidates: list[dict[str, Any]] = []
+    for pname, item in detected_by_person.items():
+        curr_last_seen = item["current_last_seen"]
+        latest_date = item["latest_date"]
+        if not is_date_newer(latest_date, curr_last_seen):
+            continue
+        primary = item["interactions"][-1]
+        for inter in item["interactions"]:
+            if inter["date"] == latest_date:
+                primary = inter
+                if inter["source"] == "Calendar":
+                    break
+        candidates.append(
+            {
+                "name": pname,
+                "current_last_seen": curr_last_seen,
+                "proposed_last_seen": latest_date,
+                "event_summary": primary.get("summary", ""),
+                "event_date": latest_date,
+                "location": primary.get("location", ""),
+                "source": primary.get("source", "Interaction"),
+                "interactions": item["interactions"],
+            }
+        )
+
+    candidates.sort(key=lambda c: (c["proposed_last_seen"], c["name"]), reverse=True)
+    return candidates
+
+
+def enqueue_social_last_seen_review(
+    queue: BriefQueue,
+    now: float | datetime | None = None,
+    *,
+    tz_name: str = "America/Los_Angeles",
+    friends_csv_path: Path | str | None = None,
+    config: BriefConfig | None = None,
+    calendar_client: Any | None = None,
+    lookback_days: int | None = None,
+    calendar_events_provider: Callable[..., Sequence[Mapping[str, Any]]] | None = None,
+    text_messages_provider: Callable[..., tuple[Sequence[Mapping[str, Any]], Mapping[str, Any]]]
+    | None = None,
+    data_provider: Callable[..., Sequence[Mapping[str, Any]]] | None = None,
+    skip_if_empty: bool = True,
+) -> int | None:
+    """Enqueue weekly social/last-seen review candidates idempotently (zero LLM calls)."""
+    effective_tz = tz_name or (getattr(config, "timezone", None) or "America/Los_Angeles")
+    dt = _resolve_pt_datetime(now, tz_name=effective_tz)
+    date_str = dt.strftime("%Y-%m-%d")
+    ts = dt.timestamp()
+    iso_year, iso_week, _ = dt.isocalendar()
+    week_id = f"{iso_year}-W{iso_week:02d}"
+    eff_lookback = max(
+        1,
+        int(
+            lookback_days
+            if lookback_days is not None
+            else getattr(config, "social_review_lookback_days", 7)
+        ),
+    )
+
+    if data_provider is not None:
+        raw_candidates = _invoke_provider(data_provider, eff_lookback, dt.date()) or ()
+        candidates = [dict(c) for c in raw_candidates if isinstance(c, Mapping)]
+    else:
+        resolved_friends_csv = (
+            friends_csv_path
+            if friends_csv_path is not None
+            else (getattr(config, "friends_csv_path", None) if config is not None else None)
+        )
+        contacts = _read_csv_rows(resolved_friends_csv)
+        if not contacts:
+            candidates = []
+        else:
+            if calendar_events_provider is not None:
+                events = list(_invoke_provider(calendar_events_provider, eff_lookback) or ())
+            else:
+                window_res = _fetch_calendar_window_items(
+                    start_ts=ts - (float(eff_lookback) * 86400.0),
+                    end_ts=ts,
+                    tz_name=effective_tz,
+                    config=config,
+                    calendar_client=calendar_client,
+                    label="social_review",
+                )
+                events = [ev for _cid, _ctx, ev in window_res[1]] if window_res is not None else []
+
+            if text_messages_provider is not None:
+                raw_texts = _invoke_provider(text_messages_provider, eff_lookback)
+                messages, conv_participants = (
+                    raw_texts if isinstance(raw_texts, tuple) and len(raw_texts) == 2 else ([], {})
+                )
+            else:
+                messages, conv_participants = ([], {})
+
+            candidates = _scan_social_last_seen_candidates(
+                contacts=contacts,
+                events=events,
+                messages=messages,
+                conv_participants=conv_participants,
+                now_dt=dt,
+            )
+
+    if skip_if_empty and not candidates:
+        return None
+
+    payload_dict: dict[str, Any] = {
+        "type": "social_last_seen_review",
+        "date": date_str,
+        "week_id": week_id,
+        "lookback_days": eff_lookback,
+        "triggered_at_pt": f"{dt.strftime('%Y-%m-%d %H:%M')} PT",
+        "count": len(candidates),
+        "candidates": candidates,
+    }
+    payload = json.dumps(payload_dict, sort_keys=True)
+    return queue.enqueue_event(
+        source="timer",
+        key="social-last-seen",
+        target_tag="timer/social-last-seen",
+        external_id=f"social-last-seen-{week_id}",
+        sender="brief-timer",
+        body=payload,
+        received_at=ts,
+    )
+
+
+def _scan_core_friends_unseen(
+    *,
+    contacts: list[dict[str, str]],
+    ref_date: date,
+    stale_weeks: int,
+) -> list[dict[str, Any]]:
+    if not contacts:
+        return []
+
+    from tools.core_friends_reminder import (
+        HOUSEHOLD_MEMBERS,
+        find_partner,
+        format_couple_display_name,
+        parse_last_seen_date,
+    )
+
+    cutoff_days = max(1, int(stale_weeks)) * 7
+    cutoff_date = ref_date - timedelta(days=cutoff_days)
+    qualifying: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+
+    for person in contacts:
+        name = str(person.get("Name") or "").strip()
+        if not name or name in HOUSEHOLD_MEMBERS or name in seen_names:
+            continue
+        is_core = str(person.get("Core") or "").strip().upper() == "TRUE"
+        out_of_town = str(person.get("Out of Town") or "").strip().upper() == "TRUE"
+        if not is_core or out_of_town:
+            continue
+
+        partner = find_partner(person, contacts)
+        partner_name = str(partner.get("Name") or "").strip() if partner else ""
+        seen_names.add(name)
+        if partner_name:
+            seen_names.add(partner_name)
+
+        raw_last_seen = str(person.get("Last Seen") or "").strip()
+        ls_date = parse_last_seen_date(raw_last_seen)
+        if partner:
+            p_last_seen = str(partner.get("Last Seen") or "").strip()
+            p_ls_date = parse_last_seen_date(p_last_seen)
+            if ls_date is None and p_ls_date is not None:
+                ls_date = p_ls_date
+                raw_last_seen = p_last_seen
+
+        display_name = format_couple_display_name(person, partner)
+        if ls_date is None:
+            qualifying.append(
+                {
+                    "name": name,
+                    "partner_name": partner_name,
+                    "display_name": display_name,
+                    "last_seen_raw": raw_last_seen or "-",
+                    "last_seen_date": None,
+                    "days_ago": 9999,
+                    "weeks_ago": None,
+                    "phone": str(person.get("Phone Number") or "").strip(),
+                    "email": str(person.get("Email Address") or "").strip(),
+                    "notes": _clean_capped_text(
+                        person.get("Notes & Connections") or "",
+                        max_chars=240,
+                    ),
+                }
+            )
+        elif ls_date <= cutoff_date:
+            days_ago = (ref_date - ls_date).days
+            weeks_ago = round(days_ago / 7.0, 1)
+            qualifying.append(
+                {
+                    "name": name,
+                    "partner_name": partner_name,
+                    "display_name": display_name,
+                    "last_seen_raw": raw_last_seen,
+                    "last_seen_date": ls_date.isoformat(),
+                    "days_ago": days_ago,
+                    "weeks_ago": weeks_ago,
+                    "phone": str(person.get("Phone Number") or "").strip(),
+                    "email": str(person.get("Email Address") or "").strip(),
+                    "notes": _clean_capped_text(
+                        person.get("Notes & Connections") or "",
+                        max_chars=240,
+                    ),
+                }
+            )
+
+    qualifying.sort(key=lambda item: (-int(item["days_ago"]), str(item["display_name"]).lower()))
+    return qualifying
+
+
+def enqueue_core_friends_reconnect(
+    queue: BriefQueue,
+    now: float | datetime | None = None,
+    *,
+    tz_name: str = "America/Los_Angeles",
+    friends_csv_path: Path | str | None = None,
+    stale_weeks: int | None = None,
+    config: BriefConfig | None = None,
+    data_provider: Callable[..., Sequence[Mapping[str, Any]]] | None = None,
+    skip_if_empty: bool = True,
+) -> int | None:
+    """Enqueue monthly core-friends reconnect nudge idempotently (zero LLM calls)."""
+    effective_tz = tz_name or (getattr(config, "timezone", None) or "America/Los_Angeles")
+    dt = _resolve_pt_datetime(now, tz_name=effective_tz)
+    date_str = dt.strftime("%Y-%m-%d")
+    month_id = dt.strftime("%Y-%m")
+    ts = dt.timestamp()
+    eff_weeks = max(
+        1,
+        int(
+            stale_weeks
+            if stale_weeks is not None
+            else getattr(config, "core_friends_stale_weeks", 8)
+        ),
+    )
+
+    if data_provider is not None:
+        raw_friends = _invoke_provider(data_provider, dt.date(), eff_weeks) or ()
+        qualifying = [dict(item) for item in raw_friends if isinstance(item, Mapping)]
+    else:
+        resolved_friends_csv = (
+            friends_csv_path
+            if friends_csv_path is not None
+            else (getattr(config, "friends_csv_path", None) if config is not None else None)
+        )
+        contacts = _read_csv_rows(resolved_friends_csv)
+        qualifying = _scan_core_friends_unseen(
+            contacts=contacts,
+            ref_date=dt.date(),
+            stale_weeks=eff_weeks,
+        )
+
+    if skip_if_empty and not qualifying:
+        return None
+
+    payload_dict: dict[str, Any] = {
+        "type": "core_friends_reconnect",
+        "date": date_str,
+        "month_id": month_id,
+        "stale_weeks": eff_weeks,
+        "triggered_at_pt": f"{dt.strftime('%Y-%m-%d %H:%M')} PT",
+        "count": len(qualifying),
+        "friends": qualifying,
+    }
+    payload = json.dumps(payload_dict, sort_keys=True)
+    return queue.enqueue_event(
+        source="timer",
+        key="core-friends-reconnect",
+        target_tag="timer/core-friends-reconnect",
+        external_id=f"core-friends-reconnect-{month_id}",
+        sender="brief-timer",
+        body=payload,
+        received_at=ts,
+    )
+
+
+def disable_legacy_schedule_jobs(
+    schedule_path: Path | str,
+    *,
+    job_ids: Iterable[str] = LEGACY_SUPERSEDED_SCHEDULE_JOB_IDS,
+) -> dict[str, Any]:
+    """Idempotently set `enabled=false` on superseded jobs in `schedule.json` atomically."""
+    path = Path(schedule_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Schedule file not found: {path}")
+
+    target_ids: list[str] = []
+    seen_targets: set[str] = set()
+    for raw_id in job_ids:
+        cleaned = str(raw_id or "").strip()
+        if cleaned and cleaned not in seen_targets:
+            seen_targets.add(cleaned)
+            target_ids.append(cleaned)
+
+    with _state_file_lock(path.parent, f".{path.name}.lock"):
+        raw_text = path.read_text(encoding="utf-8")
+        parsed = json.loads(raw_text)
+        if isinstance(parsed, list):
+            jobs = parsed
+            container: Any = jobs
+        elif isinstance(parsed, dict) and isinstance(parsed.get("jobs"), list):
+            jobs = parsed["jobs"]
+            container = parsed
+        else:
+            raise TypeError(
+                f"Expected schedule JSON at {path} to be a list or an object with a 'jobs' list"
+            )
+
+        disabled: list[str] = []
+        already_disabled: list[str] = []
+        found_set: set[str] = set()
+
+        for entry in jobs:
+            if not isinstance(entry, dict):
+                continue
+            jid = str(entry.get("id") or "").strip()
+            if jid not in seen_targets:
+                continue
+            found_set.add(jid)
+            if entry.get("enabled") is False:
+                already_disabled.append(jid)
+            else:
+                entry["enabled"] = False
+                disabled.append(jid)
+
+        if disabled:
+            tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+            serialized = json.dumps(container, indent=2, ensure_ascii=False) + "\n"
+            try:
+                with tmp_path.open("w", encoding="utf-8") as handle:
+                    handle.write(serialized)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_path, path)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+
+        found = [jid for jid in target_ids if jid in found_set]
+        missing = [jid for jid in target_ids if jid not in found_set]
+        return {
+            "path": str(path),
+            "changed": bool(disabled),
+            "disabled": disabled,
+            "already_disabled": already_disabled,
+            "found": found,
+            "missing": missing,
+            "total_jobs": len(jobs),
+        }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Enqueue scheduled BRIEF timer events.")
     parser.add_argument(
@@ -1824,19 +2603,34 @@ def main(argv: list[str] | None = None) -> int:
             "marketing-sweep",
             "dated-reminders",
             "weekly-proactive-digest",
+            "birthday-reminder",
+            "social-last-seen",
+            "core-friends-reconnect",
+            "disable-legacy-schedule",
             "both",
         ),
-        help="Which timer event to enqueue.",
+        help="Which timer event or maintenance action to execute.",
     )
     parser.add_argument("--config", type=Path, default=None, help="Optional BriefConfig TOML path.")
     parser.add_argument("--state-dir", type=Path, default=None, help="Override state directory.")
     parser.add_argument("--memory-dir", type=Path, default=None, help="Override memory directory.")
+    parser.add_argument(
+        "--schedule-path",
+        type=Path,
+        default=_REPO_ROOT / "data" / "schedule.json",
+        help="Path to legacy data/schedule.json for disable-legacy-schedule.",
+    )
     parser.add_argument(
         "--force",
         action="store_true",
         help="Force periodic timer evaluation (bypass interval checks where supported).",
     )
     args = parser.parse_args(argv)
+
+    if args.kind == "disable-legacy-schedule":
+        summary = disable_legacy_schedule_jobs(args.schedule_path)
+        print(json.dumps(summary, sort_keys=True))
+        return 0
 
     cfg = BriefConfig.load(
         config_path=args.config,
@@ -1899,6 +2693,27 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.kind == "weekly-proactive-digest":
         enqueued["weekly_proactive_digest"] = enqueue_weekly_proactive_digest(
+            queue,
+            now=now_ts,
+            tz_name=cfg.timezone,
+            config=cfg,
+        )
+    if args.kind == "birthday-reminder":
+        enqueued["birthday_reminder"] = enqueue_birthday_reminder(
+            queue,
+            now=now_ts,
+            tz_name=cfg.timezone,
+            config=cfg,
+        )
+    if args.kind == "social-last-seen":
+        enqueued["social_last_seen_review"] = enqueue_social_last_seen_review(
+            queue,
+            now=now_ts,
+            tz_name=cfg.timezone,
+            config=cfg,
+        )
+    if args.kind == "core-friends-reconnect":
+        enqueued["core_friends_reconnect"] = enqueue_core_friends_reconnect(
             queue,
             now=now_ts,
             tz_name=cfg.timezone,
