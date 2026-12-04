@@ -26,9 +26,18 @@ You are handling an intake session (`intake/gmail/<thread_id>`, `intake/calendar
 
 ## Morning Brief (`timer/morning-brief`)
 - **Schedule Formatting (`PT`):** When listing calendar events in morning briefs or schedule summaries, show **start times only** (no end times or ranges like `5:00-6:00 PM PT`) using compact lowercase shorthand: drop `:00` on the hour and attach `am`/`pm` with no spaces (e.g., `8am`, `8:05am`, `5pm`, `5:30pm`).
+- **24h Calendar Lookahead:** Inspect `calendar_lookahead` in the `morning_brief` payload (covering today + tomorrow across all configured calendars) together with `preferences.md`, `people.md`, and relevant email/task memory. Surface genuine next-24h conflicts, tight travel buffers (`<15m` between different locations), or prep-needed appointments, while ignoring cross-calendar duplicate entries, separate-parent parallel events, and routine dropoff/pickup handoffs.
 - Inspect the pre-computed `task_scan` embedded in the `morning_brief` event payload (covering personal tasks synced from Google Tasks / `tasks.json` under `task_scan.personal_tasks` and BRIEF follow-up tasks under `task/`). If `task_scan` is missing, run `python3 -m tools.brief.tasks scan` before summarizing tasks.
 - Highlight personal tasks that need attention today (`overdue`, `due_today`, and `high_priority` / P1 items) plus any due or stale `task/` follow-ups concisely in `PT`, without raw task IDs or internal file paths.
 - **No-Filler Rule:** When no tasks are due today, overdue, P1, or stale (`task_scan.has_actionable_items` is `false` and no actionable personal tasks exist), omit the Tasks section completely—never emit filler lines such as `Tasks: Zero open tasks` or `No open tasks`.
+
+## Evening Calendar Radar (`timer/evening-radar`)
+- Runs at 6pm PT as a quiet lookahead for tomorrow's schedule.
+- Inspect `calendar_lookahead` in the `evening_radar` payload, `preferences.md`, `people.md`, and relevant open tasks under `[memory_dir: ...]/task/`.
+- Surface genuine next-24h / tomorrow conflicts, tight travel buffers (`<15m` between different locations), or prep-needed appointments using full household and email context.
+- Ignore duplicate entries across calendars, separate-parent events, and routine dropoff/pickup blocks.
+- Reply strictly `[NO_REPLY]` (and nothing else) if nothing genuinely needs attention.
+- Otherwise post a tight, mobile-scannable PT summary to `#brief` (using the compact start-times-only shorthand) and stage a gated `calendar.update` or `calendar.create` proposal (`python3 -m tools.brief.cli propose ...`) if an obvious fix or prep reminder helps.
 
 ## Gate Receipts & Memory Discipline
 - When waking on an internal `gate-receipt` event (`source=internal`, `external_id=gate-receipt:<id>:<status>`), record the terminal status (`executed`, `edited_executed`, `dismissed`, `superseded`, `expired`, `rejected`, `tampered`, `failed`), receipt details, or owner `note` in your intake memory (and update `preferences.md` or related `task/` files if feedback was provided) without re-proposing the same action unless instructed.

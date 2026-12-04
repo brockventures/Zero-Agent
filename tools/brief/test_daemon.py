@@ -71,6 +71,8 @@ def _make_cfg(
         quiet_hours_start=quiet_start,
         quiet_hours_end=quiet_end,
         dry_run=dry_run,
+        readonly_token_path=tmp_path / "missing_ro.json",
+        allow_shared_readonly_fallback=False,
         state_dir=tmp_path / "state",
         memory_dir=tmp_path / "memory",
         prompts_dir=REPO_ROOT / "prompts" / "brief",
@@ -195,6 +197,8 @@ def test_quiet_hours_code_only_bypass_vip_imminent_and_overnight_cap(tmp_path: P
         quiet_hours_start="22:00",
         quiet_hours_end="07:00",
         dry_run=True,
+        readonly_token_path=tmp_path / "missing_ro.json",
+        allow_shared_readonly_fallback=False,
         state_dir=tmp_path / "state",
         memory_dir=tmp_path / "memory",
         prompts_dir=REPO_ROOT / "prompts" / "brief",
@@ -321,6 +325,8 @@ def test_daemon_runner_resolves_sender_and_trusted_for_quiet_hours_gate(tmp_path
         quiet_hours_start="22:00",
         quiet_hours_end="07:00",
         dry_run=True,
+        readonly_token_path=tmp_path / "missing_ro.json",
+        allow_shared_readonly_fallback=False,
         state_dir=tmp_path / "state",
         memory_dir=tmp_path / "memory",
         prompts_dir=REPO_ROOT / "prompts" / "brief",
@@ -401,6 +407,7 @@ def test_daemon_runner_resolves_sender_and_trusted_for_quiet_hours_gate(tmp_path
     )
     runner._last_morning_brief_date = "2026-11-23"
     runner._last_daily_review_date = "2026-11-23"
+    runner._last_evening_radar_date = "2026-11-23"
 
     tick = runner.run_tick(now=night_ts)
     assert tick["routed"] == 2
@@ -692,8 +699,8 @@ def test_daemon_runner_single_tick_cadence_and_error_isolation(tmp_path: Path) -
         now_fn=lambda: t0,
     )
 
-    # Tick 1 at 18:05 PT: morning brief + daily review enqueued, gmail fails safely,
-    # calendar + router + watchdog all still run.
+    # Tick 1 at 18:05 PT: morning brief, evening radar, and daily review enqueued;
+    # gmail fails safely while calendar + router + watchdog all still run.
     tick1 = runner.run_tick(now=t0)
     assert tick1["paused"] is False
     assert "gmail" in tick1["errors"]
@@ -701,11 +708,12 @@ def test_daemon_runner_single_tick_cadence_and_error_isolation(tmp_path: Path) -
     assert cal_calls == 1
     assert wd_calls == 1
     assert tick1["timers"]["morning_brief"] is not None
+    assert tick1["timers"]["evening_radar"] is not None
     assert tick1["timers"]["daily_review"] is not None
-    # 2 gmail + 2 timers routed in drain loop; promo IGNORE suppressed, 3 delivered.
-    assert tick1["routed"] == 4
-    assert tick1["delivered"] == 3
-    assert len(sent) == 3
+    # 2 gmail + 3 timers routed in drain loop; promo IGNORE suppressed, 4 delivered.
+    assert tick1["routed"] == 5
+    assert tick1["delivered"] == 4
+    assert len(sent) == 4
 
     # Tick 2 at +15s: only router runs (gmail=120s, calendar=300s, watchdog=900s).
     tick2 = runner.run_tick(now=t0 + 15.0)
@@ -1058,8 +1066,9 @@ def test_quiet_daily_review_skips_when_empty_and_enqueues_on_strikes_or_stale_ta
         watchdog_fn=lambda _c, _q, **_kw: {"healthy": True},
         now_fn=lambda: t_day1,
     )
-    # Suppress morning brief so we isolate daily_review behavior
+    # Suppress morning brief and evening radar so we isolate daily_review behavior
     runner._last_morning_brief_date = "2026-11-24"
+    runner._last_evening_radar_date = "2026-11-24"
 
     # (a) Empty task_dir + 0 strikes -> daily_review is skipped completely (zero events queued)
     tick_empty = runner.run_tick(now=t_day1)
@@ -1071,6 +1080,7 @@ def test_quiet_daily_review_skips_when_empty_and_enqueues_on_strikes_or_stale_ta
     # and marks strikes surfaced so subsequent review stays silent.
     t_day2 = _pt_ts(2026, 11, 25, 18, 5)
     runner._last_morning_brief_date = "2026-11-25"
+    runner._last_evening_radar_date = "2026-11-25"
     for idx in (1, 2, 3):
         approval_gate.gate_store.record_dismissal_strike(
             proposal_id=f"prop-mute-{idx}",
@@ -1102,12 +1112,14 @@ def test_quiet_daily_review_skips_when_empty_and_enqueues_on_strikes_or_stale_ta
     assert approval_gate.gate_store.list_three_strike_candidates(now=t_day2 + 10) == []
     t_day3 = _pt_ts(2026, 11, 26, 18, 5)
     runner._last_morning_brief_date = "2026-11-26"
+    runner._last_evening_radar_date = "2026-11-26"
     enqueued_day3 = runner._run_timers(t_day3)
     assert enqueued_day3["daily_review"] is None
 
     # (b2) Stale task past backoff DOES enqueue daily_review, while backoff-suppressed task stays silent.
     t_day4 = _pt_ts(2026, 11, 27, 18, 5)
     runner._last_morning_brief_date = "2026-11-27"
+    runner._last_evening_radar_date = "2026-11-27"
     create_or_update_task_handoff(
         cfg.task_dir,
         "20261120-vendor-contract",
@@ -1134,6 +1146,7 @@ def test_quiet_daily_review_skips_when_empty_and_enqueues_on_strikes_or_stale_ta
     mark_tasks_nudged(cfg.task_dir, ["20261120-vendor-contract"], now=t_day4)
     t_day5 = _pt_ts(2026, 11, 28, 18, 5)
     runner._last_morning_brief_date = "2026-11-28"
+    runner._last_evening_radar_date = "2026-11-28"
     enqueued_day5 = runner._run_timers(t_day5)
     assert enqueued_day5["daily_review"] is None
 
@@ -1756,3 +1769,138 @@ def test_should_deliver_response_ignored_phrasing():
     assert should_deliver_response("Ignored (non-actionable newsletter; staying silent in `#brief`).") == (False, "ignore")
     assert should_deliver_response("Ignore: noise") == (False, "ignore")
     assert should_deliver_response("**Wealthfront Login Alert**\nNew sign-in.")[0] is True
+
+
+def test_daemon_run_timers_passes_calendar_client_and_evening_radar_idempotency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = BriefConfig(
+        runtime_mode="all",
+        allowlisted_emails=["owner@example.com"],
+        calendar_ids=["primary", "family@group.calendar.example.com"],
+        context_calendar_ids=["partner@example.com"],
+        dry_run=True,
+        skip_empty_daily_review=True,
+        readonly_token_path=tmp_path / "missing_ro.json",
+        allow_shared_readonly_fallback=False,
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        prompts_dir=REPO_ROOT / "prompts" / "brief",
+    )
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+
+    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Offline timer test must not call urllib.request.urlopen")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_urlopen)
+
+    class _FakeCalClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            self.calls.append((url, dict(params or {})))
+            if "family%40group.calendar.example.com" in url:
+                return {
+                    "items": [
+                        {
+                            "id": "fam-ev-1",
+                            "summary": "School Pickup",
+                            "start": {"dateTime": "2026-11-25T15:00:00-08:00"},
+                            "end": {"dateTime": "2026-11-25T15:30:00-08:00"},
+                        }
+                    ]
+                }
+            return {"items": []}
+
+    class _FakeCalendarWatcher:
+        def __init__(self, client: Any) -> None:
+            self.client = client
+
+        def poll_once(self) -> dict[str, Any]:
+            return {"status": "ok", "enqueued": 0}
+
+    class _NoopGmailWatcher:
+        def poll_once(self) -> dict[str, Any]:
+            return {"status": "ok", "enqueued": 0}
+
+    fake_client = _FakeCalClient()
+    runner = BriefDaemonRunner(
+        cfg,
+        queue=queue,
+        gmail_watcher=_NoopGmailWatcher(),  # type: ignore[arg-type]
+        calendar_watcher=_FakeCalendarWatcher(fake_client),  # type: ignore[arg-type]
+        router=BriefRouter(cfg, queue=queue, harness=DryRunHarness()),
+        delivery_gate=BriefDeliveryGate(cfg, post_fn=lambda _ch, _msg: True),
+        watchdog_fn=lambda _c, _q, **_kw: {"healthy": True},
+    )
+
+    # 1. Before 07:00 PT: no timers fire.
+    assert runner._run_timers(_pt_ts(2026, 11, 24, 6, 59)) == {}
+    assert fake_client.calls == []
+
+    # 2. At 07:05 PT: morning_brief enqueues and receives calendar_watcher.client.
+    morning_res = runner._run_timers(_pt_ts(2026, 11, 24, 7, 5))
+    assert list(morning_res.keys()) == ["morning_brief"]
+    mb_ev_id = morning_res["morning_brief"]
+    assert mb_ev_id is not None
+    assert len(fake_client.calls) == 3  # 3 configured calendars scanned
+
+    with queue._tx() as conn:
+        mb_row = conn.execute("SELECT body FROM events WHERE id = ?", (mb_ev_id,)).fetchone()
+    assert mb_row is not None
+    mb_payload = json.loads(mb_row["body"])
+    assert mb_payload["type"] == "morning_brief"
+    assert mb_payload["calendar_lookahead"]["event_count"] == 1
+    assert mb_payload["calendar_lookahead"]["events"][0]["summary"] == "School Pickup"
+
+    # 3. Before 18:00 PT (e.g., 17:59 PT): morning_brief stays idempotent, evening_radar not due yet.
+    assert runner._run_timers(_pt_ts(2026, 11, 24, 17, 59)) == {}
+    assert len(fake_client.calls) == 3
+
+    # 4. At 18:00 PT: evening_radar triggers once using calendar_watcher.client.
+    evening_res = runner._run_timers(_pt_ts(2026, 11, 24, 18, 0))
+    assert "evening_radar" in evening_res
+    er_ev_id = evening_res["evening_radar"]
+    assert er_ev_id is not None
+    assert len(fake_client.calls) == 6
+
+    with queue._tx() as conn:
+        er_row = conn.execute(
+            "SELECT target_tag, external_id, body FROM events WHERE id = ?",
+            (er_ev_id,),
+        ).fetchone()
+    assert er_row is not None
+    assert er_row["target_tag"] == "timer/evening-radar"
+    assert er_row["external_id"] == "evening-radar-2026-11-24"
+    er_payload = json.loads(er_row["body"])
+    assert er_payload["type"] == "evening_radar"
+    assert er_payload["calendar_lookahead"]["event_count"] == 1
+
+    # 5. Subsequent ticks on the same day are idempotent (in-memory guard + queue dedupe).
+    assert runner._run_timers(_pt_ts(2026, 11, 24, 18, 30)) == {}
+    assert len(fake_client.calls) == 6
+    runner._last_evening_radar_date = None
+    deduped_res = runner._run_timers(_pt_ts(2026, 11, 24, 19, 0))
+    assert deduped_res["evening_radar"] is None
+
+    # 6. Next day at 18:05 PT triggers evening_radar again for the new date.
+    next_evening_res = runner._run_timers(_pt_ts(2026, 11, 25, 18, 5))
+    assert next_evening_res["evening_radar"] is not None
+
+    # 7. Graceful degradation when calendar_watcher has client=None and no OAuth credentials exist.
+    runner_no_client = BriefDaemonRunner(
+        cfg,
+        queue=queue,
+        gmail_watcher=_NoopGmailWatcher(),  # type: ignore[arg-type]
+        calendar_watcher=_FakeCalendarWatcher(None),  # type: ignore[arg-type]
+        router=BriefRouter(cfg, queue=queue, harness=DryRunHarness()),
+        delivery_gate=BriefDeliveryGate(cfg, post_fn=lambda _ch, _msg: True),
+        watchdog_fn=lambda _c, _q, **_kw: {"healthy": True},
+    )
+    degraded_res = runner_no_client._run_timers(_pt_ts(2026, 11, 26, 18, 5))
+    assert degraded_res["morning_brief"] is not None
+    assert degraded_res["evening_radar"] is not None
+

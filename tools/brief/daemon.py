@@ -41,7 +41,11 @@ if TYPE_CHECKING:
 from tools.brief.harness import DryRunHarness
 from tools.brief.queue import BriefQueue
 from tools.brief.router import BriefRouter
-from tools.brief.timer_runner import enqueue_daily_review, enqueue_morning_brief
+from tools.brief.timer_runner import (
+    enqueue_daily_review,
+    enqueue_evening_radar,
+    enqueue_morning_brief,
+)
 from tools.brief.watchdog import (
     _atomic_write_json,
     _format_pt_timestamp,
@@ -64,6 +68,7 @@ _WATCHDOG_INTERVAL_SECONDS = 900.0
 _MAX_ROUTER_DRAIN_PER_TICK = 50
 _MORNING_BRIEF_HOUR_PT = 7
 _DAILY_REVIEW_HOUR_PT = 18
+_EVENING_RADAR_HOUR_PT = 18
 _NO_GATE_STORE = object()
 
 _IGNORE_PREFIX_RE = re.compile(
@@ -1031,6 +1036,7 @@ class BriefDaemonRunner:
         self._last_watchdog_at: float | None = None
         self._last_morning_brief_date: str | None = None
         self._last_daily_review_date: str | None = None
+        self._last_evening_radar_date: str | None = None
 
     @staticmethod
     def _is_due(last_run: float | None, interval_seconds: float, now_ts: float) -> bool:
@@ -1042,6 +1048,11 @@ class BriefDaemonRunner:
         dt = _resolve_tz_datetime(now_ts, tz_name=self.config.timezone)
         date_str = dt.strftime("%Y-%m-%d")
         enqueued: dict[str, int | None] = {}
+        cal_client = (
+            getattr(self.calendar_watcher, "client", None)
+            if self.calendar_watcher is not None
+            else None
+        )
 
         if dt.hour >= _MORNING_BRIEF_HOUR_PT and self._last_morning_brief_date != date_str:
             try:
@@ -1052,11 +1063,26 @@ class BriefDaemonRunner:
                     task_dir=self.config.task_dir,
                     personal_tasks_path=self.config.personal_tasks_path,
                     config=self.config,
+                    calendar_client=cal_client,
                 )
                 self._last_morning_brief_date = date_str
                 enqueued["morning_brief"] = ev_id
             except Exception:
                 logger.exception("BRIEF daemon morning_brief enqueue error")
+
+        if dt.hour >= _EVENING_RADAR_HOUR_PT and self._last_evening_radar_date != date_str:
+            try:
+                ev_id = enqueue_evening_radar(
+                    self.queue,
+                    now=now_ts,
+                    tz_name=self.config.timezone,
+                    config=self.config,
+                    calendar_client=cal_client,
+                )
+                self._last_evening_radar_date = date_str
+                enqueued["evening_radar"] = ev_id
+            except Exception:
+                logger.exception("BRIEF daemon evening_radar enqueue error")
 
         if dt.hour >= _DAILY_REVIEW_HOUR_PT and self._last_daily_review_date != date_str:
             try:
