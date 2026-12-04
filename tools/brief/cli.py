@@ -52,7 +52,11 @@ from tools.brief.harness import DryRunHarness
 from tools.brief.queue import BriefQueue
 from tools.brief.replay import run_replay
 from tools.brief.router import BriefRouter
-from tools.brief.timer_runner import enqueue_daily_review, enqueue_morning_brief
+from tools.brief.timer_runner import (
+    enqueue_daily_review,
+    enqueue_evening_radar,
+    enqueue_morning_brief,
+)
 from tools.brief.watchdog import check_brief_health, run_watchdog
 from tools.brief.watchers import CalendarWatcher, CursorStore, GmailWatcher
 
@@ -323,6 +327,29 @@ def _cmd_daily_review(args: argparse.Namespace) -> int:
         json.dumps(
             {
                 "kind": "daily_review",
+                "event_id": event_id,
+                "duplicate": event_id is None,
+            },
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+def _cmd_evening_radar(args: argparse.Namespace) -> int:
+    cfg = _load_runtime_config(args)
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+    event_id = enqueue_evening_radar(
+        queue,
+        now=time.time(),
+        tz_name=cfg.timezone,
+        config=cfg,
+    )
+    print(
+        json.dumps(
+            {
+                "kind": "evening_radar",
                 "event_id": event_id,
                 "duplicate": event_id is None,
             },
@@ -854,6 +881,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enqueue today's internal/review event.",
     )
     p_review.set_defaults(func=_cmd_daily_review)
+
+    p_evening_radar = subparsers.add_parser(
+        "evening-radar",
+        parents=[common_subparser_opts],
+        help="Enqueue today's timer/evening-radar event.",
+    )
+    p_evening_radar.set_defaults(func=_cmd_evening_radar)
 
     p_watchdog = subparsers.add_parser(
         "watchdog",

@@ -1394,3 +1394,449 @@ def test_cli_propose_validates_writes_and_supersedes(
         assert err_payload["error"]
     assert set((state_dir / "proposals" / "pending").iterdir()) == before_files
 
+
+def test_fetch_calendar_lookahead_multicalendar_filtering_and_offline_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.parse
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from tools.brief.timer_runner import fetch_calendar_lookahead
+    from tools.brief.watchers import CALENDAR_API_BASE
+
+    pt = ZoneInfo("America/Los_Angeles")
+    now_dt = datetime(2026, 11, 23, 7, 0, tzinfo=pt)
+    now_ts = now_dt.timestamp()
+
+    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Offline fallback must not perform network I/O")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_urlopen)
+
+    # 1. config=None and calendar_client=None -> None without network
+    assert (
+        fetch_calendar_lookahead(
+            now_ts=now_ts,
+            tz_name="America/Los_Angeles",
+            horizon_hours=36,
+            config=None,
+            calendar_client=None,
+        )
+        is None
+    )
+
+    # 2. Missing readonly OAuth token and disabled shared fallback -> None without network
+    cfg = BriefConfig(
+        allowlisted_emails=["owner@example.com"],
+        calendar_ids=["primary", "family-cal@example.com"],
+        context_calendar_ids=["work-cal@example.com", "family-cal@example.com"],
+        readonly_token_path=tmp_path / "missing_readonly_token.json",
+        allow_shared_readonly_fallback=False,
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        prompts_dir=REPO_ROOT / "prompts" / "brief",
+    )
+    assert (
+        fetch_calendar_lookahead(
+            now_ts=now_ts,
+            tz_name=cfg.timezone,
+            horizon_hours=36,
+            config=cfg,
+            calendar_client=None,
+        )
+        is None
+    )
+
+    # 3. Failing calendar_client degrades gracefully to None
+    class _FailingClient:
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            del url, params
+            raise RuntimeError("simulated network outage")
+
+    assert (
+        fetch_calendar_lookahead(
+            now_ts=now_ts,
+            tz_name=cfg.timezone,
+            horizon_hours=36,
+            config=cfg,
+            calendar_client=_FailingClient(),
+        )
+        is None
+    )
+
+    # 4. Multi-calendar query with deduplication, pagination, context flag, filtering, and sorting
+    calls: list[tuple[str, dict[str, Any]]] = []
+    long_desc = "<p>Bring cleats &amp; shin guards.</p> " + ("Notes " * 50)
+    many_attendees = [
+        {"email": "owner@example.com", "self": True, "responseStatus": "accepted"},
+        *[
+            {"email": f"guest{idx}@example.org", "displayName": f"Guest {idx}"}
+            for idx in range(1, 11)
+        ],
+    ]
+
+    class _FakeCalendarClient:
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            req_params = dict(params or {})
+            calls.append((url, req_params))
+            if url == f"{CALENDAR_API_BASE}/calendars/primary/events":
+                if req_params.get("pageToken") is None:
+                    return {
+                        "nextPageToken": "page-2",
+                        "items": [
+                            {
+                                "id": "evt-late",
+                                "status": "confirmed",
+                                "summary": "Dentist Checkup",
+                                "start": {"dateTime": "2026-11-23T14:00:00-08:00"},
+                                "end": {"dateTime": "2026-11-23T15:00:00-08:00"},
+                                "location": "123 Dental Way",
+                                "organizer": {"email": "clinic@example.org"},
+                            },
+                            {
+                                "id": "evt-cancelled",
+                                "status": "cancelled",
+                                "summary": "Cancelled Sync",
+                                "start": {"dateTime": "2026-11-23T10:00:00-08:00"},
+                                "end": {"dateTime": "2026-11-23T11:00:00-08:00"},
+                            },
+                        ],
+                    }
+                return {
+                    "items": [
+                        {
+                            "id": "evt-declined",
+                            "status": "confirmed",
+                            "summary": "Optional Webinar",
+                            "start": {"dateTime": "2026-11-23T11:00:00-08:00"},
+                            "end": {"dateTime": "2026-11-23T12:00:00-08:00"},
+                            "attendees": [
+                                {
+                                    "email": "owner@example.com",
+                                    "self": True,
+                                    "responseStatus": "declined",
+                                }
+                            ],
+                        },
+                        {
+                            "id": "evt-allday",
+                            "status": "confirmed",
+                            "summary": "School Holiday",
+                            "start": {"date": "2026-11-23"},
+                            "end": {"date": "2026-11-24"},
+                        },
+                    ]
+                }
+            fam_encoded = urllib.parse.quote("family-cal@example.com", safe="")
+            if url == f"{CALENDAR_API_BASE}/calendars/{fam_encoded}/events":
+                return {
+                    "items": [
+                        {
+                            "id": "evt-soccer",
+                            "status": "confirmed",
+                            "summary": "Soccer Practice",
+                            "start": {"dateTime": "2026-11-23T16:30:00-08:00"},
+                            "end": {"dateTime": "2026-11-23T17:30:00-08:00"},
+                            "location": "North Field",
+                            "organizer": {"email": "coach@example.org"},
+                            "attendees": many_attendees,
+                            "description": long_desc,
+                        }
+                    ]
+                }
+            work_encoded = urllib.parse.quote("work-cal@example.com", safe="")
+            if url == f"{CALENDAR_API_BASE}/calendars/{work_encoded}/events":
+                return {
+                    "items": [
+                        {
+                            "id": "evt-standup",
+                            "status": "confirmed",
+                            "summary": "Engineering Standup",
+                            "start": {"dateTime": "2026-11-23T09:00:00-08:00"},
+                            "end": {"dateTime": "2026-11-23T09:30:00-08:00"},
+                            "organizer": {"email": "lead@example.com"},
+                        }
+                    ]
+                }
+            raise AssertionError(f"Unexpected calendar URL: {url}")
+
+    lookahead = fetch_calendar_lookahead(
+        now_ts=now_ts,
+        tz_name=cfg.timezone,
+        horizon_hours=36,
+        config=cfg,
+        calendar_client=_FakeCalendarClient(),
+    )
+    assert lookahead is not None
+    assert lookahead["horizon_hours"] == 36
+    assert lookahead["window_start_pt"] == "2026-11-23 07:00 PT"
+    assert lookahead["window_end_pt"] == "2026-11-24 19:00 PT"
+    # Deduplicated: 3 unique calendars, primary took 2 paged requests -> 4 total GET calls
+    assert lookahead["calendars_scanned"] == [
+        "primary",
+        "family-cal@example.com",
+        "work-cal@example.com",
+    ]
+    assert len(calls) == 4
+    for _, req_params in calls:
+        assert req_params["singleEvents"] == "true"
+        assert req_params["orderBy"] == "startTime"
+        assert req_params["timeMin"] == "2026-11-23T15:00:00Z"
+        assert req_params["timeMax"] == "2026-11-25T03:00:00Z"
+
+    assert lookahead["event_count"] == 4
+    events = lookahead["events"]
+    assert [ev["event_id"] for ev in events] == [
+        "evt-allday",
+        "evt-standup",
+        "evt-late",
+        "evt-soccer",
+    ]
+
+    allday_ev, standup_ev, late_ev, soccer_ev = events
+    assert allday_ev["is_all_day"] is True
+    assert allday_ev["is_context_calendar"] is False
+    assert standup_ev["calendar_id"] == "work-cal@example.com"
+    assert standup_ev["is_context_calendar"] is True
+    assert standup_ev["is_all_day"] is False
+    assert late_ev["location"] == "123 Dental Way"
+    assert late_ev["organizer"] == "clinic@example.org"
+    # family-cal@example.com was in both calendar_ids and context_calendar_ids -> context flag True
+    assert soccer_ev["is_context_calendar"] is True
+    assert len(soccer_ev["attendees"]) == 8
+    assert "owner@example.com" not in soccer_ev["attendees"]
+    assert len(soccer_ev["description_snippet"]) <= 240
+    assert soccer_ev["description_snippet"].startswith("Bring cleats & shin guards.")
+    assert "<p>" not in soccer_ev["description_snippet"]
+
+
+def test_enqueue_morning_brief_and_evening_radar_with_fake_client(tmp_path: Path) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from tools.brief.timer_runner import enqueue_evening_radar, enqueue_morning_brief
+    from tools.brief.watchers import CALENDAR_API_BASE
+
+    pt = ZoneInfo("America/Los_Angeles")
+    cfg = BriefConfig(
+        allowlisted_emails=["owner@example.com"],
+        calendar_ids=["primary"],
+        context_calendar_ids=["family-cal@example.com"],
+        readonly_token_path=tmp_path / "missing_ro.json",
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        prompts_dir=REPO_ROOT / "prompts" / "brief",
+    )
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+
+    class _FakeClient:
+        def __init__(self, items_by_cal: dict[str, list[dict[str, Any]]]) -> None:
+            self._items_by_cal = items_by_cal
+
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            del params
+            if url == f"{CALENDAR_API_BASE}/calendars/primary/events":
+                return {"items": self._items_by_cal.get("primary", [])}
+            return {"items": self._items_by_cal.get("family-cal@example.com", [])}
+
+    morning_client = _FakeClient(
+        {
+            "primary": [
+                {
+                    "id": "mb-1",
+                    "status": "confirmed",
+                    "summary": "Morning Sync",
+                    "start": {"dateTime": "2026-11-23T08:00:00-08:00"},
+                    "end": {"dateTime": "2026-11-23T08:30:00-08:00"},
+                }
+            ],
+            "family-cal@example.com": [
+                {
+                    "id": "mb-2",
+                    "status": "confirmed",
+                    "summary": "School Dropoff",
+                    "start": {"dateTime": "2026-11-23T08:15:00-08:00"},
+                    "end": {"dateTime": "2026-11-23T08:45:00-08:00"},
+                }
+            ],
+        }
+    )
+
+    morning_dt = datetime(2026, 11, 23, 7, 0, tzinfo=pt)
+    mb_id = enqueue_morning_brief(
+        queue,
+        now=morning_dt,
+        config=cfg,
+        calendar_client=morning_client,
+        lookahead_hours=36,
+    )
+    assert mb_id is not None
+    with queue._tx() as conn:
+        mb_row = conn.execute("SELECT body FROM events WHERE id = ?", (mb_id,)).fetchone()
+    assert mb_row is not None
+    mb_payload = json.loads(mb_row["body"])
+    assert mb_payload["type"] == "morning_brief"
+    assert mb_payload["calendar_lookahead"]["horizon_hours"] == 36
+    assert mb_payload["calendar_lookahead"]["event_count"] == 2
+
+    # Evening radar with skip_if_no_events=True skips cleanly when event_count == 0
+    evening_dt = datetime(2026, 11, 23, 18, 0, tzinfo=pt)
+    empty_client = _FakeClient({})
+    assert (
+        enqueue_evening_radar(
+            queue,
+            now=evening_dt,
+            config=cfg,
+            calendar_client=empty_client,
+            skip_if_no_events=True,
+        )
+        is None
+    )
+
+    # With skip_if_no_events=False on another day, 0 events still enqueues with lookahead attached
+    next_evening_dt = datetime(2026, 11, 24, 18, 0, tzinfo=pt)
+    zero_id = enqueue_evening_radar(
+        queue,
+        now=next_evening_dt,
+        config=cfg,
+        calendar_client=empty_client,
+        skip_if_no_events=False,
+    )
+    assert zero_id is not None
+
+    # With events present on 2026-11-23, first enqueue succeeds and second is idempotent None
+    busy_client = _FakeClient(
+        {
+            "family-cal@example.com": [
+                {
+                    "id": "er-1",
+                    "status": "confirmed",
+                    "summary": "Early Dentist",
+                    "start": {"dateTime": "2026-11-24T08:00:00-08:00"},
+                    "end": {"dateTime": "2026-11-24T09:00:00-08:00"},
+                }
+            ]
+        }
+    )
+    er_id = enqueue_evening_radar(
+        queue,
+        now=evening_dt,
+        config=cfg,
+        calendar_client=busy_client,
+        lookahead_hours=30,
+        skip_if_no_events=True,
+    )
+    assert er_id is not None
+    er_dup = enqueue_evening_radar(
+        queue,
+        now=evening_dt,
+        config=cfg,
+        calendar_client=busy_client,
+        lookahead_hours=30,
+        skip_if_no_events=True,
+    )
+    assert er_dup is None
+
+    with queue._tx() as conn:
+        er_row = conn.execute(
+            "SELECT source, key, target_tag, external_id, sender, body FROM events WHERE id = ?",
+            (er_id,),
+        ).fetchone()
+    assert er_row is not None
+    assert er_row["source"] == "timer"
+    assert er_row["key"] == "evening-radar"
+    assert er_row["target_tag"] == "timer/evening-radar"
+    assert er_row["external_id"] == "evening-radar-2026-11-23"
+    assert er_row["sender"] == "brief-timer"
+    er_payload = json.loads(er_row["body"])
+    assert er_payload["type"] == "evening_radar"
+    assert er_payload["calendar_lookahead"]["horizon_hours"] == 30
+    assert er_payload["calendar_lookahead"]["event_count"] == 1
+    assert er_payload["calendar_lookahead"]["events"][0]["is_context_calendar"] is True
+
+
+def test_cli_evening_radar_and_timer_runner_subcommands(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.brief import timer_runner
+
+    state_dir = tmp_path / "state"
+    memory_dir = tmp_path / "memory"
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = memory_dir / "config.toml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "[oauth]",
+                f'readonly_token_path = "{tmp_path / "missing_ro.json"}"',
+                "allow_shared_readonly_fallback = false",
+                "[safety]",
+                "dry_run = true",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Offline CLI test must not hit the network")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_urlopen)
+
+    # 1. `tools.brief.cli evening-radar` enqueues once and deduplicates on second call
+    rc1 = cli.main(
+        [
+            "--config",
+            str(cfg_path),
+            "--state-dir",
+            str(state_dir),
+            "--memory-dir",
+            str(memory_dir),
+            "evening-radar",
+        ]
+    )
+    assert rc1 == 0
+    first_out = json.loads(capsys.readouterr().out)
+    assert first_out["kind"] == "evening_radar"
+    assert first_out["event_id"] is not None
+    assert first_out["duplicate"] is False
+
+    rc2 = cli.main(
+        [
+            "--config",
+            str(cfg_path),
+            "--state-dir",
+            str(state_dir),
+            "--memory-dir",
+            str(memory_dir),
+            "evening-radar",
+        ]
+    )
+    assert rc2 == 0
+    second_out = json.loads(capsys.readouterr().out)
+    assert second_out["kind"] == "evening_radar"
+    assert second_out["event_id"] is None
+    assert second_out["duplicate"] is True
+
+    # 2. `tools.brief.timer_runner evening-radar` runs cleanly against separate state dir
+    state_dir_2 = tmp_path / "state2"
+    rc_tr = timer_runner.main(
+        [
+            "evening-radar",
+            "--config",
+            str(cfg_path),
+            "--state-dir",
+            str(state_dir_2),
+            "--memory-dir",
+            str(memory_dir),
+        ]
+    )
+    assert rc_tr == 0
+    tr_out = json.loads(capsys.readouterr().out)
+    assert tr_out["evening_radar"] is not None
+
