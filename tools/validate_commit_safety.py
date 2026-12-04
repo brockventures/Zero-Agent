@@ -7,14 +7,13 @@ Zero Pre-Commit Security, PII, AST & Safety Validator
 3. Executes automated unit tests for formatting, titling, and bridge safety.
 """
 
-import sys
-import os
-import re
 import ast
 import json
-import hashlib
+import os
 import py_compile
+import re
 import subprocess
+import sys
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -47,8 +46,8 @@ def load_security_rules() -> list[tuple[str, str]]:
             data = json.loads(pii_path.read_text(encoding="utf-8"))
             for pat, desc in data.get("security_rules", []):
                 rules.append((pat, desc))
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            print(f"Warning: failed to load PII rules from {pii_path}: {exc}", file=sys.stderr)
     return rules
 
 SECURITY_RULES = load_security_rules()
@@ -69,7 +68,7 @@ def get_staged_diff() -> str:
             check=True
         )
         return res.stdout
-    except Exception as e:
+    except (subprocess.SubprocessError, OSError) as e:
         print(f"❌ Error getting staged git diff: {e}", file=sys.stderr)
         return ""
 
@@ -84,7 +83,7 @@ def get_staged_python_files() -> list[str]:
         )
         files = [f.strip() for f in res.stdout.splitlines() if f.strip().endswith(".py")]
         return files
-    except Exception:
+    except (subprocess.SubprocessError, OSError):
         return []
 
 def validate_python_file(rel_path: str) -> list[str]:
@@ -107,12 +106,15 @@ def validate_python_file(rel_path: str) -> list[str]:
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef):
                 for child in ast.walk(node):
-                    if isinstance(child, ast.ExceptHandler) and child.name:
-                        if child.name in DANGEROUS_SHADOWED_NAMES:
-                            errors.append(
-                                f"Line {child.lineno}: ExceptHandler shadows critical module '{child.name}' inside function '{node.name}'"
-                            )
-    except Exception as e:
+                    if (
+                        isinstance(child, ast.ExceptHandler)
+                        and child.name
+                        and child.name in DANGEROUS_SHADOWED_NAMES
+                    ):
+                        errors.append(
+                            f"Line {child.lineno}: ExceptHandler shadows critical module '{child.name}' inside function '{node.name}'"
+                        )
+    except (OSError, SyntaxError, ValueError) as e:
         errors.append(f"AST Parse Error: {e}")
 
     return errors
@@ -141,10 +143,70 @@ def run_automated_tests() -> list[str]:
                 encoding="utf-8",
                 errors="replace",
                 env=env,
+                check=False,
             )
             if res.returncode != 0:
                 failures.append(f"Unit test failed: {os.path.basename(test_script)}\n{res.stderr.strip() or res.stdout.strip()}")
     return failures
+
+def _extract_frontmatter(content: str) -> str | None:
+    """Return the YAML frontmatter block if the markdown file begins with '---'."""
+    lines = content.lstrip("\ufeff").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            return "\n".join(lines[1:idx])
+    return None
+
+
+def _is_conditional_rule(content: str) -> bool:
+    """Return True if frontmatter marks the rule as conditional/non-always-on."""
+    frontmatter = _extract_frontmatter(content)
+    if frontmatter is None:
+        return False
+    if re.search(
+        r"^\s*trigger\s*:\s*['\"]?model_decision['\"]?\s*(?:#.*)?$",
+        frontmatter,
+        re.MULTILINE,
+    ):
+        return True
+    return bool(
+        re.search(
+            r"^\s*alwaysApply\s*:\s*['\"]?false['\"]?\s*(?:#.*)?$",
+            frontmatter,
+            re.MULTILINE | re.IGNORECASE,
+        )
+    )
+
+
+def validate_rules_budget(
+    repo_root: Path = Path("/workspace"),
+    max_chars: int = 45000,
+) -> tuple[bool, int, list[tuple[str, int]]]:
+    """Sum chars of GEMINI.md and always-on .agents/rules/*.md files against max_chars."""
+    file_sizes: list[tuple[str, int]] = []
+
+    gemini_path = repo_root / "GEMINI.md"
+    if gemini_path.is_file():
+        content = gemini_path.read_text(encoding="utf-8")
+        file_sizes.append(("GEMINI.md", len(content)))
+
+    rules_dir = repo_root / ".agents" / "rules"
+    if rules_dir.is_dir():
+        for rule_path in sorted(rules_dir.glob("*.md")):
+            if not rule_path.is_file():
+                continue
+            content = rule_path.read_text(encoding="utf-8")
+            if _is_conditional_rule(content):
+                continue
+            rel_path = rule_path.relative_to(repo_root).as_posix()
+            file_sizes.append((rel_path, len(content)))
+
+    file_sizes.sort(key=lambda item: (-item[1], item[0]))
+    total_chars = sum(size for _, size in file_sizes)
+    return (total_chars <= max_chars, total_chars, file_sizes)
+
 
 def main():
     diff_text = get_staged_diff()
@@ -194,6 +256,26 @@ def main():
         print("="*80 + "\n", file=sys.stderr)
         sys.exit(1)
 
+    budget_ok, total_chars, file_breakdown = validate_rules_budget(Path(REPO_PATH))
+    if not budget_ok:
+        print("\n" + "=" * 80, file=sys.stderr)
+        print("🚨 COMMIT REJECTED: ALWAYS-ON RULES CHARACTER BUDGET EXCEEDED", file=sys.stderr)
+        print("=" * 80, file=sys.stderr)
+        print(
+            f"Always-on GEMINI.md + .agents/rules/*.md total {total_chars:,} chars "
+            "(ceiling: 45,000 chars).\nLargest always-on files:",
+            file=sys.stderr,
+        )
+        for rel_path, char_count in file_breakdown:
+            print(f"  • {rel_path}: {char_count:,} chars", file=sys.stderr)
+        print(
+            "\nAction Required: Trim always-on rules or convert niche rules to "
+            "`trigger: model_decision`.",
+            file=sys.stderr,
+        )
+        print("=" * 80 + "\n", file=sys.stderr)
+        sys.exit(1)
+
     test_failures = run_automated_tests()
     if test_failures:
         print("\n" + "="*80, file=sys.stderr)
@@ -204,7 +286,7 @@ def main():
         print("="*80 + "\n", file=sys.stderr)
         sys.exit(1)
 
-    print("✅ Pre-commit validation passed: No secrets, clean AST scope, all unit tests green.")
+    print("✅ Pre-commit validation passed: No secrets, clean AST scope, rules within budget, all unit tests green.")
     sys.exit(0)
 
 if __name__ == "__main__":
