@@ -789,6 +789,28 @@ def _is_background_task_completion(payload_str: str) -> bool:
     )
 
 
+def _has_system_message_text(payload: dict) -> bool:
+    """Return True if a system_message/system payload contains any non-empty text field."""
+    if not isinstance(payload, dict):
+        return False
+    for key in ("content", "text", "text_delta", "message", "body", "summary"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+        if isinstance(val, dict) and _has_system_message_text(val):
+            return True
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    return True
+                if isinstance(item, dict) and _has_system_message_text(item):
+                    return True
+    nested = payload.get("system_message")
+    if isinstance(nested, dict) and _has_system_message_text(nested):
+        return True
+    return False
+
+
 class AgyStreamParser:
     """Deterministic state-machine parser for agy stream-json output."""
 
@@ -801,6 +823,9 @@ class AgyStreamParser:
         self.error_response: str = ""
         self.is_explicit_silence: bool = False
         self.current_agent_step_index: Optional[int] = None
+        self.last_agent_step_index: Optional[int] = None
+        self.step_jump_before_current: bool = False
+        self._discard_prior_on_replacement: bool = False
         self.interrupted_since_last_step: bool = False
         self.deferred_ack_text: str = ""
         self.has_pending_background_task: bool = False
@@ -828,6 +853,9 @@ class AgyStreamParser:
         self.final_result_response = ""
         self.is_explicit_silence = False
         self.current_agent_step_index = None
+        self.last_agent_step_index = None
+        self.step_jump_before_current = False
+        self._discard_prior_on_replacement = False
         self.interrupted_since_last_step = False
         if clear_pending_task:
             self.has_pending_background_task = False
@@ -856,6 +884,9 @@ class AgyStreamParser:
                     self.interrupted_draft = curr
             self.accumulated_segment.clear()
             self.last_substantive_response = ""
+            self.last_agent_step_index = None
+            self.step_jump_before_current = False
+            self._discard_prior_on_replacement = False
             self.interrupted_since_last_step = True
             return
 
@@ -871,6 +902,42 @@ class AgyStreamParser:
             else:
                 self.last_substantive_response = curr
         self.accumulated_segment.clear()
+
+    def _reset_for_tool_event(self, payload: dict) -> None:
+        """Clear pre-tool narration, rotated drafts, and step-jump tracking on tool execution."""
+        self._capture_deferred_ack()
+        self.accumulated_segment.clear()
+        self.last_substantive_response = ""
+        self.interrupted_draft = ""
+        self.final_result_response = ""
+        self.is_explicit_silence = False
+        self.current_agent_step_index = None
+        self.last_agent_step_index = None
+        self.step_jump_before_current = False
+        self._discard_prior_on_replacement = False
+        if _is_background_task_launch(json.dumps(payload)):
+            self.has_pending_background_task = True
+
+    def _handle_system_event(self, payload: dict, kind: str) -> None:
+        """Handle system_message/system/error step_update or top-level events consistently."""
+        payload_str = json.dumps(payload).lower()
+        is_int = (
+            "interrupted" in payload_str
+            or kind in ("error_message", "error")
+            or payload.get("state") == "ERROR"
+            or payload.get("type") == "ERROR_MESSAGE"
+        )
+        has_text = _has_system_message_text(payload)
+        if not is_int and (
+            _is_background_task_completion(payload_str)
+            or (not has_text and self.has_pending_background_task)
+        ):
+            self.reset_pre_completion_draft(clear_pending_task=True)
+        else:
+            self._rotate_accumulated_segment(interrupted=is_int)
+            self.current_agent_step_index = None
+            if not is_int and not has_text and payload.get("state") == "DONE":
+                self._discard_prior_on_replacement = True
 
     def process_event(self, event: dict) -> None:
         if not isinstance(event, dict):
@@ -908,43 +975,38 @@ class AgyStreamParser:
 
             if (stype in ("tool",) or tname):
                 # Tool execution: clear pre-tool narration, rotated drafts, and stale intermediate results
-                self._capture_deferred_ack()
-                self.accumulated_segment.clear()
-                self.last_substantive_response = ""
-                self.interrupted_draft = ""
-                self.final_result_response = ""
-                self.is_explicit_silence = False
-                self.current_agent_step_index = None
-                if _is_background_task_launch(json.dumps(step)):
-                    self.has_pending_background_task = True
+                self._reset_for_tool_event(step)
 
             elif stype in ("system_message", "system", "error_message", "error"):
                 # Asynchronous system event or stream interruption
-                step_str = json.dumps(step).lower()
-                is_int = (
-                    "interrupted" in step_str
-                    or stype in ("error_message", "error")
-                    or step.get("state") == "ERROR"
-                )
-                if not is_int and _is_background_task_completion(step_str):
-                    self.reset_pre_completion_draft(clear_pending_task=True)
-                else:
-                    self._rotate_accumulated_segment(interrupted=is_int)
-                    self.current_agent_step_index = None
+                self._handle_system_event(step, stype)
 
             elif stype == "agent_response":
                 sidx = step.get("step_index")
                 if sidx is not None:
                     try:
                         sidx_int = int(sidx)
-                        if (
-                            self.current_agent_step_index is not None
-                            and sidx_int != self.current_agent_step_index
-                        ):
-                            self._rotate_accumulated_segment(
-                                interrupted=self.interrupted_since_last_step
+                        if sidx_int != self.current_agent_step_index:
+                            if self.current_agent_step_index is not None:
+                                if self._discard_prior_on_replacement:
+                                    curr_seg = "".join(self.accumulated_segment).strip()
+                                    if curr_seg and not self._is_silence_or_placeholder(curr_seg):
+                                        self.last_substantive_response = ""
+                                        self.interrupted_draft = ""
+                                        self._discard_prior_on_replacement = False
+                                self._rotate_accumulated_segment(
+                                    interrupted=self.interrupted_since_last_step
+                                )
+                            prev_sidx = (
+                                self.current_agent_step_index
+                                if self.current_agent_step_index is not None
+                                else self.last_agent_step_index
                             )
-                        self.current_agent_step_index = sidx_int
+                            self.step_jump_before_current = (
+                                prev_sidx is not None and (sidx_int - prev_sidx) >= 2
+                            )
+                            self.current_agent_step_index = sidx_int
+                            self.last_agent_step_index = sidx_int
                     except (ValueError, TypeError):
                         pass
 
@@ -959,28 +1021,10 @@ class AgyStreamParser:
                         self.is_explicit_silence = cls.kind in ("silent", "leak")
 
         elif ev_type in ("tool", "tool_call", "tool_use"):
-            self._capture_deferred_ack()
-            self.accumulated_segment.clear()
-            self.last_substantive_response = ""
-            self.interrupted_draft = ""
-            self.final_result_response = ""
-            self.is_explicit_silence = False
-            self.current_agent_step_index = None
-            if _is_background_task_launch(json.dumps(event)):
-                self.has_pending_background_task = True
+            self._reset_for_tool_event(event)
 
         elif ev_type in ("system_message", "system", "error", "error_message"):
-            ev_str = json.dumps(event).lower()
-            is_int = (
-                "interrupted" in ev_str
-                or ev_type in ("error", "error_message")
-                or event.get("type") == "ERROR_MESSAGE"
-            )
-            if not is_int and _is_background_task_completion(ev_str):
-                self.reset_pre_completion_draft(clear_pending_task=True)
-            else:
-                self._rotate_accumulated_segment(interrupted=is_int)
-                self.current_agent_step_index = None
+            self._handle_system_event(event, ev_type)
 
         elif ev_type in ("content", "message", "text", "delta"):
             content = event.get("content") or event.get("text") or event.get("delta")
@@ -1062,11 +1106,37 @@ class AgyStreamParser:
         if curr and is_gate_allowed_for_turn_type("silent_background_wait_hold", curr_tt):
             return ""
 
+        # Pre-compute and sanitize final result response from agy before reconciling segments
+        frr = self.final_result_response.strip() or fallback_result.strip()
+        if frr and "[[defer]]" in frr.lower():
+            frr = re.sub(r"\[\[defer\]\]", "", frr, flags=re.IGNORECASE).strip()
+        frr_tt = classify_turn_type(
+            frr,
+            is_explicit_silence=self.is_explicit_silence and not frr,
+            turn_type=turn_type,
+        )
+        frr_cls = classify_outbound_response(frr, mode="home") if frr else None
+        clean_frr = ""
+        if (
+            frr
+            and frr_cls
+            and frr_cls.kind not in ("silent", "leak")
+            and not is_gate_allowed_for_turn_type("silent_background_wait_hold", frr_tt)
+        ):
+            if is_gate_allowed_for_turn_type("standalone_react_preserve", frr_tt):
+                clean_frr = frr
+            else:
+                clean_frr = strip_internal_cli_chatter(strip_trailing_silence_sentinels(frr))
+                if self._is_silence_or_placeholder(clean_frr) or is_internal_cli_leak(clean_frr):
+                    clean_frr = ""
+
         # Check if the current segment is an explicit silence request or internal CLI leak
         curr_cls = classify_outbound_response(curr, mode="home") if curr else None
         if curr_cls and curr_cls.kind in ("silent", "leak"):
-            if not self.last_substantive_response or self._is_silence_or_placeholder(
-                self.last_substantive_response
+            if (
+                (self._discard_prior_on_replacement and curr_cls.kind == "silent")
+                or not self.last_substantive_response
+                or self._is_silence_or_placeholder(self.last_substantive_response)
             ):
                 return "[NO_REPLY]"
 
@@ -1094,11 +1164,27 @@ class AgyStreamParser:
                     clean_last = ""
 
         # 1. Both prior draft (pre-interruption/pre-system-event) and current segment exist
+        is_interrupted = self.interrupted_since_last_step or bool(self.interrupted_draft)
         if clean_last and clean_curr:
+            if not is_interrupted:
+                if self._discard_prior_on_replacement and is_gate_allowed_for_turn_type(
+                    "substantive_outbound_emit", curr_tt
+                ):
+                    return re.sub(r"\[\[defer\]\]", "", clean_curr, flags=re.IGNORECASE).strip()
+                if clean_frr:
+                    norm_frr = " ".join(clean_frr.split())
+                    norm_curr = " ".join(clean_curr.split())
+                    norm_last = " ".join(clean_last.split())
+                    if (
+                        norm_frr == norm_curr
+                        and norm_last not in norm_frr
+                        and is_gate_allowed_for_turn_type("substantive_outbound_emit", curr_tt)
+                    ):
+                        return re.sub(r"\[\[defer\]\]", "", clean_curr, flags=re.IGNORECASE).strip()
             reconciled = reconcile_step_segments(
                 clean_last,
                 clean_curr,
-                is_interrupted=self.interrupted_since_last_step or bool(self.interrupted_draft),
+                is_interrupted=is_interrupted,
                 earlier_turn_type=last_tt,
                 latest_turn_type=curr_tt,
             )
@@ -1112,35 +1198,19 @@ class AgyStreamParser:
         if self.last_substantive_response and clean_last and is_gate_allowed_for_turn_type("substantive_outbound_emit", last_tt):
             return re.sub(r"\[\[defer\]\]", "", clean_last, flags=re.IGNORECASE).strip()
 
-        # 3. Check final result response from agy
-        frr = self.final_result_response.strip() or fallback_result.strip()
-        if frr and "[[defer]]" in frr.lower():
-            frr = re.sub(r"\[\[defer\]\]", "", frr, flags=re.IGNORECASE).strip()
-        frr_tt = classify_turn_type(
-            frr,
-            is_explicit_silence=self.is_explicit_silence and not frr,
-            turn_type=turn_type,
-        )
+        # 4. Check final result response from agy
         if frr and is_gate_allowed_for_turn_type("silent_background_wait_hold", frr_tt):
             return ""
         if self.interrupted_since_last_step and not clean_curr and not self.last_substantive_response:
             if is_aborted_stream_stub(frr, turn_type=frr_tt) or (self.interrupted_draft and frr == self.interrupted_draft.strip()):
                 return ""
         if frr:
-            frr_cls = classify_outbound_response(frr, mode="home")
-            if frr_cls.kind in ("silent", "leak"):
+            if frr_cls and frr_cls.kind in ("silent", "leak"):
                 if not self.last_substantive_response or self._is_silence_or_placeholder(
                     self.last_substantive_response
                 ):
                     return "[NO_REPLY]"
-            if is_gate_allowed_for_turn_type("standalone_react_preserve", frr_tt):
-                return re.sub(r"\[\[defer\]\]", "", frr, flags=re.IGNORECASE).strip()
-            clean_frr = strip_internal_cli_chatter(strip_trailing_silence_sentinels(frr))
-            if (
-                clean_frr
-                and not self._is_silence_or_placeholder(clean_frr)
-                and is_gate_allowed_for_turn_type("substantive_outbound_emit", frr_tt)
-            ):
+            if clean_frr and is_gate_allowed_for_turn_type("substantive_outbound_emit", frr_tt):
                 return re.sub(r"\[\[defer\]\]", "", clean_frr, flags=re.IGNORECASE).strip()
 
         if self.is_explicit_silence or (

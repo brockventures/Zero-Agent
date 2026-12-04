@@ -1047,6 +1047,238 @@ class TestBridgeStream(unittest.TestCase):
         })
         self.assertFalse(top_parser.has_pending_background_task)
 
+    def test_bare_metadata_only_system_message_discards_pre_wakeup_draft(self):
+        """Verify metadata-only system_message events (no text/task-id) discard pre-wakeup drafts."""
+        # 1. Pending background task + bare metadata-only step_update system_message
+        parser = AgyStreamParser(conv_id="conv-bare-sys-pending")
+        parser.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {"result": "Tool is running as a background task with task ID task-401."},
+            },
+        })
+        self.assertTrue(parser.has_pending_background_task)
+        parser.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 69,
+                "text_delta": "Started the cluster health sweep and standing by.",
+                "state": "DONE",
+            },
+        })
+        parser.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "system_message",
+                "step_index": 70,
+                "state": "DONE",
+            },
+        })
+        self.assertFalse(parser.has_pending_background_task)
+        self.assertEqual(parser.last_substantive_response, "")
+        self.assertEqual(len(parser.accumulated_segment), 0)
+
+        final_msg = "Cluster health sweep passed: all 4 nodes are healthy."
+        parser.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 71,
+                "text_delta": final_msg,
+                "state": "DONE",
+            },
+        })
+        self.assertEqual(parser.get_final_response(), final_msg)
+
+        # 2. Omitted tool_info.result (has_pending_background_task=False) + metadata-only system_message(state=DONE)
+        parser_no_result = AgyStreamParser(conv_id="conv-bare-sys-done")
+        parser_no_result.process_event({
+            "event": "step_update",
+            "step_update": {"step_type": "tool", "tool_name": "run_command"},
+        })
+        self.assertFalse(parser_no_result.has_pending_background_task)
+        parser_no_result.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 69,
+                "text_delta": "Started the cluster health check across Host 1.",
+                "state": "DONE",
+            },
+        })
+        parser_no_result.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "system_message",
+                "step_index": 70,
+                "state": "DONE",
+                "content": "",
+            },
+        })
+        # If no post-wakeup response ever arrives, do not drop the only reply
+        self.assertEqual(
+            parser_no_result.get_final_response(),
+            "Started the cluster health check across Host 1.",
+        )
+        # Once post-wakeup replacement arrives, discard the pre-wakeup draft completely
+        post_wakeup = "Job finished cleanly: 12/12 checks green."
+        parser_no_result.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 71,
+                "text_delta": post_wakeup,
+                "state": "DONE",
+            },
+        })
+        self.assertEqual(parser_no_result.get_final_response(), post_wakeup)
+
+        # 3. Top-level metadata-only system_message event
+        top_parser = AgyStreamParser(conv_id="conv-bare-sys-top")
+        top_parser.process_event({"event": "content", "content": "Pre-wakeup draft text."})
+        top_parser.process_event({"event": "system_message", "state": "DONE"})
+        top_parser.process_event({"event": "content", "content": "Post-wakeup final answer."})
+        self.assertEqual(top_parser.get_final_response(), "Post-wakeup final answer.")
+
+    def test_step_index_jump_with_final_result_matching_latest_discards_pre_wakeup_draft(self):
+        """Verify step_index jump (e.g. 69 -> 71) with final result matching step 71 discards step 69."""
+        # 1. Absent system_message between step 69 and step 71, result matches step 71
+        parser = AgyStreamParser(conv_id="conv-step-jump-direct")
+        parser.process_event({
+            "event": "step_update",
+            "step_update": {"step_type": "tool", "tool_name": "run_command"},
+        })
+        parser.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 69,
+                "text_delta": "Launching the remote verification suite now.",
+                "state": "DONE",
+            },
+        })
+        step_71_text = "Remote verification suite completed:\n18 tests passed."
+        parser.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 71,
+                "text_delta": step_71_text,
+                "state": "DONE",
+            },
+        })
+        self.assertTrue(parser.step_jump_before_current)
+        parser.process_event({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-step-jump-direct",
+                "response": "Remote verification suite completed:  18 tests passed.",
+            },
+        })
+        self.assertEqual(parser.get_final_response(), step_71_text)
+
+        # 2. Bare system_message without state='DONE' between step 69 and step 71, fallback_result matches step 71
+        parser_sys = AgyStreamParser(conv_id="conv-step-jump-sys")
+        parser_sys.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 69,
+                "text_delta": "Pre-wakeup status update before task finished.",
+                "state": "DONE",
+            },
+        })
+        parser_sys.process_event({
+            "event": "step_update",
+            "step_update": {"step_type": "system_message"},
+        })
+        step_71_reply = "Post-wakeup verification passed with zero regressions."
+        parser_sys.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 71,
+                "text_delta": step_71_reply,
+                "state": "DONE",
+            },
+        })
+        self.assertTrue(parser_sys.step_jump_before_current)
+        self.assertEqual(parser_sys.get_final_response(fallback_result=step_71_reply), step_71_reply)
+
+        # 3. Tool call resets step-jump tracking cleanly
+        parser_sys.process_event({
+            "event": "step_update",
+            "step_update": {"step_type": "tool", "tool_name": "read_file"},
+        })
+        self.assertIsNone(parser_sys.last_agent_step_index)
+        self.assertFalse(parser_sys.step_jump_before_current)
+
+    def test_legitimate_multi_segment_and_reminder_system_message_preserved(self):
+        """Verify legitimate multi-segment concatenation and non-completion reminder system_messages remain intact."""
+        parser = AgyStreamParser(conv_id="conv-legit-multi")
+        seg1 = "First verified finding from Host 1."
+        seg2 = "Second verified finding from Host 2."
+        parser.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 10,
+                "text_delta": seg1,
+                "state": "DONE",
+            },
+        })
+        parser.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "system_message",
+                "step_index": 11,
+                "state": "DONE",
+                "content": "Reminder: work efficiently.",
+            },
+        })
+        parser.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 12,
+                "text_delta": seg2,
+                "state": "DONE",
+            },
+        })
+        # No single-segment override in result -> both segments concatenate cleanly
+        self.assertEqual(parser.get_final_response(), f"{seg1}\n\n{seg2}")
+
+        # Even if result contains both segments concatenated, both are preserved
+        parser.process_event({
+            "event": "result",
+            "result": {"response": f"{seg1}\n\n{seg2}"},
+        })
+        self.assertEqual(parser.get_final_response(), f"{seg1}\n\n{seg2}")
+
+        # Non-completion reminder with pending background task still keeps task armed
+        bg_parser = AgyStreamParser(conv_id="conv-bg-keep-armed")
+        bg_parser.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {"result": "Tool is running as a background task with task ID task-555."},
+            },
+        })
+        bg_parser.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "system_message",
+                "state": "DONE",
+                "content": "Reminder: work efficiently.",
+            },
+        })
+        self.assertTrue(bg_parser.has_pending_background_task)
+        self.assertEqual(bg_parser.get_final_response(), "")
+
 
 class TestBridgeStreamEngineIntegration(unittest.IsolatedAsyncioTestCase):
     """Integration unit tests for TurnCoordinator and bridge_runner stream interruption recovery."""
