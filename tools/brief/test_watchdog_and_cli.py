@@ -2005,3 +2005,294 @@ def test_generate_brief_avatar_png_and_set_brief_webhook_avatar(
     finally:
         clear_webhook_cache()
 
+
+def test_delivery_rollup_record_dedup_drain_and_morning_brief(tmp_path: Path) -> None:
+    from tools.brief.timer_runner import (
+        delivery_rollup_path,
+        drain_delivery_rollup,
+        enqueue_morning_brief,
+        record_rolled_delivery,
+    )
+
+    cfg = _make_cfg(tmp_path)
+    state_dir = cfg.state_dir
+
+    # Draining when file does not exist returns empty cleanly without creating it.
+    assert drain_delivery_rollup(state_dir) == []
+    assert not delivery_rollup_path(state_dir).exists()
+
+    t0 = 1795500000.0
+    first = record_rolled_delivery(
+        state_dir,
+        item="  Yoto   Mini ",
+        status="Ordered",
+        eta="Fri Dec 5",
+        carrier="Amazon",
+        url="https://Example.COM/orders/123/",
+        source_session="intake/gmail/t-1",
+        now=t0,
+    )
+    assert first["item"] == "Yoto Mini"
+    assert first["status"] == "ordered"
+    assert first["eta"] == "Fri Dec 5"
+    assert first["carrier"] == "Amazon"
+    assert "PT" in first["recorded_at_pt"]
+
+    # Same URL (different casing / trailing slash) updates status/eta in-place instead of duplicating.
+    updated = record_rolled_delivery(
+        state_dir,
+        item="Yoto Mini",
+        status="Shipped",
+        eta="Thu Dec 4",
+        url="https://example.com/orders/123",
+        source_session="intake/gmail/t-2",
+        now=t0 + 120.0,
+    )
+    assert updated["status"] == "shipped"
+    assert updated["eta"] == "Thu Dec 4"
+    assert updated["carrier"] == "Amazon"
+    assert updated["recorded_at"] == t0
+    assert updated["updated_at"] == t0 + 120.0
+
+    # Same normalized item+status without URL also deduplicates.
+    record_rolled_delivery(
+        state_dir,
+        item="Coffee Beans",
+        status="ordered",
+        eta="Sat Dec 6",
+        now=t0 + 180.0,
+    )
+    record_rolled_delivery(
+        state_dir,
+        item="  coffee  beans ",
+        status="ORDERED",
+        eta="Mon Dec 8",
+        carrier="UPS",
+        now=t0 + 240.0,
+    )
+
+    # Enqueue morning brief drains delivery_rollup.json into pending_deliveries.
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+    ev_id = enqueue_morning_brief(
+        queue,
+        now=t0 + 300.0,
+        tz_name=cfg.timezone,
+        task_dir=cfg.task_dir,
+        personal_tasks_path=cfg.personal_tasks_path,
+        config=cfg,
+    )
+    assert ev_id is not None
+
+    claimed = queue.claim_next_event(now=t0 + 301.0)
+    assert claimed is not None
+    body = json.loads(claimed["body"])
+    pending = body["pending_deliveries"]
+    assert len(pending) == 2
+    assert pending[0]["item"] == "Yoto Mini"
+    assert pending[0]["status"] == "shipped"
+    assert pending[1]["item"] == "coffee beans"
+    assert pending[1]["eta"] == "Mon Dec 8"
+    assert pending[1]["carrier"] == "UPS"
+
+    # Rollup file is now empty.
+    assert drain_delivery_rollup(state_dir) == []
+
+    # Subsequent duplicate morning_brief on the same day must NOT drain newly recorded deliveries.
+    record_rolled_delivery(
+        state_dir,
+        item="Rain Jacket",
+        status="ordered",
+        now=t0 + 400.0,
+    )
+    dup_ev_id = enqueue_morning_brief(
+        queue,
+        now=t0 + 420.0,
+        tz_name=cfg.timezone,
+        config=cfg,
+    )
+    assert dup_ev_id is None
+    remaining = drain_delivery_rollup(state_dir)
+    assert len(remaining) == 1
+    assert remaining[0]["item"] == "Rain Jacket"
+
+    # Next day morning brief with no pending deliveries omits pending_deliveries.
+    next_day_ev = enqueue_morning_brief(
+        queue,
+        now=t0 + 86400.0,
+        tz_name=cfg.timezone,
+        config=cfg,
+    )
+    assert next_day_ev is not None
+    next_claimed = queue.claim_next_event(now=t0 + 86401.0)
+    assert next_claimed is not None
+    next_body = json.loads(next_claimed["body"])
+    assert "pending_deliveries" not in next_body
+
+
+def test_cli_rollup_delivery_and_set_avatar(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.brief.timer_runner import drain_delivery_rollup
+
+    state_dir = tmp_path / "state"
+    memory_dir = tmp_path / "memory"
+
+    # 1. rollup-delivery subcommand records delivery and prints JSON confirmation.
+    rc = cli.main(
+        [
+            "rollup-delivery",
+            "--state-dir",
+            str(state_dir),
+            "--memory-dir",
+            str(memory_dir),
+            "--item",
+            "Yoto Mini",
+            "--status",
+            "shipped",
+            "--eta",
+            "Thu Dec 4",
+            "--carrier",
+            "UPS",
+            "--url",
+            "https://example.com/track/1Z999",
+            "--from-session",
+            "intake/gmail/thread-ups",
+        ]
+    )
+    assert rc == 0
+    rollup_out = json.loads(capsys.readouterr().out)
+    assert rollup_out["ok"] is True
+    assert rollup_out["delivery"]["item"] == "Yoto Mini"
+    assert rollup_out["delivery"]["status"] == "shipped"
+    assert rollup_out["delivery"]["carrier"] == "UPS"
+    assert rollup_out["delivery"]["source_session"] == "intake/gmail/thread-ups"
+
+    drained = drain_delivery_rollup(state_dir)
+    assert len(drained) == 1
+    assert drained[0]["url"] == "https://example.com/track/1Z999"
+
+    # Reject empty --item cleanly.
+    rc_bad = cli.main(
+        [
+            "rollup-delivery",
+            "--state-dir",
+            str(state_dir),
+            "--item",
+            "   ",
+            "--status",
+            "ordered",
+        ]
+    )
+    assert rc_bad == 1
+    bad_out = json.loads(capsys.readouterr().out)
+    assert bad_out["ok"] is False
+
+    # 2. set-avatar subcommand defaults to generated avatar and supports --image-path / --config.
+    cfg_path = memory_dir / "config.toml"
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        '[channel]\nchannel_id = 987654321\nwebhook_name = "BRIEF Custom"\n',
+        encoding="utf-8",
+    )
+
+    calls: list[dict[str, Any]] = []
+
+    def _fake_set_avatar(
+        channel_id: int,
+        image_bytes: bytes | None = None,
+        *,
+        webhook_name: str = "BRIEF",
+        **_kwargs: Any,
+    ) -> bool:
+        calls.append(
+            {
+                "channel_id": channel_id,
+                "image_bytes": image_bytes,
+                "webhook_name": webhook_name,
+            }
+        )
+        return True
+
+    monkeypatch.setattr(cli, "set_brief_webhook_avatar", _fake_set_avatar)
+
+    assert (
+        cli.main(
+            [
+                "set-avatar",
+                "--config",
+                str(cfg_path),
+                "--state-dir",
+                str(state_dir),
+            ]
+        )
+        == 0
+    )
+    av_out_default = json.loads(capsys.readouterr().out)
+    assert av_out_default == {
+        "ok": True,
+        "channel_id": 987654321,
+        "webhook_name": "BRIEF Custom",
+        "image_path": None,
+    }
+    assert calls[-1]["image_bytes"] is None
+    assert calls[-1]["webhook_name"] == "BRIEF Custom"
+
+    custom_png = tmp_path / "avatar.png"
+    custom_png.write_bytes(b"\x89PNG\r\n\x1a\nfake-bytes")
+    assert (
+        cli.main(
+            [
+                "set-avatar",
+                "--config",
+                str(cfg_path),
+                "--state-dir",
+                str(state_dir),
+                "--image-path",
+                str(custom_png),
+            ]
+        )
+        == 0
+    )
+    av_out_custom = json.loads(capsys.readouterr().out)
+    assert av_out_custom["ok"] is True
+    assert av_out_custom["image_path"] == str(custom_png)
+    assert calls[-1]["image_bytes"] == b"\x89PNG\r\n\x1a\nfake-bytes"
+
+    # Missing image path fails cleanly with exit code 1.
+    assert (
+        cli.main(
+            [
+                "set-avatar",
+                "--config",
+                str(cfg_path),
+                "--state-dir",
+                str(state_dir),
+                "--image-path",
+                str(tmp_path / "does-not-exist.png"),
+            ]
+        )
+        == 1
+    )
+    av_missing = json.loads(capsys.readouterr().out)
+    assert av_missing["ok"] is False
+
+    # Failure from set_brief_webhook_avatar returns exit code 1.
+    monkeypatch.setattr(cli, "set_brief_webhook_avatar", lambda *_a, **_kw: False)
+    assert (
+        cli.main(
+            [
+                "set-avatar",
+                "--config",
+                str(cfg_path),
+                "--state-dir",
+                str(state_dir),
+            ]
+        )
+        == 1
+    )
+    av_fail = json.loads(capsys.readouterr().out)
+    assert av_fail["ok"] is False
+

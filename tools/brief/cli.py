@@ -53,11 +53,17 @@ from tools.brief.queue import BriefQueue
 from tools.brief.replay import run_replay
 from tools.brief.router import BriefRouter
 from tools.brief.timer_runner import (
+    delivery_rollup_path,
     enqueue_daily_review,
     enqueue_evening_radar,
     enqueue_morning_brief,
+    record_rolled_delivery,
 )
-from tools.brief.watchdog import check_brief_health, run_watchdog
+from tools.brief.watchdog import (
+    check_brief_health,
+    run_watchdog,
+    set_brief_webhook_avatar,
+)
 from tools.brief.watchers import CalendarWatcher, CursorStore, GmailWatcher
 
 
@@ -357,6 +363,90 @@ def _cmd_evening_radar(args: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+def _cmd_rollup_delivery(args: argparse.Namespace) -> int:
+    cfg = _load_runtime_config(args)
+    try:
+        entry = record_rolled_delivery(
+            cfg.state_dir,
+            item=args.item,
+            status=args.status,
+            eta=args.eta,
+            carrier=args.carrier,
+            url=args.url,
+            source_session=args.from_session,
+            tz_name=cfg.timezone,
+        )
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2, sort_keys=True))
+        return 1
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "delivery": entry,
+                "path": str(delivery_rollup_path(cfg.state_dir)),
+            },
+            indent=2,
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def _cmd_set_avatar(args: argparse.Namespace) -> int:
+    cfg = _load_runtime_config(args)
+    image_bytes: bytes | None = None
+    image_path: Path | None = getattr(args, "image_path", None)
+    if image_path is not None:
+        try:
+            image_bytes = Path(image_path).read_bytes()
+        except OSError as exc:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"Failed to read avatar image {image_path}: {exc}",
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 1
+        if not image_bytes:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"Avatar image file is empty: {image_path}",
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 1
+
+    ok = set_brief_webhook_avatar(
+        cfg.channel_id,
+        image_bytes=image_bytes,
+        webhook_name=cfg.webhook_name,
+    )
+    print(
+        json.dumps(
+            {
+                "ok": bool(ok),
+                "channel_id": cfg.channel_id,
+                "webhook_name": cfg.webhook_name,
+                "image_path": str(image_path) if image_path is not None else None,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+    return 0 if ok else 1
 
 
 def _cmd_watchdog(args: argparse.Namespace) -> int:
@@ -1102,6 +1192,57 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_exchange_oauth.add_argument("--json", action="store_true", help="Output JSON.")
     p_exchange_oauth.set_defaults(func=_cmd_exchange_oauth_code)
+
+    p_rollup = subparsers.add_parser(
+        "rollup-delivery",
+        parents=[common_subparser_opts],
+        help="Record or update a routine ordered/shipped delivery for the next Morning Brief.",
+    )
+    p_rollup.add_argument(
+        "--item",
+        required=True,
+        help="Short human-readable item name (e.g. 'Yoto Mini').",
+    )
+    p_rollup.add_argument(
+        "--status",
+        required=True,
+        help="Routine delivery status (e.g. 'ordered' or 'shipped').",
+    )
+    p_rollup.add_argument(
+        "--eta",
+        default="",
+        help="Optional estimated arrival text (e.g. 'Thu Dec 5').",
+    )
+    p_rollup.add_argument(
+        "--carrier",
+        default="",
+        help="Optional carrier or merchant name (e.g. 'Amazon', 'UPS').",
+    )
+    p_rollup.add_argument(
+        "--url",
+        default="",
+        help="Optional tracking or order status URL.",
+    )
+    p_rollup.add_argument(
+        "--from-session",
+        default="",
+        help="Originating BRIEF intake session tag.",
+    )
+    p_rollup.set_defaults(func=_cmd_rollup_delivery)
+
+    p_set_avatar = subparsers.add_parser(
+        "set-avatar",
+        parents=[common_subparser_opts],
+        help="Apply the custom minimalist BRIEF avatar (or --image-path) to the #brief webhook.",
+    )
+    p_set_avatar.add_argument(
+        "--image-path",
+        type=Path,
+        default=None,
+        help="Optional PNG/JPEG image file path (defaults to generated minimalist BRIEF badge).",
+    )
+    p_set_avatar.add_argument("--json", action="store_true", help="Output JSON.")
+    p_set_avatar.set_defaults(func=_cmd_set_avatar)
 
     return parser
 

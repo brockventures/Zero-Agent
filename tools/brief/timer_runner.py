@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import logging
+import os
 import sys
+import threading
 import time
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -139,6 +143,190 @@ def _resolve_event_sort_key(
                 pass
     summary = str(ev.get("summary") or "(untitled event)").strip().lower()
     return (sort_ts, 0 if is_all_day else 1, summary)
+
+
+def delivery_rollup_path(state_dir: Path | str) -> Path:
+    """Return the path to the atomic Morning Brief delivery rollup file."""
+    return Path(state_dir) / "delivery_rollup.json"
+
+
+@contextlib.contextmanager
+def _rollup_lock(state_dir: Path) -> Iterator[None]:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / ".delivery_rollup.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_write_rollup_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    serialized = json.dumps(dict(payload), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    try:
+        with tmp_path.open("w", encoding="utf-8") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _normalize_rollup_text(value: Any) -> str:
+    return " ".join(str(value or "").split()).strip()
+
+
+def _normalize_rollup_url(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    parsed = urllib.parse.urlsplit(raw)
+    if not parsed.scheme or not parsed.netloc:
+        return raw.rstrip("/")
+    clean_path = parsed.path.rstrip("/") if parsed.path not in ("", "/") else parsed.path
+    return urllib.parse.urlunsplit(
+        (parsed.scheme.lower(), parsed.netloc.lower(), clean_path, parsed.query, "")
+    )
+
+
+def _read_rollup_items_unlocked(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return []
+        data = json.loads(raw)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return []
+    if isinstance(data, Mapping):
+        raw_items = data.get("items")
+    elif isinstance(data, list):
+        raw_items = data
+    else:
+        return []
+    if not isinstance(raw_items, list):
+        return []
+    return [dict(entry) for entry in raw_items if isinstance(entry, Mapping)]
+
+
+def _peek_delivery_rollup(state_dir: Path | str) -> list[dict[str, Any]]:
+    resolved_dir = Path(state_dir)
+    path = delivery_rollup_path(resolved_dir)
+    if not path.is_file():
+        return []
+    with _rollup_lock(resolved_dir):
+        return _read_rollup_items_unlocked(path)
+
+
+def record_rolled_delivery(
+    state_dir: Path | str,
+    *,
+    item: str,
+    status: str,
+    eta: str = "",
+    carrier: str = "",
+    url: str = "",
+    source_session: str = "",
+    now: float | datetime | None = None,
+    tz_name: str = "America/Los_Angeles",
+) -> dict[str, Any]:
+    """Record or update a routine order/shipment update for the next Morning Brief."""
+    item_clean = _normalize_rollup_text(item)
+    if not item_clean:
+        raise ValueError("item must be a non-empty string.")
+    status_clean = _normalize_rollup_text(status).lower()
+    if not status_clean:
+        raise ValueError("status must be a non-empty string.")
+
+    eta_clean = _normalize_rollup_text(eta)
+    carrier_clean = _normalize_rollup_text(carrier)
+    url_clean = str(url or "").strip()
+    session_clean = str(source_session or "").strip()
+
+    effective_tz = tz_name or "America/Los_Angeles"
+    dt = _resolve_pt_datetime(now, tz_name=effective_tz)
+    ts = dt.timestamp()
+    ts_pt = _format_pt_timestamp(ts, tz_name=effective_tz)
+
+    norm_item = item_clean.lower()
+    norm_status = status_clean
+    norm_url = _normalize_rollup_url(url_clean)
+
+    resolved_dir = Path(state_dir)
+    path = delivery_rollup_path(resolved_dir)
+
+    with _rollup_lock(resolved_dir):
+        items = _read_rollup_items_unlocked(path)
+        matched_idx: int | None = None
+        for idx, existing in enumerate(items):
+            existing_url = _normalize_rollup_url(existing.get("url"))
+            if norm_url and existing_url and existing_url == norm_url:
+                matched_idx = idx
+                break
+            existing_item = _normalize_rollup_text(existing.get("item")).lower()
+            existing_status = _normalize_rollup_text(existing.get("status")).lower()
+            if existing_item == norm_item and existing_status == norm_status:
+                matched_idx = idx
+                break
+
+        if matched_idx is not None:
+            existing = items[matched_idx]
+            entry: dict[str, Any] = {
+                "item": item_clean,
+                "status": status_clean,
+                "eta": eta_clean or _normalize_rollup_text(existing.get("eta")),
+                "carrier": carrier_clean or _normalize_rollup_text(existing.get("carrier")),
+                "url": url_clean or str(existing.get("url") or "").strip(),
+                "source_session": session_clean
+                or str(existing.get("source_session") or "").strip(),
+                "recorded_at": existing.get("recorded_at", ts),
+                "recorded_at_pt": existing.get("recorded_at_pt", ts_pt),
+                "updated_at": ts,
+                "updated_at_pt": ts_pt,
+            }
+            items[matched_idx] = entry
+        else:
+            entry = {
+                "item": item_clean,
+                "status": status_clean,
+                "eta": eta_clean,
+                "carrier": carrier_clean,
+                "url": url_clean,
+                "source_session": session_clean,
+                "recorded_at": ts,
+                "recorded_at_pt": ts_pt,
+                "updated_at": ts,
+                "updated_at_pt": ts_pt,
+            }
+            items.append(entry)
+
+        _atomic_write_rollup_json(
+            path,
+            {
+                "items": items,
+                "updated_at": ts,
+                "updated_at_pt": ts_pt,
+            },
+        )
+        return dict(entry)
+
+
+def drain_delivery_rollup(state_dir: Path | str) -> list[dict[str, Any]]:
+    """Atomically read and clear rolled-up delivery items for Morning Brief consumption."""
+    resolved_dir = Path(state_dir)
+    path = delivery_rollup_path(resolved_dir)
+    if not path.is_file():
+        return []
+    with _rollup_lock(resolved_dir):
+        items = _read_rollup_items_unlocked(path)
+        _atomic_write_rollup_json(path, {"items": []})
+        return items
 
 
 def _normalize_lookahead_event(
@@ -364,8 +552,13 @@ def enqueue_morning_brief(
     )
     if calendar_lookahead is not None:
         payload_dict["calendar_lookahead"] = calendar_lookahead
+    rolled_items: list[dict[str, Any]] = []
+    if config is not None:
+        rolled_items = _peek_delivery_rollup(config.state_dir)
+        if rolled_items:
+            payload_dict["pending_deliveries"] = rolled_items
     payload = json.dumps(payload_dict, sort_keys=True)
-    return queue.enqueue_event(
+    ev_id = queue.enqueue_event(
         source="timer",
         key="morning-brief",
         target_tag="timer/morning-brief",
@@ -374,6 +567,9 @@ def enqueue_morning_brief(
         body=payload,
         received_at=ts,
     )
+    if ev_id is not None and config is not None and rolled_items:
+        drain_delivery_rollup(config.state_dir)
+    return ev_id
 
 
 def enqueue_evening_radar(
