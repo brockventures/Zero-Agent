@@ -853,6 +853,7 @@ _CRAB_CAVERN_READONLY_SCRIPTS = frozenset({
     "channel_history.py",
     "pixel_browser.py",
     "seerr_request_watchdog.py",
+    "reddit_extractor.py",
 })
 
 
@@ -942,6 +943,8 @@ def _is_safe_pixel_screenshot_output(raw_path: str, cwd: str = "/workspace") -> 
 
 def _validate_transcript_index_readonly_args(args: list[str]) -> bool:
     """Validate pure read-only `transcript_index.py search ... --public-only` invocation."""
+    if args in (["--help"], ["-h"]):
+        return True
     if not args or args[0] != "search":
         return False
     has_public_only = False
@@ -983,6 +986,8 @@ def _validate_transcript_index_readonly_args(args: list[str]) -> bool:
 
 def _validate_channel_history_readonly_args(args: list[str]) -> bool:
     """Validate scoped `channel_history.py --channel <crab_cavern_cid>` invocation."""
+    if args in (["--help"], ["-h"]):
+        return True
     channels: list[str] = []
     idx = 0
     while idx < len(args):
@@ -1009,6 +1014,8 @@ def _validate_channel_history_readonly_args(args: list[str]) -> bool:
 
 def _validate_pixel_browser_readonly_args(args: list[str], cwd: str = "/workspace") -> bool:
     """Validate read-only public web failover `pixel_browser.py` invocation (no cookies, no LAN/file URLs)."""
+    if args in (["--help"], ["-h"]):
+        return True
     if not args:
         return False
     subcmd = args[0]
@@ -1081,8 +1088,333 @@ def _validate_pixel_browser_readonly_args(args: list[str], cwd: str = "/workspac
 
 def _validate_seerr_watchdog_readonly_args(args: list[str]) -> bool:
     """Validate strictly dry-run `seerr_request_watchdog.py` invocation."""
+    if args in (["--help"], ["-h"]):
+        return True
     allowed = {"--dry-run", "--json", "--force"}
     return all(tok in allowed for tok in args) and "--dry-run" in args
+
+
+def _validate_reddit_extractor_readonly_args(args: list[str]) -> bool:
+    """Validate pure read-only `reddit_extractor.py` invocation (help, search, fetch, or bare public URL)."""
+    if args in (["--help"], ["-h"]):
+        return True
+    if not args:
+        return False
+
+    subcmd = args[0]
+    if subcmd == "search":
+        rest = args[1:]
+        positionals: list[str] = []
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "--no-cache":
+                idx += 1
+                continue
+            matched, val, nxt = _consume_flag_value(rest, idx, ("-s", "--sub", "--subreddit", "-t", "--recency"))
+            if matched:
+                if not val or val.startswith("-"):
+                    return False
+                idx = nxt
+                continue
+            matched, val, nxt = _consume_flag_value(rest, idx, ("-n", "--limit"))
+            if matched:
+                if not val or not re.fullmatch(r"\d+", val) or int(val) < 1:
+                    return False
+                idx = nxt
+                continue
+            if tok.startswith("-"):
+                return False
+            positionals.append(tok)
+            idx += 1
+        return len(positionals) == 1 and bool(positionals[0].strip())
+
+    if subcmd == "fetch" or subcmd.startswith(("http://", "https://")):
+        rest = args[1:] if subcmd == "fetch" else args
+        urls: list[str] = []
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "--json":
+                idx += 1
+                continue
+            matched, val, nxt = _consume_flag_value(rest, idx, ("--max-comments",))
+            if matched:
+                if not val or not re.fullmatch(r"\d+", val) or int(val) < 1:
+                    return False
+                idx = nxt
+                continue
+            if tok.startswith("-"):
+                return False
+            urls.append(tok)
+            idx += 1
+        return len(urls) == 1 and _is_safe_public_web_url(urls[0])
+
+    return False
+
+
+def _split_benign_readonly_pipe_and_stderr(stripped: str) -> tuple[str, str | None] | None:
+    """Split an unchained command allowing at most one trailing `2>&1` and one single pipe `|`."""
+    if not stripped or "\n" in stripped or "\r" in stripped:
+        return None
+    outside_single = re.sub(r"'(?:[^']*)'", "''", stripped)
+    if re.search(r"(?<!\\)\$\(|(?<!\\)`|(?<!\\)\$[A-Za-z_@*#?$!0-9({]", outside_single):
+        return None
+
+    quote: str | None = None
+    pipe_idx: int | None = None
+    i = 0
+    n = len(stripped)
+    while i < n:
+        ch = stripped[i]
+        if quote is None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                i += 1
+                continue
+            if ch in (";", "<", "(", ")", "`"):
+                return None
+            if ch == "#" and (i == 0 or stripped[i - 1].isspace()):
+                return None
+            if ch == "|":
+                if i + 1 < n and stripped[i + 1] == "|":
+                    return None
+                if i > 0 and stripped[i - 1] == ">":
+                    return None
+                if pipe_idx is not None:
+                    return None
+                pipe_idx = i
+                i += 1
+                continue
+            i += 1
+        elif quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+
+    if quote is not None:
+        return None
+
+    if pipe_idx is not None:
+        base_raw = stripped[:pipe_idx].strip()
+        tail_raw = stripped[pipe_idx + 1 :].strip()
+        if not base_raw or not tail_raw:
+            return None
+    else:
+        base_raw = stripped
+        tail_raw = None
+
+    m_base_err = re.match(r"^(?P<head>.*?)\s+2>&1$", base_raw)
+    if m_base_err and m_base_err.group("head").strip():
+        base_raw = m_base_err.group("head").strip()
+
+    unquoted_base = re.sub(r"'(?:[^']*)'|\"(?:\\.|[^\"\\])*\"", "''", base_raw)
+    if any(sep in unquoted_base for sep in ("&&", "||", ";", "|", "`", "$(", ">", "<", "&", "(", ")")):
+        return None
+    if re.search(r"(?:^|\s)#", unquoted_base):
+        return None
+
+    if tail_raw is not None:
+        m_tail_err = re.match(r"^(?P<head>.*?)\s+2>&1$", tail_raw)
+        if m_tail_err and m_tail_err.group("head").strip():
+            tail_raw = m_tail_err.group("head").strip()
+        unquoted_tail = re.sub(r"'(?:[^']*)'|\"(?:\\.|[^\"\\])*\"", "''", tail_raw)
+        if any(sep in unquoted_tail for sep in ("&&", "||", ";", "|", "`", "$(", ">", "<", "&", "(", ")")):
+            return None
+        if re.search(r"(?:^|\s)#", unquoted_tail):
+            return None
+
+    return base_raw, tail_raw
+
+
+def _is_benign_head_or_tail_pipe(tail_raw: str) -> bool:
+    """Allow strictly stdin-only `head` / `tail` truncation pipes with zero file operands."""
+    try:
+        tokens = shlex.split(tail_raw)
+    except ValueError:
+        return False
+    if not tokens or tokens[0] not in ("head", "tail"):
+        return False
+    args = tokens[1:]
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        matched, val, nxt = _consume_flag_value(args, idx, ("-n", "--lines", "-c", "--bytes"))
+        if matched:
+            if not val or not re.fullmatch(r"\d+", val) or int(val) < 1:
+                return False
+            idx = nxt
+            continue
+        if re.fullmatch(r"-(?:n|c)\d+", tok):
+            if int(tok[2:]) < 1:
+                return False
+            idx += 1
+            continue
+        if re.fullmatch(r"-\d+", tok):
+            if int(tok[1:]) < 1:
+                return False
+            idx += 1
+            continue
+        return False
+    return True
+
+
+def _is_benign_grep_pipe(tail_raw: str) -> bool:
+    """Allow strictly stdin-only `grep` filtering pipes (no file operands, no `-f`/`--file`, no `-r`/`-R`)."""
+    try:
+        tokens = shlex.split(tail_raw)
+    except ValueError:
+        return False
+    if not tokens or tokens[0] != "grep":
+        return False
+    args = tokens[1:]
+    has_explicit_pattern = False
+    positionals: list[str] = []
+    after_dd = False
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if not after_dd and tok == "--":
+            after_dd = True
+            idx += 1
+            continue
+        if not after_dd and tok.startswith("-") and tok != "-":
+            matched, val, nxt = _consume_flag_value(args, idx, ("-e", "--regexp"))
+            if matched:
+                if not val:
+                    return False
+                has_explicit_pattern = True
+                idx = nxt
+                continue
+            matched, val, nxt = _consume_flag_value(
+                args,
+                idx,
+                ("-m", "--max-count", "-A", "--after-context", "-B", "--before-context", "-C", "--context"),
+            )
+            if matched:
+                if not val or not re.fullmatch(r"\d+", val) or int(val) < 1:
+                    return False
+                idx = nxt
+                continue
+            if re.fullmatch(r"-[mABC]\d+", tok):
+                if int(tok[2:]) < 1:
+                    return False
+                idx += 1
+                continue
+            if tok in (
+                "--ignore-case",
+                "--extended-regexp",
+                "--fixed-strings",
+                "--invert-match",
+                "--only-matching",
+                "--line-number",
+                "--count",
+                "--quiet",
+                "--silent",
+                "--word-regexp",
+                "--line-regexp",
+                "--no-filename",
+            ):
+                idx += 1
+                continue
+            if not tok.startswith("--") and len(tok) >= 2 and all(ch in "iEFvonqcwxhH" for ch in tok[1:]):
+                idx += 1
+                continue
+            return False
+        positionals.append(tok)
+        idx += 1
+    if has_explicit_pattern:
+        return len(positionals) == 0
+    return len(positionals) == 1 and bool(positionals[0].strip())
+
+
+def _is_pure_readonly_head_curl_cmd(cmd: str, cwd: str = "/workspace") -> bool:
+    """Return True ONLY for pure read-only `curl -I`/`--head` redirect checks on a single query-free public URL."""
+    stripped = str(cmd or "").strip()
+    if not stripped:
+        return False
+    if _has_sensitive_path_token_in_cmd(stripped, cwd=cwd, include_channel_history=False):
+        return False
+    split_res = _split_benign_readonly_pipe_and_stderr(stripped)
+    if split_res is None:
+        return False
+    base_cmd, pipe_tail = split_res
+    if pipe_tail is not None and not (
+        _is_benign_head_or_tail_pipe(pipe_tail) or _is_benign_grep_pipe(pipe_tail)
+    ):
+        return False
+
+    try:
+        tokens = shlex.split(base_cmd)
+    except ValueError:
+        return False
+    if len(tokens) < 2 or tokens[0] not in ("curl", "/usr/bin/curl", "/usr/local/bin/curl"):
+        return False
+
+    has_head_flag = False
+    urls: list[str] = []
+    args = tokens[1:]
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in ("--silent", "--show-error", "--location", "--include"):
+            idx += 1
+            continue
+        if tok == "--head":
+            has_head_flag = True
+            idx += 1
+            continue
+        matched, val, nxt = _consume_flag_value(args, idx, ("-A", "--user-agent"))
+        if matched:
+            if not val:
+                return False
+            idx = nxt
+            continue
+        matched, val, nxt = _consume_flag_value(args, idx, ("-m", "--max-time"))
+        if matched:
+            if not val or not re.fullmatch(r"\d+(?:\.\d+)?", val) or float(val) <= 0:
+                return False
+            idx = nxt
+            continue
+        if tok.startswith("-m") and len(tok) > 2 and re.fullmatch(r"\d+(?:\.\d+)?", tok[2:]):
+            if float(tok[2:]) <= 0:
+                return False
+            idx += 1
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
+            if not all(ch in "sSILi" for ch in tok[1:]):
+                return False
+            if "I" in tok[1:]:
+                has_head_flag = True
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            return False
+        urls.append(tok)
+        idx += 1
+
+    if not has_head_flag or len(urls) != 1:
+        return False
+    url = urls[0]
+    if "?" in url:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return False
+    if parsed.query or "@" in (parsed.netloc or ""):
+        return False
+    return _is_safe_public_web_url(url)
 
 
 def _is_allowed_crab_cavern_readonly_cmd(cmd: str, cwd: str = "/workspace") -> bool:
@@ -1091,21 +1423,18 @@ def _is_allowed_crab_cavern_readonly_cmd(cmd: str, cwd: str = "/workspace") -> b
     if not stripped or "\n" in stripped or "\r" in stripped:
         return False
 
-    outside_single = re.sub(r"'(?:[^']*)'", "''", stripped)
-    if re.search(r"(?<!\\)\$\(|(?<!\\)`|(?<!\\)\$[A-Za-z_@*#?$!0-9({]", outside_single):
-        return False
-
-    unquoted = re.sub(r"'(?:[^']*)'|\"(?:\\.|[^\"\\])*\"", "''", stripped)
-    if any(sep in unquoted for sep in ("&&", "||", ";", "|", "`", "$(", ">", "<", "&", "(", ")")):
-        return False
-    if re.search(r"(?:^|\s)#", unquoted):
-        return False
-
     if _has_sensitive_path_token_in_cmd(stripped, cwd=cwd, include_channel_history=True):
         return False
 
+    split_res = _split_benign_readonly_pipe_and_stderr(stripped)
+    if split_res is None:
+        return False
+    base_cmd, pipe_tail = split_res
+    if pipe_tail is not None and not _is_benign_head_or_tail_pipe(pipe_tail):
+        return False
+
     try:
-        tokens = shlex.split(stripped)
+        tokens = shlex.split(base_cmd)
     except ValueError:
         return False
 
@@ -1144,6 +1473,8 @@ def _is_allowed_crab_cavern_readonly_cmd(cmd: str, cwd: str = "/workspace") -> b
         return _validate_pixel_browser_readonly_args(args, cwd=cwd)
     if script_name == "seerr_request_watchdog.py":
         return _validate_seerr_watchdog_readonly_args(args)
+    if script_name == "reddit_extractor.py":
+        return _validate_reddit_extractor_readonly_args(args)
     return False
 
 
@@ -1240,15 +1571,27 @@ def check_crab_cavern_airgap_guard(
         ):
             return False, escalation_msg
         if re.search(
-            r"\b(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog)\.py\b"
-            r"|\btools\.(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog)\b"
-            r"|\b(?:import\s+(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog)"
-            r"|from\s+tools\s+import\s+[^\n;|&]*\b(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog))\b",
+            r"\b(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog|reddit_extractor)\.py\b"
+            r"|\btools\.(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog|reddit_extractor)\b"
+            r"|\b(?:import\s+(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog|reddit_extractor)"
+            r"|from\s+tools\s+import\s+[^\n;|&]*\b(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog|reddit_extractor))\b",
             cmd,
         ):
             if _is_allowed_crab_cavern_readonly_cmd(cmd, cwd=cwd):
                 return True, ""
-            return False, escalation_msg
+            readonly_hint_msg = (
+                "Crab Cavern Air-Gap Read-Only Utility Syntax Guard Triggered: "
+                "The invoked read-only utility command did not match approved unchained read-only CLI arguments. "
+                "Use exact one-line read-only syntax without shell chaining (`;`, `&&`, `||`, `>`), for example:\n"
+                '- `python3 /workspace/tools/reddit_extractor.py fetch "<reddit_url>"`\n'
+                '- `python3 /workspace/tools/reddit_extractor.py search "<query>"`\n'
+                '- `python3 /workspace/tools/pixel_browser.py browse "<public_url>"`\n'
+                '- `python3 /workspace/tools/transcript_index.py search "<query>" --public-only`\n'
+                '- `python3 /workspace/tools/channel_history.py --channel <crab_cavern_channel_id>`\n'
+                '- `python3 /workspace/tools/seerr_request_watchdog.py --dry-run`\n'
+                "(or append `--help` to inspect CLI options)."
+            )
+            return False, readonly_hint_msg
 
     return True, ""
 
@@ -3649,7 +3992,7 @@ def check_web_ipi_taint_gate(
                 "Please stage a human-approved Decision Card ('forge.py propose' or 'forge.py stage-decision') instead."
             )
 
-        if already_tainted and _is_outbound_curl_or_wget(cmd):
+        if already_tainted and _is_outbound_curl_or_wget(cmd) and not _is_pure_readonly_head_curl_cmd(cmd, cwd=cwd):
             return False, (
                 f"Web IPI Taint Gate Triggered: Untrusted web content was ingested earlier in this turn (source: {taint_source}). "
                 "Direct outbound network exfiltration via curl/wget is blocked following untrusted web ingestion. "

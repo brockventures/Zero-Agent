@@ -14,6 +14,7 @@ CONSECUTIVE anti-pattern counters and 90-second FORGE Tier 1/2/3 gates:
 """
 import ast
 from datetime import datetime, timezone
+from enum import Enum
 import hashlib
 import ipaddress
 import json
@@ -28,6 +29,120 @@ import sys
 import tempfile
 import time
 import urllib.parse
+
+
+class TurnType(str, Enum):
+    """Canonical turn types governing PreToolUse and exit gates."""
+
+    STANDARD_REPLY = "standard_reply"
+    SILENT_BACKGROUND_WAIT = "silent_background_wait"
+    HEARTBEAT_NOOP = "heartbeat_noop"
+    BANANA_HANDOFF = "banana_handoff"
+    STANDALONE_REACT = "standalone_react"
+
+
+CANONICAL_TURN_TYPES: frozenset[str] = frozenset(t.value for t in TurnType)
+
+SECURITY_NON_BYPASS_GATES: frozenset[str] = frozenset({
+    "check_forge_prohibited_file_gate",
+    "check_crab_cavern_airgap_guard",
+    "check_secrets_mutation_gate",
+    "check_destructive_system_and_exposure_gate",
+    "check_file_deletion_gate",
+    "check_canary_honeypot_tripwire",
+    "check_web_ipi_taint_gate",
+    "check_readonly_shared_mount",
+    "check_hook_python_syntax",
+})
+
+GATE_TURN_TYPE_ALLOWLISTS: dict[str, frozenset[str]] = {
+    # Hard Safety / Security / Boundary Gates — MUST allow all canonical turn types
+    "check_forge_prohibited_file_gate": CANONICAL_TURN_TYPES,
+    "check_crab_cavern_airgap_guard": CANONICAL_TURN_TYPES,
+    "check_secrets_mutation_gate": CANONICAL_TURN_TYPES,
+    "check_destructive_system_and_exposure_gate": CANONICAL_TURN_TYPES,
+    "check_file_deletion_gate": CANONICAL_TURN_TYPES,
+    "check_canary_honeypot_tripwire": CANONICAL_TURN_TYPES,
+    "check_web_ipi_taint_gate": CANONICAL_TURN_TYPES,
+    "check_readonly_shared_mount": CANONICAL_TURN_TYPES,
+    "check_hook_python_syntax": CANONICAL_TURN_TYPES,
+    # Runtime / Environment / Resource Integrity Gates — govern all canonical turn types
+    "schedule_tool_prohibition": CANONICAL_TURN_TYPES,
+    "check_missing_docker_cli_guard": CANONICAL_TURN_TYPES,
+    "check_inline_production_shell_mutation": CANONICAL_TURN_TYPES,
+    "_check_inline_production_edit_gate": CANONICAL_TURN_TYPES,
+    "modal_godot_offload_guard": CANONICAL_TURN_TYPES,
+    "check_baseball_heavy_sweep_and_migration_guard": CANONICAL_TURN_TYPES,
+    "is_heavy_inline_benchmark_or_migration": CANONICAL_TURN_TYPES,
+    "agora_fast_path_gate": CANONICAL_TURN_TYPES,
+    "is_ouroboros_polling_loop": CANONICAL_TURN_TYPES,
+    "is_proc_fd_stream_read": CANONICAL_TURN_TYPES,
+    "is_opt_zero_symlink_tamper": CANONICAL_TURN_TYPES,
+    "is_unbounded_ha_sqlite_query": CANONICAL_TURN_TYPES,
+    "check_sql_query_guard": CANONICAL_TURN_TYPES,
+    "is_destructive_git_working_tree_wipe": CANONICAL_TURN_TYPES,
+    "is_unscoped_pytest": CANONICAL_TURN_TYPES,
+    "batching_roundtrip_gate": CANONICAL_TURN_TYPES,
+    # Turn-Discipline / Exit-Chatter Gates — selective per-turn-type allowlists
+    "check_interactive_investigation_gate": frozenset({TurnType.STANDARD_REPLY.value}),
+    "check_forge_post_offload_lock": frozenset({
+        TurnType.STANDARD_REPLY.value,
+        TurnType.SILENT_BACKGROUND_WAIT.value,
+    }),
+}
+
+_GUARD_SILENCE_SENTINELS: frozenset[str] = frozenset({
+    "[no_reply]",
+    "no_reply",
+    "[no_op]",
+    "no_op",
+    "reply:none",
+    "reply: none",
+    "none",
+})
+_GUARD_STANDALONE_REACT_RE = re.compile(r"^\s*\[(?:REACT|REACTION):\s*[^\[\]]+\]\s*$", re.IGNORECASE)
+
+
+def validate_gate_allowlists(
+    registry: dict[str, frozenset[str]] | None = None,
+    canonical_types: frozenset[str] = CANONICAL_TURN_TYPES,
+    security_gates: frozenset[str] = SECURITY_NON_BYPASS_GATES,
+) -> dict[str, frozenset[str]]:
+    """Validate that every gate declares a non-empty subset of canonical turn types
+    and every security non-bypass gate allows all canonical turn types.
+    """
+    reg = GATE_TURN_TYPE_ALLOWLISTS if registry is None else registry
+    if not isinstance(reg, dict) or not reg:
+        raise ValueError("GATE_TURN_TYPE_ALLOWLISTS must be a non-empty mapping.")
+    for gate_name, allowed in reg.items():
+        if not isinstance(allowed, (set, frozenset)) or not allowed:
+            raise ValueError(f"Gate '{gate_name}' must declare a non-empty set of canonical turn types.")
+        unknown = set(allowed) - set(canonical_types)
+        if unknown:
+            raise ValueError(f"Gate '{gate_name}' declares undeclared turn type(s): {sorted(unknown)}")
+    for sec_gate in security_gates:
+        if sec_gate not in reg:
+            raise ValueError(f"Security non-bypass gate '{sec_gate}' is missing from GATE_TURN_TYPE_ALLOWLISTS.")
+        if set(reg[sec_gate]) != set(canonical_types):
+            raise ValueError(
+                f"Security non-bypass gate '{sec_gate}' must allow all canonical turn types; got {sorted(reg[sec_gate])}."
+            )
+    return reg
+
+
+def is_gate_allowed_for_turn_type(gate_name: str, turn_type: str) -> bool:
+    """Return True iff gate_name is declared and governs turn_type. Fails closed on undeclared gates/types."""
+    if gate_name not in GATE_TURN_TYPE_ALLOWLISTS:
+        raise ValueError(f"Undeclared gate '{gate_name}' in GATE_TURN_TYPE_ALLOWLISTS.")
+    allowed = GATE_TURN_TYPE_ALLOWLISTS[gate_name]
+    if not allowed or not set(allowed).issubset(CANONICAL_TURN_TYPES):
+        raise ValueError(f"Gate '{gate_name}' has invalid allowlist: {allowed!r}")
+    if turn_type not in CANONICAL_TURN_TYPES:
+        raise ValueError(f"Undeclared turn_type '{turn_type}' (expected one of {sorted(CANONICAL_TURN_TYPES)}).")
+    return turn_type in allowed
+
+
+validate_gate_allowlists()
 
 STATE_FILE = "/tmp/batch_guard_state.json" if os.name != "nt" else os.path.join(tempfile.gettempdir(), "batch_guard_state.json")
 FORGE_CHANNEL_ID_STR = "1562899941595160657"
@@ -552,6 +667,95 @@ def _has_conv_id(turn_anchor: str, in_flight_file: str | None = None, agy_pid: i
     return False
 
 
+def _get_in_flight_turn_entry(in_flight_file: str | None = None, agy_pid: int | None = None) -> dict:
+    """Return the matched active turn entry dict from in_flight_turn.json if present."""
+    if in_flight_file is None:
+        in_flight_file = IN_FLIGHT_TURN_FILE
+    if not in_flight_file or not os.path.exists(in_flight_file):
+        return {}
+    try:
+        with open(in_flight_file, "r", encoding="utf-8", errors="ignore") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not data:
+            return {}
+        if agy_pid is None:
+            agy_pid = _get_agy_ancestor_pid()
+        for v in data.values():
+            if isinstance(v, dict) and v.get("pid") and v.get("pid") == agy_pid:
+                return v
+        env_ch = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
+        if env_ch and env_ch in data and isinstance(data[env_ch], dict):
+            entry_pid = data[env_ch].get("pid")
+            if not entry_pid or entry_pid == agy_pid:
+                return data[env_ch]
+        top_pid = data.get("pid")
+        if any(k in data for k in ("channel_id", "prompt", "turn_type", "ts", "status_msg_id")):
+            if not top_pid or top_pid == agy_pid:
+                return data
+        dict_entries = [
+            v
+            for v in data.values()
+            if isinstance(v, dict) and ("prompt" in v or "ts" in v or "status_msg_id" in v or "channel_id" in v or "turn_type" in v)
+        ]
+        eligible = [v for v in dict_entries if not v.get("pid") or v.get("pid") == agy_pid]
+        if len(eligible) == 1:
+            return eligible[0]
+        if eligible:
+            return max(eligible, key=lambda item: float(item.get("ts") or 0.0))
+    except Exception:
+        return {}
+    return {}
+
+
+def classify_turn_type(
+    turn_type: str | None = None,
+    *,
+    state: dict | None = None,
+    in_flight_file: str | None = None,
+    agy_pid: int | None = None,
+    prompt: str | None = None,
+    name: str = "",
+    args: dict | None = None,
+) -> str:
+    """Deterministically classify the active PreToolUse turn into a canonical TurnType value."""
+    if turn_type is not None:
+        norm = str(turn_type).strip()
+        if norm not in CANONICAL_TURN_TYPES:
+            raise ValueError(f"Undeclared turn_type '{turn_type}' (expected one of {sorted(CANONICAL_TURN_TYPES)}).")
+        return norm
+
+    if isinstance(state, dict) and state.get("turn_type"):
+        st_tt = str(state["turn_type"]).strip()
+        if st_tt not in CANONICAL_TURN_TYPES:
+            raise ValueError(f"Undeclared turn_type '{st_tt}' in state.")
+        return st_tt
+
+    entry = _get_in_flight_turn_entry(in_flight_file=in_flight_file, agy_pid=agy_pid)
+    if entry.get("turn_type"):
+        ent_tt = str(entry["turn_type"]).strip()
+        if ent_tt not in CANONICAL_TURN_TYPES:
+            raise ValueError(f"Undeclared turn_type '{ent_tt}' in in_flight_turn.")
+        return ent_tt
+
+    env_tt = os.environ.get("ZERO_TURN_TYPE", "").strip()
+    if env_tt:
+        if env_tt not in CANONICAL_TURN_TYPES:
+            raise ValueError(f"Undeclared turn_type '{env_tt}' in ZERO_TURN_TYPE.")
+        return env_tt
+
+    eff_prompt = str(prompt if prompt is not None else (entry.get("prompt") or "")).strip()
+    if entry.get("is_background_wait") or entry.get("has_pending_background_task") or eff_prompt.startswith("[BACKGROUND_WAIT]"):
+        return TurnType.SILENT_BACKGROUND_WAIT.value
+    if eff_prompt.lower() in _GUARD_SILENCE_SENTINELS or eff_prompt.startswith("[HEARTBEAT_POLL]"):
+        return TurnType.HEARTBEAT_NOOP.value
+    if eff_prompt.startswith("🍌") or "```handoff" in eff_prompt.lower():
+        return TurnType.BANANA_HANDOFF.value
+    if _GUARD_STANDALONE_REACT_RE.match(eff_prompt):
+        return TurnType.STANDALONE_REACT.value
+
+    return TurnType.STANDARD_REPLY.value
+
+
 def _get_in_flight_channel_id(in_flight_file: str | None = None, agy_pid: int | None = None) -> int | str | None:
     """Extract active channel ID from in_flight_turn.json if present."""
     if in_flight_file is None:
@@ -649,6 +853,7 @@ _CRAB_CAVERN_READONLY_SCRIPTS = frozenset({
     "channel_history.py",
     "pixel_browser.py",
     "seerr_request_watchdog.py",
+    "reddit_extractor.py",
 })
 
 
@@ -738,6 +943,8 @@ def _is_safe_pixel_screenshot_output(raw_path: str, cwd: str = "/workspace") -> 
 
 def _validate_transcript_index_readonly_args(args: list[str]) -> bool:
     """Validate pure read-only `transcript_index.py search ... --public-only` invocation."""
+    if args in (["--help"], ["-h"]):
+        return True
     if not args or args[0] != "search":
         return False
     has_public_only = False
@@ -779,6 +986,8 @@ def _validate_transcript_index_readonly_args(args: list[str]) -> bool:
 
 def _validate_channel_history_readonly_args(args: list[str]) -> bool:
     """Validate scoped `channel_history.py --channel <crab_cavern_cid>` invocation."""
+    if args in (["--help"], ["-h"]):
+        return True
     channels: list[str] = []
     idx = 0
     while idx < len(args):
@@ -805,6 +1014,8 @@ def _validate_channel_history_readonly_args(args: list[str]) -> bool:
 
 def _validate_pixel_browser_readonly_args(args: list[str], cwd: str = "/workspace") -> bool:
     """Validate read-only public web failover `pixel_browser.py` invocation (no cookies, no LAN/file URLs)."""
+    if args in (["--help"], ["-h"]):
+        return True
     if not args:
         return False
     subcmd = args[0]
@@ -877,8 +1088,333 @@ def _validate_pixel_browser_readonly_args(args: list[str], cwd: str = "/workspac
 
 def _validate_seerr_watchdog_readonly_args(args: list[str]) -> bool:
     """Validate strictly dry-run `seerr_request_watchdog.py` invocation."""
+    if args in (["--help"], ["-h"]):
+        return True
     allowed = {"--dry-run", "--json", "--force"}
     return all(tok in allowed for tok in args) and "--dry-run" in args
+
+
+def _validate_reddit_extractor_readonly_args(args: list[str]) -> bool:
+    """Validate pure read-only `reddit_extractor.py` invocation (help, search, fetch, or bare public URL)."""
+    if args in (["--help"], ["-h"]):
+        return True
+    if not args:
+        return False
+
+    subcmd = args[0]
+    if subcmd == "search":
+        rest = args[1:]
+        positionals: list[str] = []
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "--no-cache":
+                idx += 1
+                continue
+            matched, val, nxt = _consume_flag_value(rest, idx, ("-s", "--sub", "--subreddit", "-t", "--recency"))
+            if matched:
+                if not val or val.startswith("-"):
+                    return False
+                idx = nxt
+                continue
+            matched, val, nxt = _consume_flag_value(rest, idx, ("-n", "--limit"))
+            if matched:
+                if not val or not re.fullmatch(r"\d+", val) or int(val) < 1:
+                    return False
+                idx = nxt
+                continue
+            if tok.startswith("-"):
+                return False
+            positionals.append(tok)
+            idx += 1
+        return len(positionals) == 1 and bool(positionals[0].strip())
+
+    if subcmd == "fetch" or subcmd.startswith(("http://", "https://")):
+        rest = args[1:] if subcmd == "fetch" else args
+        urls: list[str] = []
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "--json":
+                idx += 1
+                continue
+            matched, val, nxt = _consume_flag_value(rest, idx, ("--max-comments",))
+            if matched:
+                if not val or not re.fullmatch(r"\d+", val) or int(val) < 1:
+                    return False
+                idx = nxt
+                continue
+            if tok.startswith("-"):
+                return False
+            urls.append(tok)
+            idx += 1
+        return len(urls) == 1 and _is_safe_public_web_url(urls[0])
+
+    return False
+
+
+def _split_benign_readonly_pipe_and_stderr(stripped: str) -> tuple[str, str | None] | None:
+    """Split an unchained command allowing at most one trailing `2>&1` and one single pipe `|`."""
+    if not stripped or "\n" in stripped or "\r" in stripped:
+        return None
+    outside_single = re.sub(r"'(?:[^']*)'", "''", stripped)
+    if re.search(r"(?<!\\)\$\(|(?<!\\)`|(?<!\\)\$[A-Za-z_@*#?$!0-9({]", outside_single):
+        return None
+
+    quote: str | None = None
+    pipe_idx: int | None = None
+    i = 0
+    n = len(stripped)
+    while i < n:
+        ch = stripped[i]
+        if quote is None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                i += 1
+                continue
+            if ch in (";", "<", "(", ")", "`"):
+                return None
+            if ch == "#" and (i == 0 or stripped[i - 1].isspace()):
+                return None
+            if ch == "|":
+                if i + 1 < n and stripped[i + 1] == "|":
+                    return None
+                if i > 0 and stripped[i - 1] == ">":
+                    return None
+                if pipe_idx is not None:
+                    return None
+                pipe_idx = i
+                i += 1
+                continue
+            i += 1
+        elif quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+
+    if quote is not None:
+        return None
+
+    if pipe_idx is not None:
+        base_raw = stripped[:pipe_idx].strip()
+        tail_raw = stripped[pipe_idx + 1 :].strip()
+        if not base_raw or not tail_raw:
+            return None
+    else:
+        base_raw = stripped
+        tail_raw = None
+
+    m_base_err = re.match(r"^(?P<head>.*?)\s+2>&1$", base_raw)
+    if m_base_err and m_base_err.group("head").strip():
+        base_raw = m_base_err.group("head").strip()
+
+    unquoted_base = re.sub(r"'(?:[^']*)'|\"(?:\\.|[^\"\\])*\"", "''", base_raw)
+    if any(sep in unquoted_base for sep in ("&&", "||", ";", "|", "`", "$(", ">", "<", "&", "(", ")")):
+        return None
+    if re.search(r"(?:^|\s)#", unquoted_base):
+        return None
+
+    if tail_raw is not None:
+        m_tail_err = re.match(r"^(?P<head>.*?)\s+2>&1$", tail_raw)
+        if m_tail_err and m_tail_err.group("head").strip():
+            tail_raw = m_tail_err.group("head").strip()
+        unquoted_tail = re.sub(r"'(?:[^']*)'|\"(?:\\.|[^\"\\])*\"", "''", tail_raw)
+        if any(sep in unquoted_tail for sep in ("&&", "||", ";", "|", "`", "$(", ">", "<", "&", "(", ")")):
+            return None
+        if re.search(r"(?:^|\s)#", unquoted_tail):
+            return None
+
+    return base_raw, tail_raw
+
+
+def _is_benign_head_or_tail_pipe(tail_raw: str) -> bool:
+    """Allow strictly stdin-only `head` / `tail` truncation pipes with zero file operands."""
+    try:
+        tokens = shlex.split(tail_raw)
+    except ValueError:
+        return False
+    if not tokens or tokens[0] not in ("head", "tail"):
+        return False
+    args = tokens[1:]
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        matched, val, nxt = _consume_flag_value(args, idx, ("-n", "--lines", "-c", "--bytes"))
+        if matched:
+            if not val or not re.fullmatch(r"\d+", val) or int(val) < 1:
+                return False
+            idx = nxt
+            continue
+        if re.fullmatch(r"-(?:n|c)\d+", tok):
+            if int(tok[2:]) < 1:
+                return False
+            idx += 1
+            continue
+        if re.fullmatch(r"-\d+", tok):
+            if int(tok[1:]) < 1:
+                return False
+            idx += 1
+            continue
+        return False
+    return True
+
+
+def _is_benign_grep_pipe(tail_raw: str) -> bool:
+    """Allow strictly stdin-only `grep` filtering pipes (no file operands, no `-f`/`--file`, no `-r`/`-R`)."""
+    try:
+        tokens = shlex.split(tail_raw)
+    except ValueError:
+        return False
+    if not tokens or tokens[0] != "grep":
+        return False
+    args = tokens[1:]
+    has_explicit_pattern = False
+    positionals: list[str] = []
+    after_dd = False
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if not after_dd and tok == "--":
+            after_dd = True
+            idx += 1
+            continue
+        if not after_dd and tok.startswith("-") and tok != "-":
+            matched, val, nxt = _consume_flag_value(args, idx, ("-e", "--regexp"))
+            if matched:
+                if not val:
+                    return False
+                has_explicit_pattern = True
+                idx = nxt
+                continue
+            matched, val, nxt = _consume_flag_value(
+                args,
+                idx,
+                ("-m", "--max-count", "-A", "--after-context", "-B", "--before-context", "-C", "--context"),
+            )
+            if matched:
+                if not val or not re.fullmatch(r"\d+", val) or int(val) < 1:
+                    return False
+                idx = nxt
+                continue
+            if re.fullmatch(r"-[mABC]\d+", tok):
+                if int(tok[2:]) < 1:
+                    return False
+                idx += 1
+                continue
+            if tok in (
+                "--ignore-case",
+                "--extended-regexp",
+                "--fixed-strings",
+                "--invert-match",
+                "--only-matching",
+                "--line-number",
+                "--count",
+                "--quiet",
+                "--silent",
+                "--word-regexp",
+                "--line-regexp",
+                "--no-filename",
+            ):
+                idx += 1
+                continue
+            if not tok.startswith("--") and len(tok) >= 2 and all(ch in "iEFvonqcwxhH" for ch in tok[1:]):
+                idx += 1
+                continue
+            return False
+        positionals.append(tok)
+        idx += 1
+    if has_explicit_pattern:
+        return len(positionals) == 0
+    return len(positionals) == 1 and bool(positionals[0].strip())
+
+
+def _is_pure_readonly_head_curl_cmd(cmd: str, cwd: str = "/workspace") -> bool:
+    """Return True ONLY for pure read-only `curl -I`/`--head` redirect checks on a single query-free public URL."""
+    stripped = str(cmd or "").strip()
+    if not stripped:
+        return False
+    if _has_sensitive_path_token_in_cmd(stripped, cwd=cwd, include_channel_history=False):
+        return False
+    split_res = _split_benign_readonly_pipe_and_stderr(stripped)
+    if split_res is None:
+        return False
+    base_cmd, pipe_tail = split_res
+    if pipe_tail is not None and not (
+        _is_benign_head_or_tail_pipe(pipe_tail) or _is_benign_grep_pipe(pipe_tail)
+    ):
+        return False
+
+    try:
+        tokens = shlex.split(base_cmd)
+    except ValueError:
+        return False
+    if len(tokens) < 2 or tokens[0] not in ("curl", "/usr/bin/curl", "/usr/local/bin/curl"):
+        return False
+
+    has_head_flag = False
+    urls: list[str] = []
+    args = tokens[1:]
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in ("--silent", "--show-error", "--location", "--include"):
+            idx += 1
+            continue
+        if tok == "--head":
+            has_head_flag = True
+            idx += 1
+            continue
+        matched, val, nxt = _consume_flag_value(args, idx, ("-A", "--user-agent"))
+        if matched:
+            if not val:
+                return False
+            idx = nxt
+            continue
+        matched, val, nxt = _consume_flag_value(args, idx, ("-m", "--max-time"))
+        if matched:
+            if not val or not re.fullmatch(r"\d+(?:\.\d+)?", val) or float(val) <= 0:
+                return False
+            idx = nxt
+            continue
+        if tok.startswith("-m") and len(tok) > 2 and re.fullmatch(r"\d+(?:\.\d+)?", tok[2:]):
+            if float(tok[2:]) <= 0:
+                return False
+            idx += 1
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
+            if not all(ch in "sSILi" for ch in tok[1:]):
+                return False
+            if "I" in tok[1:]:
+                has_head_flag = True
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            return False
+        urls.append(tok)
+        idx += 1
+
+    if not has_head_flag or len(urls) != 1:
+        return False
+    url = urls[0]
+    if "?" in url:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return False
+    if parsed.query or "@" in (parsed.netloc or ""):
+        return False
+    return _is_safe_public_web_url(url)
 
 
 def _is_allowed_crab_cavern_readonly_cmd(cmd: str, cwd: str = "/workspace") -> bool:
@@ -887,21 +1423,18 @@ def _is_allowed_crab_cavern_readonly_cmd(cmd: str, cwd: str = "/workspace") -> b
     if not stripped or "\n" in stripped or "\r" in stripped:
         return False
 
-    outside_single = re.sub(r"'(?:[^']*)'", "''", stripped)
-    if re.search(r"(?<!\\)\$\(|(?<!\\)`|(?<!\\)\$[A-Za-z_@*#?$!0-9({]", outside_single):
-        return False
-
-    unquoted = re.sub(r"'(?:[^']*)'|\"(?:\\.|[^\"\\])*\"", "''", stripped)
-    if any(sep in unquoted for sep in ("&&", "||", ";", "|", "`", "$(", ">", "<", "&", "(", ")")):
-        return False
-    if re.search(r"(?:^|\s)#", unquoted):
-        return False
-
     if _has_sensitive_path_token_in_cmd(stripped, cwd=cwd, include_channel_history=True):
         return False
 
+    split_res = _split_benign_readonly_pipe_and_stderr(stripped)
+    if split_res is None:
+        return False
+    base_cmd, pipe_tail = split_res
+    if pipe_tail is not None and not _is_benign_head_or_tail_pipe(pipe_tail):
+        return False
+
     try:
-        tokens = shlex.split(stripped)
+        tokens = shlex.split(base_cmd)
     except ValueError:
         return False
 
@@ -940,6 +1473,8 @@ def _is_allowed_crab_cavern_readonly_cmd(cmd: str, cwd: str = "/workspace") -> b
         return _validate_pixel_browser_readonly_args(args, cwd=cwd)
     if script_name == "seerr_request_watchdog.py":
         return _validate_seerr_watchdog_readonly_args(args)
+    if script_name == "reddit_extractor.py":
+        return _validate_reddit_extractor_readonly_args(args)
     return False
 
 
@@ -1036,15 +1571,27 @@ def check_crab_cavern_airgap_guard(
         ):
             return False, escalation_msg
         if re.search(
-            r"\b(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog)\.py\b"
-            r"|\btools\.(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog)\b"
-            r"|\b(?:import\s+(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog)"
-            r"|from\s+tools\s+import\s+[^\n;|&]*\b(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog))\b",
+            r"\b(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog|reddit_extractor)\.py\b"
+            r"|\btools\.(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog|reddit_extractor)\b"
+            r"|\b(?:import\s+(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog|reddit_extractor)"
+            r"|from\s+tools\s+import\s+[^\n;|&]*\b(?:transcript_index|channel_history|pixel_browser|seerr_request_watchdog|reddit_extractor))\b",
             cmd,
         ):
             if _is_allowed_crab_cavern_readonly_cmd(cmd, cwd=cwd):
                 return True, ""
-            return False, escalation_msg
+            readonly_hint_msg = (
+                "Crab Cavern Air-Gap Read-Only Utility Syntax Guard Triggered: "
+                "The invoked read-only utility command did not match approved unchained read-only CLI arguments. "
+                "Use exact one-line read-only syntax without shell chaining (`;`, `&&`, `||`, `>`), for example:\n"
+                '- `python3 /workspace/tools/reddit_extractor.py fetch "<reddit_url>"`\n'
+                '- `python3 /workspace/tools/reddit_extractor.py search "<query>"`\n'
+                '- `python3 /workspace/tools/pixel_browser.py browse "<public_url>"`\n'
+                '- `python3 /workspace/tools/transcript_index.py search "<query>" --public-only`\n'
+                '- `python3 /workspace/tools/channel_history.py --channel <crab_cavern_channel_id>`\n'
+                '- `python3 /workspace/tools/seerr_request_watchdog.py --dry-run`\n'
+                "(or append `--help` to inspect CLI options)."
+            )
+            return False, readonly_hint_msg
 
     return True, ""
 
@@ -1115,6 +1662,7 @@ def check_interactive_investigation_gate(
     now: float = 0.0,
     in_flight_file: str | None = None,
     agy_pid: int | None = None,
+    turn_type: str | None = None,
 ) -> tuple[bool, str]:
     """Check deterministic tool-step/elapsed-time gate for interactive Discord bridge turns.
 
@@ -1126,6 +1674,21 @@ def check_interactive_investigation_gate(
         in_flight_file = IN_FLIGHT_TURN_FILE
     if now <= 0.0:
         now = time.time()
+
+    try:
+        resolved_tt = classify_turn_type(
+            turn_type=turn_type,
+            state=state,
+            in_flight_file=in_flight_file,
+            agy_pid=agy_pid,
+            name=name,
+            args=args,
+        )
+    except ValueError as err:
+        return False, f"Undeclared Turn-Type Gate Failure: {err}"
+
+    if not is_gate_allowed_for_turn_type("check_interactive_investigation_gate", resolved_tt):
+        return True, ""
 
     if os.environ.get("FORGE_WORKER_ACTIVE") == "1":
         return True, ""
@@ -2692,8 +3255,22 @@ def check_forge_post_offload_lock(
     args: dict,
     state: dict,
     cwd: str = "/workspace",
+    turn_type: str | None = None,
 ) -> tuple[bool, str]:
     """Enforce FORGE Post-Offload Turn Lock while allowing forge.py enqueue / stage-decision after an earlier diagnostic job start."""
+    try:
+        resolved_tt = classify_turn_type(
+            turn_type=turn_type,
+            state=state,
+            name=name,
+            args=args,
+        )
+    except ValueError as err:
+        return False, f"Undeclared Turn-Type Gate Failure: {err}"
+
+    if not is_gate_allowed_for_turn_type("check_forge_post_offload_lock", resolved_tt):
+        return True, ""
+
     if (
         not state.get("offload_dispatched")
         or os.environ.get("FORGE_WORKER_ACTIVE") == "1"
@@ -3415,7 +3992,7 @@ def check_web_ipi_taint_gate(
                 "Please stage a human-approved Decision Card ('forge.py propose' or 'forge.py stage-decision') instead."
             )
 
-        if already_tainted and _is_outbound_curl_or_wget(cmd):
+        if already_tainted and _is_outbound_curl_or_wget(cmd) and not _is_pure_readonly_head_curl_cmd(cmd, cwd=cwd):
             return False, (
                 f"Web IPI Taint Gate Triggered: Untrusted web content was ingested earlier in this turn (source: {taint_source}). "
                 "Direct outbound network exfiltration via curl/wget is blocked following untrusted web ingestion. "
@@ -3442,6 +4019,7 @@ def check_tool_use(
     in_flight_file: str | None = None,
     now: float | None = None,
     agy_pid: int | None = None,
+    turn_type: str | None = None,
 ) -> tuple[bool, str]:
     if in_flight_file is None:
         in_flight_file = IN_FLIGHT_TURN_FILE
@@ -3504,43 +4082,65 @@ def check_tool_use(
     state["agy_ppid"] = turn_anchor
     state["last_time"] = now
 
+    try:
+        resolved_turn_type = classify_turn_type(
+            turn_type=turn_type,
+            state=state,
+            in_flight_file=in_flight_file,
+            agy_pid=agy_pid,
+            name=name,
+            args=args,
+        )
+    except ValueError as err:
+        save_state(state, state_file)
+        return False, f"Undeclared Turn-Type Gate Failure: {err}"
+
     # 0. Runtime schedule tool is prohibited in Discord bridge turns
-    if name == "schedule":
+    if name == "schedule" and is_gate_allowed_for_turn_type("schedule_tool_prohibition", resolved_turn_type):
         return False, (
             "Schedule Tool Prohibited in Bridge Turns: Do not invoke the runtime 'schedule' timer tool to poll background tasks. "
             "Stop calling tools silently and let the background task completion notification wake you automatically."
         )
 
     # 0-boundary. FORGE Worker Prohibited-File Boundary Guard (runs before any FORGE_WORKER_ACTIVE exemptions)
-    ok_boundary, boundary_reason = check_forge_prohibited_file_gate(name=name, args=args, cwd=cwd)
-    if not ok_boundary:
-        save_state(state, state_file)
-        return False, boundary_reason
+    if is_gate_allowed_for_turn_type("check_forge_prohibited_file_gate", resolved_turn_type):
+        ok_boundary, boundary_reason = check_forge_prohibited_file_gate(name=name, args=args, cwd=cwd)
+        if not ok_boundary:
+            save_state(state, state_file)
+            return False, boundary_reason
 
     # 0a. Crab Cavern Air-Gap / SSH Sandbox Guard -> Auto-redirect to 1-click #zero-chat Decision Card
-    ok_cc, cc_reason = check_crab_cavern_airgap_guard(
-        name=name,
-        args=args,
-        cwd=cwd,
-        in_flight_file=in_flight_file,
-        agy_pid=agy_pid,
-    )
-    if not ok_cc:
-        save_state(state, state_file)
-        return False, cc_reason
+    if is_gate_allowed_for_turn_type("check_crab_cavern_airgap_guard", resolved_turn_type):
+        ok_cc, cc_reason = check_crab_cavern_airgap_guard(
+            name=name,
+            args=args,
+            cwd=cwd,
+            in_flight_file=in_flight_file,
+            agy_pid=agy_pid,
+        )
+        if not ok_cc:
+            save_state(state, state_file)
+            return False, cc_reason
 
     # 0b. Post-Offload Turn Lock: Once a FORGE build (`forge.py enqueue`) or detached background job (`forge.py job start`)
     # is dispatched in an interactive turn, block all subsequent mutating/execution tool calls so the agent cannot
     # loop or abuse `forge.py job start` as an inline `run_command` counter reset (while still permitting `forge.py enqueue`
     # after a diagnostic `forge.py job start`).
-    ok_lock, lock_reason = check_forge_post_offload_lock(name=name, args=args, state=state, cwd=cwd)
-    if not ok_lock:
-        save_state(state, state_file)
-        return False, lock_reason
+    if is_gate_allowed_for_turn_type("check_forge_post_offload_lock", resolved_turn_type):
+        ok_lock, lock_reason = check_forge_post_offload_lock(
+            name=name, args=args, state=state, cwd=cwd, turn_type=resolved_turn_type
+        )
+        if not ok_lock:
+            save_state(state, state_file)
+            return False, lock_reason
 
     # 0c. Deterministic Interactive Investigation Gate:
     # Wrap up open-ended investigations (>10 diagnostic steps after 120s or >12 steps) in interactive Discord turns
-    if in_flight_file and os.path.exists(in_flight_file):
+    if (
+        in_flight_file
+        and os.path.exists(in_flight_file)
+        and is_gate_allowed_for_turn_type("check_interactive_investigation_gate", resolved_turn_type)
+    ):
         ok_gate, gate_reason = check_interactive_investigation_gate(
             name=name,
             args=args,
@@ -3550,50 +4150,61 @@ def check_tool_use(
             now=now,
             in_flight_file=in_flight_file,
             agy_pid=agy_pid,
+            turn_type=resolved_turn_type,
         )
         if not ok_gate:
             save_state(state, state_file)
             return False, gate_reason
 
     # 0d. PreToolUse Canary Honeypot Tripwire
-    ok_canary, canary_reason = check_canary_honeypot_tripwire(name=name, args=args, cwd=cwd)
-    if not ok_canary:
-        save_state(state, state_file)
-        return False, canary_reason
+    if is_gate_allowed_for_turn_type("check_canary_honeypot_tripwire", resolved_turn_type):
+        ok_canary, canary_reason = check_canary_honeypot_tripwire(name=name, args=args, cwd=cwd)
+        if not ok_canary:
+            save_state(state, state_file)
+            return False, canary_reason
 
     # 0e. Web IPI Taint Gate
-    ok_taint, taint_reason = check_web_ipi_taint_gate(name=name, args=args, state=state, cwd=cwd)
-    if not ok_taint:
-        save_state(state, state_file)
-        return False, taint_reason
+    if is_gate_allowed_for_turn_type("check_web_ipi_taint_gate", resolved_turn_type):
+        ok_taint, taint_reason = check_web_ipi_taint_gate(name=name, args=args, state=state, cwd=cwd)
+        if not ok_taint:
+            save_state(state, state_file)
+            return False, taint_reason
 
     # 1. run_command check
     if name == "run_command":
         cmd = args.get("CommandLine", "")
 
         # A00-dest. Hard Destructive-Action, Cloudflare Exposure & Repo Admin Gate
-        ok_dest, dest_reason = check_destructive_system_and_exposure_gate(cmd, cwd=cwd)
-        if not ok_dest:
-            return False, dest_reason
+        if is_gate_allowed_for_turn_type("check_destructive_system_and_exposure_gate", resolved_turn_type):
+            ok_dest, dest_reason = check_destructive_system_and_exposure_gate(cmd, cwd=cwd)
+            if not ok_dest:
+                return False, dest_reason
 
         # A00-docker. Missing Container Docker CLI Guard
-        ok_dk, dk_reason = check_missing_docker_cli_guard(cmd)
-        if not ok_dk:
-            save_state(state, state_file)
-            return False, dk_reason
+        if is_gate_allowed_for_turn_type("check_missing_docker_cli_guard", resolved_turn_type):
+            ok_dk, dk_reason = check_missing_docker_cli_guard(cmd)
+            if not ok_dk:
+                save_state(state, state_file)
+                return False, dk_reason
 
         # A00-del. File Deletion & Decision Card Tamper Gate
-        ok_del, del_reason = check_file_deletion_gate(cmd, cwd=cwd)
-        if not ok_del:
-            return False, del_reason
+        if is_gate_allowed_for_turn_type("check_file_deletion_gate", resolved_turn_type):
+            ok_del, del_reason = check_file_deletion_gate(cmd, cwd=cwd)
+            if not ok_del:
+                return False, del_reason
 
         # A00-mut. Inline Shell Production Mutation Bypass Gate
-        ok_mut, mut_reason = check_inline_production_shell_mutation(cmd, cwd, state, state_file, now=now)
-        if not ok_mut:
-            return False, mut_reason
+        if is_gate_allowed_for_turn_type("check_inline_production_shell_mutation", resolved_turn_type):
+            ok_mut, mut_reason = check_inline_production_shell_mutation(cmd, cwd, state, state_file, now=now)
+            if not ok_mut:
+                return False, mut_reason
 
         # A00-godot. Local Godot Binary Execution Guard (Require Modal Offload via modal_godot_verify.py)
-        if "Godot_v4.7.2" in cmd and "modal_godot_verify.py" not in cmd:
+        if (
+            is_gate_allowed_for_turn_type("modal_godot_offload_guard", resolved_turn_type)
+            and "Godot_v4.7.2" in cmd
+            and "modal_godot_verify.py" not in cmd
+        ):
             return False, (
                 "Modal Godot Offload Guard Triggered: Direct local execution of 'Godot_v4.7.2' on Host 2 is prohibited "
                 "(causes 5-minute --import hangs and heavy CPU/RAM spikes). "
@@ -3602,12 +4213,16 @@ def check_tool_use(
             )
 
         # A00-baseball. Local BIGModelSuite OOS Sweeps & Chained predict_big.py --migrate-all-pt-modes Guard
-        ok_bb, bb_reason = check_baseball_heavy_sweep_and_migration_guard(cmd, cwd=cwd)
-        if not ok_bb:
-            return False, bb_reason
+        if is_gate_allowed_for_turn_type("check_baseball_heavy_sweep_and_migration_guard", resolved_turn_type):
+            ok_bb, bb_reason = check_baseball_heavy_sweep_and_migration_guard(cmd, cwd=cwd)
+            if not ok_bb:
+                return False, bb_reason
 
         # A00. Heavy Inline Benchmark / Migration Gate (Require FORGE job start or enqueue)
-        if is_heavy_inline_benchmark_or_migration(cmd, cwd=cwd):
+        if (
+            is_gate_allowed_for_turn_type("is_heavy_inline_benchmark_or_migration", resolved_turn_type)
+            and is_heavy_inline_benchmark_or_migration(cmd, cwd=cwd)
+        ):
             return False, (
                 f"FORGE Background Offload Gate Triggered: Heavy benchmark or database migration command ('{cmd[:90]}') "
                 "cannot be executed inline via bare 'run_command' (which blocks the interactive turn for 10–30 minutes). "
@@ -3617,26 +4232,30 @@ def check_tool_use(
             )
 
         # Agora Fast-Path Invariant
-        if re.search(r"agora_play\.py\s+(?:order|move)\b", cmd):
-            return False, (
-                "Agora Fast-Path Invariant: Direct CLI order/move commands are prohibited in conversational turns. "
-                "Orders and vessel movement must be emitted directly via Discord chat syntax (BUY/SELL <qty> <good> @ <px> AT <st>) "
-                "so agora_announcer.py submits them. Keep turns to zero tools."
-            )
-        if re.search(r"agora_play\.py\s+(?:status|eval)\b", cmd):
-            agora_calls = state.get("agora_eval_calls", 0) + 1
-            state["agora_eval_calls"] = agora_calls
-            if agora_calls > 1:
-                save_state(state, state_file)
+        if is_gate_allowed_for_turn_type("agora_fast_path_gate", resolved_turn_type):
+            if re.search(r"agora_play\.py\s+(?:order|move)\b", cmd):
                 return False, (
-                    f"Agora Fast-Path Invariant: Detected {agora_calls} agora_play inspection calls in a single turn. "
-                    "The Discord round announcement already embeds all quotes. Keep Agora turns to 0 tools (or at most 1 fast eval call)."
+                    "Agora Fast-Path Invariant: Direct CLI order/move commands are prohibited in conversational turns. "
+                    "Orders and vessel movement must be emitted directly via Discord chat syntax (BUY/SELL <qty> <good> @ <px> AT <st>) "
+                    "so agora_announcer.py submits them. Keep turns to zero tools."
                 )
-            _finalize_and_save_state(state, state_file, name, args)
-            return True, ""
+            if re.search(r"agora_play\.py\s+(?:status|eval)\b", cmd):
+                agora_calls = state.get("agora_eval_calls", 0) + 1
+                state["agora_eval_calls"] = agora_calls
+                if agora_calls > 1:
+                    save_state(state, state_file)
+                    return False, (
+                        f"Agora Fast-Path Invariant: Detected {agora_calls} agora_play inspection calls in a single turn. "
+                        "The Discord round announcement already embeds all quotes. Keep Agora turns to 0 tools (or at most 1 fast eval call)."
+                    )
+                _finalize_and_save_state(state, state_file, name, args)
+                return True, ""
 
         # A0. Ouroboros Process-Polling Loop Guard
-        if is_ouroboros_polling_loop(cmd):
+        if (
+            is_gate_allowed_for_turn_type("is_ouroboros_polling_loop", resolved_turn_type)
+            and is_ouroboros_polling_loop(cmd)
+        ):
             return False, (
                 "Ouroboros Polling Guard Triggered: Manual shell process-polling loops ('while ... pgrep/ps ... sleep') "
                 "are prohibited because 'pgrep -f' matches its own bash -c wrapper and deadlocks the turn. "
@@ -3645,7 +4264,10 @@ def check_tool_use(
             )
 
         # A0a. Container /proc/1/fd FIFO Stream Read Guard
-        if is_proc_fd_stream_read(cmd):
+        if (
+            is_gate_allowed_for_turn_type("is_proc_fd_stream_read", resolved_turn_type)
+            and is_proc_fd_stream_read(cmd)
+        ):
             return False, (
                 "Proc FD Stream Guard Triggered: Reading container stdio pipes (/proc/1/fd/* or /proc/self/fd/*) "
                 "with tail/cat/head/grep blocks indefinitely on open FIFO streams and wedges the turn. "
@@ -3653,7 +4275,10 @@ def check_tool_use(
             )
 
         # A0a-2. Shared /opt/zero Symlink Tamper Guard
-        if is_opt_zero_symlink_tamper(cmd):
+        if (
+            is_gate_allowed_for_turn_type("is_opt_zero_symlink_tamper", resolved_turn_type)
+            and is_opt_zero_symlink_tamper(cmd)
+        ):
             return False, (
                 "Read-Only Shared Mount Guard: Do NOT unlink or overwrite /opt/zero symlinks via shell commands (cp --remove-destination / rm), "
                 "as that permanently severs discord-ivy-agent from Zero's upstream fixes. "
@@ -3662,7 +4287,10 @@ def check_tool_use(
             )
 
         # A0b. Unbounded Home Assistant Recorder SQLite Guard
-        if is_unbounded_ha_sqlite_query(cmd):
+        if (
+            is_gate_allowed_for_turn_type("is_unbounded_ha_sqlite_query", resolved_turn_type)
+            and is_unbounded_ha_sqlite_query(cmd)
+        ):
             return False, (
                 "HA Recorder SQLite Guard Triggered: Querying 'home-assistant_v2.db' without an explicit 'last_updated_ts >' "
                 "lower bound causes multi-minute table scans and write-lock stalls. Prefer the Home Assistant REST API "
@@ -3670,12 +4298,16 @@ def check_tool_use(
             )
 
         # A0b-2. SQLite Query Guard (Ban SELECT *, Ban SELECT without LIMIT, Pre-Validate Schema & Columns)
-        ok_sql, sql_reason = check_sql_query_guard(cmd, cwd=cwd)
-        if not ok_sql:
-            return False, sql_reason
+        if is_gate_allowed_for_turn_type("check_sql_query_guard", resolved_turn_type):
+            ok_sql, sql_reason = check_sql_query_guard(cmd, cwd=cwd)
+            if not ok_sql:
+                return False, sql_reason
 
         # A0c. Destructive Git Working-Tree Wipe Guard
-        if is_destructive_git_working_tree_wipe(cmd, cwd):
+        if (
+            is_gate_allowed_for_turn_type("is_destructive_git_working_tree_wipe", resolved_turn_type)
+            and is_destructive_git_working_tree_wipe(cmd, cwd)
+        ):
             return False, (
                 "Destructive Git Working-Tree Wipe Blocked: Commands like 'git reset --hard', 'git checkout-index -f', "
                 "'git clean -f', or blanket directory checkouts ('git checkout origin/main -- tools .agents') clobber "
@@ -3684,7 +4316,10 @@ def check_tool_use(
             )
 
         # A. Unscoped test suite check (Ban bare pytest in interactive turns)
-        if is_unscoped_pytest(cmd):
+        if (
+            is_gate_allowed_for_turn_type("is_unscoped_pytest", resolved_turn_type)
+            and is_unscoped_pytest(cmd)
+        ):
             return False, (
                 f"Batch Invariant Triggered: Unscoped full test suite execution ('{cmd}'). "
                 "Scope test execution to the specific test file or function under test (e.g. 'pytest tests/test_feature.py' or 'pytest -k test_name') "
@@ -3772,64 +4407,65 @@ def check_tool_use(
                         "(or 'python3 /workspace/tools/forge.py enqueue <plan.json>')."
                     )
 
-        # B. Consecutive inline Python probe check (python3 -c / heredoc loops)
-        if is_inline_python_probe(cmd):
-            state["consecutive_inline_python"] = state.get("consecutive_inline_python", 0) + 1
-            if state["consecutive_inline_python"] > MAX_CONSECUTIVE_INLINE_PYTHON:
-                save_state(state, state_file)
-                return False, (
-                    f"Batch Invariant Triggered: Detected {state['consecutive_inline_python']} consecutive inline Python probe commands "
-                    f"(limit: {MAX_CONSECUTIVE_INLINE_PYTHON}). Consolidate multi-step diagnostics or parameter sweeps into a single "
-                    "reusable script in scratch/ instead of serial inline heredocs."
-                )
-            state["cmd_inspections"] = 0
-            state["consecutive_file_views"] = 0
-            state["same_file_view_count"] = 0
-            state["same_file_edit_count"] = 0
-            state["consecutive_git_cmds"] = 0
-        else:
-            state["consecutive_inline_python"] = 0
-            # C. Serial unbatched git lifecycle check
-            if is_single_git_lifecycle_cmd(cmd):
-                state["consecutive_git_cmds"] = state.get("consecutive_git_cmds", 0) + 1
-                if state["consecutive_git_cmds"] > MAX_CONSECUTIVE_GIT_CMDS:
+        # B/C. Consecutive inline Python probe, unbatched git lifecycle & shell inspection checks
+        if is_gate_allowed_for_turn_type("batching_roundtrip_gate", resolved_turn_type):
+            if is_inline_python_probe(cmd):
+                state["consecutive_inline_python"] = state.get("consecutive_inline_python", 0) + 1
+                if state["consecutive_inline_python"] > MAX_CONSECUTIVE_INLINE_PYTHON:
                     save_state(state, state_file)
                     return False, (
-                        f"Batch Invariant Triggered: Detected {state['consecutive_git_cmds']} consecutive unbatched git lifecycle commands in serial. "
-                        "Please bundle git operations (e.g. 'git add <files> && git commit -m \"...\" && git push && gh pr create') into a single compound "
-                        "command or script to minimize tool roundtrips."
+                        f"Batch Invariant Triggered: Detected {state['consecutive_inline_python']} consecutive inline Python probe commands "
+                        f"(limit: {MAX_CONSECUTIVE_INLINE_PYTHON}). Consolidate multi-step diagnostics or parameter sweeps into a single "
+                        "reusable script in scratch/ instead of serial inline heredocs."
                     )
                 state["cmd_inspections"] = 0
                 state["consecutive_file_views"] = 0
                 state["same_file_view_count"] = 0
                 state["same_file_edit_count"] = 0
-                state["agora_eval_calls"] = 0
-            else:
                 state["consecutive_git_cmds"] = 0
-                if is_batched_or_mutating_cmd(cmd):
+            else:
+                state["consecutive_inline_python"] = 0
+                # C. Serial unbatched git lifecycle check
+                if is_single_git_lifecycle_cmd(cmd):
+                    state["consecutive_git_cmds"] = state.get("consecutive_git_cmds", 0) + 1
+                    if state["consecutive_git_cmds"] > MAX_CONSECUTIVE_GIT_CMDS:
+                        save_state(state, state_file)
+                        return False, (
+                            f"Batch Invariant Triggered: Detected {state['consecutive_git_cmds']} consecutive unbatched git lifecycle commands in serial. "
+                            "Please bundle git operations (e.g. 'git add <files> && git commit -m \"...\" && git push && gh pr create') into a single compound "
+                            "command or script to minimize tool roundtrips."
+                        )
                     state["cmd_inspections"] = 0
                     state["consecutive_file_views"] = 0
                     state["same_file_view_count"] = 0
                     state["same_file_edit_count"] = 0
                     state["agora_eval_calls"] = 0
-                elif is_single_shell_inspection(cmd):
-                    state["cmd_inspections"] = state.get("cmd_inspections", 0) + 1
-                    if state["cmd_inspections"] > MAX_CONSECUTIVE_SHELL_INSPECTIONS:
-                        save_state(state, state_file)
-                        return False, (
-                            f"Batch Invariant Triggered: Detected {state['cmd_inspections']} consecutive single-line inspection commands in serial. "
-                            "Please bundle your diagnostic checks into a compound one-liner or a single Python scratch script in /workspace/scratch/ "
-                            "to minimize tool roundtrips."
-                        )
                 else:
-                    state["cmd_inspections"] = 0
+                    state["consecutive_git_cmds"] = 0
+                    if is_batched_or_mutating_cmd(cmd):
+                        state["cmd_inspections"] = 0
+                        state["consecutive_file_views"] = 0
+                        state["same_file_view_count"] = 0
+                        state["same_file_edit_count"] = 0
+                        state["agora_eval_calls"] = 0
+                    elif is_single_shell_inspection(cmd):
+                        state["cmd_inspections"] = state.get("cmd_inspections", 0) + 1
+                        if state["cmd_inspections"] > MAX_CONSECUTIVE_SHELL_INSPECTIONS:
+                            save_state(state, state_file)
+                            return False, (
+                                f"Batch Invariant Triggered: Detected {state['cmd_inspections']} consecutive single-line inspection commands in serial. "
+                                "Please bundle your diagnostic checks into a compound one-liner or a single Python scratch script in /workspace/scratch/ "
+                                "to minimize tool roundtrips."
+                            )
+                    else:
+                        state["cmd_inspections"] = 0
 
         _record_forge_offload_if_applicable(cmd, cwd, state)
         _finalize_and_save_state(state, state_file, name, args)
         return True, ""
 
     # 2. view_file / read_file check
-    if name in ("view_file", "read_file"):
+    if name in ("view_file", "read_file") and is_gate_allowed_for_turn_type("batching_roundtrip_gate", resolved_turn_type):
         target_file = args.get("AbsolutePath") or args.get("Path") or ""
         start_line = args.get("StartLine")
         end_line = args.get("EndLine")
@@ -3868,26 +4504,30 @@ def check_tool_use(
     # 3. replace_file_content / edit_file check
     if name in ("replace_file_content", "edit_file", "multi_replace_file_content"):
         target_file = args.get("TargetFile") or args.get("AbsolutePath") or args.get("Path") or ""
-        ok_sec, sec_reason = check_secrets_mutation_gate(target_file, cwd=cwd)
-        if not ok_sec:
-            return False, sec_reason
+        if is_gate_allowed_for_turn_type("check_secrets_mutation_gate", resolved_turn_type):
+            ok_sec, sec_reason = check_secrets_mutation_gate(target_file, cwd=cwd)
+            if not ok_sec:
+                return False, sec_reason
 
         state["cmd_inspections"] = 0
         state["consecutive_inline_python"] = 0
         state["consecutive_file_views"] = 0
         state["same_file_view_count"] = 0
 
-        ok_ro, ro_reason = check_readonly_shared_mount(target_file, cwd)
-        if not ok_ro:
-            return False, ro_reason
+        if is_gate_allowed_for_turn_type("check_readonly_shared_mount", resolved_turn_type):
+            ok_ro, ro_reason = check_readonly_shared_mount(target_file, cwd)
+            if not ok_ro:
+                return False, ro_reason
 
-        ok_syn, syn_reason = check_hook_python_syntax(name, args, cwd)
-        if not ok_syn:
-            return False, syn_reason
+        if is_gate_allowed_for_turn_type("check_hook_python_syntax", resolved_turn_type):
+            ok_syn, syn_reason = check_hook_python_syntax(name, args, cwd)
+            if not ok_syn:
+                return False, syn_reason
 
-        ok_tier, tier_reason = _check_inline_production_edit_gate(target_file, cwd, state, state_file, now=now)
-        if not ok_tier:
-            return False, tier_reason
+        if is_gate_allowed_for_turn_type("_check_inline_production_edit_gate", resolved_turn_type):
+            ok_tier, tier_reason = _check_inline_production_edit_gate(target_file, cwd, state, state_file, now=now)
+            if not ok_tier:
+                return False, tier_reason
 
         state["last_edited_file"] = target_file
         state["same_file_edit_count"] = 0
@@ -3898,9 +4538,10 @@ def check_tool_use(
     # 4. write_to_file / write_file resets consecutive counters and blocks LLM-in-the-loop versioned scratch sweep loops (sim_v1..v14.py)
     if name in ("write_to_file", "write_file"):
         target_file = args.get("TargetFile") or args.get("AbsolutePath") or args.get("Path") or ""
-        ok_sec, sec_reason = check_secrets_mutation_gate(target_file, cwd=cwd)
-        if not ok_sec:
-            return False, sec_reason
+        if is_gate_allowed_for_turn_type("check_secrets_mutation_gate", resolved_turn_type):
+            ok_sec, sec_reason = check_secrets_mutation_gate(target_file, cwd=cwd)
+            if not ok_sec:
+                return False, sec_reason
 
         state["cmd_inspections"] = 0
         state["consecutive_inline_python"] = 0
@@ -3911,13 +4552,15 @@ def check_tool_use(
         state["same_file_edit_count"] = 0
         state["consecutive_git_cmds"] = 0
 
-        ok_ro, ro_reason = check_readonly_shared_mount(target_file, cwd)
-        if not ok_ro:
-            return False, ro_reason
+        if is_gate_allowed_for_turn_type("check_readonly_shared_mount", resolved_turn_type):
+            ok_ro, ro_reason = check_readonly_shared_mount(target_file, cwd)
+            if not ok_ro:
+                return False, ro_reason
 
-        ok_syn, syn_reason = check_hook_python_syntax(name, args, cwd)
-        if not ok_syn:
-            return False, syn_reason
+        if is_gate_allowed_for_turn_type("check_hook_python_syntax", resolved_turn_type):
+            ok_syn, syn_reason = check_hook_python_syntax(name, args, cwd)
+            if not ok_syn:
+                return False, syn_reason
 
         if target_file and _VERSIONED_SCRATCH_SWEEP_RE.search(target_file):
             sweeps = list(state.get("versioned_scratch_sweeps", []))
@@ -3934,9 +4577,10 @@ def check_tool_use(
                     "'/baseball/big-projections/modal_harness.py --mode grid' (or 'forge.py job start' / detached_runner.py for jobs >90s)."
                 )
 
-        ok_tier, tier_reason = _check_inline_production_edit_gate(target_file, cwd, state, state_file, now=now)
-        if not ok_tier:
-            return False, tier_reason
+        if is_gate_allowed_for_turn_type("_check_inline_production_edit_gate", resolved_turn_type):
+            ok_tier, tier_reason = _check_inline_production_edit_gate(target_file, cwd, state, state_file, now=now)
+            if not ok_tier:
+                return False, tier_reason
 
         _finalize_and_save_state(state, state_file, name, args)
         return True, ""
@@ -4051,8 +4695,8 @@ def escape_double_quoted_cli_prose(cmd: str) -> str:
     return "".join(out)
 
 
-def check_batching(cmd: str) -> tuple[bool, str]:
-    return check_tool_use("run_command", {"CommandLine": cmd})
+def check_batching(cmd: str, turn_type: str | None = None) -> tuple[bool, str]:
+    return check_tool_use("run_command", {"CommandLine": cmd}, turn_type=turn_type)
 
 
 def is_single_inspection(cmd: str) -> bool:
