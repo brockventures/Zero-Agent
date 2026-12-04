@@ -13,7 +13,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Iterable, Iterator, Mapping
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from email.utils import parseaddr
 from pathlib import Path
 from typing import Any
@@ -27,8 +27,11 @@ from tools.brief.config import DEFAULT_MARKETING_PROTECTED_SENDERS, BriefConfig
 from tools.brief.queue import BriefQueue
 from tools.brief.tasks import (
     merge_personal_tasks_into_scan,
+    scan_dated_reminders,
     scan_personal_tasks,
     scan_tasks_for_daily_review,
+    scan_upcoming_birthdays,
+    scan_upcoming_renewals,
 )
 from tools.brief.watchers import (
     CALENDAR_API_BASE,
@@ -1455,11 +1458,374 @@ def enqueue_daily_review(
     return ev_id
 
 
+def dated_reminders_state_path(state_dir: Path | str) -> Path:
+    """Return the path to the atomic dated reminders state file inside `state_dir`."""
+    return Path(state_dir) / "dated_reminders_state.json"
+
+
+def _normalize_dated_reminders_state(raw_data: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "last_run_date": "",
+        "fired_ids": [],
+    }
+    if not isinstance(raw_data, Mapping):
+        return base
+    last_run_date = str(raw_data.get("last_run_date") or "").strip()
+    seen: set[str] = set()
+    fired_ids: list[str] = []
+    for item in raw_data.get("fired_ids") or ():
+        cleaned = str(item or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            fired_ids.append(cleaned)
+    return {
+        "last_run_date": last_run_date,
+        "fired_ids": fired_ids,
+    }
+
+
+def _read_dated_reminders_state_unlocked(
+    state_path: Path,
+    reminders_path: Path | None = None,
+) -> dict[str, Any]:
+    if state_path.is_file():
+        try:
+            raw = state_path.read_text(encoding="utf-8").strip()
+            if raw:
+                return _normalize_dated_reminders_state(json.loads(raw))
+        except (OSError, json.JSONDecodeError, ValueError):
+            return _normalize_dated_reminders_state(None)
+
+    if reminders_path is not None:
+        legacy_fired_path = reminders_path.with_name("dated_reminders_fired.json")
+        if legacy_fired_path.is_file():
+            try:
+                legacy_raw = json.loads(legacy_fired_path.read_text(encoding="utf-8"))
+                if isinstance(legacy_raw, list):
+                    return _normalize_dated_reminders_state({"fired_ids": legacy_raw})
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+    return _normalize_dated_reminders_state(None)
+
+
+def load_dated_reminders_state(
+    state_dir: Path | str,
+    *,
+    reminders_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Load fired dated-reminder IDs atomically from `state_dir/dated_reminders_state.json`."""
+    resolved_dir = Path(state_dir)
+    path = dated_reminders_state_path(resolved_dir)
+    rem_path = Path(reminders_path) if reminders_path is not None else None
+    if not path.is_file() and (rem_path is None or not rem_path.with_name("dated_reminders_fired.json").is_file()):
+        return _normalize_dated_reminders_state(None)
+    with _state_file_lock(resolved_dir, ".dated_reminders_state.lock"):
+        return _read_dated_reminders_state_unlocked(path, rem_path)
+
+
+def enqueue_dated_reminders(
+    queue: BriefQueue,
+    now: float | datetime | None = None,
+    *,
+    tz_name: str = "America/Los_Angeles",
+    reminders_path: Path | str | None = None,
+    state_dir: Path | str | None = None,
+    config: BriefConfig | None = None,
+    skip_if_empty: bool = True,
+) -> int | None:
+    """Enqueue due dated reminders from `reminders.json` idempotently (zero LLM calls)."""
+    effective_tz = tz_name or (getattr(config, "timezone", None) or "America/Los_Angeles")
+    dt = _resolve_pt_datetime(now, tz_name=effective_tz)
+    date_str = dt.strftime("%Y-%m-%d")
+    ts = dt.timestamp()
+
+    raw_reminders_path = (
+        reminders_path
+        if reminders_path is not None
+        else (getattr(config, "reminders_path", None) if config is not None else None)
+    )
+    if raw_reminders_path is None:
+        return None
+    resolved_reminders_path = Path(raw_reminders_path)
+    if not resolved_reminders_path.is_file():
+        return None
+
+    raw_state_dir = (
+        state_dir
+        if state_dir is not None
+        else (getattr(config, "state_dir", None) if config is not None else None)
+    )
+    resolved_state_dir = Path(raw_state_dir) if raw_state_dir is not None else None
+
+    fired_ids: list[str] = []
+    if resolved_state_dir is not None:
+        state = load_dated_reminders_state(
+            resolved_state_dir,
+            reminders_path=resolved_reminders_path,
+        )
+        fired_ids = list(state.get("fired_ids") or ())
+    else:
+        legacy_fired_path = resolved_reminders_path.with_name("dated_reminders_fired.json")
+        if legacy_fired_path.is_file():
+            try:
+                legacy_raw = json.loads(legacy_fired_path.read_text(encoding="utf-8"))
+                if isinstance(legacy_raw, list):
+                    fired_ids = [str(item).strip() for item in legacy_raw if str(item).strip()]
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+
+    due_reminders = scan_dated_reminders(
+        resolved_reminders_path,
+        now=ts,
+        tz_name=effective_tz,
+        fired_ids=fired_ids,
+    )
+    if skip_if_empty and not due_reminders:
+        return None
+
+    payload_dict: dict[str, Any] = {
+        "type": "dated_reminders",
+        "date": date_str,
+        "triggered_at_pt": f"{dt.strftime('%Y-%m-%d %H:%M')} PT",
+        "count": len(due_reminders),
+        "reminders": due_reminders,
+    }
+    payload = json.dumps(payload_dict, sort_keys=True)
+    ev_id = queue.enqueue_event(
+        source="timer",
+        key="dated-reminders",
+        target_tag="timer/dated-reminders",
+        external_id=f"dated-reminders-{date_str}",
+        sender="brief-timer",
+        body=payload,
+        received_at=ts,
+    )
+    if ev_id is not None and due_reminders and resolved_state_dir is not None:
+        path = dated_reminders_state_path(resolved_state_dir)
+        with _state_file_lock(resolved_state_dir, ".dated_reminders_state.lock"):
+            current = _read_dated_reminders_state_unlocked(path, resolved_reminders_path)
+            existing = set(current["fired_ids"])
+            updated = list(current["fired_ids"])
+            for rem in due_reminders:
+                rem_id = str(rem.get("id") or "").strip()
+                if rem_id and rem_id not in existing:
+                    existing.add(rem_id)
+                    updated.append(rem_id)
+            current["fired_ids"] = updated
+            current["last_run_date"] = date_str
+            current["updated_at"] = ts
+            current["updated_at_pt"] = _format_pt_timestamp(ts, tz_name=effective_tz)
+            _atomic_write_rollup_json(path, current)
+    return ev_id
+
+
+_ANNIVERSARY_KEYWORDS = ("anniversary", "gotcha day", "wedding")
+
+
+def _extract_calendar_anniversaries(
+    calendar_lookahead: Mapping[str, Any] | None,
+    *,
+    start_date: date,
+    end_date: date,
+) -> list[dict[str, Any]]:
+    if not isinstance(calendar_lookahead, Mapping):
+        return []
+    events = calendar_lookahead.get("events") or ()
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for ev in events:
+        if not isinstance(ev, Mapping):
+            continue
+        summary = " ".join(str(ev.get("summary") or "").split()).strip()
+        if not summary:
+            continue
+        low = summary.lower()
+        if not any(kw in low for kw in _ANNIVERSARY_KEYWORDS):
+            continue
+        raw_start = str(ev.get("start") or "").strip()
+        if len(raw_start) < 10:
+            continue
+        try:
+            ev_date = date.fromisoformat(raw_start[:10])
+        except ValueError:
+            continue
+        if not (start_date <= ev_date <= end_date):
+            continue
+        date_iso = ev_date.isoformat()
+        dedup_key = (date_iso, low)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        items.append(
+            {
+                "date": date_iso,
+                "kind": "anniversary",
+                "name": summary,
+                "label": summary,
+                "source": "calendar",
+            }
+        )
+    return items
+
+
+def enqueue_weekly_proactive_digest(
+    queue: BriefQueue,
+    now: float | datetime | None = None,
+    *,
+    tz_name: str = "America/Los_Angeles",
+    config: BriefConfig | None = None,
+    calendar_client: Any | None = None,
+    reminders_path: Path | str | None = None,
+    birthdays_csv_path: Path | str | None = None,
+    friends_csv_path: Path | str | None = None,
+    lookahead_days: int | None = None,
+    renewal_days: int | None = None,
+    skip_if_empty: bool = True,
+) -> int | None:
+    """Enqueue the Sunday 20:00 PT weekly household radar idempotently (zero LLM calls)."""
+    effective_tz = tz_name or (getattr(config, "timezone", None) or "America/Los_Angeles")
+    dt = _resolve_pt_datetime(now, tz_name=effective_tz)
+    date_str = dt.strftime("%Y-%m-%d")
+    ts = dt.timestamp()
+    iso_year, iso_week, _ = dt.isocalendar()
+    week_id = f"{iso_year}-W{iso_week:02d}"
+
+    eff_lookahead_days = max(
+        1,
+        int(
+            lookahead_days
+            if lookahead_days is not None
+            else getattr(config, "weekly_digest_lookahead_days", 7)
+        ),
+    )
+    eff_renewal_days = max(
+        1,
+        int(
+            renewal_days
+            if renewal_days is not None
+            else getattr(config, "weekly_digest_renewal_days", 30)
+        ),
+    )
+
+    calendar_lookahead = fetch_calendar_lookahead(
+        now_ts=ts,
+        tz_name=effective_tz,
+        horizon_hours=eff_lookahead_days * 24,
+        config=config,
+        calendar_client=calendar_client,
+    )
+
+    resolved_reminders_path = (
+        reminders_path
+        if reminders_path is not None
+        else (getattr(config, "reminders_path", None) if config is not None else None)
+    )
+    resolved_state_dir = getattr(config, "state_dir", None) if config is not None else None
+    fired_ids: list[str] = []
+    if resolved_state_dir is not None and resolved_reminders_path is not None:
+        fired_ids = list(
+            load_dated_reminders_state(
+                resolved_state_dir,
+                reminders_path=resolved_reminders_path,
+            ).get("fired_ids")
+            or ()
+        )
+    upcoming_renewals = scan_upcoming_renewals(
+        resolved_reminders_path,
+        now=ts,
+        days=eff_renewal_days,
+        tz_name=effective_tz,
+        fired_ids=fired_ids,
+    )
+
+    resolved_birthdays_csv = (
+        birthdays_csv_path
+        if birthdays_csv_path is not None
+        else (getattr(config, "birthdays_csv_path", None) if config is not None else None)
+    )
+    resolved_friends_csv = (
+        friends_csv_path
+        if friends_csv_path is not None
+        else (getattr(config, "friends_csv_path", None) if config is not None else None)
+    )
+    birthday_items = scan_upcoming_birthdays(
+        birthdays_csv_path=resolved_birthdays_csv,
+        friends_csv_path=resolved_friends_csv,
+        now=ts,
+        days=eff_renewal_days,
+        tz_name=effective_tz,
+    )
+
+    anniversary_lookahead = (
+        calendar_lookahead
+        if eff_renewal_days <= eff_lookahead_days and calendar_lookahead is not None
+        else fetch_calendar_lookahead(
+            now_ts=ts,
+            tz_name=effective_tz,
+            horizon_hours=eff_renewal_days * 24,
+            config=config,
+            calendar_client=calendar_client,
+        )
+    )
+    start_date = dt.date()
+    end_date = start_date + timedelta(days=eff_renewal_days)
+    anniversary_items = _extract_calendar_anniversaries(
+        anniversary_lookahead,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+    combined_milestones: list[dict[str, Any]] = []
+    seen_milestones: set[tuple[str, str]] = set()
+    for entry in (*birthday_items, *anniversary_items):
+        key = (str(entry.get("date") or ""), str(entry.get("label") or "").lower())
+        if key not in seen_milestones:
+            seen_milestones.add(key)
+            combined_milestones.append(entry)
+    combined_milestones.sort(key=lambda item: (str(item.get("date") or ""), str(item.get("label") or "").lower()))
+
+    cal_events = list((calendar_lookahead or {}).get("events") or [])
+    if skip_if_empty and not cal_events and not upcoming_renewals and not combined_milestones:
+        return None
+
+    payload_dict: dict[str, Any] = {
+        "type": "weekly_proactive_digest",
+        "date": date_str,
+        "week_id": week_id,
+        "triggered_at_pt": f"{dt.strftime('%Y-%m-%d %H:%M')} PT",
+        "lookahead_days": eff_lookahead_days,
+        "renewal_days": eff_renewal_days,
+        "upcoming_renewals": upcoming_renewals,
+        "upcoming_birthdays_and_anniversaries": combined_milestones,
+    }
+    if calendar_lookahead is not None:
+        payload_dict["calendar_lookahead"] = calendar_lookahead
+
+    payload = json.dumps(payload_dict, sort_keys=True)
+    return queue.enqueue_event(
+        source="timer",
+        key="weekly-proactive-digest",
+        target_tag="timer/weekly-proactive-digest",
+        external_id=f"weekly-proactive-digest-{week_id}",
+        sender="brief-timer",
+        body=payload,
+        received_at=ts,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Enqueue scheduled BRIEF timer events.")
     parser.add_argument(
         "kind",
-        choices=("morning-brief", "daily-review", "evening-radar", "marketing-sweep", "both"),
+        choices=(
+            "morning-brief",
+            "daily-review",
+            "evening-radar",
+            "marketing-sweep",
+            "dated-reminders",
+            "weekly-proactive-digest",
+            "both",
+        ),
         help="Which timer event to enqueue.",
     )
     parser.add_argument("--config", type=Path, default=None, help="Optional BriefConfig TOML path.")
@@ -1523,6 +1889,20 @@ def main(argv: list[str] | None = None) -> int:
             tz_name=cfg.timezone,
             config=cfg,
             force=bool(args.force),
+        )
+    if args.kind == "dated-reminders":
+        enqueued["dated_reminders"] = enqueue_dated_reminders(
+            queue,
+            now=now_ts,
+            tz_name=cfg.timezone,
+            config=cfg,
+        )
+    if args.kind == "weekly-proactive-digest":
+        enqueued["weekly_proactive_digest"] = enqueue_weekly_proactive_digest(
+            queue,
+            now=now_ts,
+            tz_name=cfg.timezone,
+            config=cfg,
         )
 
     print(json.dumps(enqueued, sort_keys=True))

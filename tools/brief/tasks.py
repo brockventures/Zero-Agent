@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
+import logging
 import os
 import re
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,8 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from tools.brief.config import BriefConfig
+
+logger = logging.getLogger(__name__)
 
 _TASK_SLUG_RE = re.compile(r"^[0-9]{8}-[a-z0-9][a-z0-9-]{1,62}$")
 VALID_TASK_STATUSES: tuple[str, ...] = ("open", "blocked", "done", "canceled")
@@ -862,6 +866,277 @@ def scan_tasks_for_daily_review(
         )
         return merge_personal_tasks_into_scan(base_scan, personal_scan)
     return base_scan
+
+
+_REMINDER_CLOSED_STATUSES = _PERSONAL_CLOSED_STATUSES | frozenset({"fired"})
+_CHILD_BIRTHDAY_RE = re.compile(r"(\b[A-Za-z\s]+?)\s*\((\d{2}-\d{2})\)")
+_CHILD_PREFIX_RE = re.compile(r"^(?:child|son|daughter|kid)\s+", re.IGNORECASE)
+
+
+def _load_reminders_json(reminders_path: Path | str | None) -> list[Mapping[str, Any]]:
+    if reminders_path is None:
+        return []
+    path = Path(reminders_path)
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        logger.warning("Failed reading reminders JSON at %s", path, exc_info=True)
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [entry for entry in raw if isinstance(entry, Mapping)]
+
+
+def scan_dated_reminders(
+    reminders_path: Path | str | None,
+    *,
+    now: float | None = None,
+    tz_name: str = "America/Los_Angeles",
+    fired_ids: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return due, unfired dated reminders from `reminders.json` (read-only)."""
+    entries = _load_reminders_json(reminders_path)
+    if not entries:
+        return []
+
+    today_date = _resolve_pt_datetime(now, tz_name=tz_name).date()
+    fired_set = {str(item).strip() for item in (fired_ids or ()) if str(item).strip()}
+
+    due_items: list[tuple[date, str, dict[str, Any]]] = []
+    seen_ids: set[str] = set()
+
+    for item in entries:
+        rem_id = str(item.get("id") or "").strip()
+        message = " ".join(str(item.get("message") or "").split()).strip()
+        if not rem_id or not message or rem_id in fired_set or rem_id in seen_ids:
+            continue
+        if item.get("fired") is True:
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        if status in _REMINDER_CLOSED_STATUSES:
+            continue
+
+        due_date = _parse_personal_due_date(item.get("due"), tz_name=tz_name)
+        if due_date is None or due_date > today_date:
+            continue
+
+        seen_ids.add(rem_id)
+        due_items.append(
+            (
+                due_date,
+                rem_id,
+                {
+                    "id": rem_id,
+                    "due": due_date.isoformat(),
+                    "message": message,
+                },
+            )
+        )
+
+    due_items.sort(key=lambda pair: (pair[0], pair[1]))
+    return [pair[2] for pair in due_items]
+
+
+def scan_upcoming_renewals(
+    reminders_path: Path | str | None,
+    *,
+    now: float | None = None,
+    days: int = 30,
+    tz_name: str = "America/Los_Angeles",
+    fired_ids: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return upcoming contract/subscription reminders within `[today, today + days]`."""
+    entries = _load_reminders_json(reminders_path)
+    if not entries:
+        return []
+
+    start_date = _resolve_pt_datetime(now, tz_name=tz_name).date()
+    end_date = start_date + timedelta(days=max(1, int(days)))
+    fired_set = {str(item).strip() for item in (fired_ids or ()) if str(item).strip()}
+
+    collected: list[tuple[date, str, dict[str, Any]]] = []
+    seen_msgs: set[str] = set()
+
+    for item in entries:
+        rem_id = str(item.get("id") or "").strip()
+        if rem_id and rem_id in fired_set:
+            continue
+        if item.get("fired") is True:
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        if status in _REMINDER_CLOSED_STATUSES:
+            continue
+
+        due_date = _parse_personal_due_date(item.get("due"), tz_name=tz_name)
+        if due_date is None or not (start_date <= due_date <= end_date):
+            continue
+
+        raw_msg = str(item.get("message") or "")
+        first_line = raw_msg.splitlines()[0].strip() if raw_msg.strip() else ""
+        clean_msg = " ".join(first_line.split()).strip()
+        if not clean_msg:
+            continue
+
+        dedup_key = clean_msg.lower()
+        if dedup_key in seen_msgs:
+            continue
+        seen_msgs.add(dedup_key)
+
+        collected.append(
+            (
+                due_date,
+                rem_id,
+                {
+                    "id": rem_id,
+                    "due": due_date.isoformat(),
+                    "message": clean_msg,
+                },
+            )
+        )
+
+    collected.sort(key=lambda pair: (pair[0], pair[1], pair[2]["message"].lower()))
+    return [pair[2] for pair in collected]
+
+
+def _parse_month_day(raw_bday: Any) -> tuple[int, int] | None:
+    raw = str(raw_bday or "").strip()
+    if not raw or raw.startswith("Expected"):
+        return None
+    if raw.startswith("--"):
+        md = raw[2:]
+    elif len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
+        md = raw[5:]
+    elif len(raw) == 5 and raw[2] == "-":
+        md = raw
+    else:
+        return None
+
+    parts = md.split("-")
+    if len(parts) != 2:
+        return None
+    try:
+        month, day = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return None
+    return (month, day)
+
+
+def _next_annual_occurrence(
+    month: int,
+    day: int,
+    start_date: date,
+    end_date: date,
+) -> date | None:
+    for year in (start_date.year, start_date.year + 1):
+        try:
+            candidate = date(year, month, day)
+        except ValueError:
+            continue
+        if start_date <= candidate <= end_date:
+            return candidate
+    return None
+
+
+def scan_upcoming_birthdays(
+    *,
+    birthdays_csv_path: Path | str | None = None,
+    friends_csv_path: Path | str | None = None,
+    now: float | None = None,
+    days: int = 30,
+    tz_name: str = "America/Los_Angeles",
+) -> list[dict[str, Any]]:
+    """Scan contacts and friends CSV files for upcoming birthdays within `days`."""
+    start_date = _resolve_pt_datetime(now, tz_name=tz_name).date()
+    end_date = start_date + timedelta(days=max(1, int(days)))
+
+    items: list[tuple[date, str, dict[str, Any]]] = []
+    seen_keys: set[tuple[date, str]] = set()
+
+    def _add_birthday(target_date: date, name: str, label: str, source: str) -> None:
+        key = (target_date, name.lower())
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        items.append(
+            (
+                target_date,
+                label.lower(),
+                {
+                    "date": target_date.isoformat(),
+                    "kind": "birthday",
+                    "name": name,
+                    "label": label,
+                    "source": source,
+                },
+            )
+        )
+
+    if birthdays_csv_path is not None:
+        contacts_path = Path(birthdays_csv_path)
+        if contacts_path.is_file():
+            try:
+                with contacts_path.open("r", encoding="utf-8", newline="") as handle:
+                    for row in csv.DictReader(handle):
+                        name = " ".join(str(row.get("Name") or "").split()).strip()
+                        md = _parse_month_day(row.get("Birthday"))
+                        if not name or md is None:
+                            continue
+                        occ = _next_annual_occurrence(md[0], md[1], start_date, end_date)
+                        if occ is not None:
+                            _add_birthday(occ, name, f"{name}'s Birthday", "contacts_csv")
+            except (OSError, csv.Error, ValueError):
+                logger.warning("Failed reading birthdays CSV at %s", contacts_path, exc_info=True)
+
+    if friends_csv_path is not None:
+        friends_path = Path(friends_csv_path)
+        if friends_path.is_file():
+            try:
+                with friends_path.open("r", encoding="utf-8", newline="") as handle:
+                    for row in csv.DictReader(handle):
+                        name = " ".join(str(row.get("Name") or "").split()).strip()
+                        if not name:
+                            continue
+                        md = _parse_month_day(row.get("Birthday"))
+                        if md is not None:
+                            occ = _next_annual_occurrence(md[0], md[1], start_date, end_date)
+                            if occ is not None:
+                                _add_birthday(occ, name, f"{name}'s Birthday", "friends_csv")
+
+                        notes = str(row.get("Notes & Connections") or "").strip()
+                        if notes:
+                            for raw_child, raw_child_md in _CHILD_BIRTHDAY_RE.findall(notes):
+                                child_md = _parse_month_day(raw_child_md)
+                                if child_md is None:
+                                    continue
+                                child_occ = _next_annual_occurrence(
+                                    child_md[0],
+                                    child_md[1],
+                                    start_date,
+                                    end_date,
+                                )
+                                if child_occ is None:
+                                    continue
+                                child_name = _CHILD_PREFIX_RE.sub(
+                                    "",
+                                    " ".join(raw_child.split()).strip(),
+                                ).strip()
+                                if not child_name:
+                                    continue
+                                _add_birthday(
+                                    child_occ,
+                                    child_name,
+                                    f"{child_name}'s Birthday ({name}'s family)",
+                                    "friends_csv",
+                                )
+            except (OSError, csv.Error, ValueError):
+                logger.warning("Failed reading friends CSV at %s", friends_path, exc_info=True)
+
+    items.sort(key=lambda pair: (pair[0], pair[1]))
+    return [pair[2] for pair in items]
 
 
 def _resolve_cli_task_dir(args: argparse.Namespace) -> tuple[Path, BriefConfig]:

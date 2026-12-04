@@ -14,6 +14,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tools.brief.config import BriefConfig
+from tools.brief.queue import BriefQueue
 from tools.brief.tasks import (
     _TASK_SLUG_RE,
     create_or_update_task_handoff,
@@ -22,12 +24,21 @@ from tools.brief.tasks import (
     parse_task_file,
     render_task_file,
     resolve_task_path,
+    scan_dated_reminders,
     scan_personal_tasks,
     scan_tasks_for_daily_review,
+    scan_upcoming_birthdays,
+    scan_upcoming_renewals,
     validate_task_slug,
 )
 from tools.brief.tasks import (
     main as tasks_cli_main,
+)
+from tools.brief.timer_runner import (
+    dated_reminders_state_path,
+    enqueue_dated_reminders,
+    enqueue_weekly_proactive_digest,
+    load_dated_reminders_state,
 )
 
 PT = ZoneInfo("America/Los_Angeles")
@@ -496,3 +507,295 @@ def test_scan_tasks_for_daily_review_merges_personal_tasks_and_cli(
     assert cli_out["open_personal_count"] == 2
     assert len(cli_out["actionable_tasks"]) == 3
     assert parse_task_file(task_dir / "20261124-follow-up-item.md")["nudge_count"] == 1
+
+
+def test_scan_dated_reminders_renewals_and_birthdays(tmp_path: Path) -> None:
+    now_ts = _pt_epoch(2026, 12, 15, 9, 0)
+
+    assert scan_dated_reminders(None, now=now_ts) == []
+    assert scan_dated_reminders(tmp_path / "missing.json", now=now_ts) == []
+    assert scan_upcoming_renewals(tmp_path / "missing.json", now=now_ts) == []
+    assert scan_upcoming_birthdays(now=now_ts) == []
+
+    reminders_path = tmp_path / "reminders.json"
+    reminders_path.write_text(
+        json.dumps(
+            [
+                {"id": "past-due", "due": "2026-12-10", "message": "Inspect furnace filter"},
+                {"id": "due-today", "due": "2026-12-15", "message": "Renew domain registration"},
+                {"id": "already-fired", "due": "2026-12-01", "message": "Old item"},
+                {"id": "closed-item", "due": "2026-12-15", "message": "Done item", "status": "completed"},
+                {"id": "renewal-10d", "due": "2026-12-25", "message": "Cloud backup subscription renewal"},
+                {"id": "renewal-dup", "due": "2026-12-26", "message": "Cloud backup subscription renewal"},
+                {"id": "renewal-30d", "due": "2027-01-14", "message": "Annual club membership renewal"},
+                {"id": "beyond-30d", "due": "2027-01-20", "message": "Far future renewal"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    due = scan_dated_reminders(reminders_path, now=now_ts, fired_ids={"already-fired"})
+    assert [r["id"] for r in due] == ["past-due", "due-today"]
+
+    renewals = scan_upcoming_renewals(reminders_path, now=now_ts, days=30)
+    assert [r["id"] for r in renewals] == ["due-today", "renewal-10d", "renewal-30d"]
+
+    contacts_csv = tmp_path / "birthdays.csv"
+    contacts_csv.write_text(
+        "Name,Birthday\n"
+        "Alice Example,--12-20\n"
+        "Bob Example,1988-01-05\n"
+        "Leap Example,1992-02-29\n"
+        "Skip Example,Expected in spring\n",
+        encoding="utf-8",
+    )
+    friends_csv = tmp_path / "friends.csv"
+    friends_csv.write_text(
+        "Name,Birthday,Notes & Connections\n"
+        "Alice Example,12-20,Partner: Pat\n"
+        "Carol Example,01-10,Child Sam (12-28)\n",
+        encoding="utf-8",
+    )
+
+    bdays = scan_upcoming_birthdays(
+        birthdays_csv_path=contacts_csv,
+        friends_csv_path=friends_csv,
+        now=now_ts,
+        days=30,
+    )
+    assert [(b["date"], b["label"]) for b in bdays] == [
+        ("2026-12-20", "Alice Example's Birthday"),
+        ("2026-12-28", "Sam's Birthday (Carol Example's family)"),
+        ("2027-01-05", "Bob Example's Birthday"),
+        ("2027-01-10", "Carol Example's Birthday"),
+    ]
+
+
+def test_enqueue_dated_reminders_state_and_idempotency(tmp_path: Path) -> None:
+    cfg = BriefConfig(
+        allowlisted_emails=["owner@example.com"],
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        prompts_dir=REPO_ROOT / "prompts" / "brief",
+    )
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+
+    # 1. Missing reminders_path degrades cleanly.
+    day1_ts = _pt_epoch(2026, 12, 3, 9, 0)
+    assert enqueue_dated_reminders(queue, now=day1_ts, config=cfg) is None
+
+    reminders_path = tmp_path / "reminders.json"
+    reminders_payload = [
+        {"id": "legacy-done", "due": "2026-11-01", "message": "Already fired in legacy"},
+        {"id": "rem-day1", "due": "2026-12-03", "message": "Check water filter"},
+        {"id": "rem-day2", "due": "2026-12-04", "message": "Call service provider"},
+    ]
+    reminders_text = json.dumps(reminders_payload)
+    reminders_path.write_text(reminders_text, encoding="utf-8")
+
+    # Seeded legacy fired file is respected read-only and never mutated.
+    legacy_fired = tmp_path / "dated_reminders_fired.json"
+    legacy_fired.write_text(json.dumps(["legacy-done"]), encoding="utf-8")
+
+    ev1 = enqueue_dated_reminders(
+        queue,
+        now=day1_ts,
+        reminders_path=reminders_path,
+        config=cfg,
+    )
+    assert ev1 is not None
+
+    with queue._tx() as conn:
+        row1 = conn.execute(
+            "SELECT source, key, target_tag, external_id, sender, body FROM events WHERE id = ?",
+            (ev1,),
+        ).fetchone()
+    assert row1 is not None
+    assert row1["source"] == "timer"
+    assert row1["key"] == "dated-reminders"
+    assert row1["target_tag"] == "timer/dated-reminders"
+    assert row1["external_id"] == "dated-reminders-2026-12-03"
+    assert row1["sender"] == "brief-timer"
+    body1 = json.loads(row1["body"])
+    assert body1["type"] == "dated_reminders"
+    assert body1["count"] == 1
+    assert [r["id"] for r in body1["reminders"]] == ["rem-day1"]
+
+    # Source files were never mutated.
+    assert reminders_path.read_text(encoding="utf-8") == reminders_text
+    assert json.loads(legacy_fired.read_text(encoding="utf-8")) == ["legacy-done"]
+
+    state = load_dated_reminders_state(cfg.state_dir, reminders_path=reminders_path)
+    assert dated_reminders_state_path(cfg.state_dir).is_file()
+    assert set(state["fired_ids"]) == {"legacy-done", "rem-day1"}
+
+    # Same-day repeat is skipped / deduplicated.
+    assert (
+        enqueue_dated_reminders(
+            queue,
+            now=_pt_epoch(2026, 12, 3, 12, 0),
+            reminders_path=reminders_path,
+            config=cfg,
+        )
+        is None
+    )
+
+    # Next day fires only newly due rem-day2, not rem-day1.
+    day2_ts = _pt_epoch(2026, 12, 4, 9, 0)
+    ev2 = enqueue_dated_reminders(
+        queue,
+        now=day2_ts,
+        reminders_path=reminders_path,
+        config=cfg,
+    )
+    assert ev2 is not None
+    with queue._tx() as conn:
+        body2 = json.loads(
+            conn.execute("SELECT body FROM events WHERE id = ?", (ev2,)).fetchone()["body"]
+        )
+    assert [r["id"] for r in body2["reminders"]] == ["rem-day2"]
+
+    # Day 3 with nothing due returns None cleanly.
+    assert (
+        enqueue_dated_reminders(
+            queue,
+            now=_pt_epoch(2026, 12, 5, 9, 0),
+            reminders_path=reminders_path,
+            config=cfg,
+        )
+        is None
+    )
+
+
+def test_enqueue_weekly_proactive_digest_sources_and_degradation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.request
+    from typing import Any
+
+    from tools.brief.watchers import CALENDAR_API_BASE
+
+    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Offline weekly digest test must not call urlopen")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_urlopen)
+
+    cfg = BriefConfig(
+        allowlisted_emails=["owner@example.com"],
+        readonly_token_path=tmp_path / "missing_ro.json",
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        prompts_dir=REPO_ROOT / "prompts" / "brief",
+    )
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+
+    sunday_ts = _pt_epoch(2026, 12, 6, 20, 0)
+
+    # 1. All sources absent/empty -> returns None cleanly.
+    assert enqueue_weekly_proactive_digest(queue, now=sunday_ts, config=cfg) is None
+
+    # 2. Failing calendar client still degrades gracefully when renewals/birthdays exist.
+    reminders_path = tmp_path / "reminders.json"
+    reminders_path.write_text(
+        json.dumps(
+            [
+                {"id": "ren-1", "due": "2026-12-20", "message": "Streaming subscription renewal"},
+                {"id": "ren-late", "due": "2027-02-01", "message": "Too far ahead"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    birthdays_csv = tmp_path / "birthdays.csv"
+    birthdays_csv.write_text("Name,Birthday\nDana Example,12-12\n", encoding="utf-8")
+
+    class _FailingCalClient:
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            del url, params
+            raise RuntimeError("Calendar temporarily unavailable")
+
+    ev_partial = enqueue_weekly_proactive_digest(
+        queue,
+        now=sunday_ts,
+        config=cfg,
+        calendar_client=_FailingCalClient(),
+        reminders_path=reminders_path,
+        birthdays_csv_path=birthdays_csv,
+    )
+    assert ev_partial is not None
+    with queue._tx() as conn:
+        row_p = conn.execute(
+            "SELECT target_tag, external_id, body FROM events WHERE id = ?",
+            (ev_partial,),
+        ).fetchone()
+    assert row_p is not None
+    assert row_p["target_tag"] == "timer/weekly-proactive-digest"
+    assert row_p["external_id"] == "weekly-proactive-digest-2026-W49"
+    payload_p = json.loads(row_p["body"])
+    assert payload_p["type"] == "weekly_proactive_digest"
+    assert payload_p["week_id"] == "2026-W49"
+    assert [r["id"] for r in payload_p["upcoming_renewals"]] == ["ren-1"]
+    assert [b["label"] for b in payload_p["upcoming_birthdays_and_anniversaries"]] == [
+        "Dana Example's Birthday"
+    ]
+    assert "calendar_lookahead" not in payload_p
+
+    # 3. Same ISO week is idempotent.
+    assert (
+        enqueue_weekly_proactive_digest(
+            queue,
+            now=_pt_epoch(2026, 12, 6, 21, 30),
+            config=cfg,
+            reminders_path=reminders_path,
+            birthdays_csv_path=birthdays_csv,
+        )
+        is None
+    )
+
+    # 4. Next Sunday combines 7-day calendar, 30-day renewals, CSV birthdays, and calendar anniversaries.
+    class _FakeCalClient:
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            assert url.startswith(CALENDAR_API_BASE)
+            time_max = str((params or {}).get("timeMax") or "")
+            items = [
+                {
+                    "id": "cal-week-1",
+                    "summary": "Dentist Appointment",
+                    "start": {"dateTime": "2026-12-15T10:00:00-08:00"},
+                    "end": {"dateTime": "2026-12-15T11:00:00-08:00"},
+                }
+            ]
+            # Day 22 anniversary only appears in 30-day horizon query.
+            if "2027-01" in time_max:
+                items.append(
+                    {
+                        "id": "cal-anniv-1",
+                        "summary": "Wedding Anniversary",
+                        "start": {"date": "2027-01-04"},
+                        "end": {"date": "2027-01-05"},
+                    }
+                )
+            return {"items": items}
+
+    next_sunday_ts = _pt_epoch(2026, 12, 13, 20, 0)
+    ev_full = enqueue_weekly_proactive_digest(
+        queue,
+        now=next_sunday_ts,
+        config=cfg,
+        calendar_client=_FakeCalClient(),
+        reminders_path=reminders_path,
+        birthdays_csv_path=birthdays_csv,
+    )
+    assert ev_full is not None
+    with queue._tx() as conn:
+        row_f = conn.execute("SELECT external_id, body FROM events WHERE id = ?", (ev_full,)).fetchone()
+    assert row_f is not None
+    assert row_f["external_id"] == "weekly-proactive-digest-2026-W50"
+    payload_f = json.loads(row_f["body"])
+    assert payload_f["calendar_lookahead"]["event_count"] == 1
+    assert payload_f["calendar_lookahead"]["events"][0]["summary"] == "Dentist Appointment"
+    assert [m["label"] for m in payload_f["upcoming_birthdays_and_anniversaries"]] == [
+        "Wedding Anniversary"
+    ]

@@ -43,9 +43,11 @@ from tools.brief.queue import BriefQueue
 from tools.brief.router import BriefRouter
 from tools.brief.timer_runner import (
     enqueue_daily_review,
+    enqueue_dated_reminders,
     enqueue_evening_radar,
     enqueue_marketing_sweep,
     enqueue_morning_brief,
+    enqueue_weekly_proactive_digest,
 )
 from tools.brief.watchdog import (
     _atomic_write_json,
@@ -356,8 +358,17 @@ def classify_brief_category(
 
     if (
         clean_tag == "internal/review"
-        or clean_tag.startswith(("internal/review/", "timer/evening-radar"))
-        or str(ev.get("type") or "").strip().lower() in {"evening_radar", "daily_review"}
+        or clean_tag.startswith(
+            (
+                "internal/review/",
+                "timer/evening-radar",
+                "timer/dated-reminders",
+                "timer/weekly-proactive-digest",
+            )
+        )
+        or external_id.startswith(("dated-reminders-", "weekly-proactive-digest-"))
+        or str(ev.get("type") or "").strip().lower()
+        in {"evening_radar", "daily_review", "dated_reminders", "weekly_proactive_digest"}
     ):
         return ("Tasks & Radar", BRIEF_EMBED_COLORS["Tasks & Radar"])
 
@@ -1276,9 +1287,11 @@ class BriefDaemonRunner:
         self._last_router_at: float | None = None
         self._last_watchdog_at: float | None = None
         self._last_morning_brief_date: str | None = None
+        self._last_dated_reminders_date: str | None = None
         self._last_daily_review_date: str | None = None
         self._last_evening_radar_date: str | None = None
         self._last_marketing_sweep_date: str | None = None
+        self._last_weekly_digest_date: str | None = None
 
     @staticmethod
     def _is_due(last_run: float | None, interval_seconds: float, now_ts: float) -> bool:
@@ -1316,6 +1329,27 @@ class BriefDaemonRunner:
                 enqueued["morning_brief"] = ev_id
             except Exception:
                 logger.exception("BRIEF daemon morning_brief enqueue error")
+
+        reminders_path = getattr(self.config, "reminders_path", None)
+        if (
+            bool(getattr(self.config, "enable_dated_reminders", True))
+            and reminders_path is not None
+            and dt.hour >= int(getattr(self.config, "dated_reminders_hour_pt", 9))
+            and self._last_dated_reminders_date != date_str
+        ):
+            try:
+                ev_id = enqueue_dated_reminders(
+                    self.queue,
+                    now=now_ts,
+                    tz_name=self.config.timezone,
+                    reminders_path=reminders_path,
+                    state_dir=self.config.state_dir,
+                    config=self.config,
+                )
+                self._last_dated_reminders_date = date_str
+                enqueued["dated_reminders"] = ev_id
+            except Exception:
+                logger.exception("BRIEF daemon dated_reminders enqueue error")
 
         if (
             self.config.enable_evening_radar
@@ -1377,6 +1411,30 @@ class BriefDaemonRunner:
                 enqueued["marketing_sweep"] = ev_id
             except Exception:
                 logger.exception("BRIEF daemon marketing_sweep enqueue error")
+
+        if (
+            bool(getattr(self.config, "enable_weekly_digest", True))
+            and dt.weekday() == int(getattr(self.config, "weekly_digest_weekday", 6))
+            and dt.hour >= int(getattr(self.config, "weekly_digest_hour_pt", 20))
+            and self._last_weekly_digest_date != date_str
+        ):
+            try:
+                ev_id = enqueue_weekly_proactive_digest(
+                    self.queue,
+                    now=now_ts,
+                    tz_name=self.config.timezone,
+                    config=self.config,
+                    calendar_client=cal_client,
+                    reminders_path=reminders_path,
+                    birthdays_csv_path=getattr(self.config, "birthdays_csv_path", None),
+                    friends_csv_path=getattr(self.config, "friends_csv_path", None),
+                    lookahead_days=int(getattr(self.config, "weekly_digest_lookahead_days", 7)),
+                    renewal_days=int(getattr(self.config, "weekly_digest_renewal_days", 30)),
+                )
+                self._last_weekly_digest_date = date_str
+                enqueued["weekly_proactive_digest"] = ev_id
+            except Exception:
+                logger.exception("BRIEF daemon weekly_proactive_digest enqueue error")
 
         return enqueued
 

@@ -2254,3 +2254,184 @@ def test_daemon_run_timers_nightly_triage_and_marketing_sweep_config_and_categor
     assert deliv["delivered"] is True
     assert len(sent) == 1
 
+
+def test_daemon_run_timers_dated_reminders_and_weekly_proactive_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.brief.watchers import CALENDAR_API_BASE
+
+    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Offline timer test must not call urllib.request.urlopen")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_urlopen)
+
+    reminders_path = tmp_path / "reminders.json"
+    reminders_path.write_text(
+        json.dumps(
+            [
+                {"id": "rem-sun", "due": "2026-12-06", "message": "Order furnace filters"},
+                {"id": "rem-renewal", "due": "2026-12-20", "message": "Annual software license renewal"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    birthdays_csv = tmp_path / "birthdays.csv"
+    birthdays_csv.write_text("Name,Birthday\nAlex Example,12-18\n", encoding="utf-8")
+
+    timers_toml = tmp_path / "timers.toml"
+    timers_toml.write_text(
+        "[timers]\n"
+        "enable_evening_radar = false\n"
+        "enable_marketing_sweep = false\n"
+        "enable_dated_reminders = true\n"
+        "dated_reminders_hour_pt = 9\n"
+        f'reminders_path = "{reminders_path}"\n'
+        "enable_weekly_digest = true\n"
+        "weekly_digest_hour_pt = 20\n"
+        "weekly_digest_weekday = 6\n"
+        "weekly_digest_lookahead_days = 7\n"
+        "weekly_digest_renewal_days = 30\n"
+        f'birthdays_csv_path = "{birthdays_csv}"\n',
+        encoding="utf-8",
+    )
+    cfg = BriefConfig.load(
+        config_path=timers_toml,
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert cfg.enable_dated_reminders is True
+    assert cfg.dated_reminders_hour_pt == 9
+    assert cfg.enable_weekly_digest is True
+    assert cfg.weekly_digest_hour_pt == 20
+    assert cfg.weekly_digest_weekday == 6
+    assert cfg.reminders_path == reminders_path
+    assert cfg.birthdays_csv_path == birthdays_csv
+
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+
+    class _FakeCalClient:
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            del params
+            assert url.startswith(CALENDAR_API_BASE)
+            return {
+                "items": [
+                    {
+                        "id": "ev-mon-1",
+                        "summary": "Parent Teacher Conference",
+                        "start": {"dateTime": "2026-12-07T10:00:00-08:00"},
+                        "end": {"dateTime": "2026-12-07T10:30:00-08:00"},
+                    }
+                ]
+            }
+
+    class _FakeCalWatcher:
+        def __init__(self, client: Any) -> None:
+            self.client = client
+
+        def poll_once(self) -> dict[str, Any]:
+            return {"status": "ok", "enqueued": 0}
+
+    class _NoopGmailWatcher:
+        def poll_once(self) -> dict[str, Any]:
+            return {"status": "ok", "enqueued": 0}
+
+    runner = BriefDaemonRunner(
+        cfg,
+        queue=queue,
+        gmail_watcher=_NoopGmailWatcher(),  # type: ignore[arg-type]
+        calendar_watcher=_FakeCalWatcher(_FakeCalClient()),  # type: ignore[arg-type]
+        router=BriefRouter(cfg, queue=queue, harness=DryRunHarness()),
+        delivery_gate=BriefDeliveryGate(cfg, post_fn=lambda _ch, _msg: True),
+        watchdog_fn=lambda _c, _q, **_kw: {"healthy": True},
+    )
+
+    # 1. Sunday 08:59 PT: dated_reminders not due until 09:00 PT.
+    early_sun = runner._run_timers(_pt_ts(2026, 12, 6, 8, 59))
+    assert "dated_reminders" not in early_sun
+    assert "weekly_proactive_digest" not in early_sun
+
+    # 2. Sunday 09:05 PT: dated_reminders enqueues once.
+    sun_0905 = runner._run_timers(_pt_ts(2026, 12, 6, 9, 5))
+    dr_ev_id = sun_0905["dated_reminders"]
+    assert dr_ev_id is not None
+    with queue._tx() as conn:
+        dr_row = conn.execute(
+            "SELECT target_tag, external_id, body FROM events WHERE id = ?",
+            (dr_ev_id,),
+        ).fetchone()
+    assert dr_row is not None
+    assert dr_row["target_tag"] == "timer/dated-reminders"
+    assert dr_row["external_id"] == "dated-reminders-2026-12-06"
+    dr_payload = json.loads(dr_row["body"])
+    assert [r["id"] for r in dr_payload["reminders"]] == ["rem-sun"]
+
+    # 3. Sunday 19:59 PT: weekly_proactive_digest not due until 20:00 PT; dated_reminders stays idempotent.
+    sun_1959 = runner._run_timers(_pt_ts(2026, 12, 6, 19, 59))
+    assert "weekly_proactive_digest" not in sun_1959
+    assert "dated_reminders" not in sun_1959
+
+    # 4. Sunday 20:05 PT (pre-22:00 quiet hours): weekly_proactive_digest fires once.
+    sun_2005_ts = _pt_ts(2026, 12, 6, 20, 5)
+    assert is_quiet_hours(cfg, sun_2005_ts) is False
+    sun_2005 = runner._run_timers(sun_2005_ts)
+    wd_ev_id = sun_2005["weekly_proactive_digest"]
+    assert wd_ev_id is not None
+    with queue._tx() as conn:
+        wd_row = conn.execute(
+            "SELECT target_tag, external_id, body FROM events WHERE id = ?",
+            (wd_ev_id,),
+        ).fetchone()
+    assert wd_row is not None
+    assert wd_row["target_tag"] == "timer/weekly-proactive-digest"
+    assert wd_row["external_id"] == "weekly-proactive-digest-2026-W49"
+    wd_payload = json.loads(wd_row["body"])
+    assert wd_payload["type"] == "weekly_proactive_digest"
+    assert wd_payload["calendar_lookahead"]["event_count"] == 1
+    assert [r["id"] for r in wd_payload["upcoming_renewals"]] == ["rem-renewal"]
+    assert [b["label"] for b in wd_payload["upcoming_birthdays_and_anniversaries"]] == [
+        "Alex Example's Birthday"
+    ]
+
+    # 5. Subsequent ticks & simulated restart in same week stay deduplicated.
+    assert runner._run_timers(_pt_ts(2026, 12, 6, 20, 30)) == {}
+    runner._last_dated_reminders_date = None
+    runner._last_weekly_digest_date = None
+    restart_res = runner._run_timers(_pt_ts(2026, 12, 6, 21, 0))
+    assert restart_res["dated_reminders"] is None
+    assert restart_res["weekly_proactive_digest"] is None
+
+    # 6. Monday 20:05 PT: weekly_proactive_digest does not run (weekday != 6); fired reminder stays skipped.
+    mon_res = runner._run_timers(_pt_ts(2026, 12, 7, 20, 5))
+    assert "weekly_proactive_digest" not in mon_res
+    assert mon_res["dated_reminders"] is None
+
+    # 7. Category classification and immediate pre-quiet-hours delivery.
+    assert classify_brief_category(
+        "Dated Reminder: Order furnace filters",
+        tag="timer/dated-reminders",
+        event={"type": "dated_reminders"},
+    ) == ("Tasks & Radar", BRIEF_EMBED_COLORS["Tasks & Radar"])
+    assert classify_brief_category(
+        "Weekly Household Radar: Parent Teacher Conference",
+        tag="timer/weekly-proactive-digest",
+        event={"type": "weekly_proactive_digest"},
+    ) == ("Tasks & Radar", BRIEF_EMBED_COLORS["Tasks & Radar"])
+    assert classify_brief_category(
+        "Weekly Household Radar",
+        event={"external_id": "weekly-proactive-digest-2026-W49"},
+    ) == ("Tasks & Radar", BRIEF_EMBED_COLORS["Tasks & Radar"])
+
+    sent: list[tuple[int, str]] = []
+    gate = BriefDeliveryGate(cfg, post_fn=lambda ch, msg: sent.append((ch, msg)) or True)
+    deliv = gate.deliver(
+        "## Weekly Household Radar\n- **Mon 10am** Parent Teacher Conference",
+        tag="timer/weekly-proactive-digest",
+        event={"id": wd_ev_id, "source": "timer", "external_id": "weekly-proactive-digest-2026-W49"},
+        now=sun_2005_ts,
+    )
+    assert deliv["delivered"] is True
+    assert len(sent) == 1
+
