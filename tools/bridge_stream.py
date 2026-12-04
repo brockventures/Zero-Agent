@@ -13,6 +13,7 @@ Core Responsibilities:
 
 from __future__ import annotations
 
+from enum import Enum
 import json
 import os
 import re
@@ -26,6 +27,120 @@ from tools.bridge_safety import (
     strip_internal_cli_chatter,
     strip_trailing_silence_sentinels,
 )
+
+
+class TurnType(str, Enum):
+    """Canonical turn types governing bridge stream & exit gates."""
+
+    STANDARD_REPLY = "standard_reply"
+    SILENT_BACKGROUND_WAIT = "silent_background_wait"
+    HEARTBEAT_NOOP = "heartbeat_noop"
+    BANANA_HANDOFF = "banana_handoff"
+    STANDALONE_REACT = "standalone_react"
+
+
+CANONICAL_TURN_TYPES: frozenset[str] = frozenset(t.value for t in TurnType)
+
+_INTERMEDIATE_WAIT_PHRASES: tuple[str, ...] = (
+    "no tools were called",
+    "summary of accomplishments will be delivered",
+    "will wait for it to finish",
+    "i have launched the command",
+    "completing silently",
+    "executing silently",
+)
+_BANANA_HANDOFF_FENCE_RE = re.compile(r"```handoff\b", re.IGNORECASE)
+
+GATE_TURN_TYPE_ALLOWLISTS: dict[str, frozenset[str]] = {
+    "is_aborted_stream_stub": frozenset({TurnType.STANDARD_REPLY.value}),
+    "reconcile_pre_wait_stub_discard": frozenset({
+        TurnType.STANDARD_REPLY.value,
+        TurnType.SILENT_BACKGROUND_WAIT.value,
+    }),
+    "reconcile_post_task_redraft_overlap": frozenset({TurnType.STANDARD_REPLY.value}),
+    "reconcile_trailing_completion_stub_discard": frozenset({
+        TurnType.STANDARD_REPLY.value,
+        TurnType.SILENT_BACKGROUND_WAIT.value,
+    }),
+    "silent_background_wait_hold": frozenset({TurnType.SILENT_BACKGROUND_WAIT.value}),
+    "heartbeat_noop_silence_emit": frozenset({TurnType.HEARTBEAT_NOOP.value}),
+    "standalone_react_preserve": frozenset({TurnType.STANDALONE_REACT.value}),
+    "substantive_outbound_emit": frozenset({
+        TurnType.STANDARD_REPLY.value,
+        TurnType.BANANA_HANDOFF.value,
+        TurnType.STANDALONE_REACT.value,
+    }),
+}
+
+
+def validate_gate_allowlists(
+    registry: Optional[dict[str, frozenset[str]]] = None,
+    canonical_types: frozenset[str] = CANONICAL_TURN_TYPES,
+) -> dict[str, frozenset[str]]:
+    """Validate that every declared stream/exit gate specifies a non-empty subset of canonical turn types."""
+    reg = GATE_TURN_TYPE_ALLOWLISTS if registry is None else registry
+    if not isinstance(reg, dict) or not reg:
+        raise ValueError("GATE_TURN_TYPE_ALLOWLISTS must be a non-empty mapping.")
+    for gate_name, allowed in reg.items():
+        if not isinstance(allowed, (set, frozenset)) or not allowed:
+            raise ValueError(f"Gate '{gate_name}' must declare a non-empty set of canonical turn types.")
+        unknown = set(allowed) - set(canonical_types)
+        if unknown:
+            raise ValueError(f"Gate '{gate_name}' declares undeclared turn type(s): {sorted(unknown)}")
+    return reg
+
+
+def is_gate_allowed_for_turn_type(gate_name: str, turn_type: str) -> bool:
+    """Return True iff gate_name is declared and governs turn_type. Fails closed on undeclared gates/types."""
+    if gate_name not in GATE_TURN_TYPE_ALLOWLISTS:
+        raise ValueError(f"Undeclared gate '{gate_name}' in GATE_TURN_TYPE_ALLOWLISTS.")
+    allowed = GATE_TURN_TYPE_ALLOWLISTS[gate_name]
+    if not allowed or not set(allowed).issubset(CANONICAL_TURN_TYPES):
+        raise ValueError(f"Gate '{gate_name}' has invalid allowlist: {allowed!r}")
+    if turn_type not in CANONICAL_TURN_TYPES:
+        raise ValueError(f"Undeclared turn_type '{turn_type}' (expected one of {sorted(CANONICAL_TURN_TYPES)}).")
+    return turn_type in allowed
+
+
+def classify_turn_type(
+    text: Optional[str] = None,
+    *,
+    has_pending_background_task: bool = False,
+    has_active_tool: bool = False,
+    is_explicit_silence: bool = False,
+    turn_type: Optional[str] = None,
+) -> str:
+    """Deterministically classify a stream/transcript turn into a canonical TurnType value."""
+    if turn_type is not None:
+        norm = str(turn_type).strip()
+        if norm not in CANONICAL_TURN_TYPES:
+            raise ValueError(f"Undeclared turn_type '{turn_type}' (expected one of {sorted(CANONICAL_TURN_TYPES)}).")
+        return norm
+
+    if has_pending_background_task or has_active_tool:
+        return TurnType.SILENT_BACKGROUND_WAIT.value
+
+    raw = text.strip() if isinstance(text, str) else ""
+    low = raw.lower()
+    if raw and any(phrase in low for phrase in _INTERMEDIATE_WAIT_PHRASES):
+        return TurnType.SILENT_BACKGROUND_WAIT.value
+
+    if is_silence_sentinel(raw) or (is_explicit_silence and not raw):
+        return TurnType.HEARTBEAT_NOOP.value
+
+    if raw:
+        cls = classify_outbound_response(raw, mode="home")
+        if cls.kind == "react_only":
+            return TurnType.STANDALONE_REACT.value
+        if cls.kind == "silent":
+            return TurnType.HEARTBEAT_NOOP.value
+        if raw.startswith("🍌") or _BANANA_HANDOFF_FENCE_RE.search(raw):
+            return TurnType.BANANA_HANDOFF.value
+
+    return TurnType.STANDARD_REPLY.value
+
+
+validate_gate_allowlists()
 
 
 def format_command_preview(cmd_raw: str, max_len: int = 80) -> str:
@@ -110,18 +225,18 @@ def _has_dangling_structural_cutoff(stripped: str) -> bool:
     return False
 
 
-def is_aborted_stream_stub(text: str) -> bool:
+def is_aborted_stream_stub(text: str, turn_type: Optional[str] = None) -> bool:
     """Return True if text is an unpunctuated single-line fragment from a stream interruption."""
     if not text or not isinstance(text, str):
         return False
     stripped = text.strip()
     if not stripped:
         return False
-    if (
-        stripped.startswith("[REACT:")
-        or stripped.upper().startswith("[NO_REPLY")
-        or is_silence_sentinel(stripped)
-    ):
+    try:
+        resolved_tt = classify_turn_type(stripped, turn_type=turn_type)
+    except ValueError:
+        return True
+    if not is_gate_allowed_for_turn_type("is_aborted_stream_stub", resolved_tt):
         return False
     if stripped.endswith(_TERMINAL_ENDINGS) or _has_closed_code_or_quotes(stripped):
         return False
@@ -138,6 +253,8 @@ def reconcile_step_segments(
     earlier: str,
     latest: str,
     is_interrupted: bool = False,
+    earlier_turn_type: Optional[str] = None,
+    latest_turn_type: Optional[str] = None,
 ) -> str:
     """Reconcile two consecutive agent response segments across a step boundary or stream interruption.
 
@@ -148,19 +265,30 @@ def reconcile_step_segments(
     """
     e_strip = (earlier or "").strip()
     l_strip = (latest or "").strip()
-    if is_interrupted and is_aborted_stream_stub(e_strip):
+    e_tt = classify_turn_type(e_strip, turn_type=earlier_turn_type)
+    l_tt = classify_turn_type(l_strip, turn_type=latest_turn_type)
+    if is_interrupted and is_aborted_stream_stub(e_strip, turn_type=e_tt):
         return l_strip
     if not e_strip:
         return l_strip
     if not l_strip:
+        return e_strip
+    if e_tt == TurnType.HEARTBEAT_NOOP.value and l_tt != TurnType.HEARTBEAT_NOOP.value:
+        return l_strip
+    if l_tt == TurnType.HEARTBEAT_NOOP.value and e_tt != TurnType.HEARTBEAT_NOOP.value:
         return e_strip
     if is_internal_cli_leak(e_strip) and not is_internal_cli_leak(l_strip):
         return l_strip
     if is_internal_cli_leak(l_strip) and not is_internal_cli_leak(e_strip):
         return e_strip
 
-    # Pre-system wait stub discard
-    if (len(e_strip) < 40 or len(e_strip.split()) < 6) and len(l_strip) >= 80 and len(l_strip) > len(e_strip) * 2:
+    # Pre-system wait stub discard (only on declared turn types, never truncating banana_handoff/standalone_react)
+    if (
+        is_gate_allowed_for_turn_type("reconcile_pre_wait_stub_discard", e_tt)
+        and (len(e_strip) < 40 or len(e_strip.split()) < 6)
+        and len(l_strip) >= 80
+        and len(l_strip) > len(e_strip) * 2
+    ):
         return l_strip
 
     # 1. Full Redraft Detection: latest subsumes earlier or restarts with the same opening prefix/header
@@ -183,7 +311,12 @@ def reconcile_step_segments(
         return l_strip
 
     # 1b. Post-task redraft overlap detection (when earlier was a premature pre-completion draft)
-    if not is_interrupted and len(e_strip) >= 40 and len(l_strip) >= 60:
+    if (
+        not is_interrupted
+        and is_gate_allowed_for_turn_type("reconcile_post_task_redraft_overlap", e_tt)
+        and len(e_strip) >= 40
+        and len(l_strip) >= 60
+    ):
         words_e = {w for w in re.findall(r"[a-z0-9_]{4,}", e_strip.lower())}
         words_l = {w for w in re.findall(r"[a-z0-9_]{4,}", l_strip.lower())}
         if len(words_e) >= 5 and len(words_l) >= 5:
@@ -193,7 +326,8 @@ def reconcile_step_segments(
 
     # Trailing generic task-completion stub discard
     if (
-        any(
+        is_gate_allowed_for_turn_type("reconcile_trailing_completion_stub_discard", l_tt)
+        and any(
             k in l_strip.lower()
             for k in [
                 "standing by",
@@ -242,6 +376,7 @@ def harvest_transcript_response(
     conv_id: Optional[str],
     brain_base_dir: Optional[Path | str] = None,
     min_step_index: int = -1,
+    turn_type: Optional[str] = None,
 ) -> Optional[str]:
     """Harvest completed response from transcript files if stdout was truncated or cut off.
 
@@ -251,6 +386,13 @@ def harvest_transcript_response(
     """
     if not conv_id:
         return None
+    if turn_type is not None:
+        try:
+            explicit_tt = classify_turn_type(turn_type=turn_type)
+        except ValueError:
+            return None
+        if is_gate_allowed_for_turn_type("silent_background_wait_hold", explicit_tt):
+            return None
     base = Path(brain_base_dir) if brain_base_dir else Path("/root/.gemini/antigravity-cli/brain")
     brain_dir = base / str(conv_id) / ".system_generated" / "logs"
     for fname in ("transcript_full.jsonl", "transcript.jsonl"):
@@ -260,7 +402,7 @@ def harvest_transcript_response(
         try:
             with open(tpath, "r", encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()
-            candidates = []
+            candidates: list[tuple[str, str]] = []
             post_interruption_count = 0
             saw_interruption = False
             for line in reversed(lines):
@@ -295,22 +437,33 @@ def harvest_transcript_response(
                         content = data.get("content")
                         if content and isinstance(content, str) and content.strip():
                             stripped = content.strip()
+                            cand_tt = classify_turn_type(stripped, turn_type=turn_type)
+                            if is_gate_allowed_for_turn_type("silent_background_wait_hold", cand_tt):
+                                continue
                             if is_internal_cli_leak(stripped):
                                 continue
 
                             if saw_interruption:
                                 out_tok = data.get("output_tokens")
                                 if (
-                                    (out_tok is not None and int(out_tok) <= 2)
-                                    or is_aborted_stream_stub(stripped)
+                                    (
+                                        cand_tt != TurnType.STANDALONE_REACT.value
+                                        and out_tok is not None
+                                        and int(out_tok) <= 2
+                                    )
+                                    or is_aborted_stream_stub(stripped, turn_type=cand_tt)
                                 ):
                                     continue
-                                if post_interruption_count == 0 and len(stripped) < 40:
+                                if (
+                                    post_interruption_count == 0
+                                    and cand_tt == TurnType.STANDARD_REPLY.value
+                                    and len(stripped) < 40
+                                ):
                                     continue
                             else:
                                 post_interruption_count += 1
 
-                            candidates.append(stripped)
+                            candidates.append((stripped, cand_tt))
                 except Exception:
                     continue
 
@@ -318,17 +471,27 @@ def harvest_transcript_response(
                 continue
 
             if saw_interruption and post_interruption_count == 0:
-                if all(len(c) < 40 for c in candidates):
+                if all(
+                    tt == TurnType.STANDARD_REPLY.value and len(c) < 40
+                    for c, tt in candidates
+                ):
                     return None
 
             if len(candidates) == 1:
-                return candidates[0]
+                return candidates[0][0]
 
             # Reconcile candidates in chronological order (oldest to newest within active turn)
             chronological = list(reversed(candidates))
-            reconciled = chronological[0]
-            for nxt in chronological[1:]:
-                reconciled = reconcile_step_segments(reconciled, nxt, is_interrupted=saw_interruption)
+            reconciled, prev_tt = chronological[0]
+            for nxt, nxt_tt in chronological[1:]:
+                reconciled = reconcile_step_segments(
+                    reconciled,
+                    nxt,
+                    is_interrupted=saw_interruption,
+                    earlier_turn_type=prev_tt,
+                    latest_turn_type=nxt_tt,
+                )
+                prev_tt = classify_turn_type(reconciled, turn_type=turn_type)
             return reconciled
         except Exception as e:
             print(f"[BridgeStream] Error reading transcript {tpath}: {e}")
@@ -419,8 +582,14 @@ def check_transcript_turn_status(
     conv_id: Optional[str],
     min_step_index: int = -1,
     brain_base_dir: Optional[Path | str] = None,
+    turn_type: Optional[str] = None,
 ) -> dict:
     """Inspect transcript to determine if the active turn has concluded or is waiting on a tool/task."""
+    if turn_type is not None:
+        try:
+            classify_turn_type(turn_type=turn_type)
+        except ValueError:
+            return {"is_complete": False, "content": None, "reason": "undeclared_turn_type", "turn_type": turn_type}
     if not conv_id:
         return {"is_complete": False, "content": None, "reason": "no_conv_id"}
     base = Path(brain_base_dir) if brain_base_dir else Path("/root/.gemini/antigravity-cli/brain")
@@ -491,36 +660,44 @@ def check_transcript_turn_status(
                                 "reason": "tool_calls_pending",
                                 "tool_count": len(tool_calls),
                                 "step_index": sidx,
+                                "turn_type": TurnType.SILENT_BACKGROUND_WAIT.value,
                             }
 
                         content = (data.get("content") or "").strip()
-                        if is_silence_sentinel(content):
+                        turn_tt = classify_turn_type(content, turn_type=turn_type)
+
+                        if is_gate_allowed_for_turn_type("heartbeat_noop_silence_emit", turn_tt):
                             return {
                                 "is_complete": True,
                                 "content": "[NO_REPLY]",
                                 "step_index": sidx,
                                 "reason": "no_reply",
+                                "turn_type": turn_tt,
                             }
-                        if content:
-                            if any(phrase in content.lower() for phrase in (
-                                "no tools were called",
-                                "summary of accomplishments will be delivered",
-                                "will wait for it to finish",
-                                "i have launched the command",
-                                "completing silently",
-                                "executing silently",
-                            )):
-                                return {
-                                    "is_complete": False,
-                                    "content": None,
-                                    "reason": "intermediate_task_wait",
-                                    "step_index": sidx,
-                                }
+
+                        if is_gate_allowed_for_turn_type("silent_background_wait_hold", turn_tt):
+                            return {
+                                "is_complete": False,
+                                "content": None,
+                                "reason": "intermediate_task_wait",
+                                "step_index": sidx,
+                                "turn_type": turn_tt,
+                            }
+
+                        if content and is_gate_allowed_for_turn_type("standalone_react_preserve", turn_tt):
+                            return {
+                                "is_complete": True,
+                                "content": content,
+                                "step_index": sidx,
+                                "reason": "complete",
+                                "turn_type": turn_tt,
+                            }
 
                         cleaned_test = strip_internal_cli_chatter(content).strip() if content else ""
                         if (
                             content
-                            and not is_aborted_stream_stub(content)
+                            and is_gate_allowed_for_turn_type("substantive_outbound_emit", turn_tt)
+                            and not is_aborted_stream_stub(content, turn_type=turn_tt)
                             and not is_internal_cli_leak(content)
                             and cleaned_test
                             and not is_internal_cli_leak(cleaned_test)
@@ -530,6 +707,7 @@ def check_transcript_turn_status(
                                 "content": content,
                                 "step_index": sidx,
                                 "reason": "complete",
+                                "turn_type": turn_tt,
                             }
                         empty_or_leak_sidx = sidx
                         continue
@@ -842,10 +1020,47 @@ class AgyStreamParser:
                 return parsed_any
         return False
 
-    def get_final_response(self, fallback_result: str = "") -> str:
+    def classify_turn_type(self, fallback_result: str = "", turn_type: Optional[str] = None) -> str:
+        """Classify the active parser state into a canonical TurnType."""
         curr = "".join(self.accumulated_segment).strip()
         if "[[defer]]" in curr.lower():
             curr = re.sub(r"\[\[defer\]\]", "", curr, flags=re.IGNORECASE).strip()
+        frr = self.final_result_response.strip() or fallback_result.strip()
+        if frr and "[[defer]]" in frr.lower():
+            frr = re.sub(r"\[\[defer\]\]", "", frr, flags=re.IGNORECASE).strip()
+        candidate = curr or self.last_substantive_response or self.interrupted_draft or frr
+        return classify_turn_type(
+            candidate,
+            has_pending_background_task=self.has_pending_background_task,
+            is_explicit_silence=self.is_explicit_silence,
+            turn_type=turn_type,
+        )
+
+    def get_final_response(self, fallback_result: str = "", turn_type: Optional[str] = None) -> str:
+        if turn_type is not None:
+            try:
+                explicit_tt = classify_turn_type(turn_type=turn_type)
+            except ValueError:
+                return ""
+            if is_gate_allowed_for_turn_type("silent_background_wait_hold", explicit_tt):
+                return ""
+        elif self.has_pending_background_task:
+            if is_gate_allowed_for_turn_type(
+                "silent_background_wait_hold", TurnType.SILENT_BACKGROUND_WAIT.value
+            ):
+                return ""
+
+        curr = "".join(self.accumulated_segment).strip()
+        if "[[defer]]" in curr.lower():
+            curr = re.sub(r"\[\[defer\]\]", "", curr, flags=re.IGNORECASE).strip()
+
+        curr_tt = classify_turn_type(
+            curr,
+            is_explicit_silence=self.is_explicit_silence and not curr,
+            turn_type=turn_type,
+        )
+        if curr and is_gate_allowed_for_turn_type("silent_background_wait_hold", curr_tt):
+            return ""
 
         # Check if the current segment is an explicit silence request or internal CLI leak
         curr_cls = classify_outbound_response(curr, mode="home") if curr else None
@@ -857,18 +1072,26 @@ class AgyStreamParser:
 
         clean_curr = ""
         if curr_cls and curr_cls.kind not in ("silent", "leak"):
-            clean_curr = strip_internal_cli_chatter(strip_trailing_silence_sentinels(curr))
-            if self._is_silence_or_placeholder(clean_curr):
-                clean_curr = ""
+            if is_gate_allowed_for_turn_type("standalone_react_preserve", curr_tt):
+                clean_curr = curr
+            else:
+                clean_curr = strip_internal_cli_chatter(strip_trailing_silence_sentinels(curr))
+                if self._is_silence_or_placeholder(clean_curr):
+                    clean_curr = ""
 
         prior_draft = self.last_substantive_response or self.interrupted_draft
         if prior_draft and "[[defer]]" in prior_draft.lower():
             prior_draft = re.sub(r"\[\[defer\]\]", "", prior_draft, flags=re.IGNORECASE).strip()
         clean_last = ""
+        last_tt = TurnType.STANDARD_REPLY.value
         if prior_draft and not self._is_silence_or_placeholder(prior_draft):
-            clean_last = strip_internal_cli_chatter(strip_trailing_silence_sentinels(prior_draft))
-            if self._is_silence_or_placeholder(clean_last):
-                clean_last = ""
+            last_tt = classify_turn_type(prior_draft, turn_type=turn_type)
+            if is_gate_allowed_for_turn_type("standalone_react_preserve", last_tt):
+                clean_last = prior_draft
+            else:
+                clean_last = strip_internal_cli_chatter(strip_trailing_silence_sentinels(prior_draft))
+                if self._is_silence_or_placeholder(clean_last):
+                    clean_last = ""
 
         # 1. Both prior draft (pre-interruption/pre-system-event) and current segment exist
         if clean_last and clean_curr:
@@ -876,23 +1099,32 @@ class AgyStreamParser:
                 clean_last,
                 clean_curr,
                 is_interrupted=self.interrupted_since_last_step or bool(self.interrupted_draft),
+                earlier_turn_type=last_tt,
+                latest_turn_type=curr_tt,
             )
             return re.sub(r"\[\[defer\]\]", "", reconciled, flags=re.IGNORECASE).strip()
 
         # 2. Only current segment exists
-        if clean_curr:
+        if clean_curr and is_gate_allowed_for_turn_type("substantive_outbound_emit", curr_tt):
             return re.sub(r"\[\[defer\]\]", "", clean_curr, flags=re.IGNORECASE).strip()
 
         # 3. Only last substantive response exists (not an uncompleted interrupted fragment)
-        if self.last_substantive_response and clean_last:
+        if self.last_substantive_response and clean_last and is_gate_allowed_for_turn_type("substantive_outbound_emit", last_tt):
             return re.sub(r"\[\[defer\]\]", "", clean_last, flags=re.IGNORECASE).strip()
 
         # 3. Check final result response from agy
         frr = self.final_result_response.strip() or fallback_result.strip()
         if frr and "[[defer]]" in frr.lower():
             frr = re.sub(r"\[\[defer\]\]", "", frr, flags=re.IGNORECASE).strip()
+        frr_tt = classify_turn_type(
+            frr,
+            is_explicit_silence=self.is_explicit_silence and not frr,
+            turn_type=turn_type,
+        )
+        if frr and is_gate_allowed_for_turn_type("silent_background_wait_hold", frr_tt):
+            return ""
         if self.interrupted_since_last_step and not clean_curr and not self.last_substantive_response:
-            if is_aborted_stream_stub(frr) or (self.interrupted_draft and frr == self.interrupted_draft.strip()):
+            if is_aborted_stream_stub(frr, turn_type=frr_tt) or (self.interrupted_draft and frr == self.interrupted_draft.strip()):
                 return ""
         if frr:
             frr_cls = classify_outbound_response(frr, mode="home")
@@ -901,11 +1133,19 @@ class AgyStreamParser:
                     self.last_substantive_response
                 ):
                     return "[NO_REPLY]"
+            if is_gate_allowed_for_turn_type("standalone_react_preserve", frr_tt):
+                return re.sub(r"\[\[defer\]\]", "", frr, flags=re.IGNORECASE).strip()
             clean_frr = strip_internal_cli_chatter(strip_trailing_silence_sentinels(frr))
-            if clean_frr and not self._is_silence_or_placeholder(clean_frr):
+            if (
+                clean_frr
+                and not self._is_silence_or_placeholder(clean_frr)
+                and is_gate_allowed_for_turn_type("substantive_outbound_emit", frr_tt)
+            ):
                 return re.sub(r"\[\[defer\]\]", "", clean_frr, flags=re.IGNORECASE).strip()
 
-        if self.is_explicit_silence:
+        if self.is_explicit_silence or (
+            turn_type is not None and is_gate_allowed_for_turn_type("heartbeat_noop_silence_emit", turn_type)
+        ):
             return "[NO_REPLY]"
 
         if self.error_response:

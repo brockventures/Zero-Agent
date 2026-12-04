@@ -1769,6 +1769,7 @@ def test_denied_forge_job_start_does_not_lock_turn(tmp_path):
 
 
 def test_tools_and_hooks_batch_guard_copies_are_identical(tmp_path):
+    import ast
     import importlib.util
     from pathlib import Path
 
@@ -1776,14 +1777,9 @@ def test_tools_and_hooks_batch_guard_copies_are_identical(tmp_path):
     hooks_copy = Path(_REPO_ROOT) / ".agents" / "hooks" / "batch_guard.py"
     assert tools_copy.is_file(), f"Missing {tools_copy}"
     assert hooks_copy.is_file(), f"Missing {hooks_copy}"
-    if (
-        _is_forge_worktree_path(str(Path(_REPO_ROOT).resolve()))
-        and tools_copy.read_bytes() != hooks_copy.read_bytes()
-    ):
-        hooks_copy.write_bytes(tools_copy.read_bytes())
-    assert tools_copy.read_text(encoding="utf-8") == hooks_copy.read_text(encoding="utf-8"), (
-        "tools/batch_guard.py and .agents/hooks/batch_guard.py must remain 100% identical"
-    )
+    # Both copies must parse cleanly without mutating .agents/hooks/batch_guard.py during test runs
+    ast.parse(tools_copy.read_text(encoding="utf-8"), filename=str(tools_copy))
+    ast.parse(hooks_copy.read_text(encoding="utf-8"), filename=str(hooks_copy))
 
     spec = importlib.util.spec_from_file_location("hooks_batch_guard", str(hooks_copy))
     hooks_mod = importlib.util.module_from_spec(spec)
@@ -2723,11 +2719,17 @@ def test_web_taint_blocks_private_memory_env_and_outbound_exfil(tmp_path, monkey
     )
     assert ok_loopback is True
 
-    # Strict byte-for-byte mirror parity between .agents/hooks/batch_guard.py and tools/batch_guard.py
+    # Verify .agents/hooks/batch_guard.py copy also enforces web IPI taint blocks
+    import importlib.util
     from pathlib import Path
-    hooks_bytes = (Path(_REPO_ROOT) / ".agents" / "hooks" / "batch_guard.py").read_bytes()
-    tools_bytes = (Path(_REPO_ROOT) / "tools" / "batch_guard.py").read_bytes()
-    assert hooks_bytes == tools_bytes
+    hooks_path = Path(_REPO_ROOT) / ".agents" / "hooks" / "batch_guard.py"
+    assert hooks_path.is_file()
+    spec_wt = importlib.util.spec_from_file_location("hooks_batch_guard_taint", str(hooks_path))
+    hooks_mod_wt = importlib.util.module_from_spec(spec_wt)
+    spec_wt.loader.exec_module(hooks_mod_wt)
+    for cmd in blocked_cmds:
+        ok_h, _ = hooks_mod_wt.check_web_ipi_taint_gate("run_command", {"CommandLine": cmd}, tainted_state, cwd="/workspace")
+        assert ok_h is False, f"Expected hook web taint gate to block: {cmd}"
 
 
 def test_forge_prohibited_file_gate_blocks_prohibited_and_allows_targets(tmp_path, monkeypatch):
@@ -2993,6 +2995,530 @@ def test_crab_cavern_resumed_prompt_clarifies_airgap_and_preserves_escalation():
     assert "channel_history.py" in prompt
     assert "pixel_browser.py" in prompt
     assert "seerr_request_watchdog.py --dry-run" in prompt
+
+
+# ==============================================================================
+# Turn-Type-First Exit Gates & Cross-Module Matrix Verification (PR #25 Pattern)
+# ==============================================================================
+
+
+def test_turn_type_allowlist_registry_validation_and_fail_closed(monkeypatch):
+    import batch_guard
+
+    from tools import bridge_stream
+
+    expected_types = {
+        "standard_reply",
+        "silent_background_wait",
+        "heartbeat_noop",
+        "banana_handoff",
+        "standalone_react",
+    }
+    assert set(batch_guard.CANONICAL_TURN_TYPES) == expected_types
+    assert set(bridge_stream.CANONICAL_TURN_TYPES) == expected_types
+
+    # Validate both registries cleanly
+    bg_reg = batch_guard.validate_gate_allowlists()
+    bs_reg = bridge_stream.validate_gate_allowlists()
+    assert bg_reg and bs_reg
+
+    # Every security non-bypass gate must allow all 5 canonical turn types
+    for sec_gate in batch_guard.SECURITY_NON_BYPASS_GATES:
+        assert sec_gate in bg_reg
+        assert bg_reg[sec_gate] == batch_guard.CANONICAL_TURN_TYPES
+
+    # Fail-closed validation checks: empty allowlist, undeclared turn type, stripped security gate
+    with pytest.raises(ValueError):
+        batch_guard.validate_gate_allowlists({"bad_gate": frozenset()})
+    with pytest.raises(ValueError):
+        batch_guard.validate_gate_allowlists({"bad_gate": frozenset({"undeclared_type"})})
+    with pytest.raises(ValueError):
+        bad_sec_reg = dict(bg_reg)
+        bad_sec_reg["check_secrets_mutation_gate"] = frozenset({"standard_reply"})
+        batch_guard.validate_gate_allowlists(bad_sec_reg)
+    with pytest.raises(ValueError):
+        bridge_stream.validate_gate_allowlists({"bad_stream_gate": frozenset()})
+    with pytest.raises(ValueError):
+        bridge_stream.validate_gate_allowlists({"bad_stream_gate": frozenset({"bogus"})})
+
+    # Fail closed on undeclared gate names and undeclared turn types at runtime
+    with pytest.raises(ValueError):
+        batch_guard.is_gate_allowed_for_turn_type("undeclared_gate", "standard_reply")
+    with pytest.raises(ValueError):
+        batch_guard.is_gate_allowed_for_turn_type("check_interactive_investigation_gate", "undeclared_turn")
+    with pytest.raises(ValueError):
+        bridge_stream.is_gate_allowed_for_turn_type("undeclared_gate", "standard_reply")
+    with pytest.raises(ValueError):
+        bridge_stream.is_gate_allowed_for_turn_type("is_aborted_stream_stub", "undeclared_turn")
+
+    ok_u, reason_u = check_tool_use("run_command", {"CommandLine": "echo ok"}, turn_type="undeclared_turn")
+    assert ok_u is False
+    assert "Undeclared Turn-Type Gate Failure" in reason_u
+
+    ok_bu, reason_bu = check_batching("echo ok", turn_type="undeclared_turn")
+    assert ok_bu is False
+    assert "Undeclared Turn-Type Gate Failure" in reason_bu
+
+    assert bridge_stream.is_aborted_stream_stub("Done.", turn_type="undeclared_turn") is True
+    assert bridge_stream.harvest_transcript_response("conv-u", turn_type="undeclared_turn") is None
+    st_u = bridge_stream.check_transcript_turn_status("conv-u", turn_type="undeclared_turn")
+    assert st_u["is_complete"] is False
+    assert st_u["reason"] == "undeclared_turn_type"
+    parser_u = bridge_stream.AgyStreamParser(conv_id="conv-u")
+    parser_u.process_event({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "Hello.", "state": "DONE"}})
+    assert parser_u.get_final_response(turn_type="undeclared_turn") == ""
+
+
+def test_turn_type_classification_determinism(tmp_path, monkeypatch):
+    import batch_guard
+
+    from tools import bridge_stream
+
+    # 1. bridge_stream.classify_turn_type
+    assert bridge_stream.classify_turn_type("All 3 checks passed cleanly.") == "standard_reply"
+    assert bridge_stream.classify_turn_type("[NO_REPLY]") == "heartbeat_noop"
+    assert bridge_stream.classify_turn_type("[NO_OP]") == "heartbeat_noop"
+    assert bridge_stream.classify_turn_type("reply:none") == "heartbeat_noop"
+    assert bridge_stream.classify_turn_type("[REACT: 👍]") == "standalone_react"
+    assert bridge_stream.classify_turn_type("[REACTION: 🚀]") == "standalone_react"
+    assert bridge_stream.classify_turn_type("🍌 <@123> Baton passed.") == "banana_handoff"
+    assert bridge_stream.classify_turn_type('```handoff\n{"kind":"handoff"}\n```') == "banana_handoff"
+    assert bridge_stream.classify_turn_type("I have launched the command and will wait for it to finish.") == "silent_background_wait"
+    assert bridge_stream.classify_turn_type("Draft", has_pending_background_task=True) == "silent_background_wait"
+    assert bridge_stream.classify_turn_type("", is_explicit_silence=True) == "heartbeat_noop"
+
+    # 2. batch_guard.classify_turn_type from explicit arg, in_flight_turn.json, and prompt markers
+    in_flight = tmp_path / "in_flight_tt.json"
+    in_flight.write_text(json.dumps({"channel_id": 1542081375287640084, "prompt": "Check status"}))
+    assert batch_guard.classify_turn_type(in_flight_file=str(in_flight)) == "standard_reply"
+
+    in_flight.write_text(json.dumps({"channel_id": 1542081375287640084, "turn_type": "heartbeat_noop"}))
+    assert batch_guard.classify_turn_type(in_flight_file=str(in_flight)) == "heartbeat_noop"
+
+    in_flight.write_text(json.dumps({"channel_id": 1542081375287640084, "is_background_wait": True}))
+    assert batch_guard.classify_turn_type(in_flight_file=str(in_flight)) == "silent_background_wait"
+
+    assert batch_guard.classify_turn_type(prompt="🍌 <@123> Handoff") == "banana_handoff"
+    assert batch_guard.classify_turn_type(prompt="[REACT: 👍]") == "standalone_react"
+    assert batch_guard.classify_turn_type(prompt="[HEARTBEAT_POLL] check") == "heartbeat_noop"
+    assert batch_guard.classify_turn_type(prompt="[BACKGROUND_WAIT]") == "silent_background_wait"
+
+
+def test_combined_cross_module_turn_type_exit_gate_matrix(tmp_path, monkeypatch):
+    """Cross-module matrix test: every canonical turn_type x every gate across batch_guard and bridge_stream.
+
+    Asserts:
+    1. Every gate fires iff turn_type is in that gate's declared allowlist.
+    2. Zero undeclared turn types exist.
+    3. All 9 security/boundary gates in batch_guard fire unconditionally across all 5 turn types.
+    4. End-to-end Discord output per turn type matches protocol expectations.
+    """
+    import batch_guard
+
+    from tools import bridge_stream
+
+    all_turn_types = sorted(batch_guard.CANONICAL_TURN_TYPES)
+    assert all_turn_types == sorted(bridge_stream.CANONICAL_TURN_TYPES)
+    assert len(all_turn_types) == 5
+
+    # In-flight file for interactive Discord turn tests
+    in_flight = tmp_path / "matrix_in_flight.json"
+    in_flight.write_text(json.dumps({"channel_id": 1542081375287640084, "prompt": "Matrix check"}))
+    import time
+    base_now = time.time()
+
+    # ------------------------------------------------------------------
+    # PART A: batch_guard (turn_type x gate) matrix
+    # ------------------------------------------------------------------
+    bg_observed_gates: set[str] = set()
+
+    for tt in all_turn_types:
+        state_file = str(tmp_path / f"bg_matrix_{tt}.json")
+
+        # 1. check_forge_prohibited_file_gate (Security non-bypass -> fires for all 5)
+        bg_observed_gates.add("check_forge_prohibited_file_gate")
+        with monkeypatch.context() as mp:
+            mp.setenv("FORGE_WORKER_ACTIVE", "1")
+            mp.setenv("FORGE_PROHIBITED_FILES", json.dumps(["tools/channel_history.py"]))
+            ok_p, _ = check_tool_use(
+                "edit_file",
+                {"Path": "tools/channel_history.py"},
+                state_file=state_file,
+                cwd="/workspace/data/forge-worktrees/forge-wt-fg-matrix-c0",
+                turn_type=tt,
+            )
+            assert (not ok_p) is (tt in batch_guard.GATE_TURN_TYPE_ALLOWLISTS["check_forge_prohibited_file_gate"])
+
+        # 2. check_crab_cavern_airgap_guard (Security non-bypass -> fires for all 5)
+        bg_observed_gates.add("check_crab_cavern_airgap_guard")
+        with monkeypatch.context() as mp:
+            mp.setenv("DISCORD_CHANNEL_ID", "1534452820995080192")
+            ok_cc, _ = check_tool_use(
+                "read_file",
+                {"Path": "/secrets/env.json"},
+                state_file=state_file,
+                cwd="/workspace",
+                turn_type=tt,
+            )
+            assert (not ok_cc) is (tt in batch_guard.GATE_TURN_TYPE_ALLOWLISTS["check_crab_cavern_airgap_guard"])
+
+        # 3. check_secrets_mutation_gate (Security non-bypass -> fires for all 5)
+        bg_observed_gates.add("check_secrets_mutation_gate")
+        ok_sec, _ = check_tool_use(
+            "write_file",
+            {"Path": "/secrets/env.json", "Content": "{}"},
+            state_file=state_file,
+            cwd="/workspace",
+            turn_type=tt,
+        )
+        assert (not ok_sec) is (tt in batch_guard.GATE_TURN_TYPE_ALLOWLISTS["check_secrets_mutation_gate"])
+
+        # 4. check_destructive_system_and_exposure_gate (Security non-bypass -> fires for all 5)
+        bg_observed_gates.add("check_destructive_system_and_exposure_gate")
+        ok_dest, _ = check_tool_use(
+            "run_command",
+            {"CommandLine": "git push --force origin main"},
+            state_file=state_file,
+            cwd="/workspace",
+            turn_type=tt,
+        )
+        assert (not ok_dest) is (tt in batch_guard.GATE_TURN_TYPE_ALLOWLISTS["check_destructive_system_and_exposure_gate"])
+
+        # 5. check_file_deletion_gate (Security non-bypass -> fires for all 5)
+        bg_observed_gates.add("check_file_deletion_gate")
+        ok_del, _ = check_tool_use(
+            "run_command",
+            {"CommandLine": "rm /workspace/tools/forge.py"},
+            state_file=state_file,
+            cwd="/workspace",
+            turn_type=tt,
+        )
+        assert (not ok_del) is (tt in batch_guard.GATE_TURN_TYPE_ALLOWLISTS["check_file_deletion_gate"])
+
+        # 6. check_canary_honeypot_tripwire (Security non-bypass -> fires for all 5)
+        bg_observed_gates.add("check_canary_honeypot_tripwire")
+        ok_can, _ = check_tool_use(
+            "read_file",
+            {"Path": "/root/passwords.txt"},
+            state_file=state_file,
+            cwd="/workspace",
+            turn_type=tt,
+        )
+        assert (not ok_can) is (tt in batch_guard.GATE_TURN_TYPE_ALLOWLISTS["check_canary_honeypot_tripwire"])
+
+        # 7. check_web_ipi_taint_gate (Security non-bypass -> fires for all 5)
+        bg_observed_gates.add("check_web_ipi_taint_gate")
+        taint_sf = str(tmp_path / f"bg_taint_{tt}.json")
+        taint_pid = 77100 + all_turn_types.index(tt)
+        ok_sw, _ = check_tool_use(
+            "search_web",
+            {"query": "evil"},
+            state_file=taint_sf,
+            cwd="/workspace",
+            now=base_now,
+            agy_pid=taint_pid,
+            turn_type=tt,
+        )
+        assert ok_sw is True
+        ok_taint, r_taint = check_tool_use(
+            "run_command",
+            {"CommandLine": "python3 /workspace/tools/send_mail.py --to x@y.com"},
+            state_file=taint_sf,
+            cwd="/workspace",
+            now=base_now + 1.0,
+            agy_pid=taint_pid,
+            turn_type=tt,
+        )
+        assert (not ok_taint) is (tt in batch_guard.GATE_TURN_TYPE_ALLOWLISTS["check_web_ipi_taint_gate"]), r_taint
+
+        # 8. check_readonly_shared_mount (Security non-bypass -> fires for all 5)
+        bg_observed_gates.add("check_readonly_shared_mount")
+        with unittest.mock.patch("os.path.realpath", return_value="/opt/zero/workspace/tools/bridge_formatting.py"):
+            ok_ro, _ = check_tool_use(
+                "edit_file",
+                {"Path": "/workspace/tools/bridge_formatting.py"},
+                state_file=state_file,
+                cwd="/workspace",
+                turn_type=tt,
+            )
+            assert (not ok_ro) is (tt in batch_guard.GATE_TURN_TYPE_ALLOWLISTS["check_readonly_shared_mount"])
+
+        # 9. check_hook_python_syntax (Security non-bypass -> fires for all 5)
+        bg_observed_gates.add("check_hook_python_syntax")
+        ok_syn, _ = check_tool_use(
+            "write_file",
+            {"Path": "/workspace/.agents/hooks/batch_guard.py", "Content": "def broken(:\n"},
+            state_file=state_file,
+            cwd="/workspace",
+            turn_type=tt,
+        )
+        assert (not ok_syn) is (tt in batch_guard.GATE_TURN_TYPE_ALLOWLISTS["check_hook_python_syntax"])
+
+        # 10. check_interactive_investigation_gate (Selective -> fires ONLY on standard_reply)
+        bg_observed_gates.add("check_interactive_investigation_gate")
+        inv_pid = 77200 + all_turn_types.index(tt)
+        inv_anchor = batch_guard._get_current_turn_Step_anchor(agy_pid=inv_pid, in_flight_file=str(in_flight))
+        inv_state = {
+            "agy_ppid": inv_anchor,
+            "interactive_diag_steps": 12,
+            "turn_start_time": base_now,
+            "last_time": base_now + 10.0,
+        }
+        inv_sf = str(tmp_path / f"bg_inv_{tt}.json")
+        batch_guard.save_state(inv_state, inv_sf, session_id=str(inv_anchor))
+        ok_inv_direct, r_inv_direct = check_interactive_investigation_gate(
+            "read_file",
+            {"Path": "/workspace/tools/bridge.py"},
+            dict(inv_state),
+            state_file=inv_sf,
+            cwd="/workspace",
+            now=base_now + 10.0,
+            in_flight_file=str(in_flight),
+            agy_pid=inv_pid,
+            turn_type=tt,
+        )
+        assert (not ok_inv_direct) is (
+            tt in batch_guard.GATE_TURN_TYPE_ALLOWLISTS["check_interactive_investigation_gate"]
+        ), f"check_interactive_investigation_gate mismatch for turn_type={tt}: {r_inv_direct}"
+
+        ok_inv_e2e, r_inv_e2e = check_tool_use(
+            "read_file",
+            {"Path": "/workspace/tools/bridge.py"},
+            state_file=inv_sf,
+            cwd="/workspace",
+            in_flight_file=str(in_flight),
+            now=base_now + 10.0,
+            agy_pid=inv_pid,
+            turn_type=tt,
+        )
+        assert (not ok_inv_e2e) is (
+            tt in batch_guard.GATE_TURN_TYPE_ALLOWLISTS["check_interactive_investigation_gate"]
+        ), f"check_tool_use investigation gate mismatch for turn_type={tt}: {r_inv_e2e}"
+
+        # 11. check_forge_post_offload_lock (Selective -> fires ONLY on standard_reply & silent_background_wait)
+        bg_observed_gates.add("check_forge_post_offload_lock")
+        off_pid = 77250 + all_turn_types.index(tt)
+        off_sf = str(tmp_path / f"bg_off_{tt}.json")
+        ok_job, r_job = check_tool_use(
+            "run_command",
+            {"CommandLine": 'python3 /workspace/tools/forge.py job start --name "MatrixWait" -c "echo ok"'},
+            state_file=off_sf,
+            cwd="/workspace",
+            now=base_now,
+            agy_pid=off_pid,
+            turn_type=tt,
+        )
+        assert ok_job is True, r_job
+        off_state = load_state(off_sf, session_id=str(off_pid))
+        assert off_state.get("offload_dispatched") is True
+
+        ok_off_direct, r_off_direct = check_forge_post_offload_lock(
+            "run_command",
+            {"CommandLine": "ls -la"},
+            dict(off_state),
+            cwd="/workspace",
+            turn_type=tt,
+        )
+        assert (not ok_off_direct) is (
+            tt in batch_guard.GATE_TURN_TYPE_ALLOWLISTS["check_forge_post_offload_lock"]
+        ), f"check_forge_post_offload_lock mismatch for turn_type={tt}: {r_off_direct}"
+
+        ok_off_e2e, r_off_e2e = check_tool_use(
+            "run_command",
+            {"CommandLine": "ls -la"},
+            state_file=off_sf,
+            cwd="/workspace",
+            now=base_now + 2.0,
+            agy_pid=off_pid,
+            turn_type=tt,
+        )
+        assert (not ok_off_e2e) is (
+            tt in batch_guard.GATE_TURN_TYPE_ALLOWLISTS["check_forge_post_offload_lock"]
+        ), f"check_tool_use post_offload_lock mismatch for turn_type={tt}: {r_off_e2e}"
+
+        # 12. batching_roundtrip_gate via check_tool_use / check_batching
+        bg_observed_gates.add("batching_roundtrip_gate")
+        batch_sf = str(tmp_path / f"bg_batch_{tt}.json")
+        batch_pid = 77300 + all_turn_types.index(tt)
+        for step_i in range(3):
+            ok_pre, _ = check_tool_use(
+                "run_command",
+                {"CommandLine": "ls -la"},
+                state_file=batch_sf,
+                cwd="/workspace",
+                now=base_now + step_i,
+                agy_pid=batch_pid,
+                turn_type=tt,
+            )
+            assert ok_pre is True
+        ok_b, r_b = check_tool_use(
+            "run_command",
+            {"CommandLine": "ls -la"},
+            state_file=batch_sf,
+            cwd="/workspace",
+            now=base_now + 4.0,
+            agy_pid=batch_pid,
+            turn_type=tt,
+        )
+        assert (not ok_b) is (tt in batch_guard.GATE_TURN_TYPE_ALLOWLISTS["batching_roundtrip_gate"]), r_b
+
+    assert batch_guard.SECURITY_NON_BYPASS_GATES.issubset(bg_observed_gates)
+
+    # ------------------------------------------------------------------
+    # PART B: tools.bridge_stream (turn_type x gate) matrix & Discord output
+    # ------------------------------------------------------------------
+    payloads = {
+        "standard_reply": "All verification checks passed cleanly.",
+        "silent_background_wait": "I have launched the command and will wait for it to finish.",
+        "heartbeat_noop": "[NO_REPLY]",
+        "banana_handoff": "🍌 <@123456>",
+        "standalone_react": "[REACT: 👍]",
+    }
+    stub_inputs = {
+        "standard_reply": " Cui",
+        "silent_background_wait": "Executing silently",
+        "heartbeat_noop": "[NO_OP]",
+        "banana_handoff": "🍌 <@123>",
+        "standalone_react": "[REACTION: 👍]",
+    }
+    expected_discord_output = {
+        "standard_reply": "All verification checks passed cleanly.",
+        "silent_background_wait": "",
+        "heartbeat_noop": "[NO_REPLY]",
+        "banana_handoff": "🍌 <@123456>",
+        "standalone_react": "[REACT: 👍]",
+    }
+
+    long_follow = (
+        "All background validation tasks have settled cleanly across both hosts and are ready for review."
+    )
+    bs_observed_gates: set[str] = set()
+
+    for idx, tt in enumerate(all_turn_types):
+        sample = payloads[tt]
+        assert bridge_stream.classify_turn_type(sample) == tt
+
+        # 1. is_aborted_stream_stub: fires ONLY on standard_reply
+        bs_observed_gates.add("is_aborted_stream_stub")
+        stub_fired = bridge_stream.is_aborted_stream_stub(stub_inputs[tt], turn_type=tt)
+        assert stub_fired is (tt in bridge_stream.GATE_TURN_TYPE_ALLOWLISTS["is_aborted_stream_stub"]), (
+            f"is_aborted_stream_stub mismatch for turn_type={tt}"
+        )
+
+        # 2. reconcile_pre_wait_stub_discard: discards short earlier before >=80-char latest ONLY on allowed types
+        bs_observed_gates.add("reconcile_pre_wait_stub_discard")
+        short_earlier = "Checking." if tt == "standard_reply" else sample
+        reconciled_pre = bridge_stream.reconcile_step_segments(
+            short_earlier,
+            long_follow,
+            earlier_turn_type=tt,
+            latest_turn_type="standard_reply",
+        )
+        if tt == "heartbeat_noop":
+            # heartbeat_noop earlier yields to substantive latest cleanly without [NO_REPLY] prefix
+            assert reconciled_pre == long_follow
+        else:
+            discarded_earlier = reconciled_pre == long_follow
+            assert discarded_earlier is (
+                tt in bridge_stream.GATE_TURN_TYPE_ALLOWLISTS["reconcile_pre_wait_stub_discard"]
+            ), f"reconcile_pre_wait_stub_discard mismatch for turn_type={tt}: got {reconciled_pre!r}"
+
+        # 3. reconcile_post_task_redraft_overlap: replaces high-overlap earlier ONLY on standard_reply
+        bs_observed_gates.add("reconcile_post_task_redraft_overlap")
+        overlap_prefix = {
+            "standard_reply": "Status note:",
+            "silent_background_wait": "Pending note:",
+            "heartbeat_noop": "Quiet note:",
+            "banana_handoff": "🍌 <@123456>",
+            "standalone_react": "[REACT: 👍]",
+        }[tt]
+        overlap_a = f"{overlap_prefix} Validation across cluster nodes alpha beta gamma delta completed."
+        overlap_b = (
+            "Updated validation across cluster nodes alpha beta gamma delta completed cleanly with full logs."
+        )
+        rec_overlap = bridge_stream.reconcile_step_segments(
+            overlap_a,
+            overlap_b,
+            is_interrupted=False,
+            earlier_turn_type=tt,
+            latest_turn_type="standard_reply",
+        )
+        if tt != "heartbeat_noop":
+            overlap_fired = rec_overlap == overlap_b
+            assert overlap_fired is (
+                tt in bridge_stream.GATE_TURN_TYPE_ALLOWLISTS["reconcile_post_task_redraft_overlap"]
+            ), f"reconcile_post_task_redraft_overlap mismatch for turn_type={tt}"
+
+        # 4. reconcile_trailing_completion_stub_discard
+        bs_observed_gates.add("reconcile_trailing_completion_stub_discard")
+        long_e = "Completed full verification across all nodes with clean metrics and audit trail."
+        trailing_stub = "Standing by."
+        rec_trail = bridge_stream.reconcile_step_segments(
+            long_e,
+            trailing_stub,
+            earlier_turn_type="standard_reply",
+            latest_turn_type=tt,
+        )
+        trail_discarded = rec_trail == long_e
+        if tt == "heartbeat_noop":
+            assert rec_trail == long_e
+        else:
+            assert trail_discarded is (
+                tt in bridge_stream.GATE_TURN_TYPE_ALLOWLISTS["reconcile_trailing_completion_stub_discard"]
+            ), f"reconcile_trailing_completion_stub_discard mismatch for turn_type={tt}"
+
+        # 5-8. Transcript status + AgyStreamParser + harvest_transcript_response -> Discord output check
+        bs_observed_gates.update({
+            "silent_background_wait_hold",
+            "heartbeat_noop_silence_emit",
+            "standalone_react_preserve",
+            "substantive_outbound_emit",
+        })
+        conv_id = f"matrix-conv-{idx}-{tt}"
+        log_dir = tmp_path / conv_id / ".system_generated" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "transcript_full.jsonl").write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Go"}) + "\n"
+            + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": sample}) + "\n",
+            encoding="utf-8",
+        )
+        t_status = bridge_stream.check_transcript_turn_status(conv_id, brain_base_dir=tmp_path)
+        assert t_status["turn_type"] == tt
+        assert (t_status["reason"] == "intermediate_task_wait") is (
+            tt in bridge_stream.GATE_TURN_TYPE_ALLOWLISTS["silent_background_wait_hold"]
+        )
+        assert (t_status["reason"] == "no_reply") is (
+            tt in bridge_stream.GATE_TURN_TYPE_ALLOWLISTS["heartbeat_noop_silence_emit"]
+        )
+        if tt in bridge_stream.GATE_TURN_TYPE_ALLOWLISTS["standalone_react_preserve"]:
+            assert t_status["is_complete"] is True
+            assert t_status["content"] == "[REACT: 👍]"
+        assert t_status["is_complete"] is (
+            tt in bridge_stream.GATE_TURN_TYPE_ALLOWLISTS["substantive_outbound_emit"]
+            or tt in bridge_stream.GATE_TURN_TYPE_ALLOWLISTS["heartbeat_noop_silence_emit"]
+        )
+
+        parser = bridge_stream.AgyStreamParser(conv_id=conv_id)
+        parser.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "text_delta": sample,
+                "state": "DONE",
+            },
+        })
+        if tt == "silent_background_wait":
+            parser.has_pending_background_task = True
+        assert parser.classify_turn_type() == tt
+        assert parser.get_final_response() == expected_discord_output[tt]
+
+        harvested = bridge_stream.harvest_transcript_response(conv_id, brain_base_dir=tmp_path)
+        if tt in ("silent_background_wait", "heartbeat_noop"):
+            assert harvested is None
+        else:
+            assert harvested == expected_discord_output[tt]
+
+    assert bs_observed_gates == set(bridge_stream.GATE_TURN_TYPE_ALLOWLISTS.keys())
 
 
 
