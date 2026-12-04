@@ -1,3 +1,9 @@
+---
+trigger: model_decision
+description: >-
+  Apply whenever running sudo, chmod, chown, ls -l, or diagnosing Unix privilege, ownership, or directory/device permission errors.
+---
+
 # Sudo & Permission Probing Discipline
 
 ## Hard Constraints

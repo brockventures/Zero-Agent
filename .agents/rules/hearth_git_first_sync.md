@@ -1,3 +1,9 @@
+---
+trigger: model_decision
+description: >-
+  Apply whenever modifying, troubleshooting, or deploying Hearth (brockventures/hearth-private) code, ical-bridge, widgets, styling, or Host 2 compose configuration.
+---
+
 # Hearth Git-First Sync & Anti-Hot-Patch Invariant
 
 ## Hard Constraints
