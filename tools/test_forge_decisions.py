@@ -338,3 +338,58 @@ def test_record_message_backfills_blank_existing_entry(isolated_env):
     assert updated["id"] == 333
     assert updated["content"] == "🛡️ **Backfilled Card**\nAction summary"
     assert ch._history_store[ch_key][0]["content"] == "🛡️ **Backfilled Card**\nAction summary"
+
+
+# ---------------------------------------------------------------------------
+# 5. Inert outbox.py shell Decision Card validation tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "inert_cmd",
+    [
+        "python3 /workspace/tools/outbox.py --channel lounge --message 'Status update'",
+        "python3 tools/outbox.py --flush",
+        "python3 -m tools.outbox --channel zero-chat --message 'Hi'",
+        "outbox.py --flush",
+        "cd /workspace && python3 tools/outbox.py --channel zero-chat --message 'Update'",
+        'python3 tools/outbox.py --channel zero-chat --message "hello && python3 tools/real.py; echo ok | cat"',
+        "cd /workspace && python3 tools/outbox.py --channel lounge --message 'Hi' && python3 tools/outbox.py --flush",
+        "export FOO=1; echo 'notifying' && sleep 1 && python3 tools/outbox.py --flush || true",
+        "bash -c 'cd /workspace && python3 tools/outbox.py --flush'",
+    ],
+)
+def test_validate_decision_shell_payload_rejects_inert_outbox_commands(inert_cmd):
+    """Shell Decision Cards that only invoke outbox.py (even with trivial setup or quotes) must be rejected."""
+    ok, err = forge_mod._validate_decision_shell_payload("shell", {"command": inert_cmd})
+    assert ok is False
+    assert "outbox.py" in err
+    assert "forge_enqueue" in err
+
+
+@pytest.mark.parametrize(
+    "valid_cmd",
+    [
+        "python3 tools/real_script.py && python3 tools/outbox.py --channel zero-chat --message 'Done'",
+        "python3 tools/outbox.py --channel zero-chat --message 'Starting' && python3 tools/deploy.py --apply",
+        "python3 tools/real_script.py --note outbox.py",
+    ],
+)
+def test_validate_decision_shell_payload_allows_real_command_chained_with_outbox(valid_cmd):
+    """Genuine chained commands combining a real action with outbox.py must remain allowed."""
+    ok, err = forge_mod._validate_decision_shell_payload("shell", {"command": valid_cmd})
+    assert ok is True
+    assert err == ""
+
+
+def test_stage_decision_rejects_inert_outbox_shell_card(isolated_env):
+    """stage_decision must reject shell Decision Cards whose only action is outbox.py."""
+    with pytest.raises(ValueError, match="outbox\\.py"):
+        forge_mod.stage_decision(
+            category="ops",
+            title="Notify Lounge",
+            summary="Send an outbox ping.",
+            handler_type="shell",
+            payload={"command": "cd /workspace && python3 tools/outbox.py --channel lounge --message 'Hello' --flush"},
+            db_path=isolated_env["db_path"],
+            post_to_discord=False,
+        )

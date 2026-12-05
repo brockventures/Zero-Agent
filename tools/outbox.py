@@ -910,6 +910,45 @@ def main():
             print(f"🗑️ Discarded {len(drained)} messages from outbox without sending.")
         return
 
+    channel_provided = args.channel is not None
+    message_provided = args.message is not None
+    has_channel = bool(args.channel and str(args.channel).strip())
+    has_message = bool(args.message and str(args.message).strip())
+
+    if channel_provided or message_provided:
+        if not has_channel or not has_message:
+            print("❌ Error: Both --channel and --message must be provided together.", file=sys.stderr)
+            parser.print_help(sys.stderr)
+            sys.exit(1)
+
+    queued_record = None
+    if has_channel and has_message:
+        queued_record = queue_outbox_message(
+            args.channel,
+            args.message,
+            dedupe_window=args.dedupe_window,
+            force=args.force
+        )
+        if not args.flush:
+            if queued_record.get("suppressed"):
+                if args.json:
+                    print(json.dumps(queued_record, indent=2))
+                else:
+                    print(f"⚠️ Message to #{queued_record['channel']} suppressed ({queued_record.get('reason')}). Use --force to override.")
+                return
+
+            if args.json:
+                print(json.dumps(queued_record, indent=2))
+            else:
+                print(f"✅ Queued cross-channel outbox message to #{queued_record['channel']} (ID: {queued_record['id']})")
+            return
+
+        if not args.json:
+            if queued_record.get("suppressed"):
+                print(f"⚠️ Message to #{queued_record['channel']} suppressed ({queued_record.get('reason')}). Use --force to override.")
+            else:
+                print(f"✅ Queued cross-channel outbox message to #{queued_record['channel']} (ID: {queued_record['id']})")
+
     if args.flush:
         drained = flush_pending_messages()
         dispatched_count = 0
@@ -923,32 +962,16 @@ def main():
                 if not args.json:
                     print(f"  ✗ Failed to dispatch -> #{msg['channel']} ({msg.get('id')})")
         if args.json:
-            print(json.dumps({"flushed": len(drained), "dispatched": dispatched_count}, indent=2))
+            payload = {"flushed": len(drained), "dispatched": dispatched_count}
+            if queued_record is not None:
+                payload["queued"] = queued_record
+            print(json.dumps(payload, indent=2))
         else:
             print(f"🚀 Flushed and dispatched {dispatched_count}/{len(drained)} messages from outbox.")
         return
 
-    if not args.channel or not args.message:
-        parser.print_help()
-        sys.exit(1)
-
-    record = queue_outbox_message(
-        args.channel,
-        args.message,
-        dedupe_window=args.dedupe_window,
-        force=args.force
-    )
-    if record.get("suppressed"):
-        if args.json:
-            print(json.dumps(record, indent=2))
-        else:
-            print(f"⚠️ Message to #{record['channel']} suppressed by deduplication guard ({record.get('reason')}). Use --force to override.")
-        return
-
-    if args.json:
-        print(json.dumps(record, indent=2))
-    else:
-        print(f"✅ Queued cross-channel outbox message to #{record['channel']} (ID: {record['id']})")
+    parser.print_help()
+    sys.exit(1)
 
 if __name__ == "__main__":
     main()

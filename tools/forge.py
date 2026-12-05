@@ -12191,6 +12191,108 @@ def list_jobs(limit: int = 15, db_path: Path | str = FORGE_DB_PATH) -> list[dict
 # 5. Pillar 4: Deterministic Decisions Framework (Inline Approval Cards)
 # ---------------------------------------------------------------------------
 
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_PYTHON_BIN_RE = re.compile(r"^python(\d+(\.\d+)*)?$")
+_TRIVIAL_SHELL_CMDS = frozenset({"cd", "export", "true", ":", "echo", "sleep"})
+_PYTHON_VALUE_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+
+
+def _classify_shell_segment(segment: list[str]) -> str:
+    """Classify a single parsed shell command segment as 'outbox', 'trivial', or 'real'."""
+    idx = 0
+    while idx < len(segment) and segment[idx] in ("(", "{", "!"):
+        idx += 1
+    rem = segment[idx:]
+    while rem and rem[-1] in (")", "}"):
+        rem = rem[:-1]
+
+    # Strip leading VAR=val assignments and `env` / `command` / `time` wrappers
+    while rem:
+        head_tok = rem[0]
+        if _ENV_ASSIGN_RE.match(head_tok):
+            rem = rem[1:]
+            continue
+        head_base = Path(head_tok).name
+        if head_base == "env":
+            rem = rem[1:]
+            while rem and (rem[0].startswith("-") or _ENV_ASSIGN_RE.match(rem[0])):
+                rem = rem[1:]
+            continue
+        if head_base in ("command", "time", "nohup"):
+            rem = rem[1:]
+            continue
+        break
+
+    if not rem:
+        return "trivial"
+
+    head_base = Path(rem[0]).name
+    if head_base in _TRIVIAL_SHELL_CMDS:
+        return "trivial"
+
+    if head_base == "outbox.py":
+        return "outbox"
+
+    if _PYTHON_BIN_RE.match(head_base):
+        p_idx = 1
+        while p_idx < len(rem):
+            tok = rem[p_idx]
+            if tok == "-m":
+                if p_idx + 1 < len(rem) and rem[p_idx + 1] in ("tools.outbox", "outbox"):
+                    return "outbox"
+                return "real"
+            if tok == "-c":
+                return "real"
+            if tok in _PYTHON_VALUE_FLAGS:
+                p_idx += 2
+                continue
+            if tok.startswith("-"):
+                p_idx += 1
+                continue
+            return "outbox" if Path(tok).name == "outbox.py" else "real"
+        return "real"
+
+    if head_base in ("bash", "sh", "zsh"):
+        for s_idx in range(1, len(rem)):
+            if rem[s_idx] == "-c" and s_idx + 1 < len(rem):
+                has_outbox, has_real = _analyze_shell_outbox_only(rem[s_idx + 1])
+                if has_outbox and not has_real:
+                    return "outbox"
+                return "real"
+
+    return "real"
+
+
+def _analyze_shell_outbox_only(cmd: str) -> tuple[bool, bool]:
+    """Return (has_outbox, has_real) across quote-aware shell chain segments."""
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|\n")
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    tokens = list(lex)
+
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok and all(ch in ";&|\n" for ch in tok):
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(tok)
+    if current:
+        segments.append(current)
+
+    has_outbox = False
+    has_real = False
+    for seg in segments:
+        kind = _classify_shell_segment(seg)
+        if kind == "outbox":
+            has_outbox = True
+        elif kind == "real":
+            has_real = True
+    return has_outbox, has_real
+
+
 def _validate_decision_shell_payload(handler_type: str, payload: dict) -> tuple[bool, str]:
     """Pre-flight validate `shell` Decision Card payloads so malformed bash/python quoting fails at stage time rather than on Approve click."""
     handler_norm = (handler_type or "").strip().lower()
@@ -12224,7 +12326,6 @@ def _validate_decision_shell_payload(handler_type: str, payload: dict) -> tuple[
                 "and stage 'python3 /workspace/scratch/<name>.py' as the command."
             )
         try:
-            import shlex
             tokens = shlex.split(cmd)
             for idx, tok in enumerate(tokens):
                 if tok == "-c" and idx + 1 < len(tokens) and idx > 0 and "python" in tokens[idx - 1]:
@@ -12236,6 +12337,17 @@ def _validate_decision_shell_payload(handler_type: str, payload: dict) -> tuple[
             )
         except ValueError as e:
             return False, f"Decision Card shell command has unbalanced quotes ({e})."
+
+    # 3. Reject inert Decision Cards whose only real action is invoking outbox.py
+    try:
+        has_outbox, has_real = _analyze_shell_outbox_only(cmd)
+    except ValueError as e:
+        return False, f"Decision Card shell command has unbalanced quotes ({e})."
+    if has_outbox and not has_real:
+        return False, (
+            "Decision Card 'shell' payload only invokes outbox.py rather than a real action. "
+            "Use handler_type='forge_enqueue' or stage a real executable script/command instead."
+        )
 
     return True, ""
 

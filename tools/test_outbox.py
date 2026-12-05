@@ -691,5 +691,143 @@ class TestOutboxHomeTurfClassification(unittest.TestCase):
             self.assertFalse(outbox._is_home_turf_channel(non_home_cid), f"Expected {non_home_cid!r} to be False")
 
 
+class TestOutboxCLI(unittest.TestCase):
+    def setUp(self):
+        self.silence_patcher = patch("tools.bridge_state.is_crab_cavern_silenced", return_value=(False, ""))
+        self.silence_patcher.start()
+        self.temp_dir = tempfile.mkdtemp()
+        self.orig_data_dir = outbox.DATA_DIR
+        self.orig_outbox_dir = outbox.OUTBOX_DIR
+        self.orig_pending_file = outbox.PENDING_FILE
+        self.orig_history_file = outbox.HISTORY_FILE
+        outbox.DATA_DIR = Path(self.temp_dir)
+        outbox.OUTBOX_DIR = outbox.DATA_DIR / "outbox"
+        outbox.PENDING_FILE = outbox.OUTBOX_DIR / "pending.jsonl"
+        outbox.HISTORY_FILE = outbox.OUTBOX_DIR / "history.jsonl"
+
+    def tearDown(self):
+        self.silence_patcher.stop()
+        outbox.DATA_DIR = self.orig_data_dir
+        outbox.OUTBOX_DIR = self.orig_outbox_dir
+        outbox.PENDING_FILE = self.orig_pending_file
+        outbox.HISTORY_FILE = self.orig_history_file
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_cli_channel_message_and_flush_queues_then_dispatches(self):
+        import io
+        from contextlib import redirect_stdout
+
+        dispatched = []
+
+        def fake_dispatch(msg):
+            dispatched.append(msg)
+            return True
+
+        stdout_buf = io.StringIO()
+        with patch.object(sys, "argv", ["outbox.py", "--channel", "lounge", "--message", "Queue and flush test", "--flush"]), \
+             patch("tools.outbox.dispatch_via_rest", side_effect=fake_dispatch), \
+             redirect_stdout(stdout_buf):
+            outbox.main()
+
+        self.assertEqual(len(dispatched), 1)
+        self.assertEqual(dispatched[0]["channel"], "lounge")
+        self.assertEqual(dispatched[0]["content"], "Queue and flush test")
+        self.assertFalse(outbox.PENDING_FILE.exists())
+        out_text = stdout_buf.getvalue()
+        self.assertIn("Queued cross-channel outbox message", out_text)
+        self.assertIn("Flushed and dispatched 1/1", out_text)
+
+    def test_cli_channel_message_and_flush_json_emits_single_valid_json(self):
+        import io
+        from contextlib import redirect_stdout
+
+        dispatched = []
+
+        def fake_dispatch(msg):
+            dispatched.append(msg)
+            return True
+
+        stdout_buf = io.StringIO()
+        with patch.object(sys, "argv", ["outbox.py", "--channel", "zero-chat", "--message", "JSON combo test", "--flush", "--json"]), \
+             patch("tools.outbox.dispatch_via_rest", side_effect=fake_dispatch), \
+             redirect_stdout(stdout_buf):
+            outbox.main()
+
+        parsed = json.loads(stdout_buf.getvalue())
+        self.assertEqual(parsed["flushed"], 1)
+        self.assertEqual(parsed["dispatched"], 1)
+        self.assertIn("queued", parsed)
+        self.assertFalse(parsed["queued"]["suppressed"])
+        self.assertEqual(parsed["queued"]["channel"], "zero-chat")
+        self.assertEqual(len(dispatched), 1)
+
+    def test_cli_suppressed_message_with_flush_json_still_flushes_pending(self):
+        import io
+        from contextlib import redirect_stdout
+
+        # Pre-seed an unrelated pending message and a recent history entry that will suppress the new message
+        prior = outbox.queue_outbox_message("zero-chat", "Prior pending message")
+        self.assertFalse(prior.get("suppressed"))
+        outbox.record_dispatched_history({
+            "id": "hist-dup-1",
+            "channel": "lounge",
+            "channel_id": 1534452820995080192,
+            "content": "Repeated summary message",
+        })
+
+        dispatched = []
+        stdout_buf = io.StringIO()
+        with patch.object(sys, "argv", ["outbox.py", "--channel", "lounge", "--message", "Repeated summary message", "--flush", "--json"]), \
+             patch("tools.outbox.dispatch_via_rest", side_effect=lambda m: (dispatched.append(m), True)[1]), \
+             redirect_stdout(stdout_buf):
+            outbox.main()
+
+        parsed = json.loads(stdout_buf.getvalue())
+        self.assertTrue(parsed["queued"]["suppressed"])
+        self.assertEqual(parsed["queued"]["status"], "deduplicated")
+        self.assertEqual(parsed["flushed"], 1)
+        self.assertEqual(parsed["dispatched"], 1)
+        self.assertEqual([m["id"] for m in dispatched], [prior["id"]])
+
+    def test_cli_flush_alone_preserves_existing_behavior(self):
+        import io
+        from contextlib import redirect_stdout
+
+        queued = outbox.queue_outbox_message("lounge", "Standalone pending msg")
+        self.assertFalse(queued.get("suppressed"))
+
+        dispatched = []
+        stdout_buf = io.StringIO()
+        with patch.object(sys, "argv", ["outbox.py", "--flush", "--json"]), \
+             patch("tools.outbox.dispatch_via_rest", side_effect=lambda m: (dispatched.append(m), True)[1]), \
+             redirect_stdout(stdout_buf):
+            outbox.main()
+
+        parsed = json.loads(stdout_buf.getvalue())
+        self.assertEqual(parsed, {"flushed": 1, "dispatched": 1})
+        self.assertEqual(len(dispatched), 1)
+
+    def test_cli_rejects_partial_channel_or_message_with_flush(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        for argv in (
+            ["outbox.py", "--message", "Orphan message", "--flush"],
+            ["outbox.py", "--channel", "lounge", "--flush"],
+            ["outbox.py", "--channel", "lounge"],
+            ["outbox.py", "--channel", "", "--message", "Blank channel", "--flush"],
+        ):
+            with patch.object(sys, "argv", argv), \
+                 patch("tools.outbox.flush_pending_messages") as mock_flush, \
+                 patch("tools.outbox.dispatch_via_rest") as mock_dispatch, \
+                 redirect_stdout(io.StringIO()), \
+                 redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    outbox.main()
+            self.assertEqual(ctx.exception.code, 1)
+            mock_flush.assert_not_called()
+            mock_dispatch.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
