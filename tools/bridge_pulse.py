@@ -105,6 +105,12 @@ def _extract_stream_json_text(raw_output: str) -> str:
         except Exception:
             continue
         if isinstance(obj, dict):
+            if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+                res_obj = obj["result"]
+                if res_obj.get("response"):
+                    return str(res_obj["response"]).strip()
+                if res_obj.get("error"):
+                    return str(res_obj["error"]).strip()
             if obj.get("type") == "result" and obj.get("result"):
                 return str(obj["result"]).strip()
             msg = obj.get("message")
@@ -143,7 +149,7 @@ async def _handle_prime_message(
     )
 
     try:
-        cmd = [
+        base_cmd = [
             "agy",
             "--add-dir=/workspace",
             f"-p={prompt}",
@@ -151,37 +157,53 @@ async def _handle_prime_message(
             "--dangerously-skip-permissions",
             "--print-timeout=5m",
         ]
+        selected_model = ""
         try:
-            from tools.bridge_state import get_active_model, sync_credentials
+            from tools.bridge_models import get_tier_model, is_model_error, preflight_model
+            from tools.bridge_state import sync_credentials
 
             sync_credentials()
-            active_model = get_active_model()
-            if active_model:
-                cmd.append(f"--model={active_model}")
+            tier = "fast" if mode == "query" else "medium"
+            cand = get_tier_model(tier)
+            selected_model, _ = preflight_model(cand)
         except Exception:
-            pass
+            is_model_error = lambda _txt: False  # noqa: E731
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd="/workspace",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=240.0)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            pulse_db.reply_message(msg_id, "Prime execution timed out after 240s.", status="failed", db_path=db_path)
+        async def _run_once(model_id: str) -> tuple[int, str, str]:
+            cmd = list(base_cmd)
+            if model_id:
+                cmd.append(f"--model={model_id}")
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd="/workspace",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=240.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                return -1, "", "Prime execution timed out after 240s."
+            return (
+                int(proc.returncode or 0),
+                (stdout_b or b"").decode("utf-8", errors="replace"),
+                (stderr_b or b"").decode("utf-8", errors="replace"),
+            )
+
+        rc, stdout_s, stderr_s = await _run_once(selected_model)
+        if rc != 0 and selected_model and (is_model_error(stdout_s) or is_model_error(stderr_s)):
+            rc, stdout_s, stderr_s = await _run_once("")
+
+        if rc == -1:
+            pulse_db.reply_message(msg_id, stderr_s, status="failed", db_path=db_path)
             return
 
-        stdout_s = (stdout_b or b"").decode("utf-8", errors="replace")
-        stderr_s = (stderr_b or b"").decode("utf-8", errors="replace")
         reply_text = _extract_stream_json_text(stdout_s)
-        if proc.returncode == 0 and reply_text:
+        if rc == 0 and reply_text:
             pulse_db.reply_message(msg_id, reply_text, status="done", db_path=db_path)
         else:
-            err = reply_text or stderr_s.strip() or f"agy exited with {proc.returncode}"
+            err = reply_text or stderr_s.strip() or f"agy exited with {rc}"
             pulse_db.reply_message(msg_id, f"Prime execution error: {err[:400]}", status="failed", db_path=db_path)
     except Exception as exc:
         pulse_db.reply_message(msg_id, f"Prime execution error: {exc}", status="failed", db_path=db_path)

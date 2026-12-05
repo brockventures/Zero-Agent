@@ -227,6 +227,13 @@ class TestPulseWorkerAndAudit(unittest.TestCase):
             bridge_pulse._extract_stream_json_text(sample),
             "Handshake confirmed: desktop-gpu is online.",
         )
+        agy_event_sample = (
+            '{"event":"result","result":{"conversation_id":"abc","status":"OK","response":"Prime sees desktop-gpu."}}\n'
+        )
+        self.assertEqual(
+            bridge_pulse._extract_stream_json_text(agy_event_sample),
+            "Prime sees desktop-gpu.",
+        )
 
 
 if __name__ == "__main__":
