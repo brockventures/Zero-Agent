@@ -1,0 +1,478 @@
+"""
+test_bridge_checklist.py — Unit tests for Discord Components V2 Live Subtask Checklist Cards.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+
+worktree_root = str(Path(__file__).resolve().parent.parent)
+if worktree_root not in sys.path:
+    sys.path.insert(0, worktree_root)
+
+from tools.bridge_checklist import (
+    ACCENT_COLOR_ACTIVE,
+    ACCENT_COLOR_DONE,
+    ACCENT_COLOR_FAILED,
+    ACCENT_COLOR_MIGRATED,
+    ACCENT_COLOR_PARTIAL,
+    MAX_V2_COMPONENTS,
+    ChecklistCardController,
+    ChecklistTracker,
+    build_checklist_layout_view,
+    extract_update_steps_payload,
+    format_step_duration,
+)
+
+
+def _extract_view_texts(view: discord.ui.LayoutView) -> list[str]:
+    texts: list[str] = []
+    for item in view.walk_children():
+        if isinstance(item, discord.ui.TextDisplay):
+            texts.append(item.content)
+    return texts
+
+
+class TestChecklistDurationAndExtraction(unittest.TestCase):
+    def test_format_step_duration(self):
+        self.assertEqual(format_step_duration(0), "0s")
+        self.assertEqual(format_step_duration(-3.2), "0s")
+        self.assertEqual(format_step_duration(42.4), "42s")
+        self.assertEqual(format_step_duration(60), "1m")
+        self.assertEqual(format_step_duration(80), "1m 20s")
+        self.assertEqual(format_step_duration(3600), "1h")
+        self.assertEqual(format_step_duration(3720), "1h 2m")
+
+    def test_extract_step_update_tool_info_parameters(self):
+        ev = {
+            "type": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_info": {
+                    "name": "default_api:update_steps",
+                    "parameters": {
+                        "steps": [
+                            {"title": "Read config", "status": "done"},
+                            {"title": "Run tests", "status": "in_progress"},
+                        ]
+                    },
+                },
+            },
+        }
+        steps = extract_update_steps_payload(ev)
+        self.assertEqual(
+            steps,
+            [
+                {"title": "Read config", "status": "done"},
+                {"title": "Run tests", "status": "in_progress"},
+            ],
+        )
+
+    def test_extract_top_level_tool_events_and_json_string_variants(self):
+        for ev_type in ("tool", "tool_call", "tool_use"):
+            for param_key in ("parameters", "arguments", "args", "input"):
+                ev = {
+                    "event": ev_type,
+                    "tool_name": "update_steps",
+                    param_key: json.dumps(
+                        {"steps": [{"title": "Verify build", "status": "in-progress"}]}
+                    ),
+                }
+                steps = extract_update_steps_payload(ev)
+                self.assertEqual(
+                    steps,
+                    [{"title": "Verify build", "status": "in_progress"}],
+                    f"Failed for {ev_type}/{param_key}",
+                )
+
+    def test_extract_rejects_unrelated_or_empty_events(self):
+        self.assertIsNone(extract_update_steps_payload("not a dict"))  # type: ignore[arg-type]
+        self.assertIsNone(extract_update_steps_payload({}))
+        self.assertIsNone(
+            extract_update_steps_payload(
+                {
+                    "type": "step_update",
+                    "step_update": {
+                        "tool_name": "not_update_steps",
+                        "parameters": {"steps": [{"title": "X", "status": "pending"}]},
+                    },
+                }
+            )
+        )
+        self.assertIsNone(
+            extract_update_steps_payload(
+                {
+                    "type": "step_update",
+                    "step_update": {
+                        "tool_name": "update_steps",
+                        "parameters": {"steps": []},
+                    },
+                }
+            )
+        )
+        self.assertIsNone(
+            extract_update_steps_payload(
+                {
+                    "type": "step_update",
+                    "step_update": {
+                        "tool_name": "update_steps",
+                        "parameters": "{bad json",
+                    },
+                }
+            )
+        )
+
+
+class TestChecklistTracker(unittest.TestCase):
+    def test_apply_steps_preserves_timing_and_detects_changes(self):
+        tracker = ChecklistTracker(turn_start_time=1000.0)
+
+        changed = tracker.apply_steps(
+            [
+                {"title": "  Inspect Logs  ", "status": "in-progress"},
+                {"title": "Patch Bug", "status": "pending"},
+                {"title": "Quick Check", "status": "done"},
+            ],
+            now=1005.0,
+        )
+        self.assertTrue(changed)
+        self.assertEqual(tracker.steps[0].started_at, 1005.0)
+        self.assertIsNone(tracker.steps[0].completed_at)
+        self.assertIsNone(tracker.steps[1].started_at)
+        self.assertEqual(tracker.steps[2].started_at, 1005.0)
+        self.assertEqual(tracker.steps[2].completed_at, 1005.0)
+
+        # Identical snapshot (even with different casing/whitespace) returns False
+        changed_same = tracker.apply_steps(
+            [
+                {"title": "Inspect Logs", "status": "in_progress"},
+                {"title": "Patch Bug", "status": "pending"},
+                {"title": "Quick Check", "status": "done"},
+            ],
+            now=1010.0,
+        )
+        self.assertFalse(changed_same)
+
+        # Case-insensitive trimmed matching preserves started_at on transition to done
+        changed_next = tracker.apply_steps(
+            [
+                {"title": "inspect logs", "status": "done"},
+                {"title": "Patch Bug", "status": "in progress"},
+                {"title": "Quick Check", "status": "done"},
+            ],
+            now=1047.0,
+        )
+        self.assertTrue(changed_next)
+        self.assertEqual(tracker.steps[0].started_at, 1005.0)
+        self.assertEqual(tracker.steps[0].completed_at, 1047.0)
+        self.assertEqual(tracker.steps[1].started_at, 1047.0)
+        self.assertEqual(tracker.steps[2].completed_at, 1005.0)
+
+    def test_finalize_clean_partial_failed_and_timeout(self):
+        # Clean exit transitions remaining in_progress -> done
+        t_clean = ChecklistTracker(turn_start_time=100.0)
+        t_clean.apply_steps(
+            [
+                {"title": "Step 1", "status": "done"},
+                {"title": "Step 2", "status": "in_progress"},
+                {"title": "Step 3", "status": "skipped"},
+            ],
+            now=110.0,
+        )
+        self.assertTrue(t_clean.finalize(now=150.0))
+        self.assertTrue(t_clean.finalized)
+        self.assertEqual(t_clean.final_state, "done")
+        self.assertEqual(t_clean.steps[1].status, "done")
+        self.assertEqual(t_clean.steps[1].completed_at, 150.0)
+        # Idempotent second finalize
+        self.assertFalse(t_clean.finalize(now=200.0))
+        # Post-finalize apply_steps ignored
+        self.assertFalse(t_clean.apply_steps([{"title": "New", "status": "pending"}], now=210.0))
+
+        # Partial exit when pending steps remain
+        t_partial = ChecklistTracker(turn_start_time=100.0)
+        t_partial.apply_steps(
+            [
+                {"title": "Step 1", "status": "done"},
+                {"title": "Step 2", "status": "pending"},
+            ],
+            now=110.0,
+        )
+        t_partial.finalize(now=120.0)
+        self.assertEqual(t_partial.final_state, "partial")
+
+        # Failed exit transitions in_progress -> failed
+        t_fail = ChecklistTracker(turn_start_time=100.0)
+        t_fail.apply_steps([{"title": "Deploy", "status": "in_progress"}], now=110.0)
+        t_fail.finalize(now=130.0, failed=True)
+        self.assertEqual(t_fail.final_state, "failed")
+        self.assertEqual(t_fail.steps[0].status, "failed")
+
+        # Timeout transitions in_progress -> failed and sets final_state='timed_out'
+        t_to = ChecklistTracker(turn_start_time=100.0)
+        t_to.apply_steps([{"title": "Wait", "status": "in_progress"}], now=110.0)
+        t_to.finalize(now=220.0, timed_out=True)
+        self.assertEqual(t_to.final_state, "timed_out")
+        self.assertEqual(t_to.steps[0].status, "failed")
+
+
+class TestChecklistLayoutView(unittest.TestCase):
+    def test_build_layout_view_formatting_and_accent_colors(self):
+        tracker = ChecklistTracker(turn_start_time=1700000000.0)
+        tracker.apply_steps(
+            [
+                {"title": "Load config", "status": "done"},
+                {"title": "Run migration", "status": "in_progress"},
+                {"title": "Verify health", "status": "pending"},
+                {"title": "Optional lint", "status": "skipped"},
+                {"title": "Smoke test", "status": "failed"},
+            ],
+            now=1700000010.0,
+        )
+        # Simulate step 1 duration = 42s
+        tracker.steps[0].started_at = 1700000000.0
+        tracker.steps[0].completed_at = 1700000042.0
+        tracker.steps[4].started_at = 1700000005.0
+        tracker.steps[4].completed_at = 1700000010.0
+
+        view = build_checklist_layout_view(
+            tracker,
+            title="Database Migration Rollout",
+            current_action="Running alembic upgrade",
+            now=1700000050.0,
+        )
+        self.assertIsInstance(view, discord.ui.LayoutView)
+        self.assertIsNone(view.timeout)
+        self.assertLessEqual(view.total_children_count, MAX_V2_COMPONENTS)
+
+        container = next(c for c in view.children if isinstance(c, discord.ui.Container))
+        self.assertEqual(container.accent_color, ACCENT_COLOR_ACTIVE)
+
+        texts = _extract_view_texts(view)
+        joined = "\n".join(texts)
+        self.assertIn("## Database Migration Rollout", joined)
+        self.assertIn("-# In Progress · 1 of 5 completed", joined)
+        self.assertIn("✅ Load config · *42s*", joined)
+        self.assertIn("🔄 **Run migration**\n-# started <t:1700000010:R>", joined)
+        self.assertIn("○ Verify health", joined)
+        self.assertIn("⏭️ ~~Optional lint~~", joined)
+        self.assertIn("❌ **Smoke test** · *5s*", joined)
+        self.assertIn("-# Started <t:1700000000:R>", joined)
+
+        # Finalized states and accent colors
+        t_done = ChecklistTracker(turn_start_time=1000.0)
+        t_done.apply_steps([{"title": "A", "status": "done"}], now=1010.0)
+        t_done.finalize(now=1080.0)
+        v_done = build_checklist_layout_view(t_done, "Done Card", now=1080.0)
+        c_done = next(c for c in v_done.children if isinstance(c, discord.ui.Container))
+        self.assertEqual(c_done.accent_color, ACCENT_COLOR_DONE)
+        self.assertIn("· Duration 1m 20s", "\n".join(_extract_view_texts(v_done)))
+
+        t_partial = ChecklistTracker(turn_start_time=1000.0)
+        t_partial.apply_steps(
+            [{"title": "A", "status": "done"}, {"title": "B", "status": "pending"}], now=1010.0
+        )
+        t_partial.finalize(now=1020.0)
+        v_partial = build_checklist_layout_view(t_partial, "Partial Card", now=1020.0)
+        c_partial = next(c for c in v_partial.children if isinstance(c, discord.ui.Container))
+        self.assertEqual(c_partial.accent_color, ACCENT_COLOR_PARTIAL)
+
+        t_fail = ChecklistTracker(turn_start_time=1000.0)
+        t_fail.apply_steps([{"title": "A", "status": "in_progress"}], now=1010.0)
+        t_fail.finalize(now=1020.0, failed=True)
+        v_fail = build_checklist_layout_view(t_fail, "Failed Card", now=1020.0)
+        c_fail = next(c for c in v_fail.children if isinstance(c, discord.ui.Container))
+        self.assertEqual(c_fail.accent_color, ACCENT_COLOR_FAILED)
+
+    def test_step_cap_and_4000_char_v2_safety(self):
+        tracker = ChecklistTracker(turn_start_time=1000.0)
+        long_steps = [
+            {"title": f"Step {i} " + ("x" * 400), "status": "in_progress"}
+            for i in range(1, 21)
+        ]
+        tracker.apply_steps(long_steps, now=1010.0)
+        view = build_checklist_layout_view(
+            tracker,
+            title="Very Long Title " + ("y" * 300),
+            current_action="Very Long Action " + ("z" * 300),
+            now=1020.0,
+        )
+        self.assertLessEqual(view.total_children_count, MAX_V2_COMPONENTS)
+        self.assertLessEqual(view.content_length(), 4000)
+        joined = "\n".join(_extract_view_texts(view))
+        self.assertIn("… and 8 more steps", joined)
+
+
+class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
+    def _make_step_event(self, steps: list[dict[str, str]]) -> dict:
+        return {
+            "type": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "update_steps",
+                "tool_info": {"parameters": {"steps": steps}},
+            },
+        }
+
+    async def test_disabled_controller_is_noop(self):
+        ctrl = ChecklistCardController(prompt="Fix the nginx proxy", enabled=False)
+        target = MagicMock()
+        target.reply = AsyncMock()
+        self.assertFalse(ctrl.ingest_event(self._make_step_event([{"title": "A", "status": "pending"}])))
+        updated, consumed = await ctrl.sync_card(target, status_msg=MagicMock())
+        self.assertEqual((updated, consumed), (False, False))
+        self.assertFalse(await ctrl.finalize())
+        target.reply.assert_not_called()
+
+    async def test_initial_post_consumes_status_msg_and_throttles_edits(self):
+        ctrl = ChecklistCardController(
+            prompt="Investigate docker bridge failure",
+            enabled=True,
+            min_edit_interval=1.5,
+            turn_start_time=500.0,
+        )
+        self.assertEqual(ctrl.tracker.turn_start_time, 500.0)
+        self.assertTrue(bool(ctrl.title))
+
+        sent_msg = MagicMock()
+        sent_msg.edit = AsyncMock()
+        target = MagicMock()
+        target.reply = AsyncMock(return_value=sent_msg)
+        status_msg = MagicMock()
+        status_msg.delete = AsyncMock()
+
+        # Before any steps exist, sync_card does nothing and leaves status_msg intact
+        self.assertEqual(await ctrl.sync_card(target, status_msg=status_msg, now=501.0), (False, False))
+        status_msg.delete.assert_not_called()
+
+        # First step event arrives
+        self.assertTrue(
+            ctrl.ingest_event(
+                self._make_step_event(
+                    [
+                        {"title": "Check logs", "status": "in_progress"},
+                        {"title": "Restart service", "status": "pending"},
+                    ]
+                ),
+                now=502.0,
+            )
+        )
+        updated, consumed = await ctrl.sync_card(target, status_msg=status_msg, now=502.0)
+        self.assertEqual((updated, consumed), (True, True))
+        target.reply.assert_awaited_once()
+        reply_kwargs = target.reply.call_args.kwargs
+        self.assertIn("view", reply_kwargs)
+        self.assertNotIn("content", reply_kwargs)
+        self.assertNotIn("embeds", reply_kwargs)
+        self.assertIsInstance(reply_kwargs["view"], discord.ui.LayoutView)
+        status_msg.delete.assert_awaited_once()
+
+        # Step updates within throttle window are deferred unless force=True
+        ctrl.ingest_event(
+            self._make_step_event(
+                [
+                    {"title": "Check logs", "status": "done"},
+                    {"title": "Restart service", "status": "in_progress"},
+                ]
+            ),
+            now=502.5,
+        )
+        self.assertEqual(await ctrl.sync_card(target, now=502.5), (False, False))
+        sent_msg.edit.assert_not_called()
+
+        # Once min_edit_interval elapses, edit fires with updated view
+        self.assertEqual(await ctrl.sync_card(target, now=504.0), (True, False))
+        sent_msg.edit.assert_awaited_once()
+        self.assertNotIn("content", sent_msg.edit.call_args.kwargs)
+
+        # Force edit works even inside throttle window
+        ctrl.ingest_event(
+            self._make_step_event(
+                [
+                    {"title": "Check logs", "status": "done"},
+                    {"title": "Restart service", "status": "done"},
+                ]
+            ),
+            now=504.2,
+        )
+        self.assertEqual(await ctrl.sync_card(target, force=True, now=504.2), (True, False))
+        self.assertEqual(sent_msg.edit.await_count, 2)
+
+        # Finalize forces final edit
+        self.assertTrue(await ctrl.finalize(now=505.0))
+        self.assertTrue(ctrl.tracker.finalized)
+        self.assertEqual(ctrl.tracker.final_state, "done")
+        self.assertEqual(sent_msg.edit.await_count, 3)
+
+    async def test_send_fallback_and_error_resilience(self):
+        ctrl = ChecklistCardController(title="Thread Fallback Test", turn_start_time=100.0)
+        ctrl.ingest_event(self._make_step_event([{"title": "Step 1", "status": "in_progress"}]), now=101.0)
+
+        # Thread-like target without .reply falls back to .send
+        thread_msg = MagicMock()
+        thread_msg.edit = AsyncMock(side_effect=RuntimeError("Discord 500"))
+        thread_target = MagicMock(spec=["send"])
+        thread_target.send = AsyncMock(return_value=thread_msg)
+
+        status_msg = MagicMock()
+        status_msg.delete = AsyncMock(side_effect=RuntimeError("Already deleted"))
+
+        updated, consumed = await ctrl.sync_card(thread_target, status_msg=status_msg, now=101.0)
+        self.assertEqual((updated, consumed), (True, True))
+        thread_target.send.assert_awaited_once()
+
+        # Finalize handles edit error cleanly without raising
+        self.assertFalse(await ctrl.finalize(failed=True, now=110.0))
+        self.assertEqual(ctrl.tracker.final_state, "failed")
+
+    async def test_detach_for_thread_migration(self):
+        ctrl = ChecklistCardController(title="Escalation Card", turn_start_time=200.0)
+        ctrl.ingest_event(
+            self._make_step_event(
+                [
+                    {"title": "Initial triage", "status": "done"},
+                    {"title": "Deep analysis", "status": "in_progress"},
+                ]
+            ),
+            now=205.0,
+        )
+        root_msg = MagicMock()
+        root_msg.edit = AsyncMock()
+        root_target = MagicMock()
+        root_target.reply = AsyncMock(return_value=root_msg)
+
+        await ctrl.sync_card(root_target, now=205.0)
+        self.assertIs(ctrl.message, root_msg)
+
+        detached = await ctrl.detach_for_thread_migration(now=206.0)
+        self.assertTrue(detached)
+        self.assertIsNone(ctrl.message)
+        self.assertFalse(ctrl.tracker.finalized)
+        root_msg.edit.assert_awaited_once()
+        migrated_view = root_msg.edit.call_args.kwargs["view"]
+        migrated_container = next(
+            c for c in migrated_view.children if isinstance(c, discord.ui.Container)
+        )
+        self.assertEqual(migrated_container.accent_color, ACCENT_COLOR_MIGRATED)
+        self.assertIn("Continued in Thread", "\n".join(_extract_view_texts(migrated_view)))
+
+        # Posting into new thread immediately creates a fresh active card
+        thread_msg = MagicMock()
+        thread_msg.edit = AsyncMock()
+        thread_target = MagicMock(spec=["send"])
+        thread_target.send = AsyncMock(return_value=thread_msg)
+
+        updated, consumed = await ctrl.sync_card(thread_target, now=206.5)
+        self.assertEqual((updated, consumed), (True, False))
+        self.assertIs(ctrl.message, thread_msg)
+        thread_target.send.assert_awaited_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
