@@ -1,7 +1,11 @@
+import contextlib
+import io
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -16,6 +20,7 @@ from tools.nas_log_triage import (
     fetch_unifi_ids_alerts,
     format_autonomous_triage_prompt,
     run_nas_log_review,
+    scan_all_nas_containers,
 )
 
 
@@ -523,6 +528,359 @@ class TestNasLogTriage(unittest.TestCase):
         self.assertIn('"muted_storms"', prompt)
         self.assertIn('"db_log_containers"', prompt)
         self.assertIn("legacy-service", prompt)
+
+    def test_evaluate_log_velocity_stream_24h_idle_batch_runner_does_not_alert(self):
+        metrics = {
+            "198.51.100.10": {
+                "batch-runner": {
+                    "container": "batch-runner",
+                    "scan_mode": "stream_24h",
+                    "stream_capped": False,
+                    "stream_lines": 250,
+                    "stream_bytes": 60 * 1024,
+                    "tail_lines": 250,
+                    "tail_bytes": 60 * 1024,
+                    "tail_span_sec": 10.0,
+                    "log_size_bytes": 0,
+                    "sample_line": "Batch job finished cleanly",
+                }
+            }
+        }
+        alerts = evaluate_log_velocity(metrics)
+        self.assertEqual(alerts, [])
+
+    def test_evaluate_log_velocity_stream_24h_flags_real_flood_and_capped(self):
+        metrics = {
+            "198.51.100.10": {
+                "flooder": {
+                    "container": "flooder",
+                    "scan_mode": "stream_24h",
+                    "stream_capped": False,
+                    "stream_lines": 12000,
+                    "stream_bytes": 6 * 1024 * 1024,
+                    "log_size_bytes": 0,
+                    "sample_line": "Spamming debug events",
+                },
+                "time-capped": {
+                    "container": "time-capped",
+                    "scan_mode": "stream_24h",
+                    "stream_capped": True,
+                    "stream_lines": 4000,
+                    "stream_bytes": 2 * 1024 * 1024,
+                    "log_size_bytes": 0,
+                    "sample_line": "Slow stalled pipe",
+                },
+                "normal": {
+                    "container": "normal",
+                    "scan_mode": "stream_24h",
+                    "stream_capped": False,
+                    "stream_lines": 1000,
+                    "stream_bytes": 512 * 1024,
+                    "log_size_bytes": 0,
+                    "sample_line": "Nominal log line",
+                },
+            }
+        }
+        alerts = evaluate_log_velocity(metrics)
+        by_name = {a["container"]: a for a in alerts}
+        self.assertEqual(set(by_name), {"flooder", "time-capped"})
+        self.assertEqual(by_name["flooder"]["est_mb_per_day"], 6.0)
+        self.assertTrue(by_name["time-capped"]["stream_capped"])
+
+    def test_evaluate_log_velocity_disk_delta_overrides_tail_burst(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = Path(tmpdir) / "velocity_state.json"
+            state_file.write_text(
+                json.dumps({
+                    "198.51.100.10:batch-burst": {"log_size_bytes": 1_000_000, "ts": 1000.0},
+                    "198.51.100.10:real-grower": {"log_size_bytes": 1_000_000, "ts": 1000.0},
+                }),
+                encoding="utf-8",
+            )
+            metrics = {
+                "198.51.100.10": {
+                    "batch-burst": {
+                        "container": "batch-burst",
+                        "tail_lines": 250,
+                        "tail_bytes": 40960,
+                        "tail_span_sec": 10.0,
+                        "log_size_bytes": 1_050_000,
+                        "sample_line": "Nightly batch burst",
+                    },
+                    "real-grower": {
+                        "container": "real-grower",
+                        "tail_lines": 50,
+                        "tail_bytes": 5000,
+                        "tail_span_sec": 3600.0,
+                        "log_size_bytes": 1_000_000 + (8 * 1024 * 1024),
+                        "sample_line": "Growing steadily on disk",
+                    },
+                }
+            }
+            alerts = evaluate_log_velocity(metrics, state_file=state_file, now_ts=1000.0 + 86400.0)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0]["container"], "real-grower")
+            self.assertEqual(alerts[0]["est_mb_per_day"], 8.0)
+
+    def test_evaluate_log_velocity_suppresses_stale_tail_burst(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = Path(tmpdir) / "empty_state.json"
+            metrics = {
+                "198.51.100.10": {
+                    "stale-batch": {
+                        "container": "stale-batch",
+                        "tail_lines": 250,
+                        "tail_bytes": 40960,
+                        "tail_span_sec": 10.0,
+                        "last_log_age_sec": 901.0,
+                        "sample_line": "Old cron burst",
+                    },
+                    "active-flood": {
+                        "container": "active-flood",
+                        "tail_lines": 250,
+                        "tail_bytes": 40960,
+                        "tail_span_sec": 10.0,
+                        "last_log_age_sec": 120.0,
+                        "sample_line": "Active flood",
+                    },
+                }
+            }
+            alerts = evaluate_log_velocity(metrics, state_file=state_file, now_ts=10000.0)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0]["container"], "active-flood")
+
+    def test_remote_batch_scanner_inspect_before_stream_and_db_tail(self):
+        call_order = []
+        json_lines = [
+            f"2026-12-05T08:00:{i % 60:02d}Z INFO batch line {i:03d} " + ("x" * 200) + "\n"
+            for i in range(249)
+        ]
+        json_lines.append("2026-12-05T08:01:00Z ERROR unexpected connection error\n")
+        json_payload = "".join(json_lines).encode("utf-8")
+
+        class FakePopen:
+            def __init__(self, cmd, stdout=None, stderr=None):
+                call_order.append(("popen", list(cmd)))
+                self.stdout = io.BytesIO(json_payload)
+                self._rc = None
+
+            def poll(self):
+                return self._rc
+
+            def wait(self, timeout=None):
+                self._rc = 0
+                return 0
+
+            def terminate(self):
+                self._rc = -15
+
+            def kill(self):
+                self._rc = -9
+
+        def fake_run(cmd, **kwargs):
+            call_order.append(("run", list(cmd)))
+            res = MagicMock()
+            res.returncode = 0
+            if cmd[:2] == ["docker", "ps"]:
+                res.stdout = "json-app\tUp 2 days\nlegacy-db\tUp 3 days\n"
+            elif cmd[:2] == ["docker", "inspect"]:
+                res.stdout = json.dumps([
+                    {
+                        "Name": "/json-app",
+                        "Config": {"Labels": {"org.opencontainers.image.version": "1.2.3"}},
+                        "HostConfig": {"LogConfig": {"Type": "json-file"}},
+                        "LogPath": "/var/lib/docker/containers/json-app.log",
+                    },
+                    {
+                        "Name": "/legacy-db",
+                        "Config": {"Labels": {}},
+                        "HostConfig": {"LogConfig": {"Type": "db"}},
+                        "LogPath": "",
+                    },
+                ])
+            elif cmd[:2] == ["docker", "logs"]:
+                res.stdout = "2026-12-05T08:00:00Z INFO db log line\n"
+            else:
+                res.stdout = ""
+            return res
+
+        fake_subproc = MagicMock()
+        fake_subproc.PIPE = subprocess.PIPE
+        fake_subproc.STDOUT = subprocess.STDOUT
+        fake_subproc.TimeoutExpired = subprocess.TimeoutExpired
+        fake_subproc.run.side_effect = fake_run
+        fake_subproc.Popen.side_effect = FakePopen
+
+        script = REMOTE_BATCH_SCANNER.replace("__SINCE__", "24h")
+        stdout_buf = io.StringIO()
+        with (
+            patch("subprocess.run", side_effect=fake_run),
+            patch("subprocess.Popen", side_effect=FakePopen),
+            patch("os.path.getsize", side_effect=PermissionError("denied")),
+            contextlib.redirect_stdout(stdout_buf),
+        ):
+            ns = {}
+            exec(script, ns)  # noqa: S102
+
+        output = json.loads(stdout_buf.getvalue().strip())
+        # Verify docker inspect occurred before any docker logs invocation
+        inspect_idx = next(i for i, c in enumerate(call_order) if c[1][:2] == ["docker", "inspect"])
+        first_logs_idx = next(i for i, c in enumerate(call_order) if c[1][:2] == ["docker", "logs"])
+        self.assertLess(inspect_idx, first_logs_idx)
+
+        # Verify json-app used Popen streaming without --tail and legacy-db used --tail
+        popen_cmds = [c[1] for c in call_order if c[0] == "popen"]
+        db_log_cmds = [c[1] for c in call_order if c[0] == "run" and c[1][:2] == ["docker", "logs"]]
+        self.assertEqual(popen_cmds, [["docker", "logs", "--since", "24h", "-t", "json-app"]])
+        self.assertEqual(db_log_cmds, [["docker", "logs", "--since", "24h", "-t", "--tail", "500", "legacy-db"]])
+
+        metrics = output["log_metrics"]
+        self.assertEqual(metrics["json-app"]["scan_mode"], "stream_24h")
+        self.assertFalse(metrics["json-app"]["stream_capped"])
+        self.assertEqual(metrics["json-app"]["stream_lines"], 250)
+        self.assertEqual(metrics["json-app"]["stream_bytes"], len(json_payload))
+        self.assertIsNotNone(metrics["json-app"]["last_log_age_sec"])
+        self.assertLess(metrics["json-app"]["est_mb_per_day"], 1.0)
+        self.assertEqual(output["velocity_alerts"], [])
+        self.assertEqual(len(output["flagged"]), 1)
+        self.assertEqual(output["flagged"][0]["container"], "json-app")
+
+        self.assertEqual(metrics["legacy-db"]["scan_mode"], "tail_db")
+        self.assertEqual(output["db_log_containers"], [{"container": "legacy-db", "log_driver": "db"}])
+
+    def test_remote_batch_scanner_byte_cap_terminates_and_reaps_popen(self):
+        proc_records = []
+
+        class HugeStreamPipe:
+            def __init__(self):
+                self.chunk = b"2026-12-05T08:00:00Z INFO " + (b"A" * 4070) + b"\n"
+                self.closed = False
+
+            def readline(self):
+                return self.chunk
+
+            def close(self):
+                self.closed = True
+
+        class FakeHugePopen:
+            def __init__(self, cmd, stdout=None, stderr=None):
+                self.stdout = HugeStreamPipe()
+                self.terminated = False
+                self.killed = False
+                self.waited = False
+                self._rc = None
+                proc_records.append(self)
+
+            def poll(self):
+                return self._rc
+
+            def terminate(self):
+                self.terminated = True
+                self._rc = -15
+
+            def kill(self):
+                self.killed = True
+                self._rc = -9
+
+            def wait(self, timeout=None):
+                self.waited = True
+                if self._rc is None:
+                    self._rc = 0
+                return self._rc
+
+        def fake_run(cmd, **kwargs):
+            res = MagicMock()
+            res.returncode = 0
+            if cmd[:2] == ["docker", "ps"]:
+                res.stdout = "flood-app\tUp 1 day\n"
+            elif cmd[:2] == ["docker", "inspect"]:
+                res.stdout = json.dumps([
+                    {
+                        "Name": "/flood-app",
+                        "Config": {"Labels": {}},
+                        "HostConfig": {"LogConfig": {"Type": "json-file"}},
+                        "LogPath": "",
+                    }
+                ])
+            else:
+                res.stdout = ""
+            return res
+
+        script = REMOTE_BATCH_SCANNER.replace("__SINCE__", "24h")
+        stdout_buf = io.StringIO()
+        with (
+            patch("subprocess.run", side_effect=fake_run),
+            patch("subprocess.Popen", side_effect=FakeHugePopen),
+            contextlib.redirect_stdout(stdout_buf),
+        ):
+            exec(script, {})  # noqa: S102
+
+        output = json.loads(stdout_buf.getvalue().strip())
+        m = output["log_metrics"]["flood-app"]
+        self.assertEqual(m["scan_mode"], "stream_24h")
+        self.assertTrue(m["stream_capped"])
+        self.assertGreaterEqual(m["stream_bytes"], 25 * 1024 * 1024)
+        self.assertEqual(len(output["velocity_alerts"]), 1)
+        self.assertEqual(output["velocity_alerts"][0]["container"], "flood-app")
+        self.assertEqual(len(proc_records), 1)
+        self.assertTrue(proc_records[0].terminated or proc_records[0].killed)
+        self.assertTrue(proc_records[0].waited)
+        self.assertTrue(proc_records[0].stdout.closed)
+
+    @patch("tools.nas_log_triage._resolve_nas_config", return_value=("198.51.100.10", "198.51.100.20", "2222"))
+    @patch("tools.nas_log_triage._ssh_python_batch")
+    def test_scan_all_nas_containers_does_not_reinject_suppressed_pre_velocity_alerts(self, mock_batch, _mock_cfg):
+        def fake_batch(host, since="24h"):
+            if host == "198.51.100.10":
+                return {
+                    "scanned": 1,
+                    "flagged": [],
+                    "versions": {},
+                    "muted_storms": [],
+                    "db_log_containers": [],
+                    "log_metrics": {
+                        "stale-job": {
+                            "container": "stale-job",
+                            "scan_mode": "tail_db",
+                            "tail_lines": 250,
+                            "tail_bytes": 40960,
+                            "tail_span_sec": 10.0,
+                            "last_log_age_sec": 1800.0,
+                            "log_size_bytes": 0,
+                            "sample_line": "Old cron burst",
+                        }
+                    },
+                    "velocity_alerts": [
+                        {
+                            "container": "stale-job",
+                            "est_mb_per_day": 337.5,
+                            "log_size_mb": 0.0,
+                            "sample_line": "Old cron burst",
+                        }
+                    ],
+                }
+            return {
+                "scanned": 1,
+                "flagged": [],
+                "versions": {},
+                "muted_storms": [],
+                "db_log_containers": [],
+                "log_metrics": {},
+                "velocity_alerts": [
+                    {
+                        "container": "legacy-host2",
+                        "est_mb_per_day": 12.0,
+                        "log_size_mb": 0.0,
+                        "sample_line": "Fallback alert",
+                    }
+                ],
+            }
+
+        mock_batch.side_effect = fake_batch
+        res = scan_all_nas_containers()
+        alert_containers = [v["container"] for v in res["velocity_alerts"]]
+        self.assertNotIn("stale-job", alert_containers)
+        self.assertIn("legacy-host2", alert_containers)
 
 
 if __name__ == "__main__":

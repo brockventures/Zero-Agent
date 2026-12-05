@@ -57,7 +57,8 @@ SERVERBROCK_STOPPED_ALLOWLIST = {
 
 # The remote Python code executed locally on each NAS host via ssh 'python3 -'
 REMOTE_BATCH_SCANNER = r'''
-import subprocess, json, time, re, calendar, os
+import subprocess, json, time, re, calendar, os, threading
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 now_utc = time.time()
@@ -200,32 +201,84 @@ for line in ps.stdout.strip().splitlines():
         if cname not in allowlist:
             targets.append((cname, status))
 
+versions = {}
+try:
+    with open('/etc.defaults/VERSION') as vf:
+        kv = dict(re.findall(r'^(\w+)="([^"]*)"', vf.read(), re.M))
+        if kv.get('productversion'):
+            versions['synology-dsm'] = kv['productversion']
+except Exception:
+    pass
+
+db_log_containers = []
+inspect_meta = {}
+try:
+    cnames = [t[0] for t in targets]
+    if cnames:
+        insp = subprocess.run(['docker', 'inspect'] + cnames, capture_output=True, text=True, timeout=4)
+        if insp.returncode == 0 and insp.stdout.strip():
+            for item in json.loads(insp.stdout):
+                nm = item.get('Name', '').lstrip('/')
+                if not nm:
+                    continue
+                labels = (item.get('Config') or {}).get('Labels') or {}
+                ver = (
+                    labels.get('org.opencontainers.image.version')
+                    or labels.get('build_version')
+                    or labels.get('version')
+                    or ''
+                )
+                if ver:
+                    versions[nm] = ver
+                host_cfg = item.get('HostConfig') or {}
+                log_cfg = host_cfg.get('LogConfig') or {}
+                log_type = str(log_cfg.get('Type') or '').strip()
+                if log_type == 'db':
+                    db_log_containers.append({'container': nm, 'log_driver': 'db'})
+                log_path = str(item.get('LogPath') or '').strip()
+                log_size_bytes = 0
+                if log_path:
+                    try:
+                        log_size_bytes = int(os.path.getsize(log_path))
+                    except Exception:
+                        log_size_bytes = 0
+                inspect_meta[nm] = {
+                    'log_driver': log_type,
+                    'log_path': log_path,
+                    'log_size_bytes': log_size_bytes,
+                    'log_size_mb': round(log_size_bytes / (1024.0 * 1024.0), 2),
+                }
+except Exception:
+    pass
+
+MAX_STREAM_BYTES = 25 * 1024 * 1024
+MAX_STREAM_SEC = 5.0
+
 def inspect_container(target):
     cname, status = target
-    cmd = ['docker', 'logs', '--since', '__SINCE__', '-t', '--tail', '250', cname]
-    try:
-        logs_res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=3)
-        raw_lines = logs_res.stdout.splitlines()
-        tail_bytes = len(logs_res.stdout.encode('utf-8', errors='replace'))
-    except subprocess.TimeoutExpired:
-        raw_lines = []
-        tail_bytes = 0
+    meta = inspect_meta.get(cname, {})
+    log_driver = meta.get('log_driver', '')
 
-    valid_errs = []
+    valid_count = 0
+    active_cnt = 0
+    recent_cnt = 0
+    hist_cnt = 0
+    valid_samples = deque(maxlen=5)
     suppressed_errors = 0
     suppressed_active = 0
-    suppressed_samples = []
+    suppressed_samples = deque(maxlen=2)
     first_ts = None
     last_ts = None
     last_sample = ''
 
-    for rl in raw_lines:
+    def process_line(rl):
+        nonlocal valid_count, active_cnt, recent_cnt, hist_cnt
+        nonlocal suppressed_errors, suppressed_active, first_ts, last_ts, last_sample
         clean = ansi_escape.sub('', rl).strip()
         if not clean:
-            continue
+            return
         m = iso_re.match(clean)
         age = 0.0
-        ts_str = ''
         msg = clean
         if m:
             ts_str, msg = m.group(1), m.group(2)
@@ -245,32 +298,151 @@ def inspect_container(target):
                 age = 0.0
         last_sample = msg[:200]
         if not err_re.search(clean):
-            continue
+            return
         if noise_re.search(clean):
             suppressed_errors += 1
             if age < 3600:
                 suppressed_active += 1
             suppressed_samples.append(msg[:200])
-            continue
-        valid_errs.append({'age': age, 'ts': ts_str, 'msg': msg})
+            return
+        valid_count += 1
+        if age < 3600:
+            active_cnt += 1
+        elif age < 21600:
+            recent_cnt += 1
+        else:
+            hist_cnt += 1
+        valid_samples.append(msg[:200])
+
+    stream_capped = False
+    stream_lines = 0
+    stream_bytes = 0
+    tail_lines = 0
+    tail_bytes = 0
+
+    if log_driver == 'db':
+        scan_mode = 'tail_db'
+        cmd = ['docker', 'logs', '--since', '__SINCE__', '-t', '--tail', '500', cname]
+        try:
+            logs_res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=3)
+            raw_lines = logs_res.stdout.splitlines()
+            tail_lines = len(raw_lines)
+            tail_bytes = len(logs_res.stdout.encode('utf-8', errors='replace'))
+        except subprocess.TimeoutExpired:
+            raw_lines = []
+        for rl in raw_lines:
+            process_line(rl)
+    else:
+        scan_mode = 'stream_24h'
+        cmd = ['docker', 'logs', '--since', '__SINCE__', '-t', cname]
+        proc = None
+        timed_out = threading.Event()
+        timer = None
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            deadline = time.monotonic() + MAX_STREAM_SEC
+
+            def _watchdog():
+                timed_out.set()
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    time.sleep(0.05)
+                    if proc.poll() is None:
+                        proc.kill()
+                except Exception:
+                    pass
+
+            timer = threading.Timer(MAX_STREAM_SEC, _watchdog)
+            timer.daemon = True
+            timer.start()
+
+            def _iter_lines(pipe):
+                if hasattr(pipe, 'readline'):
+                    while not timed_out.is_set() and time.monotonic() < deadline:
+                        chunk = pipe.readline()
+                        if not chunk:
+                            break
+                        yield chunk
+                else:
+                    for chunk in pipe:
+                        if timed_out.is_set() or time.monotonic() >= deadline:
+                            break
+                        if chunk:
+                            yield chunk
+
+            stdout_pipe = proc.stdout
+            if stdout_pipe is not None:
+                for raw_line in _iter_lines(stdout_pipe):
+                    if timed_out.is_set() or time.monotonic() >= deadline:
+                        stream_capped = True
+                        break
+                    if isinstance(raw_line, bytes):
+                        line_bytes = len(raw_line)
+                        rl = raw_line.decode('utf-8', errors='replace')
+                    else:
+                        line_bytes = len(str(raw_line).encode('utf-8', errors='replace'))
+                        rl = str(raw_line)
+                    stream_lines += 1
+                    stream_bytes += line_bytes
+                    process_line(rl)
+                    if stream_bytes >= MAX_STREAM_BYTES or timed_out.is_set() or time.monotonic() >= deadline:
+                        stream_capped = True
+                        break
+            if timed_out.is_set() or time.monotonic() >= deadline:
+                stream_capped = True
+        except Exception:
+            pass
+        finally:
+            if timer is not None:
+                timer.cancel()
+            if timed_out.is_set():
+                stream_capped = True
+            if proc is not None:
+                if not stream_capped:
+                    try:
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=0.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
 
     tail_span_sec = round(max(0.0, last_ts - first_ts), 3) if (first_ts is not None and last_ts is not None and last_ts > first_ts) else 0.0
+    last_log_age_sec = round(max(0.0, now_utc - last_ts), 1) if last_ts is not None else None
 
     flagged_item = None
-    if valid_errs:
-        active_cnt = sum(1 for e in valid_errs if e['age'] < 3600)
-        recent_cnt = sum(1 for e in valid_errs if 3600 <= e['age'] < 21600)
-        hist_cnt = sum(1 for e in valid_errs if e['age'] >= 21600)
+    if valid_count > 0:
         is_transient = (active_cnt == 0 and recent_cnt == 0 and hist_cnt > 0)
         flagged_item = {
             'container': cname,
             'status': status,
-            'total_errors': len(valid_errs),
+            'total_errors': valid_count,
             'active_errors': active_cnt,
             'recent_errors': recent_cnt,
             'historical_errors': hist_cnt,
             'is_transient': is_transient,
-            'sample_errors': [e['msg'][:200] for e in valid_errs[-5:]]
+            'sample_errors': list(valid_samples),
         }
 
     muted_storm = None
@@ -280,15 +452,20 @@ def inspect_container(target):
             'status': status,
             'suppressed_errors': suppressed_errors,
             'suppressed_active': suppressed_active,
-            'sample_suppressed': suppressed_samples[-2:]
+            'sample_suppressed': list(suppressed_samples),
         }
 
     tail_stat = {
         'container': cname,
-        'tail_lines': len(raw_lines),
+        'scan_mode': scan_mode,
+        'stream_capped': stream_capped,
+        'stream_lines': stream_lines,
+        'stream_bytes': stream_bytes,
+        'last_log_age_sec': last_log_age_sec,
+        'tail_lines': tail_lines,
         'tail_bytes': tail_bytes,
         'tail_span_sec': tail_span_sec,
-        'sample_line': last_sample
+        'sample_line': last_sample,
     }
 
     return {
@@ -313,78 +490,38 @@ with ThreadPoolExecutor(max_workers=10) as executor:
         if tstat and tstat.get('container'):
             tail_stats[tstat['container']] = tstat
 
-versions = {}
-try:
-    with open('/etc.defaults/VERSION') as vf:
-        kv = dict(re.findall(r'^(\w+)="([^"]*)"', vf.read(), re.M))
-        if kv.get('productversion'):
-            versions['synology-dsm'] = kv['productversion']
-except Exception:
-    pass
-
-db_log_containers = []
 log_metrics = {}
 for nm, tstat in tail_stats.items():
+    meta = inspect_meta.get(nm, {})
+    s_mode = tstat.get('scan_mode', 'stream_24h')
+    s_capped = bool(tstat.get('stream_capped', False))
+    s_lines = int(tstat.get('stream_lines', 0) or 0)
+    s_bytes = int(tstat.get('stream_bytes', 0) or 0)
     t_lines = int(tstat.get('tail_lines', 0) or 0)
     t_bytes = int(tstat.get('tail_bytes', 0) or 0)
     t_span = float(tstat.get('tail_span_sec', 0.0) or 0.0)
     s_line = str(tstat.get('sample_line', '') or '')
-    est_mb_day = round((t_bytes / t_span) * 86400.0 / (1024.0 * 1024.0), 2) if (t_lines >= 200 and t_span > 0 and t_bytes > 0) else 0.0
+    if s_mode == 'stream_24h':
+        est_mb_day = round(s_bytes / (1024.0 * 1024.0), 2)
+    else:
+        est_mb_day = round((t_bytes / t_span) * 86400.0 / (1024.0 * 1024.0), 2) if (t_lines >= 200 and t_span > 0 and t_bytes > 0) else 0.0
     log_metrics[nm] = {
         'container': nm,
-        'log_driver': '',
-        'log_path': '',
-        'log_size_bytes': 0,
-        'log_size_mb': 0.0,
+        'scan_mode': s_mode,
+        'stream_capped': s_capped,
+        'stream_lines': s_lines,
+        'stream_bytes': s_bytes,
+        'last_log_age_sec': tstat.get('last_log_age_sec'),
+        'log_driver': meta.get('log_driver', ''),
+        'log_path': meta.get('log_path', ''),
+        'log_size_bytes': int(meta.get('log_size_bytes', 0) or 0),
+        'log_size_mb': float(meta.get('log_size_mb', 0.0) or 0.0),
         'tail_lines': t_lines,
         'tail_bytes': t_bytes,
         'tail_span_sec': t_span,
         'est_mb_per_day': est_mb_day,
         'sample_line': s_line,
     }
-
-try:
-    cnames = [t[0] for t in targets]
-    if cnames:
-        insp = subprocess.run(['docker', 'inspect'] + cnames, capture_output=True, text=True, timeout=4)
-        if insp.returncode == 0:
-            for item in json.loads(insp.stdout):
-                nm = item.get('Name', '').lstrip('/')
-                labels = (item.get('Config') or {}).get('Labels') or {}
-                ver = (
-                    labels.get('org.opencontainers.image.version')
-                    or labels.get('build_version')
-                    or labels.get('version')
-                    or ''
-                )
-                if ver:
-                    versions[nm] = ver
-                host_cfg = item.get('HostConfig') or {}
-                log_cfg = host_cfg.get('LogConfig') or {}
-                log_type = str(log_cfg.get('Type') or '').strip()
-                if log_type == 'db':
-                    db_log_containers.append({'container': nm, 'log_driver': 'db'})
-                log_path = str(item.get('LogPath') or '').strip()
-                log_size_bytes = 0
-                if log_path:
-                    try:
-                        log_size_bytes = int(os.path.getsize(log_path))
-                    except Exception:
-                        log_size_bytes = 0
-                entry = log_metrics.setdefault(nm, {
-                    'container': nm,
-                    'tail_lines': 0,
-                    'tail_bytes': 0,
-                    'tail_span_sec': 0.0,
-                    'est_mb_per_day': 0.0,
-                    'sample_line': '',
-                })
-                entry['log_driver'] = log_type
-                entry['log_path'] = log_path
-                entry['log_size_bytes'] = log_size_bytes
-                entry['log_size_mb'] = round(log_size_bytes / (1024.0 * 1024.0), 2)
-except Exception:
-    pass
 
 velocity_alerts = [
     {
@@ -394,7 +531,7 @@ velocity_alerts = [
         'sample_line': m['sample_line'],
     }
     for m in log_metrics.values()
-    if m.get('est_mb_per_day', 0.0) > 5.0
+    if m.get('est_mb_per_day', 0.0) > 5.0 or m.get('stream_capped')
 ]
 
 print(json.dumps({
@@ -594,9 +731,11 @@ def evaluate_log_velocity(
     now_ts: float | None = None,
 ) -> list[dict]:
     """
-    Evaluate per-container log write velocity using tail timestamp span projection
-    (when >=200 lines fill the 250-line tail) and/or persisted LogPath byte deltas across runs.
-    Flags any container exceeding threshold_mb_per_day (default 5.0 MB/day).
+    Evaluate per-container log write velocity prioritizing:
+    (a) direct 24h stream volume (scan_mode == 'stream_24h', flagging > threshold or stream_capped),
+    (b) persisted LogPath byte deltas across runs (dt >= 60.0 and dbytes >= 0), and
+    (c) tail timestamp span projection fallback (suppressing stale bursts with last_log_age_sec > 900).
+    Flags any container exceeding threshold_mb_per_day (default 5.0 MB/day) or capped during streaming.
     """
     if not metrics_by_host:
         return []
@@ -622,7 +761,12 @@ def evaluate_log_velocity(
                     normalized_items.append((host, cname, item))
     elif isinstance(metrics_by_host, dict):
         # Support either {host: {cname: metrics}} or {host: [metrics]} or single metric dict
-        if "container" in metrics_by_host and ("tail_bytes" in metrics_by_host or "tail_lines" in metrics_by_host):
+        if "container" in metrics_by_host and (
+            "tail_bytes" in metrics_by_host
+            or "tail_lines" in metrics_by_host
+            or "stream_bytes" in metrics_by_host
+            or "scan_mode" in metrics_by_host
+        ):
             cname = str(metrics_by_host.get("container") or "").strip()
             host = str(metrics_by_host.get("host") or "unknown").strip()
             if cname:
@@ -630,7 +774,13 @@ def evaluate_log_velocity(
         else:
             for host_key, host_val in metrics_by_host.items():
                 if isinstance(host_val, dict):
-                    if "tail_bytes" in host_val or "tail_lines" in host_val or "log_size_bytes" in host_val:
+                    if (
+                        "tail_bytes" in host_val
+                        or "tail_lines" in host_val
+                        or "log_size_bytes" in host_val
+                        or "stream_bytes" in host_val
+                        or "scan_mode" in host_val
+                    ):
                         cname = str(host_val.get("container") or host_key).strip()
                         host = str(host_val.get("host") or "unknown").strip()
                         normalized_items.append((host, cname, host_val))
@@ -649,6 +799,9 @@ def evaluate_log_velocity(
     alerts: list[dict] = []
 
     for host, cname, item in normalized_items:
+        scan_mode = str(item.get("scan_mode") or "").strip()
+        stream_bytes = int(item.get("stream_bytes", 0) or 0)
+        stream_capped = bool(item.get("stream_capped", False))
         tail_lines = int(item.get("tail_lines", 250 if "tail_bytes" in item and "tail_lines" not in item else 0) or 0)
         tail_bytes = int(item.get("tail_bytes", 0) or 0)
         tail_span_sec = float(item.get("tail_span_sec", 0.0) or 0.0)
@@ -660,12 +813,7 @@ def evaluate_log_velocity(
             log_size_mb = round(log_size_bytes / (1024.0 * 1024.0), 2) if log_size_bytes > 0 else 0.0
         sample_line = str(item.get("sample_line") or "")[:200]
 
-        tail_rate_mb_day = 0.0
-        if tail_lines >= 200 and tail_span_sec > 0 and tail_bytes > 0:
-            tail_rate_mb_day = (tail_bytes / tail_span_sec) * 86400.0 / (1024.0 * 1024.0)
-        elif item.get("est_mb_per_day") is not None and tail_lines == 0 and tail_bytes == 0:
-            tail_rate_mb_day = float(item.get("est_mb_per_day") or 0.0)
-
+        has_delta_baseline = False
         delta_rate_mb_day = 0.0
         state_key = f"{host}:{cname}"
         if log_size_bytes > 0:
@@ -675,22 +823,49 @@ def evaluate_log_velocity(
                 prev_ts = float(prev_entry.get("ts", 0.0) or 0.0)
                 dt = curr_ts - prev_ts
                 dbytes = log_size_bytes - prev_bytes
-                if dt >= 60.0 and dbytes > 0:
+                if dt >= 60.0 and dbytes >= 0:
+                    has_delta_baseline = True
                     delta_rate_mb_day = (dbytes / dt) * 86400.0 / (1024.0 * 1024.0)
             new_state[state_key] = {
                 "log_size_bytes": log_size_bytes,
                 "ts": curr_ts,
             }
 
-        est_mb_per_day = round(max(tail_rate_mb_day, delta_rate_mb_day), 2)
-        if est_mb_per_day > threshold_mb_per_day:
-            alerts.append({
+        if scan_mode == "stream_24h":
+            est_mb_per_day = round(stream_bytes / (1024.0 * 1024.0), 2)
+            should_alert = est_mb_per_day > threshold_mb_per_day or stream_capped
+        elif has_delta_baseline:
+            est_mb_per_day = round(delta_rate_mb_day, 2)
+            should_alert = est_mb_per_day > threshold_mb_per_day
+        else:
+            raw_last_age = item.get("last_log_age_sec")
+            is_stale_tail = False
+            if raw_last_age is not None:
+                try:
+                    if float(raw_last_age) > 900.0:
+                        is_stale_tail = True
+                except (TypeError, ValueError):
+                    pass
+            tail_rate_mb_day = 0.0
+            if not is_stale_tail:
+                if tail_lines >= 200 and tail_span_sec > 0 and tail_bytes > 0:
+                    tail_rate_mb_day = (tail_bytes / tail_span_sec) * 86400.0 / (1024.0 * 1024.0)
+                elif item.get("est_mb_per_day") is not None and tail_lines == 0 and tail_bytes == 0:
+                    tail_rate_mb_day = float(item.get("est_mb_per_day") or 0.0)
+            est_mb_per_day = round(tail_rate_mb_day, 2)
+            should_alert = est_mb_per_day > threshold_mb_per_day
+
+        if should_alert:
+            alert = {
                 "container": cname,
                 "host": host,
                 "est_mb_per_day": est_mb_per_day,
                 "log_size_mb": log_size_mb,
                 "sample_line": sample_line,
-            })
+            }
+            if stream_capped:
+                alert["stream_capped"] = True
+            alerts.append(alert)
 
     is_test_runner = (
         "PYTEST_CURRENT_TEST" in os.environ
@@ -783,7 +958,10 @@ def scan_all_nas_containers(since: str = "24h") -> dict:
     velocity_alerts = evaluate_log_velocity(log_metrics_by_host) if log_metrics_by_host else []
     seen_vel = {(v.get("host"), v.get("container")) for v in velocity_alerts}
     for v_item in pre_velocity_alerts:
-        v_key = (v_item.get("host"), v_item.get("container"))
+        v_host = v_item.get("host")
+        if v_host in log_metrics_by_host:
+            continue
+        v_key = (v_host, v_item.get("container"))
         if v_key not in seen_vel and float(v_item.get("est_mb_per_day", 0.0) or 0.0) > DEFAULT_LOG_VELOCITY_MB_PER_DAY:
             seen_vel.add(v_key)
             velocity_alerts.append(v_item)
