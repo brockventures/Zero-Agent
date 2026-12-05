@@ -108,6 +108,15 @@ python3 /workspace/tools/gemini_image.py \
 ```
 *(Note: Paid Gemini REST API calls require explicit `--allow-paid-api` and must never be used in unapproved multi-concept batch loops.)*
 
+#### Fallback & Local Path C: Local Desktop GPU (`tools/local_gpu.py` — Explicit Local / IP-Filter Fallback):
+When Ryan requests **local** generation or Gemini rejects a copyrighted/IP character (e.g., Pixar/Nintendo/franchise miniatures), check `python3 /workspace/tools/local_gpu.py status` and route to ComfyUI (`Z-Image-Turbo` on Ryan's RTX 3060 Ti, $0 API cost):
+```bash
+python3 /workspace/tools/local_gpu.py image "<structured FDM prompt>" \
+  --width 1024 --height 1024 \
+  --out /workspace/data/images/<snake_case_name>.png
+```
+If the desktop PC is asleep or unreachable, fall back to Modal (`FLUX.1` via `modal-compute` skill). Always inspect the generated PNG on disk before delivering via `tools/deliver_image.py`.
+
 ### Step 3: Forensic Verification on Disk
 Confirm the image exists, has valid dimensions, and non-zero byte size before announcing to chat:
 ```bash

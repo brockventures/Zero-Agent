@@ -69,6 +69,17 @@ python3 /workspace/tools/gemini_image.py \
 * Automatically verifies the JPEG via `check_image()` and delivers to Discord via `deliver_image.py` with zero prompt dump (omit `--caption` or pass `""` so only the clean image is uploaded; never echo the raw generation prompt into Discord).
 * **Paid API Fallback Gate (`--allow-paid-api`):** Direct HTTPS REST requests to `generativelanguage.googleapis.com` (`gemini-3.1-flash-image` -> `gemini-3.1-flash-image-preview`) are blocked by default and require explicit `--allow-paid-api` (subject to the daily paid budget guard). Never run paid API calls in automated loops or multi-concept batches.
 
+#### Option C: Local Desktop GPU (`tools/local_gpu.py` — Explicit Local / Uncensored & IP-Filter Fallback)
+Use Ryan's desktop RTX 3060 Ti (ComfyUI + `Z-Image-Turbo` GGUF over private LAN at $0 API cost) whenever Ryan asks for **local** or **uncensored** generation, or as the **primary fallback** when Gemini blocks a prompt due to IP/copyright or safety filters:
+1. **Check Availability First:** Run `python3 /workspace/tools/local_gpu.py status`. If ComfyUI is online, generate locally; if the desktop is asleep/unreachable, fall back to Modal (`FLUX.1` via `modal-compute` skill) or report the offline state cleanly.
+2. **Generate & Verify:** Omit `--channel` during generation so you can inspect the PNG with `read_file` / `deliver_image.py --check` before uploading via `deliver_image.py`:
+```bash
+python3 /workspace/tools/local_gpu.py image "<detailed descriptive prompt>" \
+  --width 1024 --height 1024 \
+  --out /workspace/data/images/<snake_case_name>.png
+```
+* Automatically unloads LM Studio first, runs the 9-step `Z-Image-Turbo` workflow on ComfyUI, and frees VRAM back to idle when finished (see `local-gpu` skill for custom checkpoints/workflows).
+
 ### Step 3: Forensic Verification on Disk (Never Skip)
 
 **Never declare victory or post to chat without verifying the file on disk.**
