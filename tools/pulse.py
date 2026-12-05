@@ -24,6 +24,8 @@ DEFAULT_PULSE_PORT = 8765
 
 
 def _load_secrets() -> dict[str, Any]:
+    """Merge shared Zero-Vault env.json with per-shard ~/.zero/pulse.json overrides."""
+    merged: dict[str, Any] = {}
     candidates = [Path("/secrets/env.json")]
     if os.name == "nt":
         candidates.append(Path("C:/secrets/env.json"))
@@ -34,10 +36,12 @@ def _load_secrets() -> dict[str, Any]:
     for path in candidates:
         if path.exists():
             try:
-                return json.loads(path.read_text(encoding="utf-8"))
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    merged.update(data)
             except Exception:
                 continue
-    return {}
+    return merged
 
 
 def resolve_pulse_config() -> tuple[str, str, str]:
