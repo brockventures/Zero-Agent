@@ -1,7 +1,6 @@
 ---
-trigger: model_decision
-description: >-
-  Apply whenever writing, editing, or reviewing tracked code, skills, rules, docs, or tests that reference host IPs, SSH ports, NAS hostnames, Synology paths, or PII/secret patterns.
+trigger: always_on
+description: "Strictly prohibits hardcoding private LAN IPs, custom SSH ports, NAS hostnames, Synology volume paths, or personal PII in tracked code, skills, or tests."
 ---
 
 # Zero Hardcoded Topology & PII Invariant
