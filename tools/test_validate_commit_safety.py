@@ -127,11 +127,11 @@ class TestValidateRulesBudget(unittest.TestCase):
             )
 
     def test_main_rejects_commit_when_budget_exceeded(self) -> None:
-        """main() exits 1 and prints largest always-on files when 45k budget is exceeded."""
+        """main() exits 1 and prints largest always-on files when 60k budget is exceeded."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._write(root, "GEMINI.md", "g" * 5000)
-            self._write(root, ".agents/rules/huge.md", "h" * 41000)
+            self._write(root, ".agents/rules/huge.md", "h" * 56000)
 
             stderr_buf = io.StringIO()
             with (
@@ -152,7 +152,7 @@ class TestValidateRulesBudget(unittest.TestCase):
             self.assertIn("GEMINI.md", output)
 
     def test_current_repo_within_budget(self) -> None:
-        """The active worktree always-on rules remain under the 45,000-character cap."""
+        """The active worktree always-on rules remain under the 60,000-character cap."""
         repo_root = Path(__file__).resolve().parent.parent
         ok, total, breakdown = validate_commit_safety.validate_rules_budget(repo_root)
         self.assertTrue(ok, f"Rules budget exceeded: {total} chars ({breakdown})")

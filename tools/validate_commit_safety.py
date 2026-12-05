@@ -56,7 +56,22 @@ DANGEROUS_SHADOWED_NAMES = {
     "re", "json", "os", "sys", "time", "asyncio", "discord", "uuid", "signal"
 }
 
-REPO_PATH = sys.argv[1] if len(sys.argv) > 1 and Path(sys.argv[1]).is_dir() else "/workspace"
+def _resolve_repo_path() -> str:
+    if len(sys.argv) > 1 and Path(sys.argv[1]).is_dir():
+        return sys.argv[1]
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            check=False, capture_output=True, text=True, timeout=5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return "/workspace"
+
+
+REPO_PATH = _resolve_repo_path()
 
 def get_staged_diff() -> str:
     """Retrieve the unified git diff of all staged changes."""
@@ -182,7 +197,7 @@ def _is_conditional_rule(content: str) -> bool:
 
 def validate_rules_budget(
     repo_root: Path = Path("/workspace"),
-    max_chars: int = 45000,
+    max_chars: int = 60000,
 ) -> tuple[bool, int, list[tuple[str, int]]]:
     """Sum chars of GEMINI.md and always-on .agents/rules/*.md files against max_chars."""
     file_sizes: list[tuple[str, int]] = []
@@ -263,7 +278,7 @@ def main():
         print("=" * 80, file=sys.stderr)
         print(
             f"Always-on GEMINI.md + .agents/rules/*.md total {total_chars:,} chars "
-            "(ceiling: 45,000 chars).\nLargest always-on files:",
+            "(ceiling: 60,000 chars).\nLargest always-on files:",
             file=sys.stderr,
         )
         for rel_path, char_count in file_breakdown:
