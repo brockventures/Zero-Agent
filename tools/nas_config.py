@@ -60,7 +60,9 @@ def resolve_nas_config() -> Tuple[str, str, str, str, str]:
     json_h2_name = ""
     
     win_ssh_key = Path.home() / ".ssh" / "synology_key"
-    if os.path.exists("/secrets/id_ed25519"):
+    if os.name == "nt" and win_ssh_key.exists():
+        default_key = str(win_ssh_key)
+    elif os.path.exists("/secrets/id_ed25519"):
         default_key = "/secrets/id_ed25519"
     elif win_ssh_key.exists():
         default_key = str(win_ssh_key)

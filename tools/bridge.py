@@ -126,6 +126,7 @@ ext_turn_queue = PersistentTurnQueue(EXT_QUEUE_FILE)
 
 queue_worker_task = None
 ext_queue_worker_task = None
+pulse_bridge_task = None
 scheduler = None
 
 
@@ -199,7 +200,7 @@ async def _dispatch_scheduled(
 
 
 def _start_queue_workers():
-    global queue_worker_task, ext_queue_worker_task
+    global queue_worker_task, ext_queue_worker_task, pulse_bridge_task
     if queue_worker_task is None or queue_worker_task.done():
         queue_worker_task = asyncio.create_task(
             queue_worker(
@@ -224,6 +225,12 @@ def _start_queue_workers():
                 home_turn_queue=home_turn_queue,
             )
         )
+    if pulse_bridge_task is None or pulse_bridge_task.done():
+        try:
+            from tools.bridge_pulse import pulse_bridge_loop
+            pulse_bridge_task = asyncio.create_task(pulse_bridge_loop(bot))
+        except Exception as pe:
+            print(f"[Bridge] Warning initializing PULSE bridge loop: {pe}")
 
 
 async def _start_scheduler():
