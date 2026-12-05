@@ -1,6 +1,6 @@
 ---
 name: local-gpu
-description: Use this skill whenever Ryan asks to run a local LLM (general, heavy MoE reasoning, or uncensored/abliterated text) or generate an uncensored local image on his Windows desktop RTX 3060 Ti GPU via LM Studio and ComfyUI over the private LAN.
+description: Use this skill whenever Ryan asks to run a local LLM or vision model (general, vision, heavy MoE reasoning, or uncensored/abliterated text/vision) or generate an uncensored local image on his Windows desktop RTX 3060 Ti GPU via LM Studio and ComfyUI over the private LAN.
 ---
 
 # Local Desktop GPU Inference (`tools/local_gpu.py`)
@@ -13,9 +13,9 @@ Invokes local text LLMs (LM Studio, port `1234`) and local image generation (Com
 - Running quick offline/LAN inference from Host 2 Zero or local Antigravity on the Windows PC.
 
 ## Model Aliases (`--model`)
-- `general`: Fast all-rounder (`qwen3.5-9b`, `Q4_K_M`, 100% GPU, 16K context).
+- `general` / `vision`: Fast all-rounder VLM (`qwen3.5-9b`, `Q4_K_M` + `mmproj-Qwen3.5-9B-BF16.gguf`, 100% GPU, native vision).
 - `smart`: Heavy Mixture-of-Experts (`qwen3.6-35b-a3b`, 35B total / 3B active, GPU + 32 GB RAM offload, slower but smarter).
-- `uncensored`: Fast abliterated/Heretic model (`gemma-4-e4b-it-ultra-uncensored-heretic`, `Q4_K_M`, low VRAM footprint with extra context headroom).
+- `uncensored`: Fast abliterated/Heretic VLM (`gemma-4-e4b-it-ultra-uncensored-heretic`, `Q4_K_M` + `gemma-4-E4B-it-mmproj-BF16.gguf`, low VRAM footprint with extra context headroom and native vision).
 - You may also pass any exact LM Studio model ID returned by `local_gpu.py models`.
 
 ## Configuration Resolution (Zero Hardcoded IPs)
@@ -30,12 +30,16 @@ python3 /workspace/tools/local_gpu.py status
 ```
 If both services are unreachable, the desktop PC is likely asleep or powered off. Report that cleanly instead of retrying blindly.
 
-### 2. Run Local Text Inference
+### 2. Run Local Text or Vision Inference
 ```bash
 # General fast local model
 python3 /workspace/tools/local_gpu.py text "Your prompt" --model general
 
-# Uncensored fast model
+# Vision inspection (OctoPrint snapshot, receipt, screenshot; --image is repeatable)
+python3 /workspace/tools/local_gpu.py text "Check this print bed for spaghetti or detachment." \
+  --model vision --image /path/to/snapshot.jpg
+
+# Uncensored fast model (supports text and --image vision)
 python3 /workspace/tools/local_gpu.py text "Your prompt" --model uncensored
 
 # Smarter MoE reasoning model (use 8192 context to leave room for RAM offload)

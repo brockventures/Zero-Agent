@@ -14,7 +14,9 @@ never collide, and resolves host addresses dynamically via environment variables
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import mimetypes
 import os
 import random
 import shutil
@@ -32,9 +34,49 @@ DEFAULT_COMFY_PORT = 8188
 
 MODEL_ALIAS_DEFAULTS = {
     "general": "qwen3.5-9b",
+    "vision": "qwen3.5-9b",
     "smart": "qwen3.6-35b-a3b",
     "uncensored": "gemma-4-e4b",
 }
+
+
+def _detect_image_mime(path: Path, raw: bytes) -> str:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        return "image/webp"
+    guessed, _ = mimetypes.guess_type(str(path))
+    if guessed and guessed.startswith("image/"):
+        return guessed
+    return "image/jpeg"
+
+
+def encode_image_input(image_ref: str) -> str:
+    """Convert a local image file path into a base64 data URL, or pass through http(s)/data URLs."""
+    ref = image_ref.strip()
+    if ref.startswith(("http://", "https://", "data:")):
+        return ref
+    path = Path(ref)
+    if not path.is_file():
+        raise FileNotFoundError(f"Image file not found: {path}")
+    raw = path.read_bytes()
+    mime = _detect_image_mime(path, raw)
+    b64 = base64.b64encode(raw).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def build_user_content(prompt: str, images: list[str] | None = None) -> str | list[dict[str, Any]]:
+    """Build OpenAI chat user message content for text-only or multimodal vision prompts."""
+    if not images:
+        return prompt
+    parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+    for img in images:
+        parts.append({"type": "image_url", "image_url": {"url": encode_image_input(img)}})
+    return parts
 
 
 def _load_secrets_env() -> dict[str, Any]:
@@ -290,16 +332,23 @@ def cmd_unload(args: argparse.Namespace) -> int:
 def cmd_text(args: argparse.Namespace) -> int:
     lm_url, comfy_url = resolve_endpoints()
 
+    images = getattr(args, "image", None) or []
+    try:
+        user_content = build_user_content(args.prompt, images)
+    except FileNotFoundError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
     # Clear ComfyUI VRAM before loading LLM so 8GB cards don't collide
     if not args.skip_handoff:
         free_comfy_vram(comfy_url)
 
     model_id = resolve_model_id(lm_url, args.model)
     ensure_lm_model_loaded(lm_url, model_id, context_length=args.context_length)
-    messages: list[dict[str, str]] = []
+    messages: list[dict[str, Any]] = []
     if args.system:
         messages.append({"role": "system", "content": args.system})
-    messages.append({"role": "user", "content": args.prompt})
+    messages.append({"role": "user", "content": user_content})
 
     payload: dict[str, Any] = {
         "model": model_id,
@@ -620,12 +669,18 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("models", help="List available LM Studio models")
     sub.add_parser("unload", help="Unload active models from LM Studio and ComfyUI")
 
-    pt = sub.add_parser("text", help="Run a text completion on LM Studio")
+    pt = sub.add_parser("text", help="Run a text or vision completion on LM Studio")
     pt.add_argument("prompt", help="User prompt")
     pt.add_argument(
         "--model",
         default="general",
-        help="Alias ('general', 'smart', 'uncensored') or exact LM Studio model ID",
+        help="Alias ('general', 'vision', 'smart', 'uncensored') or exact LM Studio model ID",
+    )
+    pt.add_argument(
+        "--image",
+        action="append",
+        default=[],
+        help="Image file path or URL to attach for vision models (repeatable)",
     )
     pt.add_argument("--system", default="", help="Optional system prompt")
     pt.add_argument("--temperature", type=float, default=0.7)

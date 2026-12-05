@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import json
@@ -10,6 +11,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -153,6 +155,86 @@ class TestLocalGpu(unittest.TestCase):
         self.assertTrue(out["lm_studio"]["online"])
         self.assertTrue(out["comfyui"]["online"])
         self.assertEqual(out["comfyui"]["gpu"]["vram_total_mb"], 8192)
+
+    def test_build_user_content_text_only(self) -> None:
+        self.assertEqual(local_gpu.build_user_content("hello"), "hello")
+        self.assertEqual(local_gpu.build_user_content("hello", []), "hello")
+
+    def test_encode_image_passthrough_urls(self) -> None:
+        self.assertEqual(
+            local_gpu.encode_image_input("https://example.com/a.png"),
+            "https://example.com/a.png",
+        )
+        self.assertEqual(
+            local_gpu.encode_image_input("data:image/png;base64,AAAA"),
+            "data:image/png;base64,AAAA",
+        )
+
+    def test_encode_image_local_png_and_jpeg_magic(self) -> None:
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        jpg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 16
+        with TemporaryDirectory() as tmp:
+            p_png = Path(tmp) / "shot.bin"
+            p_jpg = Path(tmp) / "frame.jpg"
+            p_png.write_bytes(png_bytes)
+            p_jpg.write_bytes(jpg_bytes)
+
+            parts = local_gpu.build_user_content("describe", [str(p_png), str(p_jpg)])
+            self.assertIsInstance(parts, list)
+            assert isinstance(parts, list)
+            self.assertEqual(parts[0], {"type": "text", "text": "describe"})
+            self.assertEqual(
+                parts[1]["image_url"]["url"],
+                f"data:image/png;base64,{base64.b64encode(png_bytes).decode('ascii')}",
+            )
+            self.assertEqual(
+                parts[2]["image_url"]["url"],
+                f"data:image/jpeg;base64,{base64.b64encode(jpg_bytes).decode('ascii')}",
+            )
+
+    def test_encode_image_missing_file_raises(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            local_gpu.encode_image_input("/nonexistent/path/img.png")
+
+    def test_cmd_text_sends_multimodal_payload(self) -> None:
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x01\x02\x03\x04"
+        with TemporaryDirectory() as tmp:
+            img = Path(tmp) / "test.png"
+            img.write_bytes(png_bytes)
+            parser = local_gpu.build_parser()
+            args = parser.parse_args(
+                ["text", "what is this?", "--model", "vision", "--image", str(img), "--skip-handoff"]
+            )
+            captured: dict = {}
+
+            def fake_http_json(url: str, method: str = "GET", payload=None, timeout: float = 10.0):
+                if url.endswith("/v1/chat/completions"):
+                    captured["payload"] = payload
+                    return 200, {"choices": [{"message": {"content": "a red square"}}]}
+                return 200, {"data": [{"id": "qwen3.5-9b", "state": "loaded"}]}
+
+            buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(local_gpu, "_load_secrets_env", return_value={}),
+                mock.patch.object(
+                    local_gpu,
+                    "resolve_endpoints",
+                    return_value=("http://198.51.100.42:1234", "http://198.51.100.42:8188"),
+                ),
+                mock.patch.object(local_gpu, "_http_json", side_effect=fake_http_json),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = local_gpu.cmd_text(args)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue().strip(), "a red square")
+            self.assertEqual(captured["payload"]["model"], "qwen3.5-9b")
+            user_msg = captured["payload"]["messages"][0]
+            self.assertEqual(user_msg["role"], "user")
+            self.assertIsInstance(user_msg["content"], list)
+            self.assertEqual(user_msg["content"][0]["text"], "what is this?")
+            self.assertTrue(user_msg["content"][1]["image_url"]["url"].startswith("data:image/png;base64,"))
 
 
 if __name__ == "__main__":
