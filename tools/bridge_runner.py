@@ -487,6 +487,9 @@ async def execute_agy_turn(
                             if ev and (ev.get("event") == "init" or ev.get("type") == "init"):
                                 init_received = True
 
+                        await coord.sync_checklist_card()
+                        status_msg = coord.status_msg
+
                         await coord.maybe_send_early_ack(
                             stream_parser=stream_parser,
                             timer=timer,
@@ -497,6 +500,7 @@ async def execute_agy_turn(
                         # Throttle progress updates to Discord (every 1.5s)
                         ticker_enabled = rules.get("live_status_ticker_enabled", False)
                         await coord.update_status_ticker(ticker_enabled=ticker_enabled)
+                        status_msg = coord.status_msg
 
                         # Detect Google OAuth URL on uninitialized raw terminal boot
                         if not init_received and not auth_detected:
@@ -573,8 +577,23 @@ async def execute_agy_turn(
                             pass
                         active_master_fd = None
                 asyncio.get_event_loop().call_later(65, _reset_active_fd)
+                if coord is not None:
+                    try:
+                        await coord.finalize_checklist_card(failed=True, timed_out=False)
+                    except Exception:
+                        pass
                 return
 
+        except Exception:
+            if coord is not None:
+                try:
+                    await coord.finalize_checklist_card(
+                        failed=True,
+                        timed_out=bool(coord.timed_out),
+                    )
+                except Exception:
+                    pass
+            raise
         finally:
             try:
                 from tools.bridge_handlers import record_unconsumed_steers_on_turn_exit
@@ -598,6 +617,11 @@ async def execute_agy_turn(
 
         if channel_id in steering_channels:
             steering_channels.discard(channel_id)
+            if coord is not None:
+                try:
+                    await coord.finalize_checklist_card(failed=False, timed_out=False)
+                except Exception:
+                    pass
             for fpath in attachments:
                 try:
                     os.unlink(fpath)
@@ -649,6 +673,14 @@ async def execute_agy_turn(
             )
             backoff_s = (attempt + 1) * 2.0
             print(f"[BridgeRunner] 🔄 {reason_label} on attempt {attempt+1}/{max_retries}. Retrying in {backoff_s:.1f}s...")
+            if coord is not None:
+                try:
+                    await coord.finalize_checklist_card(
+                        failed=True,
+                        timed_out=bool(timed_out or coord.timed_out),
+                    )
+                except Exception:
+                    pass
             if status_msg:
                 try:
                     await status_msg.edit(content=f"⏳ *{reason_label}, retrying... ({attempt+1}/{max_retries})*")
@@ -696,6 +728,30 @@ async def execute_agy_turn(
         from tools.task_settle import is_substantive_response
         if is_substantive_response(final_text):
             final_text = reconcile_step_segments(pre_settle_text, final_text)
+
+    proc_rc = getattr(proc, "returncode", None) if proc else None
+    is_post_result_sigterm = (
+        (
+            coord.result_received_at is not None
+            or coord.agent_response_done_at is not None
+        )
+        and proc_rc in (-15, 143, 255, -9, 137)
+        and not (timed_out or coord.timed_out)
+        and not coord.wedged_diagnostic
+        and not coord.last_agy_error
+    )
+    is_turn_failed = bool(
+        coord.last_agy_error
+        or coord.wedged_diagnostic
+        or (proc_rc not in (0, None) and not is_post_result_sigterm)
+    )
+    try:
+        await coord.finalize_checklist_card(
+            failed=is_turn_failed,
+            timed_out=bool(timed_out or coord.timed_out),
+        )
+    except Exception:
+        pass
 
     await deliver_turn_output(
         output_text=final_text,

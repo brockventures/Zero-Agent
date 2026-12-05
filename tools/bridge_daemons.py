@@ -827,6 +827,10 @@ class PersistentChannelWorker:
         except Exception as te:
             if self.channel_id in steering_channels:
                 steering_channels.discard(self.channel_id)
+                try:
+                    await coord.finalize_checklist_card(failed=False, timed_out=False)
+                except Exception:
+                    pass
                 timer.finish("STEERED")
                 print(
                     f"[BridgeDaemon] 🧭 Mid-turn steering in #{self.name}: cancelled active turn ({te}). "
@@ -837,6 +841,13 @@ class PersistentChannelWorker:
                 except Exception as rec_err:
                     print(f"[BridgeDaemon] Error recycling worker after steering: {rec_err}")
                 return
+            try:
+                await coord.finalize_checklist_card(
+                    failed=True,
+                    timed_out=bool(coord.timed_out),
+                )
+            except Exception:
+                pass
             timer.finish(f"FAILED: {te}")
             print(f"[BridgeDaemon] ⚠️ Turn execution failed in #{self.name}: {te}. Recycling worker to purge pipe state...")
             try:
@@ -868,6 +879,10 @@ class PersistentChannelWorker:
         # Steering check
         if self.channel_id in steering_channels:
             steering_channels.discard(self.channel_id)
+            try:
+                await coord.finalize_checklist_card(failed=False, timed_out=False)
+            except Exception:
+                pass
             timer.finish("STEERED")
             print(f"[BridgeDaemon] 🧭 Mid-turn steering executed in #{self.name}. Discarding stale turn response.")
             try:
@@ -966,6 +981,13 @@ class PersistentChannelWorker:
                             f"[BridgeDaemon] 🤫 Suppressing interim waiting chatter in #{self.name} "
                             f"while {len(still_pending_after)} pending background task(s) await async outbox wakeup."
                         )
+                        try:
+                            await coord.finalize_checklist_card(
+                                failed=bool(coord.last_agy_error or self.last_agy_error),
+                                timed_out=bool(coord.timed_out),
+                            )
+                        except Exception:
+                            pass
                         if coord.status_msg:
                             try:
                                 await coord.status_msg.delete()
@@ -981,8 +1003,23 @@ class PersistentChannelWorker:
                 final_text = reconcile_step_segments(pre_settle_text, final_text)
 
         if not deliver_output:
+            try:
+                await coord.finalize_checklist_card(
+                    failed=bool(coord.last_agy_error or self.last_agy_error),
+                    timed_out=bool(coord.timed_out),
+                )
+            except Exception:
+                pass
             timer.finish("SETTLED_REINVOCATION" if is_settle_reinvocation else "SUCCESS")
             return final_text
+
+        try:
+            await coord.finalize_checklist_card(
+                failed=bool(coord.last_agy_error or self.last_agy_error),
+                timed_out=bool(coord.timed_out),
+            )
+        except Exception:
+            pass
 
         # Deliver response output to Discord
         await deliver_turn_output(

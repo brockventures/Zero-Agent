@@ -28,6 +28,7 @@ from typing import Any, Callable, Optional
 
 import discord
 
+from tools.bridge_checklist import ChecklistCardController
 from tools.bridge_formatting import format_for_discord, generate_concise_thread_title
 from tools.bridge_safety import classify_outbound_response, is_internal_cli_leak, is_silence_sentinel
 from tools.bridge_stream import (
@@ -319,6 +320,16 @@ class TurnCoordinator:
         self._heartbeat_tracker: Any = None
         self._last_heartbeat_poll: float = 0.0
         self._last_loop_check_ts: float = 0.0
+        rules = get_runtime_rules() or {}
+        if self.mode == "home":
+            checklist_enabled = bool(rules.get("live_checklist_card_enabled", True))
+        else:
+            checklist_enabled = bool(rules.get("live_checklist_card_external_enabled", False))
+        self.checklist_controller: ChecklistCardController = ChecklistCardController(
+            title=generate_concise_thread_title(self.prompt) if self.prompt else "Active Task",
+            enabled=checklist_enabled,
+            turn_start_time=self.turn_start_time,
+        )
 
     def refresh_activity_lease(self, proc_pid: Optional[int] = None) -> bool:
         """Poll 4-signal ground-truth heartbeats (child PIDs, SDK task logs, subagent transcripts).
@@ -365,10 +376,45 @@ class TurnCoordinator:
             update_beacon(state, self.prompt, channel_id=self.channel_id)
             self.last_beacon_touch = now
 
+    async def sync_checklist_card(self, force: bool = False) -> bool:
+        """Post or edit the live Components V2 checklist card and clear consumed status_msg."""
+        ctrl = getattr(self, "checklist_controller", None)
+        if ctrl is None or not ctrl.enabled or not ctrl.tracker.steps:
+            return False
+        target = self.delivery_target or self.reply_target
+        if target is None:
+            return False
+        clean_action = re.sub(
+            r"\x1b(?:\[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])", "", self.current_action or ""
+        )
+        updated, consumed_status_msg = await ctrl.sync_card(
+            target=target,
+            status_msg=self.status_msg,
+            current_action=clean_action,
+            force=force,
+        )
+        if consumed_status_msg:
+            self.status_msg = None
+        return updated
+
+    async def finalize_checklist_card(
+        self, failed: bool = False, timed_out: bool = False
+    ) -> bool:
+        """Finalize any active Components V2 checklist card so spinners never stay stranded."""
+        ctrl = getattr(self, "checklist_controller", None)
+        if ctrl is None or not ctrl.enabled or not ctrl.tracker.steps:
+            return False
+        return await ctrl.finalize(failed=failed, timed_out=timed_out)
+
     async def update_status_ticker(
         self, ticker_enabled: Optional[bool] = None, force: bool = False
     ) -> bool:
         """Throttled status message edit with clean ANSI-stripped action text."""
+        ctrl = getattr(self, "checklist_controller", None)
+        if ctrl is not None and ctrl.enabled and ctrl.tracker.steps:
+            synced = await self.sync_checklist_card(force=force)
+            if ctrl.message is not None:
+                return synced
         now = time.time()
         if self.status_msg and (force or (now - self.last_status_edit >= 1.5)):
             if ticker_enabled is None:
@@ -458,6 +504,14 @@ class TurnCoordinator:
                 await self.reply_target.reply(
                     f"🧵 *Task execution exceeded {int(escalation_seconds)}s — migrating deliverable to {self.thread.mention}. `#zero-chat` remains free.*"
                 )
+                ctrl = getattr(self, "checklist_controller", None)
+                if ctrl is not None and ctrl.message is not None:
+                    note = (
+                        f"Continued in {self.thread.mention}"
+                        if getattr(self.thread, "mention", None)
+                        else "Continued in thread"
+                    )
+                    await ctrl.detach_for_thread_migration(note=note)
                 self.status_msg = None
                 self.delivery_target = self.thread
                 self.notify_root_channel = getattr(self.reply_target, "channel", None)
@@ -637,6 +691,10 @@ class TurnCoordinator:
         if stream_parser:
             stream_parser.process_event(event)
 
+        ctrl = getattr(self, "checklist_controller", None)
+        if ctrl is not None:
+            ctrl.ingest_event(event)
+
         if ev_name == "init":
             new_cid = event.get("conversation_id")
             if new_cid:
@@ -671,6 +729,10 @@ class TurnCoordinator:
                 elif tname == "call_mcp_tool":
                     mcp_tool = params.get("ToolName", "mcp")
                     self.current_action = f"Querying {mcp_tool}..."
+                elif isinstance(tname, str) and (
+                    tname == "update_steps" or tname.endswith(":update_steps")
+                ):
+                    self.current_action = "Updating task checklist..."
                 else:
                     self.current_action = f"Calling tool: {tname}..."
 
@@ -789,6 +851,13 @@ class TurnCoordinator:
         """Execute stream reading loop for a persistent worker daemon."""
         if rules is None:
             rules = get_runtime_rules()
+        elif self.checklist_controller is not None:
+            if self.mode == "home" and "live_checklist_card_enabled" in rules:
+                self.checklist_controller.enabled = bool(rules["live_checklist_card_enabled"])
+            elif self.mode != "home" and "live_checklist_card_external_enabled" in rules:
+                self.checklist_controller.enabled = bool(
+                    rules["live_checklist_card_external_enabled"]
+                )
 
         watchdog_timeout = float(rules.get("turn_watchdog_seconds", 300.0))
         max_turn_ceiling = float(rules.get("turn_max_ceiling_seconds", 0.0))
@@ -885,6 +954,8 @@ class TurnCoordinator:
                 last_err = self.last_agy_error or (
                     get_last_agy_error() if get_last_agy_error else None
                 )
+                if last_err and not self.last_agy_error:
+                    self.last_agy_error = last_err
                 proc_rc = getattr(proc, "returncode", None) if proc else None
                 proc_pid = getattr(proc, "pid", None) if proc else None
 
@@ -913,6 +984,7 @@ class TurnCoordinator:
                 continue
 
             ev = self.handle_line(line_s, stream_parser=stream_parser, timer=timer)
+            await self.sync_checklist_card()
             await self.maybe_send_early_ack(
                 stream_parser=stream_parser,
                 timer=timer,
