@@ -79,6 +79,48 @@ async def _flush_audit_receipts(bot: Any, db_path: Path | str = pulse_db.DEFAULT
             pulse_db.mark_audited(msg["msg_id"], reply=True, db_path=db_path)
 
 
+def _extract_stream_json_text(raw_output: str) -> str:
+    """Extract final assistant text from `agy --output-format=stream-json` output."""
+    try:
+        from tools.bridge_formatting import AgyStreamParser
+
+        parser = AgyStreamParser()
+        for line in raw_output.splitlines():
+            parser.feed_line(line)
+        text = (parser.get_final_response() or "").strip()
+        if text:
+            return text
+    except Exception:
+        pass
+
+    import json as _json
+
+    last_text = ""
+    for line in raw_output.splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = _json.loads(s)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            if obj.get("type") == "result" and obj.get("result"):
+                return str(obj["result"]).strip()
+            msg = obj.get("message")
+            if isinstance(msg, dict):
+                parts = msg.get("content") or []
+                if isinstance(parts, list):
+                    joined = "".join(
+                        str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("type") == "text"
+                    ).strip()
+                    if joined:
+                        last_text = joined
+                elif isinstance(parts, str) and parts.strip():
+                    last_text = parts.strip()
+    return last_text or raw_output.strip()
+
+
 async def _handle_prime_message(
     bot: Any,
     msg: dict[str, Any],
@@ -101,20 +143,46 @@ async def _handle_prime_message(
     )
 
     try:
-        from tools.bridge_runner import execute_agy_turn
+        cmd = [
+            "agy",
+            "--add-dir=/workspace",
+            f"-p={prompt}",
+            "--output-format=stream-json",
+            "--dangerously-skip-permissions",
+            "--print-timeout=5m",
+        ]
+        try:
+            from tools.bridge_state import get_active_model, sync_credentials
 
-        ch = bot.get_channel(ZERO_OPS_CHANNEL_ID)
-        if ch is None:
-            ch = await bot.fetch_channel(ZERO_OPS_CHANNEL_ID)
+            sync_credentials()
+            active_model = get_active_model()
+            if active_model:
+                cmd.append(f"--model={active_model}")
+        except Exception:
+            pass
 
-        result = await execute_agy_turn(
-            prompt=prompt,
-            channel=ch,
-            sess_key=str(ZERO_OPS_CHANNEL_ID),
-            mode="home",
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd="/workspace",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
-        reply_text = str(result or "").strip() or "Completed."
-        pulse_db.reply_message(msg_id, reply_text, status="done", db_path=db_path)
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=240.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            pulse_db.reply_message(msg_id, "Prime execution timed out after 240s.", status="failed", db_path=db_path)
+            return
+
+        stdout_s = (stdout_b or b"").decode("utf-8", errors="replace")
+        stderr_s = (stderr_b or b"").decode("utf-8", errors="replace")
+        reply_text = _extract_stream_json_text(stdout_s)
+        if proc.returncode == 0 and reply_text:
+            pulse_db.reply_message(msg_id, reply_text, status="done", db_path=db_path)
+        else:
+            err = reply_text or stderr_s.strip() or f"agy exited with {proc.returncode}"
+            pulse_db.reply_message(msg_id, f"Prime execution error: {err[:400]}", status="failed", db_path=db_path)
     except Exception as exc:
         pulse_db.reply_message(msg_id, f"Prime execution error: {exc}", status="failed", db_path=db_path)
 

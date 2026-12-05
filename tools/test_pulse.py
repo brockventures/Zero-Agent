@@ -216,6 +216,18 @@ class TestPulseWorkerAndAudit(unittest.TestCase):
         self.assertIn("PULSE", line1)
         self.assertIn("deferred", line2)
 
+    def test_extract_stream_json_text(self) -> None:
+        from tools import bridge_pulse
+
+        sample = (
+            '{"type":"assistant","message":{"content":[{"type":"text","text":"Working..."}]}}\n'
+            '{"type":"result","result":"Handshake confirmed: desktop-gpu is online."}\n'
+        )
+        self.assertEqual(
+            bridge_pulse._extract_stream_json_text(sample),
+            "Handshake confirmed: desktop-gpu is online.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
