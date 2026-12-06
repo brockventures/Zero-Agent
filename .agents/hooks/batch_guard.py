@@ -3669,6 +3669,88 @@ def check_baseball_heavy_sweep_and_migration_guard(cmd: str, cwd: str = "/worksp
     return True, ""
 
 
+_FORGE_ENQUEUE_ALLOWED_FLAGS = frozenset({"--no-widget", "--allow-overlap"})
+
+
+def _slice_until_shell_sep(text: str) -> str:
+    """Return text up to the first unquoted shell separator (&&, ||, ;, |, newline)."""
+    quote: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                i += 1
+                continue
+            if ch in ("\n", "\r", ";"):
+                return text[:i]
+            if ch == "|":
+                if i > 0 and text[i - 1] == ">":
+                    i += 1
+                    continue
+                return text[:i]
+            if ch == "&":
+                prev_ch = text[i - 1] if i > 0 else ""
+                next_ch = text[i + 1] if i + 1 < n else ""
+                if next_ch == "&":
+                    return text[:i]
+                if prev_ch != ">" and next_ch != ">":
+                    return text[:i]
+            i += 1
+        elif quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+    return text
+
+
+def _extract_validated_enqueue_plan_path(cmd: str, enq_start: int) -> str:
+    """Parse the `forge.py enqueue ...` shell segment; return positional plan path iff CLI flags are valid."""
+    enq_segment = _slice_until_shell_sep(cmd[enq_start:])
+    try:
+        seg_tokens = shlex.split(enq_segment)
+    except ValueError:
+        return ""
+    if "enqueue" not in seg_tokens:
+        return ""
+    enq_idx = seg_tokens.index("enqueue")
+    arg_tokens = seg_tokens[enq_idx + 1 :]
+    positional_paths: list[str] = []
+    idx = 0
+    while idx < len(arg_tokens):
+        tok = arg_tokens[idx]
+        if tok in (">", ">>", "1>", "1>>", "2>", "2>>", "&>", "&>>", "<"):
+            if idx + 1 >= len(arg_tokens):
+                return ""
+            idx += 2
+            continue
+        if re.match(r"^(?:\d*>>?|\d*<&?|\d*>&\d*|&>>?)\S+$", tok):
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            if tok in _FORGE_ENQUEUE_ALLOWED_FLAGS:
+                idx += 1
+                continue
+            return ""
+        positional_paths.append(tok)
+        idx += 1
+    if len(positional_paths) == 1:
+        return positional_paths[0]
+    return ""
+
+
 def _record_forge_offload_if_applicable(cmd: str, cwd: str, state: dict) -> None:
     """Record post-offload turn lock state only for validated FORGE enqueue/decision/job-start commands."""
     is_forge_enqueue = bool(re.search(r"\bforge\.py\s+enqueue\b", cmd))
@@ -3689,62 +3771,57 @@ def _record_forge_offload_if_applicable(cmd: str, cwd: str, state: dict) -> None
                 re.DOTALL,
             )
         )
-        if not has_preceding_shell_gen:
-            m_plan = re.search(
-                r"\bforge\.py\s+enqueue\s+(?:--[a-zA-Z0-9_-]+(?:\s+[^\s;\"'|&>]+)?\s+)*(?:\"([^\"]+)\"|'([^']+)'|([^\s;\"'|&>]+))",
-                cmd,
-            )
-            if m_plan:
-                raw_pf = m_plan.group(1) or m_plan.group(2) or m_plan.group(3) or ""
-                if raw_pf and not raw_pf.startswith("-"):
-                    abs_pf = os.path.abspath(os.path.join(cwd or "/workspace", raw_pf))
-                    if os.path.isfile(abs_pf):
-                        try:
-                            with open(abs_pf, "r", encoding="utf-8") as pf:
-                                pdata = json.load(pf)
-                            if isinstance(pdata, dict):
-                                val_fn = None
+        if not has_preceding_shell_gen and m_enq:
+            raw_pf = _extract_validated_enqueue_plan_path(cmd, m_enq.start())
+            if raw_pf and not raw_pf.startswith("-"):
+                abs_pf = os.path.abspath(os.path.join(cwd or "/workspace", raw_pf))
+                if os.path.isfile(abs_pf):
+                    try:
+                        with open(abs_pf, "r", encoding="utf-8") as pf:
+                            pdata = json.load(pf)
+                        if isinstance(pdata, dict):
+                            val_fn = None
+                            try:
+                                _repo_root = _resolve_repo_root()
+                                if _repo_root not in sys.path:
+                                    sys.path.insert(0, _repo_root)
+                                elif sys.path[0] != _repo_root:
+                                    sys.path.remove(_repo_root)
+                                    sys.path.insert(0, _repo_root)
+                                from tools.forge import _normalize_forge_plan_in_place, validate_forge_plan
+                                _normalize_forge_plan_in_place(pdata, from_enqueue=True)
+                                val_fn = validate_forge_plan
+                            except Exception:
                                 try:
-                                    _repo_root = _resolve_repo_root()
-                                    if _repo_root not in sys.path:
-                                        sys.path.insert(0, _repo_root)
-                                    elif sys.path[0] != _repo_root:
-                                        sys.path.remove(_repo_root)
-                                        sys.path.insert(0, _repo_root)
                                     from tools.forge import _normalize_forge_plan_in_place, validate_forge_plan
                                     _normalize_forge_plan_in_place(pdata, from_enqueue=True)
                                     val_fn = validate_forge_plan
                                 except Exception:
-                                    try:
-                                        from tools.forge import _normalize_forge_plan_in_place, validate_forge_plan
-                                        _normalize_forge_plan_in_place(pdata, from_enqueue=True)
-                                        val_fn = validate_forge_plan
-                                    except Exception:
-                                        val_fn = None
+                                    val_fn = None
 
-                                if callable(val_fn):
-                                    is_valid, _ = val_fn(pdata)
-                                    plan_ok = bool(is_valid)
+                            if callable(val_fn):
+                                is_valid, _ = val_fn(pdata)
+                                plan_ok = bool(is_valid)
+                            else:
+                                if not pdata.get("title") or not pdata.get("chunks"):
+                                    plan_ok = False
+                                elif not (
+                                    pdata.get("origin_channel_id")
+                                    or pdata.get("channel_id")
+                                ):
+                                    plan_ok = False
+                                elif not (
+                                    pdata.get("context_fact_sheet")
+                                    or pdata.get("shared_context")
+                                    or pdata.get("facts")
+                                    or pdata.get("objective")
+                                    or pdata.get("chunks")
+                                ):
+                                    plan_ok = False
                                 else:
-                                    if not pdata.get("title") or not pdata.get("chunks"):
-                                        plan_ok = False
-                                    elif not (
-                                        pdata.get("origin_channel_id")
-                                        or pdata.get("channel_id")
-                                    ):
-                                        plan_ok = False
-                                    elif not (
-                                        pdata.get("context_fact_sheet")
-                                        or pdata.get("shared_context")
-                                        or pdata.get("facts")
-                                        or pdata.get("objective")
-                                        or pdata.get("chunks")
-                                    ):
-                                        plan_ok = False
-                                    else:
-                                        plan_ok = True
-                        except Exception:
-                            plan_ok = False
+                                    plan_ok = True
+                    except Exception:
+                        plan_ok = False
         if plan_ok:
             state["inline_prod_files"] = []
             state["offload_dispatched"] = True

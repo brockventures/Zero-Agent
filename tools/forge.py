@@ -6487,30 +6487,129 @@ def stage_plan_approval_decision(
     }
 
 
-def clear_offload_dispatched(batch_state_path: Path | str = "/tmp/batch_guard_state.json") -> bool:
-    """Clear offload_dispatched flag in batch_guard_state.json if set."""
+def _resolve_active_batch_guard_session_id(sessions: dict) -> str | None:
+    """Resolve the active batch_guard session ID if present in `sessions`, else None."""
+    try:
+        _bg = sys.modules.get("tools.batch_guard") or sys.modules.get("batch_guard")
+        if _bg is None:
+            try:
+                from tools import batch_guard as _bg
+            except ImportError:
+                import batch_guard as _bg
+        agy_pid = _bg._get_agy_ancestor_pid()
+        turn_anchor = _bg._get_current_turn_Step_anchor(
+            agy_pid=agy_pid,
+            in_flight_file=_bg.IN_FLIGHT_TURN_FILE,
+        )
+        has_conv = _bg._has_conv_id(
+            turn_anchor,
+            in_flight_file=_bg.IN_FLIGHT_TURN_FILE,
+            agy_pid=agy_pid,
+        )
+        cand_sid = ":".join(str(turn_anchor).split(":")[:2]) if has_conv else str(turn_anchor)
+        if cand_sid and cand_sid in sessions:
+            return cand_sid
+    except Exception:
+        pass
+    return None
+
+
+def clear_offload_dispatched(
+    batch_state_path: Path | str = "/tmp/batch_guard_state.json",
+    session_id: str | None = None,
+) -> bool:
+    """Clear offload_dispatched flag in batch_guard_state.json (top-level and sessions) if set."""
     try:
         bs_p = Path(batch_state_path)
-        if bs_p.exists():
-            bs_data = json.loads(bs_p.read_text(encoding="utf-8"))
-            if isinstance(bs_data, dict) and bs_data.get("offload_dispatched"):
-                bs_data["offload_dispatched"] = False
-                bs_data["offload_kind"] = ""
-                bs_p.write_text(json.dumps(bs_data), encoding="utf-8")
-                return True
+        if not bs_p.exists():
+            return False
+        bs_data = json.loads(bs_p.read_text(encoding="utf-8"))
+        if not isinstance(bs_data, dict):
+            return False
+
+        changed = False
+        if bs_data.get("offload_dispatched"):
+            bs_data["offload_dispatched"] = False
+            bs_data["offload_kind"] = ""
+            changed = True
+        elif bs_data.get("offload_kind"):
+            bs_data["offload_kind"] = ""
+            changed = True
+
+        sessions = bs_data.get("sessions")
+        if isinstance(sessions, dict):
+            if session_id is not None:
+                entry = sessions.get(session_id)
+                if isinstance(entry, dict) and entry.get("offload_dispatched"):
+                    entry["offload_dispatched"] = False
+                    entry["offload_kind"] = ""
+                    changed = True
+            else:
+                resolved_sid = _resolve_active_batch_guard_session_id(sessions)
+                if resolved_sid is not None:
+                    entry = sessions.get(resolved_sid)
+                    if isinstance(entry, dict) and entry.get("offload_dispatched"):
+                        entry["offload_dispatched"] = False
+                        entry["offload_kind"] = ""
+                        changed = True
+                else:
+                    for entry in sessions.values():
+                        if isinstance(entry, dict) and entry.get("offload_dispatched"):
+                            entry["offload_dispatched"] = False
+                            entry["offload_kind"] = ""
+                            changed = True
+
+        if changed:
+            payload_text = json.dumps(bs_data)
+            tmp_path: str | None = None
+            try:
+                fd, tmp_path = tempfile.mkstemp(
+                    prefix=".batch_guard_state_",
+                    suffix=".tmp",
+                    dir=str(bs_p.parent),
+                )
+                with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                    tf.write(payload_text)
+                os.replace(tmp_path, bs_p)
+                tmp_path = None
+            except Exception:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except Exception:
+                        pass
+                bs_p.write_text(payload_text, encoding="utf-8")
+            return True
     except Exception:
         pass
     return False
 
 
-def _is_post_offload_turn_lock_active(batch_state_path: Path | str = "/tmp/batch_guard_state.json") -> bool:
+def _is_post_offload_turn_lock_active(
+    batch_state_path: Path | str = "/tmp/batch_guard_state.json",
+    session_id: str | None = None,
+) -> bool:
     """Return True if FORGE Post-Offload Turn Lock is active in batch_guard_state.json."""
     try:
         bs_p = Path(batch_state_path)
-        if bs_p.exists():
-            bs_data = json.loads(bs_p.read_text(encoding="utf-8"))
-            if isinstance(bs_data, dict) and bs_data.get("offload_dispatched"):
-                return True
+        if not bs_p.exists():
+            return False
+        bs_data = json.loads(bs_p.read_text(encoding="utf-8"))
+        if not isinstance(bs_data, dict):
+            return False
+        sessions = bs_data.get("sessions")
+        if session_id is not None:
+            if isinstance(sessions, dict):
+                entry = sessions.get(session_id)
+                if isinstance(entry, dict):
+                    return bool(entry.get("offload_dispatched"))
+            return False
+        if bs_data.get("offload_dispatched"):
+            return True
+        if isinstance(sessions, dict):
+            for entry in sessions.values():
+                if isinstance(entry, dict) and entry.get("offload_dispatched"):
+                    return True
     except Exception:
         pass
     return False
@@ -14897,6 +14996,28 @@ def sync_forge_channel_header(
 # 7. CLI Entrypoint (`python3 /workspace/tools/forge.py ...`)
 # ---------------------------------------------------------------------------
 
+def _argv_targets_offload_cmd(argv: list[str]) -> bool:
+    """Return True if CLI argv targets an offload subcommand (enqueue, stage-decision, propose, or job start)."""
+    positional = [tok for tok in argv if not tok.startswith("-")]
+    if not positional:
+        return False
+    cmd = positional[0]
+    if cmd in ("enqueue", "stage-decision", "propose"):
+        return True
+    if cmd == "job" and len(positional) >= 2 and positional[1] == "start":
+        return True
+    return False
+
+
+def _should_clear_offload_for_result(res: Any) -> bool:
+    """Return True if a FORGE CLI offload result indicates failure without creating an entity."""
+    if not isinstance(res, dict):
+        return False
+    if res.get("ok") is False or bool(res.get("error")):
+        return not (res.get("build_id") or res.get("decision_id") or res.get("task_id"))
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description="FORGE — Federated Orchestration, Runtime & Gated Execution CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -14967,7 +15088,12 @@ def main():
     p_jw.add_argument("task_id", help="Task ID")
     p_jw.add_argument("--db-path", default=str(FORGE_DB_PATH))
 
-    args = parser.parse_args()
+    try:
+        args = parser.parse_args()
+    except SystemExit as exc:
+        if exc.code not in (0, None) and _argv_targets_offload_cmd(sys.argv[1:]):
+            clear_offload_dispatched()
+        raise
     if args.cmd == "enqueue":
         try:
             plan_data = json.loads(Path(args.plan_file).read_text(encoding="utf-8"))
@@ -14977,6 +15103,8 @@ def main():
                 allow_overlap=args.allow_overlap,
                 check_approval_gate=True,
             )
+            if _should_clear_offload_for_result(res):
+                clear_offload_dispatched()
             print(json.dumps(res, indent=2))
         except BaseException:
             clear_offload_dispatched()
@@ -14987,17 +15115,23 @@ def main():
         else:
             print(format_queue_digest(request_channel_id=args.channel_id))
     elif args.cmd == "stage-decision":
-        res = stage_decision(
-            category=args.category,
-            title=args.title,
-            summary=args.summary,
-            handler_type=args.handler,
-            payload=json.loads(args.payload),
-            channel_id=args.channel_id,
-            ttl_seconds=args.ttl,
-            post_to_discord=args.post,
-        )
-        print(json.dumps(res, indent=2))
+        try:
+            res = stage_decision(
+                category=args.category,
+                title=args.title,
+                summary=args.summary,
+                handler_type=args.handler,
+                payload=json.loads(args.payload),
+                channel_id=args.channel_id,
+                ttl_seconds=args.ttl,
+                post_to_discord=args.post,
+            )
+            if _should_clear_offload_for_result(res):
+                clear_offload_dispatched()
+            print(json.dumps(res, indent=2))
+        except BaseException:
+            clear_offload_dispatched()
+            raise
     elif args.cmd == "reconcile":
         print(json.dumps(reconcile_forge_on_boot(), indent=2))
     elif args.cmd == "land":
@@ -15030,6 +15164,8 @@ def main():
                     allow_duplicate=args.allow_duplicate,
                     skip_preflight=args.skip_preflight,
                 )
+                if _should_clear_offload_for_result(res):
+                    clear_offload_dispatched()
                 print(json.dumps(res, indent=2))
             except BaseException:
                 clear_offload_dispatched()

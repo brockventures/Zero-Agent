@@ -3869,6 +3869,197 @@ def test_decision_card_staging_quote_scanner_taint_and_airgap(monkeypatch):
         assert _is_pure_decision_card_staging_cmd(cmd) is False, f"Scanner failed to reject malformed/redirect cmd: {cmd}"
 
 
+def test_forge_enqueue_cli_flag_validation_for_post_offload_lock(tmp_path):
+    valid_plan = {
+        "title": "CLI Flag Validation Plan",
+        "origin_channel_id": 1548196929308065893,
+        "repo": "/workspace",
+        "shared_context": ["Invariant 1"],
+        "chunks": [
+            {
+                "title": "Chunk 1",
+                "target_files": ["tools/forge.py"],
+                "instructions": "Update forge.py validation logic and run unit tests.",
+            }
+        ],
+    }
+    plan_file = tmp_path / "valid_plan.json"
+    plan_file.write_text(json.dumps(valid_plan), encoding="utf-8")
+
+    # 1. Unknown flags (both after and before plan path) must NOT latch offload_dispatched
+    for bad_cmd in (
+        f"python3 /workspace/tools/forge.py enqueue {plan_file} --auto-start",
+        f"python3 /workspace/tools/forge.py enqueue --auto-start {plan_file}",
+        f"cd /workspace && python3 /workspace/tools/forge.py enqueue {plan_file} --bad-flag 2>&1",
+    ):
+        state_file = str(tmp_path / f"bg_bad_{abs(hash(bad_cmd))}.json")
+        ok, _ = check_tool_use(
+            "run_command",
+            {"CommandLine": bad_cmd},
+            state_file=state_file,
+        )
+        assert ok is True
+        st = load_state(state_file)
+        assert st.get("offload_dispatched") is False, f"Expected offload_dispatched=False for: {bad_cmd}"
+
+    # 2. Valid flags (--allow-overlap / --no-widget) before or after plan path MUST latch offload_dispatched
+    for good_cmd in (
+        f"python3 /workspace/tools/forge.py enqueue {plan_file} --allow-overlap",
+        f"python3 /workspace/tools/forge.py enqueue --allow-overlap {plan_file}",
+        f"cd /workspace && python3 /workspace/tools/forge.py enqueue --no-widget --allow-overlap {plan_file} 2>&1 && echo done",
+    ):
+        state_file = str(tmp_path / f"bg_good_{abs(hash(good_cmd))}.json")
+        ok, _ = check_tool_use(
+            "run_command",
+            {"CommandLine": good_cmd},
+            state_file=state_file,
+        )
+        assert ok is True
+        st = load_state(state_file)
+        assert st.get("offload_dispatched") is True, f"Expected offload_dispatched=True for: {good_cmd}"
 
 
+def test_clear_offload_dispatched_clears_top_level_and_sessions(tmp_path):
+    from tools.forge import _is_post_offload_turn_lock_active, clear_offload_dispatched
+
+    # Case A: top-level False while sessions[sid] True -> must still clear session and return True
+    state_file = tmp_path / "bg_sessions_only.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "offload_dispatched": False,
+                "offload_kind": "",
+                "sessions": {
+                    "12345:conv-alpha": {
+                        "offload_dispatched": True,
+                        "offload_kind": "FORGE multi-chunk build (forge.py enqueue)",
+                    },
+                    "12345:conv-beta": {
+                        "offload_dispatched": True,
+                        "offload_kind": "FORGE background job (forge.py job start)",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _is_post_offload_turn_lock_active(state_file, session_id="12345:conv-alpha") is True
+    assert _is_post_offload_turn_lock_active(state_file) is True
+
+    # Explicit session_id clears only that session
+    assert clear_offload_dispatched(state_file, session_id="12345:conv-alpha") is True
+    assert _is_post_offload_turn_lock_active(state_file, session_id="12345:conv-alpha") is False
+    assert _is_post_offload_turn_lock_active(state_file, session_id="12345:conv-beta") is True
+
+    # Default fallback (no session_id, no matching active session) clears remaining truthy sessions
+    assert clear_offload_dispatched(state_file) is True
+    assert _is_post_offload_turn_lock_active(state_file, session_id="12345:conv-beta") is False
+    assert _is_post_offload_turn_lock_active(state_file) is False
+    assert clear_offload_dispatched(state_file) is False
+
+    # Case B: both top-level and session cleared together, verified via batch_guard.load_state
+    state_file_both = tmp_path / "bg_both.json"
+    state_file_both.write_text(
+        json.dumps(
+            {
+                "offload_dispatched": True,
+                "offload_kind": "FORGE multi-chunk build (forge.py enqueue)",
+                "sessions": {
+                    "99999:conv-xyz": {
+                        "offload_dispatched": True,
+                        "offload_kind": "FORGE multi-chunk build (forge.py enqueue)",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert clear_offload_dispatched(state_file_both) is True
+    assert load_state(str(state_file_both), session_id="99999:conv-xyz").get("offload_dispatched") is False
+    raw_after = json.loads(state_file_both.read_text(encoding="utf-8"))
+    assert raw_after["offload_dispatched"] is False
+    assert raw_after["sessions"]["99999:conv-xyz"]["offload_dispatched"] is False
+
+
+def test_forge_main_clears_offload_lock_on_argparse_and_stage_decision_errors(tmp_path, monkeypatch):
+    from tools import forge
+
+    clear_calls: list[str] = []
+    monkeypatch.setattr(forge, "clear_offload_dispatched", lambda *a, **kw: clear_calls.append("cleared") or True)
+
+    # 1. Argparse SystemExit(2) on enqueue --auto-start triggers clear_offload_dispatched
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["forge.py", "enqueue", str(plan_file), "--auto-start"])
+    with pytest.raises(SystemExit) as exc_enq:
+        forge.main()
+    assert exc_enq.value.code == 2
+    assert len(clear_calls) == 1
+
+    # 2. Argparse SystemExit(2) on non-offload subcommand (status) does NOT clear lock
+    monkeypatch.setattr(sys, "argv", ["forge.py", "status", "--nonexistent-flag"])
+    with pytest.raises(SystemExit) as exc_st:
+        forge.main()
+    assert exc_st.value.code == 2
+    assert len(clear_calls) == 1
+
+    # 3. stage-decision raising an exception triggers clear_offload_dispatched
+    def _boom(**kwargs):
+        raise RuntimeError("discord post failed")
+
+    monkeypatch.setattr(forge, "stage_decision", _boom)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "forge.py",
+            "stage-decision",
+            "--category",
+            "forge",
+            "--title",
+            "T",
+            "--summary",
+            "S",
+            "--handler",
+            "forge_enqueue",
+            "--payload",
+            "{}",
+        ],
+    )
+    with pytest.raises(RuntimeError, match="discord post failed"):
+        forge.main()
+    assert len(clear_calls) == 2
+
+    # 4. enqueue / stage-decision / job start returning ok=False error dict without ID triggers clear_offload_dispatched
+    monkeypatch.setattr(forge, "enqueue_build", lambda *a, **kw: {"ok": False, "error": "rejected"})
+    monkeypatch.setattr(sys, "argv", ["forge.py", "enqueue", str(plan_file)])
+    forge.main()
+    assert len(clear_calls) == 3
+
+    monkeypatch.setattr(forge, "stage_decision", lambda **kw: {"ok": False, "error": "card failed"})
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "forge.py",
+            "stage-decision",
+            "--category",
+            "forge",
+            "--title",
+            "T",
+            "--summary",
+            "S",
+            "--handler",
+            "forge_enqueue",
+            "--payload",
+            "{}",
+        ],
+    )
+    forge.main()
+    assert len(clear_calls) == 4
+
+    monkeypatch.setattr(forge, "start_job", lambda **kw: {"ok": False, "error": "preflight failed"})
+    monkeypatch.setattr(sys, "argv", ["forge.py", "job", "start", "--command", "echo hi"])
+    forge.main()
+    assert len(clear_calls) == 5
 
