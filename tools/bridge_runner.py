@@ -212,6 +212,7 @@ async def execute_agy_turn(
     max_retries = 2
     forced_retry_model: str | None = None
     force_fresh_conv: bool = False
+    retry_checklist_msg = None
     for attempt in range(max_retries + 1):
         sync_credentials()
         master_fd, slave_fd = pty.openpty()
@@ -372,6 +373,8 @@ async def execute_agy_turn(
                 thread=thread,
                 notify_root_channel=notify_root_channel,
                 thread_jump_url=thread_jump_url,
+                disable_checklist=bool(is_settle_reinvocation),
+                initial_checklist_message=retry_checklist_msg,
             )
             stream_parser = AgyStreamParser(conv_id=conv_id)
             step_idle_timeout = float(rules.get("turn_step_idle_seconds", 150.0))
@@ -532,16 +535,11 @@ async def execute_agy_turn(
             # Parse any remaining line fragment in line_buffer
             if line_buffer.strip():
                 line_s = line_buffer.strip()
-                if line_s.startswith("{") and line_s.endswith("}"):
-                    try:
-                        ev = json.loads(line_s)
-                        if ev.get("event") == "result":
-                            res_cid = ev.get("result", {}).get("conversation_id")
-                            if res_cid:
-                                if not is_ephemeral_override:
-                                    set_channel_session_id(channel_id, mode, res_cid)
-                    except Exception:
-                        pass
+                ev = coord.handle_line(line_s, stream_parser=stream_parser, timer=timer)
+                if ev and (ev.get("event") == "init" or ev.get("type") == "init"):
+                    init_received = True
+                await coord.sync_checklist_card()
+                status_msg = coord.status_msg
 
             if not auth_detected:
                 while True:
@@ -620,7 +618,7 @@ async def execute_agy_turn(
             steering_channels.discard(channel_id)
             if coord is not None:
                 try:
-                    await coord.finalize_checklist_card(failed=False, timed_out=False)
+                    await coord.handoff_checklist_for_steering()
                 except Exception:
                     pass
             for fpath in attachments:
@@ -695,9 +693,8 @@ async def execute_agy_turn(
             print(f"[BridgeRunner] 🔄 {reason_label} on attempt {attempt+1}/{max_retries}. Retrying in {backoff_s:.1f}s...")
             if coord is not None:
                 try:
-                    await coord.finalize_checklist_card(
-                        failed=True,
-                        timed_out=bool(timed_out or coord.timed_out),
+                    retry_checklist_msg = await coord.prepare_checklist_for_retry(
+                        reason=reason_label
                     )
                 except Exception:
                     pass

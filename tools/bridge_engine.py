@@ -49,6 +49,7 @@ from tools.bridge_state import (
     is_excluded_channel,
     set_channel_session_id,
     update_beacon,
+    update_in_flight_checklist_msg,
 )
 from tools.process_probe import diagnose_process_tree
 from tools.bridge_steering import purge_channel_steers
@@ -64,6 +65,10 @@ channel_active_reply_targets: dict[int, Any] = {}
 
 # Global steering tracking: channel/thread IDs actively being steered mid-turn
 steering_channels: set[int] = set()
+
+# Global steered checklist handoff stash:
+# channel_id -> {"message": discord.Message, "steps": list[ChecklistStep], "title": str, "ts": float}
+channel_steered_checklist_cards: dict[int, dict[str, Any]] = {}
 
 # Global turn-phase map for hybrid steering routing:
 # channel_id -> {"phase": str, "tool_name": Optional[str], "updated_at": float}
@@ -316,6 +321,8 @@ class TurnCoordinator:
     recorded_usage: bool = False
     early_ack_sent: bool = False
     early_ack_msg: Optional[Any] = None
+    disable_checklist: bool = False
+    initial_checklist_message: Any = None
 
     def __post_init__(self):
         now = self.turn_start_time if self.turn_start_time > 0 else time.time()
@@ -340,15 +347,29 @@ class TurnCoordinator:
         self._heartbeat_tracker: Any = None
         self._last_heartbeat_poll: float = 0.0
         self._last_loop_check_ts: float = 0.0
+        self._persisted_checklist_key: Optional[tuple[Any, str]] = None
         rules = get_runtime_rules() or {}
         if self.mode == "home":
             checklist_enabled = bool(rules.get("live_checklist_card_enabled", True))
         else:
             checklist_enabled = bool(rules.get("live_checklist_card_external_enabled", False))
+
+        adopted_msg = self.initial_checklist_message
+        adopted_steps = None
+        if adopted_msg is None and not self.disable_checklist:
+            stashed = channel_steered_checklist_cards.pop(int(self.channel_id), None)
+            if isinstance(stashed, dict):
+                stashed_ts = float(stashed.get("ts") or 0.0)
+                if (time.time() - stashed_ts) < 300.0:
+                    adopted_msg = stashed.get("message")
+                    adopted_steps = stashed.get("steps")
+
         self.checklist_controller: ChecklistCardController = ChecklistCardController(
             prompt=self.prompt,
-            enabled=checklist_enabled,
+            enabled=(checklist_enabled and not self.disable_checklist),
             turn_start_time=self.turn_start_time,
+            message=adopted_msg,
+            inherited_steps=adopted_steps,
             avatar_url=_extract_bot_avatar_url(self.reply_target),
         )
 
@@ -400,27 +421,76 @@ class TurnCoordinator:
     async def sync_checklist_card(self, force: bool = False) -> bool:
         """Post or edit the live Components V2 checklist card and clear consumed status_msg."""
         ctrl = getattr(self, "checklist_controller", None)
-        if ctrl is None or not ctrl.should_render():
+        if ctrl is None or not ctrl.enabled:
             return False
-        target = self.delivery_target or self.reply_target
-        if target is None:
-            return False
-        updated, consumed_status_msg = await ctrl.sync_card(
-            target=target,
-            status_msg=self.status_msg,
-            current_action="",
-            force=force,
-        )
-        if consumed_status_msg:
-            self.status_msg = None
+
+        updated = False
+        if ctrl.should_render():
+            target = self.delivery_target or self.reply_target
+            if target is None:
+                return False
+            updated, consumed_status_msg = await ctrl.sync_card(
+                target=target,
+                status_msg=self.status_msg,
+                current_action="",
+                force=force,
+            )
+            if consumed_status_msg:
+                self.status_msg = None
+
+        if ctrl.message is not None:
+            if self.status_msg is not None:
+                if hasattr(self.status_msg, "delete") and callable(self.status_msg.delete):
+                    try:
+                        await self.status_msg.delete()
+                    except Exception:
+                        pass
+                self.status_msg = None
+            msg_id = getattr(ctrl.message, "id", None)
+            if msg_id is not None:
+                persist_key = (msg_id, ctrl.title)
+                if persist_key != getattr(self, "_persisted_checklist_key", None):
+                    try:
+                        update_in_flight_checklist_msg(self.channel_id, msg_id, ctrl.title)
+                        self._persisted_checklist_key = persist_key
+                    except Exception:
+                        pass
         return updated
+
+    async def handoff_checklist_for_steering(
+        self, note: str = "Updating plan with new instructions…"
+    ) -> bool:
+        """Pause active checklist card in-place and stash it for the steered turn to adopt."""
+        ctrl = getattr(self, "checklist_controller", None)
+        if ctrl is None or not ctrl.enabled:
+            return False
+        msg, steps = await ctrl.prepare_for_steering(note=note)
+        if msg is None:
+            return False
+        channel_steered_checklist_cards[int(self.channel_id)] = {
+            "message": msg,
+            "steps": steps,
+            "title": ctrl.title,
+            "ts": time.time(),
+        }
+        return True
+
+    async def prepare_checklist_for_retry(self, reason: str = "Retrying…") -> Any:
+        """Pause active checklist card in-place for a retry attempt and return the message to reuse."""
+        ctrl = getattr(self, "checklist_controller", None)
+        if ctrl is None or not ctrl.enabled:
+            return self.initial_checklist_message
+        msg = await ctrl.prepare_for_retry(reason=reason)
+        if msg is not None:
+            return msg
+        return self.initial_checklist_message
 
     async def finalize_checklist_card(
         self, failed: bool = False, timed_out: bool = False
     ) -> bool:
         """Finalize any active Components V2 checklist card so spinners never stay stranded."""
         ctrl = getattr(self, "checklist_controller", None)
-        if ctrl is None or not ctrl.enabled or not ctrl.tracker.steps:
+        if ctrl is None or not ctrl.enabled or (not ctrl.tracker.steps and ctrl.message is None):
             return False
         return await ctrl.finalize(failed=failed, timed_out=timed_out)
 
@@ -870,11 +940,13 @@ class TurnCoordinator:
         if rules is None:
             rules = get_runtime_rules()
         elif self.checklist_controller is not None:
-            if self.mode == "home" and "live_checklist_card_enabled" in rules:
-                self.checklist_controller.enabled = bool(rules["live_checklist_card_enabled"])
+            if self.disable_checklist:
+                self.checklist_controller.set_enabled(False)
+            elif self.mode == "home" and "live_checklist_card_enabled" in rules:
+                self.checklist_controller.set_enabled(bool(rules["live_checklist_card_enabled"]))
             elif self.mode != "home" and "live_checklist_card_external_enabled" in rules:
-                self.checklist_controller.enabled = bool(
-                    rules["live_checklist_card_external_enabled"]
+                self.checklist_controller.set_enabled(
+                    bool(rules["live_checklist_card_external_enabled"])
                 )
 
         watchdog_timeout = float(rules.get("turn_watchdog_seconds", 300.0))

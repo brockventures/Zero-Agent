@@ -845,6 +845,7 @@ class PersistentChannelWorker:
             conv_id=self.conv_id,
             turn_start_time=turn_start_time,
             baseline_step_index=baseline_step_index,
+            disable_checklist=bool(is_settle_reinvocation),
         )
 
         purge_channel_steers(self.channel_id)
@@ -876,7 +877,7 @@ class PersistentChannelWorker:
             if self.channel_id in steering_channels:
                 steering_channels.discard(self.channel_id)
                 try:
-                    await coord.finalize_checklist_card(failed=False, timed_out=False)
+                    await coord.handoff_checklist_for_steering()
                 except Exception:
                     pass
                 timer.finish("STEERED")
@@ -940,7 +941,7 @@ class PersistentChannelWorker:
         if self.channel_id in steering_channels:
             steering_channels.discard(self.channel_id)
             try:
-                await coord.finalize_checklist_card(failed=False, timed_out=False)
+                await coord.handoff_checklist_for_steering()
             except Exception:
                 pass
             timer.finish("STEERED")

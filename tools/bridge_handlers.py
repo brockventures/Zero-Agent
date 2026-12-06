@@ -58,6 +58,7 @@ from tools.bridge_state import (
     is_vulcan_delegated,
     IVY_USER_ID,
 )
+from tools.bridge_checklist import build_interrupted_checklist_view
 from tools.bridge_formatting import (
     generate_concise_thread_title,
     format_steering_prompt,
@@ -785,6 +786,109 @@ async def warmup_fastembed_embedder(force: bool = False) -> bool:
         return False
 
 
+async def recover_in_flight_turns_on_ready(bot: Any) -> tuple[str | None, int]:
+    """Recover stranded status and checklist messages from IN_FLIGHT_FILE on startup."""
+    interrupted_prompt: str | None = None
+    interrupted_attempts = 1
+    if not IN_FLIGHT_FILE.exists():
+        return interrupted_prompt, interrupted_attempts
+
+    try:
+        with open(IN_FLIGHT_FILE) as f:
+            info = json.load(f)
+        if isinstance(info, dict):
+            channel_entries = [
+                v
+                for v in info.values()
+                if isinstance(v, dict)
+                and any(
+                    k in v
+                    for k in ("channel_id", "prompt", "status_msg_id", "checklist_msg_id")
+                )
+            ]
+            if not channel_entries and any(
+                k in info
+                for k in ("channel_id", "prompt", "status_msg_id", "checklist_msg_id")
+            ):
+                channel_entries = [info]
+
+            interrupted_prompt = info.get("prompt")
+            interrupted_attempts = info.get("attempts", 1)
+            if not interrupted_prompt and channel_entries:
+                latest_entry = max(
+                    channel_entries, key=lambda e: float(e.get("ts") or 0.0)
+                )
+                interrupted_prompt = latest_entry.get("prompt")
+                interrupted_attempts = latest_entry.get("attempts", 1)
+
+            bot_avatar = getattr(
+                getattr(getattr(bot, "user", None), "display_avatar", None),
+                "url",
+                None,
+            )
+            if not isinstance(bot_avatar, str) or not bot_avatar.startswith(
+                ("https://", "http://")
+            ):
+                bot_avatar = None
+
+            for entry in channel_entries:
+                ch_id = entry.get("channel_id") or TARGET_CHANNEL_ID
+                if str(ch_id).isdigit():
+                    ch_id = int(ch_id)
+                msg_id = entry.get("status_msg_id")
+                checklist_msg_id = entry.get("checklist_msg_id")
+                entry_attempts = entry.get("attempts", 1)
+                entry_title = (
+                    entry.get("checklist_title")
+                    or entry.get("prompt")
+                    or "Active Task"
+                )
+                try:
+                    ch = bot.get_channel(ch_id) or await bot.fetch_channel(ch_id)
+                except Exception:
+                    ch = None
+                if ch:
+                    if msg_id:
+                        try:
+                            msg = await ch.fetch_message(msg_id)
+                            if msg:
+                                if entry_attempts >= 2:
+                                    await msg.edit(
+                                        content="⚠️ *Turn timed out or was interrupted repeatedly and was cleared from queue to prevent an execution loop. Ready.*"
+                                    )
+                                else:
+                                    await msg.edit(
+                                        content="⚠️ *Turn was interrupted by a system restart. Recovered and ready.*"
+                                    )
+                        except Exception:
+                            pass
+                    if checklist_msg_id:
+                        try:
+                            c_msg = await ch.fetch_message(checklist_msg_id)
+                            if c_msg:
+                                interrupted_reason = (
+                                    "Interrupted repeatedly — cleared from queue"
+                                    if entry_attempts >= 2
+                                    else "Interrupted by restart"
+                                )
+                                interrupted_view = build_interrupted_checklist_view(
+                                    title=str(entry_title),
+                                    reason=interrupted_reason,
+                                    avatar_url=bot_avatar,
+                                )
+                                await c_msg.edit(view=interrupted_view)
+                        except Exception:
+                            pass
+        IN_FLIGHT_FILE.unlink()
+    except Exception as e:
+        print(f"[Bridge] In-flight recovery error: {e}")
+        try:
+            IN_FLIGHT_FILE.unlink()
+        except Exception:
+            pass
+    return interrupted_prompt, interrupted_attempts
+
+
 async def handle_on_ready(
     bot: discord.Client,
     turn_queue,
@@ -923,34 +1027,7 @@ async def handle_on_ready(
         print(f"[Bridge] Warning scheduling FastEmbed warmup: {fwe}")
 
     # Clean up any zombie in-flight turn from an interrupted restart
-    interrupted_prompt = None
-    interrupted_attempts = 1
-    if IN_FLIGHT_FILE.exists():
-        try:
-            with open(IN_FLIGHT_FILE) as f:
-                info = json.load(f)
-            ch_id = info.get("channel_id") or TARGET_CHANNEL_ID
-            msg_id = info.get("status_msg_id")
-            interrupted_prompt = info.get("prompt")
-            interrupted_attempts = info.get("attempts", 1)
-            ch = bot.get_channel(ch_id) or await bot.fetch_channel(ch_id)
-            if ch and msg_id:
-                try:
-                    msg = await ch.fetch_message(msg_id)
-                    if msg:
-                        if interrupted_attempts >= 2:
-                            await msg.edit(content="⚠️ *Turn timed out or was interrupted repeatedly and was cleared from queue to prevent an execution loop. Ready.*")
-                        else:
-                            await msg.edit(content="⚠️ *Turn was interrupted by a system restart. Recovered and ready.*")
-                except Exception:
-                    pass
-            IN_FLIGHT_FILE.unlink()
-        except Exception as e:
-            print(f"[Bridge] In-flight recovery error: {e}")
-            try:
-                IN_FLIGHT_FILE.unlink()
-            except Exception:
-                pass
+    interrupted_prompt, interrupted_attempts = await recover_in_flight_turns_on_ready(bot)
 
     # Check for pending external auth state across restart (e.g. Nintendo Switch nxapi)
     try:

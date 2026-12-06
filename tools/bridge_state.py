@@ -503,6 +503,14 @@ def _sync_top_level_in_flight_fields(data: dict, entry: dict, fallback_ts: float
         data["turn_seq"] = entry["turn_seq"]
     else:
         data.pop("turn_seq", None)
+    if entry.get("checklist_msg_id") is not None:
+        data["checklist_msg_id"] = entry["checklist_msg_id"]
+    else:
+        data.pop("checklist_msg_id", None)
+    if entry.get("checklist_title") is not None:
+        data["checklist_title"] = entry["checklist_title"]
+    else:
+        data.pop("checklist_title", None)
 
 
 def record_in_flight(
@@ -512,6 +520,8 @@ def record_in_flight(
     status_msg_id: int = None,
     pid: int = None,
     from_choice_button: bool = False,
+    checklist_msg_id: int | None = None,
+    checklist_title: str | None = None,
 ) -> int | None:
     """Atomically record an in-flight turn with monotonic turn_seq under fcntl.flock."""
     if _is_live_workspace_data_write_blocked(IN_FLIGHT_FILE):
@@ -523,10 +533,16 @@ def record_in_flight(
             prev = data.get(cid_str) or {}
             attempts = 1
             effective_from_choice = bool(from_choice_button)
+            effective_checklist_msg_id = checklist_msg_id
+            effective_checklist_title = checklist_title
             if isinstance(prev, dict) and prev.get("prompt") == prompt:
                 attempts = prev.get("attempts", 1) + 1
                 if prev.get("from_choice_button") is True:
                     effective_from_choice = True
+                if effective_checklist_msg_id is None:
+                    effective_checklist_msg_id = prev.get("checklist_msg_id")
+                if effective_checklist_title is None:
+                    effective_checklist_title = prev.get("checklist_title")
 
             effective_pid = pid if pid is not None else (prev.get("pid") if isinstance(prev, dict) else None)
             turn_seq = _allocate_next_turn_seq(lock_fd, data)
@@ -544,6 +560,10 @@ def record_in_flight(
             }
             if effective_pid is not None:
                 entry["pid"] = effective_pid
+            if effective_checklist_msg_id is not None:
+                entry["checklist_msg_id"] = effective_checklist_msg_id
+            if effective_checklist_title is not None:
+                entry["checklist_title"] = effective_checklist_title
 
             data[cid_str] = entry
             # Maintain top-level fields for legacy callers/tests checking single dict
@@ -553,6 +573,45 @@ def record_in_flight(
     except Exception as e:
         print(f"[BridgeState] Error recording in-flight: {e}")
         return None
+
+
+def update_in_flight_checklist_msg(
+    channel_id: int | str,
+    checklist_msg_id: int | str | None,
+    checklist_title: str | None = None,
+) -> bool:
+    """Atomically attach active checklist card metadata to an existing in-flight channel entry."""
+    if _is_live_workspace_data_write_blocked(IN_FLIGHT_FILE):
+        return False
+    if checklist_msg_id is None or isinstance(checklist_msg_id, bool):
+        return False
+    if isinstance(checklist_msg_id, str) and checklist_msg_id.isdigit():
+        msg_id_val = int(checklist_msg_id)
+    elif isinstance(checklist_msg_id, int):
+        msg_id_val = checklist_msg_id
+    else:
+        return False
+
+    try:
+        with _in_flight_file_lock():
+            if not IN_FLIGHT_FILE.exists():
+                return False
+            data = _read_in_flight_locked()
+            if not data:
+                return False
+            cid_str = str(channel_id)
+            entry = data.get(cid_str)
+            if not isinstance(entry, dict):
+                return False
+            entry["checklist_msg_id"] = msg_id_val
+            if checklist_title is not None:
+                entry["checklist_title"] = str(checklist_title)
+            _sync_top_level_in_flight_fields(data, entry, float(entry.get("ts") or time.time()))
+            _write_in_flight_atomic(data)
+            return True
+    except Exception as e:
+        print(f"[BridgeState] Error updating in-flight checklist message: {e}")
+        return False
 
 
 def reap_stale_in_flight_entries(max_age_seconds: float = 1800.0) -> list[str]:

@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 import time
 import unittest
 from contextlib import ExitStack
@@ -25,10 +26,16 @@ from tools.bridge_checklist import (
     ACCENT_COLOR_ACTIVE,
     ACCENT_COLOR_DONE,
     ACCENT_COLOR_FAILED,
+    ACCENT_COLOR_INTERRUPTED,
     ACCENT_COLOR_MIGRATED,
+    ACCENT_COLOR_RETRY,
 )
 from tools.bridge_daemons import PersistentChannelWorker
-from tools.bridge_engine import TurnCoordinator, steering_channels
+from tools.bridge_engine import (
+    TurnCoordinator,
+    channel_steered_checklist_cards,
+    steering_channels,
+)
 from tools.bridge_pipeline import TurnTimer
 from tools.bridge_state import TARGET_CHANNEL_ID
 from tools.bridge_stream import AgyStreamParser
@@ -477,7 +484,7 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             coord.checklist_controller.avatar_url, "https://cdn.example.com/zero-bot.png"
         )
-        self.assertFalse(coord.checklist_controller.allow_auto_tool_steps)
+        self.assertFalse(hasattr(coord.checklist_controller, "allow_auto_tool_steps"))
         coord.checklist_controller.min_edit_interval = 0.0
 
         def _tool_line(tname: str, params: dict) -> bytes:
@@ -896,7 +903,7 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_daemon_settle_reinvocation_and_steering_finalize_card(self):
-        # 1. deliver_output=False (settle reinvocation path) finalizes card cleanly
+        # 1. deliver_output=False (settle reinvocation path) suppresses duplicate checklist card creation
         worker = self._make_worker(channel_id=910003)
         worker.proc = self._make_fake_proc(
             [
@@ -939,19 +946,14 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(res, "Settled output.")
-        card_msg.edit.assert_awaited()
-        settled_view = card_msg.edit.call_args.kwargs["view"]
-        self.assertEqual(_extract_accent_color(settled_view), ACCENT_COLOR_DONE)
-        settled_text = "\n".join(_extract_view_texts(settled_view))
-        self.assertIn("-# Completed", settled_text)
-        self.assertNotIn("of 1 completed", settled_text)
-        self.assertRegex(settled_text, r"-# Finished <t:\d+:t> · Duration ")
-        self.assertNotIn(":R>", settled_text)
+        reply_target.reply.assert_not_called()
+        card_msg.edit.assert_not_called()
 
-        # 2. Mid-turn steering exit finalizes active card cleanly
+        # 2. Mid-turn steering exit pauses active card in-place and stashes it for handoff
         worker2 = self._make_worker(channel_id=910004)
         worker2.proc = self._make_fake_proc([])
         card_msg2 = MagicMock()
+        card_msg2.id = 610004
         card_msg2.edit = AsyncMock()
         reply_target2 = MagicMock()
         reply_target2.reply = AsyncMock(return_value=card_msg2)
@@ -991,8 +993,16 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
                 )
             self.assertIsNone(ret)
             card_msg2.edit.assert_awaited_once()
+            paused_view = card_msg2.edit.call_args.kwargs["view"]
+            self.assertEqual(_extract_accent_color(paused_view), ACCENT_COLOR_ACTIVE)
+            paused_text = "\n".join(_extract_view_texts(paused_view))
+            self.assertIn("Updating Plan", paused_text)
+            self.assertIn("⏸️ **Initial step**", paused_text)
+            self.assertIn(worker2.channel_id, channel_steered_checklist_cards)
+            self.assertIs(channel_steered_checklist_cards[worker2.channel_id]["message"], card_msg2)
         finally:
             steering_channels.discard(worker2.channel_id)
+            channel_steered_checklist_cards.pop(worker2.channel_id, None)
 
     async def test_runner_pty_loop_syncs_and_finalizes_checklist_card(self):
         import tools.bridge_runner as br
@@ -1165,19 +1175,617 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
                 channel_id=920002,
             )
 
-        # Attempt 1 card was posted, deleted status_msg, and finalized as failed before retry
+        # Attempt 1 card was posted, deleted status_msg, paused to Retrying, then finalized in-place as Completed on Attempt 2
+        reply_target.reply.assert_awaited_once()
         status_msg.delete.assert_awaited_once()
         status_msg.edit.assert_not_called()
-        card_msg.edit.assert_awaited_once()
-        retry_fail_view = card_msg.edit.call_args.kwargs["view"]
-        self.assertEqual(_extract_accent_color(retry_fail_view), ACCENT_COLOR_FAILED)
-        retry_fail_text = "\n".join(_extract_view_texts(retry_fail_view))
-        self.assertIn("-# Failed", retry_fail_text)
-        self.assertNotIn("of 1 completed", retry_fail_text)
-        self.assertRegex(retry_fail_text, r"-# Finished <t:\d+:t> · Duration ")
-        self.assertNotIn(":R>", retry_fail_text)
+        self.assertEqual(card_msg.edit.await_count, 2)
+
+        retry_view = card_msg.edit.call_args_list[0].kwargs["view"]
+        self.assertEqual(_extract_accent_color(retry_view), ACCENT_COLOR_RETRY)
+        retry_text = "\n".join(_extract_view_texts(retry_view))
+        self.assertIn("-# Retrying", retry_text)
+        self.assertIn("⏸️ **Connect upstream**", retry_text)
+
+        final_view = card_msg.edit.call_args_list[1].kwargs["view"]
+        self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
+        final_text = "\n".join(_extract_view_texts(final_view))
+        self.assertIn("-# Completed", final_text)
+        self.assertRegex(final_text, r"-# Finished <t:\d+:t> · Duration ")
+        self.assertNotIn(":R>", final_text)
         deliver_mock.assert_awaited_once()
         self.assertIsNone(deliver_mock.call_args.kwargs["status_msg"])
+
+    async def test_steering_in_place_handoff_with_and_without_new_steps(self):
+        # Part A: Steered turn WITH new update_steps adopts card, deletes new status_msg, edits in-place
+        ch_a = 910010
+        worker_a = self._make_worker(channel_id=ch_a)
+        worker_a.proc = self._make_fake_proc([])
+        card_msg_a = MagicMock()
+        card_msg_a.id = 70001
+        card_msg_a.edit = AsyncMock()
+        reply_a1 = MagicMock()
+        reply_a1.reply = AsyncMock(return_value=card_msg_a)
+        reply_a1.reference = None
+        reply_a1.content = "Initial directive"
+        reply_a1.channel = MagicMock(name="test-ops")
+        reply_a1.channel.name = "test-ops"
+
+        async def _steer_turn1(self_coord, **kwargs):
+            self_coord.process_stream_event(
+                json.loads(
+                    _make_update_steps_line(
+                        [{"title": "Old plan step", "status": "in_progress"}]
+                    ).decode("utf-8")
+                )
+            )
+            await self_coord.sync_checklist_card()
+            steering_channels.add(ch_a)
+            return ""
+
+        try:
+            with (
+                patch("tools.bridge_daemons.increment_session_turn", return_value=1),
+                patch.object(worker_a, "_check_high_water_compaction", return_value=(False, "")),
+                patch("tools.bridge_daemons.prepare_turn_prompt", return_value="prepared"),
+                patch("tools.bridge_daemons.update_beacon"),
+                patch("tools.bridge_daemons.record_in_flight"),
+                patch("tools.bridge_daemons.consume_pending_choice_button_turn", return_value=False),
+                patch("tools.bridge_daemons.get_runtime_rules", return_value={}),
+                patch("tools.bridge_engine.get_runtime_rules", return_value={}),
+                patch("tools.bridge_engine.update_in_flight_checklist_msg"),
+                patch("tools.bridge_engine.clear_in_flight"),
+                patch("tools.bridge_stream.get_latest_transcript_step_index", return_value=0),
+                patch.object(TurnCoordinator, "execute_stream_loop", _steer_turn1),
+            ):
+                await worker_a._execute_turn_core(
+                    prompt="Initial directive",
+                    status_msg=None,
+                    reply_target=reply_a1,
+                    attachments=[],
+                )
+
+            worker_a.proc = self._make_fake_proc(
+                [
+                    _make_update_steps_line(
+                        [{"title": "Revised plan step", "status": "in_progress"}]
+                    ),
+                    _make_agent_response_line("Revised done."),
+                    _make_result_line("Revised done.", conv_id="conv-daemon-1"),
+                ]
+            )
+            status_msg_a2 = MagicMock()
+            status_msg_a2.id = 70099
+            status_msg_a2.delete = AsyncMock()
+            reply_a2 = MagicMock()
+            reply_a2.reply = AsyncMock()
+            reply_a2.reference = None
+            reply_a2.content = "Revised directive"
+            reply_a2.channel = MagicMock(name="test-ops")
+            reply_a2.channel.name = "test-ops"
+            deliver_a2 = AsyncMock(return_value=[])
+
+            with (
+                patch("tools.bridge_daemons.increment_session_turn", return_value=2),
+                patch.object(worker_a, "_check_high_water_compaction", return_value=(False, "")),
+                patch("tools.bridge_daemons.prepare_turn_prompt", return_value="prepared"),
+                patch("tools.bridge_daemons.update_beacon"),
+                patch("tools.bridge_daemons.record_in_flight"),
+                patch("tools.bridge_daemons.consume_pending_choice_button_turn", return_value=False),
+                patch("tools.bridge_daemons.get_runtime_rules", return_value={}),
+                patch("tools.bridge_engine.get_runtime_rules", return_value={}),
+                patch("tools.bridge_engine.update_in_flight_checklist_msg"),
+                patch("tools.bridge_engine.set_channel_session_id"),
+                patch("tools.bridge_engine.update_beacon"),
+                patch("tools.bridge_engine.clear_in_flight"),
+                patch("tools.bridge_engine.check_transcript_turn_status", return_value={"has_active_tool": False}),
+                patch("tools.bridge_stream.get_latest_transcript_step_index", return_value=0),
+                patch("tools.bridge_daemons.get_turn_pending_tasks", return_value=[]),
+                patch("tools.task_settle.get_turn_pending_tasks", return_value=[]),
+                patch("tools.bridge_daemons.deliver_turn_output", deliver_a2),
+            ):
+                res_a2 = await worker_a._execute_turn_core(
+                    prompt="Revised directive",
+                    status_msg=status_msg_a2,
+                    reply_target=reply_a2,
+                    attachments=[],
+                )
+
+            self.assertEqual(res_a2, "Revised done.")
+            reply_a2.reply.assert_not_called()
+            status_msg_a2.delete.assert_awaited_once()
+            self.assertIsNone(deliver_a2.call_args.kwargs["status_msg"])
+            # 1 edit from Updating Plan + 1 from adopted sync + 1 from finalization
+            self.assertEqual(card_msg_a.edit.await_count, 3)
+            final_a_view = card_msg_a.edit.call_args_list[-1].kwargs["view"]
+            self.assertEqual(_extract_accent_color(final_a_view), ACCENT_COLOR_DONE)
+            final_a_text = "\n".join(_extract_view_texts(final_a_view))
+            self.assertIn("Revised plan step", final_a_text)
+            self.assertIn("Completed", final_a_text)
+
+            # Part B: Steered turn WITHOUT new update_steps still deletes status_msg and finalizes inherited steps
+            ch_b = 910011
+            card_msg_b = MagicMock()
+            card_msg_b.id = 70002
+            card_msg_b.edit = AsyncMock()
+            reply_b1 = MagicMock()
+            reply_b1.reply = AsyncMock(return_value=card_msg_b)
+
+            with patch("tools.bridge_engine.get_runtime_rules", return_value={}):
+                coord_b1 = TurnCoordinator(
+                    channel_id=ch_b,
+                    prompt="Initial multi-step",
+                    mode="home",
+                    reply_target=reply_b1,
+                    status_msg=None,
+                    conv_id="conv-b1",
+                )
+            coord_b1.process_stream_event(
+                json.loads(
+                    _make_update_steps_line(
+                        [
+                            {"title": "Step 1", "status": "done"},
+                            {"title": "Step 2", "status": "in_progress"},
+                        ]
+                    ).decode("utf-8")
+                )
+            )
+            with patch("tools.bridge_engine.update_in_flight_checklist_msg"):
+                self.assertTrue(await coord_b1.sync_checklist_card())
+                self.assertTrue(await coord_b1.handoff_checklist_for_steering())
+
+            status_msg_b2 = MagicMock()
+            status_msg_b2.id = 70199
+            status_msg_b2.delete = AsyncMock()
+            reply_b2 = MagicMock()
+            reply_b2.reply = AsyncMock()
+
+            with patch("tools.bridge_engine.get_runtime_rules", return_value={}):
+                coord_b2 = TurnCoordinator(
+                    channel_id=ch_b,
+                    prompt="Quick answer instead",
+                    mode="home",
+                    reply_target=reply_b2,
+                    status_msg=status_msg_b2,
+                    conv_id="conv-b1",
+                )
+            self.assertIs(coord_b2.checklist_controller.message, card_msg_b)
+            with patch("tools.bridge_engine.update_in_flight_checklist_msg"):
+                await coord_b2.sync_checklist_card()
+            status_msg_b2.delete.assert_awaited_once()
+            self.assertIsNone(coord_b2.status_msg)
+            self.assertTrue(await coord_b2.finalize_checklist_card())
+            reply_b2.reply.assert_not_called()
+            final_b_view = card_msg_b.edit.call_args_list[-1].kwargs["view"]
+            self.assertEqual(_extract_accent_color(final_b_view), ACCENT_COLOR_DONE)
+            final_b_text = "\n".join(_extract_view_texts(final_b_view))
+            self.assertIn("Completed · 2 of 2 completed", final_b_text)
+            self.assertIn("Step 2", final_b_text)
+
+            # Part C: Stale (>300s) stashed card is discarded
+            channel_steered_checklist_cards[ch_b] = {
+                "message": MagicMock(),
+                "steps": [],
+                "title": "Stale",
+                "ts": time.time() - 305.0,
+            }
+            with patch("tools.bridge_engine.get_runtime_rules", return_value={}):
+                coord_stale = TurnCoordinator(
+                    channel_id=ch_b,
+                    prompt="Fresh turn",
+                    mode="home",
+                    reply_target=reply_b2,
+                    status_msg=None,
+                    conv_id="conv-b2",
+                )
+            self.assertIsNone(coord_stale.checklist_controller.message)
+            self.assertNotIn(ch_b, channel_steered_checklist_cards)
+        finally:
+            steering_channels.discard(ch_a)
+            channel_steered_checklist_cards.pop(ch_a, None)
+            channel_steered_checklist_cards.pop(ch_b, None)
+
+    async def test_runner_retry_reuses_card_with_new_steps(self):
+        import tools.bridge_runner as br
+
+        r1, w1 = os.pipe()
+        os.write(
+            w1,
+            _make_update_steps_line([{"title": "Initial step", "status": "in_progress"}])
+            + b"Error: The stream was interrupted\n",
+        )
+        os.close(w1)
+        s1_r, s1_w = os.pipe()
+        os.close(s1_r)
+
+        r2, w2 = os.pipe()
+        os.write(
+            w2,
+            _make_update_steps_line([{"title": "Recovered step", "status": "done"}])
+            + _make_agent_response_line("Retry with steps succeeded.")
+            + _make_result_line("Retry with steps succeeded.", conv_id="conv-pty-retry-2"),
+        )
+        os.close(w2)
+        s2_r, s2_w = os.pipe()
+        os.close(s2_r)
+
+        card_msg = MagicMock()
+        card_msg.id = 71001
+        card_msg.edit = AsyncMock()
+
+        reply_target = MagicMock()
+        reply_target.reply = AsyncMock(return_value=card_msg)
+        reply_target.reference = None
+        reply_target.content = "Retry PTY with new steps"
+        reply_target.channel = MagicMock(name="test-pty")
+        reply_target.channel.name = "test-pty"
+
+        proc1 = MagicMock(pid=51520, returncode=1, wait=AsyncMock(return_value=1))
+        proc2 = MagicMock(pid=51521, returncode=0, wait=AsyncMock(return_value=0))
+        deliver_mock = AsyncMock(return_value=[])
+
+        with ExitStack() as stack:
+            for ctx in (
+                patch("tools.bridge_daemons.daemon_manager.is_dedicated_channel", return_value=False),
+                patch("tools.bridge_runner.pty.openpty", side_effect=[(r1, s1_w), (r2, s2_w)]),
+                patch(
+                    "tools.bridge_runner.asyncio.create_subprocess_exec",
+                    AsyncMock(side_effect=[proc1, proc2]),
+                ),
+                patch("tools.bridge_runner.asyncio.sleep", AsyncMock()),
+                patch("tools.bridge_runner.kill_process_tree"),
+                patch("tools.bridge_runner.sync_credentials"),
+                patch("tools.bridge_runner.get_channel_session_id", return_value=None),
+                patch("tools.bridge_runner.increment_session_turn", return_value=1),
+                patch("tools.bridge_runner.check_compaction_needed", return_value=(False, "")),
+                patch("tools.bridge_runner.prepare_turn_prompt", return_value="prepared"),
+                patch("tools.bridge_runner.update_beacon"),
+                patch("tools.bridge_runner.record_in_flight"),
+                patch("tools.bridge_runner.consume_pending_choice_button_turn", return_value=False),
+                patch("tools.bridge_runner.get_runtime_rules", return_value={"live_status_ticker_enabled": False}),
+                patch("tools.bridge_engine.get_runtime_rules", return_value={"live_status_ticker_enabled": False}),
+                patch("tools.bridge_engine.update_in_flight_checklist_msg"),
+                patch("tools.bridge_engine.set_channel_session_id"),
+                patch("tools.bridge_engine.update_beacon"),
+                patch("tools.bridge_engine.clear_in_flight"),
+                patch("tools.bridge_models.get_channel_model_override", return_value=None),
+                patch("tools.bridge_runner.get_active_model", return_value=None),
+                patch("tools.bridge_runner.deliver_turn_output", deliver_mock),
+            ):
+                stack.enter_context(ctx)
+            await br.execute_agy_turn(
+                prompt="Retry PTY with new steps",
+                status_msg=None,
+                reply_target=reply_target,
+                attachments=[],
+                mode="home",
+                channel_id=920003,
+            )
+
+        reply_target.reply.assert_awaited_once()
+        # 1 Retrying + 1 Adopted sync + 1 Finalized Completed
+        self.assertEqual(card_msg.edit.await_count, 3)
+        self.assertEqual(
+            _extract_accent_color(card_msg.edit.call_args_list[0].kwargs["view"]),
+            ACCENT_COLOR_RETRY,
+        )
+        final_view = card_msg.edit.call_args_list[-1].kwargs["view"]
+        self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
+        self.assertIn("Recovered step", "\n".join(_extract_view_texts(final_view)))
+
+    async def test_silent_envelope_reload_preserves_suppression_in_stream_loop(self):
+        for silent_prompt in (
+            "[FORGE BUILD FAILURE ENVELOPE — fg-123]\nBuild failed",
+            "[SYSTEM REBOOT & STARTUP EVENT]\nRestarted cleanly",
+        ):
+            reply_target = MagicMock()
+            reply_target.reply = AsyncMock()
+            with patch(
+                "tools.bridge_engine.get_runtime_rules",
+                return_value={"live_checklist_card_enabled": True},
+            ):
+                coord = TurnCoordinator(
+                    channel_id=900020,
+                    prompt=silent_prompt,
+                    mode="home",
+                    reply_target=reply_target,
+                    status_msg=None,
+                    conv_id="conv-silent-reload",
+                )
+
+            reader = _make_stream_reader(
+                [
+                    _make_update_steps_line([{"title": "Should stay hidden", "status": "in_progress"}]),
+                    _make_agent_response_line("Processed."),
+                    _make_result_line("Processed.", conv_id="conv-silent-reload"),
+                ]
+            )
+            parser = AgyStreamParser(conv_id="conv-silent-reload")
+            timer = TurnTimer(channel_id=900020, channel_name="zero-ops")
+            proc = MagicMock(pid=None, returncode=None)
+
+            with (
+                patch("tools.bridge_engine.set_channel_session_id"),
+                patch("tools.bridge_engine.update_beacon"),
+                patch("tools.bridge_engine.check_transcript_turn_status", return_value={"has_active_tool": False}),
+                patch("tools.task_settle.get_turn_pending_tasks", return_value=[]),
+            ):
+                out = await coord.execute_stream_loop(
+                    proc=proc,
+                    stdout_reader=reader,
+                    stream_parser=parser,
+                    timer=timer,
+                    rules={
+                        "live_checklist_card_enabled": True,
+                        "live_status_ticker_enabled": False,
+                        "auto_thread_escalation_enabled": False,
+                    },
+                    worker_name="zero-ops",
+                )
+
+            self.assertIn("Processed.", out)
+            self.assertFalse(coord.checklist_controller.enabled)
+            reply_target.reply.assert_not_called()
+
+    async def test_daemon_settle_guard_prevents_duplicate_card_end_to_end(self):
+        worker = self._make_worker(channel_id=910012)
+        worker.proc = self._make_fake_proc(
+            [
+                _make_update_steps_line([{"title": "Launch task", "status": "in_progress"}]),
+                _make_agent_response_line("Launching background check."),
+                _make_result_line("Launching background check.", conv_id="conv-settle-1"),
+            ]
+        )
+
+        card_msg = MagicMock()
+        card_msg.id = 72001
+        card_msg.edit = AsyncMock()
+        reply_target = MagicMock()
+        reply_target.reply = AsyncMock(return_value=card_msg)
+        reply_target.reference = None
+        reply_target.content = "Run parent + settle"
+        reply_target.channel = MagicMock(name="test-ops")
+        reply_target.channel.name = "test-ops"
+        deliver_mock = AsyncMock(return_value=[])
+
+        async def _fake_evaluate_and_settle(
+            *,
+            conv_id,
+            channel_id,
+            mode,
+            status_msg,
+            reply_target,
+            reinvoke_coro_fn,
+            current_text,
+        ):
+            worker.proc = self._make_fake_proc(
+                [
+                    _make_update_steps_line([{"title": "Settle internal step", "status": "in_progress"}]),
+                    _make_agent_response_line("Final settled summary."),
+                    _make_result_line("Final settled summary.", conv_id=conv_id),
+                ]
+            )
+            settled_out = await reinvoke_coro_fn(
+                prompt="Follow up on background task",
+                status_msg=status_msg,
+                reply_target=reply_target,
+                attachments=[],
+                is_settle_reinvocation=True,
+                pre_settle_text=current_text,
+            )
+            return True, settled_out
+
+        with (
+            patch("tools.bridge_daemons.increment_session_turn", return_value=1),
+            patch.object(worker, "_check_high_water_compaction", return_value=(False, "")),
+            patch("tools.bridge_daemons.prepare_turn_prompt", return_value="prepared"),
+            patch("tools.bridge_daemons.update_beacon"),
+            patch("tools.bridge_daemons.record_in_flight"),
+            patch("tools.bridge_daemons.consume_pending_choice_button_turn", return_value=False),
+            patch("tools.bridge_daemons.get_runtime_rules", return_value={"live_checklist_card_enabled": True}),
+            patch("tools.bridge_engine.get_runtime_rules", return_value={"live_checklist_card_enabled": True}),
+            patch("tools.bridge_engine.update_in_flight_checklist_msg"),
+            patch("tools.bridge_engine.set_channel_session_id"),
+            patch("tools.bridge_engine.update_beacon"),
+            patch("tools.bridge_engine.clear_in_flight"),
+            patch("tools.bridge_engine.check_transcript_turn_status", return_value={"has_active_tool": False}),
+            patch("tools.bridge_stream.get_latest_transcript_step_index", return_value=0),
+            patch("tools.bridge_daemons.get_turn_pending_tasks", return_value=["task-1"]),
+            patch("tools.task_settle.get_turn_pending_tasks", return_value=[]),
+            patch("tools.task_settle.evaluate_and_settle_turn", side_effect=_fake_evaluate_and_settle),
+            patch("tools.bridge_daemons.deliver_turn_output", deliver_mock),
+        ):
+            res = await worker._execute_turn_core(
+                prompt="Run parent + settle",
+                status_msg=None,
+                reply_target=reply_target,
+                attachments=[],
+            )
+
+        self.assertIn("Final settled summary.", res)
+        # Only parent posted a checklist card; settle reinvocation did not spawn a second card
+        reply_target.reply.assert_awaited_once()
+        final_view = card_msg.edit.call_args.kwargs["view"]
+        self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
+        self.assertIn("Launch task", "\n".join(_extract_view_texts(final_view)))
+
+    async def test_runner_eof_flushes_trailing_line_buffer(self):
+        import tools.bridge_runner as br
+
+        r_fd, w_fd = os.pipe()
+        # Final update_steps line has NO trailing newline before EOF
+        trailing_update = _make_update_steps_line(
+            [
+                {"title": "Parse stream", "status": "done"},
+                {"title": "Flush EOF line", "status": "in_progress"},
+            ]
+        ).rstrip(b"\n")
+        payload_bytes = (
+            _make_agent_response_line("Trailing EOF output.")
+            + _make_result_line("Trailing EOF output.", conv_id="conv-pty-eof")
+            + trailing_update
+        )
+        os.write(w_fd, payload_bytes)
+        os.close(w_fd)
+
+        dummy_slave_r, dummy_slave_w = os.pipe()
+        os.close(dummy_slave_r)
+
+        card_msg = MagicMock()
+        card_msg.id = 73001
+        card_msg.edit = AsyncMock()
+        reply_target = MagicMock()
+        reply_target.reply = AsyncMock(return_value=card_msg)
+        reply_target.reference = None
+        reply_target.content = "EOF flush test"
+        reply_target.channel = MagicMock(name="test-pty")
+        reply_target.channel.name = "test-pty"
+
+        fake_proc = MagicMock(pid=51530, returncode=0, wait=AsyncMock(return_value=0))
+        deliver_mock = AsyncMock(return_value=[])
+
+        with ExitStack() as stack:
+            for ctx in (
+                patch("tools.bridge_daemons.daemon_manager.is_dedicated_channel", return_value=False),
+                patch("tools.bridge_runner.pty.openpty", return_value=(r_fd, dummy_slave_w)),
+                patch("tools.bridge_runner.asyncio.create_subprocess_exec", AsyncMock(return_value=fake_proc)),
+                patch("tools.bridge_runner.kill_process_tree"),
+                patch("tools.bridge_runner.sync_credentials"),
+                patch("tools.bridge_runner.get_channel_session_id", return_value=None),
+                patch("tools.bridge_runner.increment_session_turn", return_value=1),
+                patch("tools.bridge_runner.check_compaction_needed", return_value=(False, "")),
+                patch("tools.bridge_runner.prepare_turn_prompt", return_value="prepared"),
+                patch("tools.bridge_runner.update_beacon"),
+                patch("tools.bridge_runner.record_in_flight"),
+                patch("tools.bridge_runner.consume_pending_choice_button_turn", return_value=False),
+                patch("tools.bridge_runner.get_runtime_rules", return_value={"live_status_ticker_enabled": False}),
+                patch("tools.bridge_engine.get_runtime_rules", return_value={"live_status_ticker_enabled": False}),
+                patch("tools.bridge_engine.update_in_flight_checklist_msg"),
+                patch("tools.bridge_engine.set_channel_session_id"),
+                patch("tools.bridge_engine.update_beacon"),
+                patch("tools.bridge_engine.clear_in_flight"),
+                patch("tools.bridge_models.get_channel_model_override", return_value=None),
+                patch("tools.bridge_runner.get_active_model", return_value=None),
+                patch("tools.bridge_runner.deliver_turn_output", deliver_mock),
+            ):
+                stack.enter_context(ctx)
+            await br.execute_agy_turn(
+                prompt="EOF flush test",
+                status_msg=None,
+                reply_target=reply_target,
+                attachments=[],
+                mode="home",
+                channel_id=920004,
+            )
+
+        reply_target.reply.assert_awaited_once()
+        final_view = card_msg.edit.call_args.kwargs["view"]
+        self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
+        final_text = "\n".join(_extract_view_texts(final_view))
+        self.assertIn("Flush EOF line", final_text)
+        self.assertIn("Completed · 2 of 2 completed", final_text)
+        deliver_mock.assert_awaited_once()
+
+    async def test_in_flight_checklist_persistence_and_startup_recovery(self):
+        import tools.bridge_handlers as bh
+        import tools.bridge_state as bs
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_in_flight = Path(tmpdir) / "in_flight_turn.json"
+            with (
+                patch.object(bs, "IN_FLIGHT_FILE", tmp_in_flight),
+                patch.object(bh, "IN_FLIGHT_FILE", tmp_in_flight),
+            ):
+                # 1. Multi-channel in-flight recording + checklist attachment + retry preservation
+                bs.record_in_flight(930001, "Deploy Nginx Fix", conv_id="c1", status_msg_id=101)
+                self.assertTrue(
+                    bs.update_in_flight_checklist_msg(930001, 2001, "Deploy Nginx Fix")
+                )
+                bs.record_in_flight(930001, "Deploy Nginx Fix", conv_id="c1", status_msg_id=101)
+                bs.record_in_flight(930002, "Audit Cron Jobs", conv_id="c2", status_msg_id=102)
+                self.assertTrue(
+                    bs.update_in_flight_checklist_msg(930002, 2002, "Audit Cron Jobs")
+                )
+
+                persisted = json.loads(tmp_in_flight.read_text(encoding="utf-8"))
+                self.assertEqual(persisted["930001"]["checklist_msg_id"], 2001)
+                self.assertEqual(persisted["930001"]["attempts"], 2)
+                self.assertEqual(persisted["930002"]["checklist_msg_id"], 2002)
+                self.assertEqual(persisted["checklist_msg_id"], 2002)
+
+                msg_status_1 = MagicMock(edit=AsyncMock())
+                msg_card_1 = MagicMock(edit=AsyncMock())
+                msg_status_2 = MagicMock(edit=AsyncMock())
+                msg_card_2 = MagicMock(edit=AsyncMock())
+
+                ch1 = MagicMock()
+                ch1.fetch_message = AsyncMock(
+                    side_effect=lambda mid: {101: msg_status_1, 2001: msg_card_1}[mid]
+                )
+                ch2 = MagicMock()
+                ch2.fetch_message = AsyncMock(
+                    side_effect=lambda mid: {102: msg_status_2, 2002: msg_card_2}[mid]
+                )
+
+                bot = MagicMock()
+                bot.user = MagicMock()
+                bot.user.display_avatar = MagicMock()
+                bot.user.display_avatar.url = "https://cdn.example.com/zero.png"
+                bot.get_channel = MagicMock(side_effect=lambda cid: {930001: ch1, 930002: ch2}.get(cid))
+
+                prompt_out, attempts_out = await bh.recover_in_flight_turns_on_ready(bot)
+                self.assertEqual(prompt_out, "Audit Cron Jobs")
+                self.assertEqual(attempts_out, 1)
+                self.assertFalse(tmp_in_flight.exists())
+
+                msg_status_1.edit.assert_awaited_once()
+                self.assertIn("interrupted repeatedly", msg_status_1.edit.call_args.kwargs["content"])
+                msg_status_2.edit.assert_awaited_once()
+                self.assertIn("system restart", msg_status_2.edit.call_args.kwargs["content"])
+
+                for card_mock, expected_title in (
+                    (msg_card_1, "Deploy Nginx Fix"),
+                    (msg_card_2, "Audit Cron Jobs"),
+                ):
+                    card_mock.edit.assert_awaited_once()
+                    v = card_mock.edit.call_args.kwargs["view"]
+                    self.assertIsInstance(v, discord.ui.LayoutView)
+                    self.assertEqual(_extract_accent_color(v), ACCENT_COLOR_INTERRUPTED)
+                    txt = "\n".join(_extract_view_texts(v))
+                    self.assertIn(expected_title, txt)
+                    self.assertIn("Interrupted", txt)
+
+                # 2. Legacy flat top-level dict fallback
+                tmp_in_flight.write_text(
+                    json.dumps(
+                        {
+                            "channel_id": 930003,
+                            "prompt": "Legacy flat task",
+                            "status_msg_id": 103,
+                            "checklist_msg_id": 2003,
+                            "checklist_title": "Legacy Card",
+                            "attempts": 2,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                msg_status_3 = MagicMock(edit=AsyncMock())
+                msg_card_3 = MagicMock(edit=AsyncMock())
+                ch3 = MagicMock()
+                ch3.fetch_message = AsyncMock(
+                    side_effect=lambda mid: {103: msg_status_3, 2003: msg_card_3}[mid]
+                )
+                bot.get_channel = MagicMock(side_effect=lambda cid: ch3 if cid == 930003 else None)
+
+                legacy_prompt, legacy_attempts = await bh.recover_in_flight_turns_on_ready(bot)
+                self.assertEqual(legacy_prompt, "Legacy flat task")
+                self.assertEqual(legacy_attempts, 2)
+                self.assertFalse(tmp_in_flight.exists())
+                msg_status_3.edit.assert_awaited_once()
+                msg_card_3.edit.assert_awaited_once()
+                legacy_view = msg_card_3.edit.call_args.kwargs["view"]
+                self.assertEqual(_extract_accent_color(legacy_view), ACCENT_COLOR_INTERRUPTED)
+                self.assertIn("Legacy Card", "\n".join(_extract_view_texts(legacy_view)))
 
 
 if __name__ == "__main__":
