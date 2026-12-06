@@ -678,5 +678,61 @@ class TestBridgeDecisionCardWake(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(queued["model_override"])
 
 
+def test_resolve_repo_root_ivy_prefers_opt_zero_when_present(tmp_path, monkeypatch):
+    """Verify Ivy role/channel resolves /opt/zero/workspace when tools/bridge_state.py exists."""
+    from tools import bridge
+
+    opt_zero = tmp_path / "opt" / "zero" / "workspace"
+    (opt_zero / "tools").mkdir(parents=True)
+    (opt_zero / "tools" / "bridge_state.py").write_text("# stub\n", encoding="utf-8")
+
+    monkeypatch.delenv("AGENT_ROLE", raising=False)
+    monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
+    monkeypatch.setenv("AGENT_ROLE", "ivy")
+    assert bridge._resolve_repo_root("/app", opt_zero_workspace=opt_zero) == str(opt_zero)
+    assert bridge._resolve_repo_root("/app/", opt_zero_workspace=opt_zero) == str(opt_zero)
+
+    monkeypatch.delenv("AGENT_ROLE", raising=False)
+    monkeypatch.setenv("DISCORD_CHANNEL_ID", "1548196929308065893")
+    assert bridge._resolve_repo_root(Path("/app"), opt_zero_workspace=opt_zero) == str(opt_zero)
+
+
+def test_resolve_repo_root_ivy_falls_back_when_opt_zero_missing(tmp_path, monkeypatch):
+    """Verify Ivy falls back to /workspace when /opt/zero/workspace/tools/bridge_state.py is absent."""
+    from tools import bridge
+
+    opt_zero = tmp_path / "opt" / "zero" / "workspace"
+    opt_zero.mkdir(parents=True)
+
+    monkeypatch.delenv("AGENT_ROLE", raising=False)
+    monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
+    monkeypatch.setenv("AGENT_ROLE", "ivy")
+    assert bridge._resolve_repo_root("/app", opt_zero_workspace=opt_zero) == "/workspace"
+
+    monkeypatch.delenv("AGENT_ROLE", raising=False)
+    monkeypatch.setenv("DISCORD_CHANNEL_ID", "1548196929308065893")
+    assert bridge._resolve_repo_root("/app", opt_zero_workspace=opt_zero) == "/workspace"
+
+
+def test_resolve_repo_root_zero_vulcan_and_non_app_defaults(tmp_path, monkeypatch):
+    """Verify default Zero/Vulcan roles and non-/app paths preserve standard repo root resolution."""
+    from tools import bridge
+
+    opt_zero = tmp_path / "opt" / "zero" / "workspace"
+    (opt_zero / "tools").mkdir(parents=True)
+    (opt_zero / "tools" / "bridge_state.py").write_text("# stub\n", encoding="utf-8")
+
+    for role in (None, "zero", "vulcan"):
+        monkeypatch.delenv("AGENT_ROLE", raising=False)
+        monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
+        if role is not None:
+            monkeypatch.setenv("AGENT_ROLE", role)
+        assert bridge._resolve_repo_root("/app", opt_zero_workspace=opt_zero) == "/workspace"
+
+    monkeypatch.setenv("AGENT_ROLE", "ivy")
+    local_dir = tmp_path / "repo" / "tools"
+    assert bridge._resolve_repo_root(local_dir, opt_zero_workspace=opt_zero) == str(tmp_path / "repo")
+
+
 if __name__ == "__main__":
     unittest.main()

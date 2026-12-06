@@ -33,11 +33,34 @@ def _handle_sigterm(signum, frame):
 signal.signal(signal.SIGTERM, _handle_sigterm)
 
 from pathlib import Path
+
 _RESOLVED_DIR = Path(__file__).resolve().parent
-_REPO_ROOT = "/workspace" if str(_RESOLVED_DIR) == "/app" else str(_RESOLVED_DIR.parent)
-sys.path = [p for p in sys.path if p not in ("/workspace", "/workspace/tools")]
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
+
+
+def _resolve_repo_root(
+    resolved_dir: Path | str | None = None,
+    opt_zero_workspace: Path | str = "/opt/zero/workspace",
+) -> str:
+    """Resolve the repository root for bridge imports, preferring /opt/zero/workspace for Ivy."""
+    resolved_path = _RESOLVED_DIR if resolved_dir is None else Path(resolved_dir)
+    if str(resolved_path) == "/app":
+        role = os.getenv("AGENT_ROLE", "").strip().lower()
+        channel_id = os.getenv("DISCORD_CHANNEL_ID", "").strip()
+        opt_zero_path = Path(opt_zero_workspace)
+        if (
+            (role == "ivy" or channel_id == "1548196929308065893")
+            and (opt_zero_path / "tools" / "bridge_state.py").exists()
+        ):
+            return str(opt_zero_path)
+        return "/workspace"
+    return str(resolved_path.parent)
+
+
+_REPO_ROOT = _resolve_repo_root(_RESOLVED_DIR)
+sys.path = [p for p in sys.path if p not in ("/workspace", "/workspace/tools", _REPO_ROOT)]
+sys.path.insert(0, _REPO_ROOT)
+if _REPO_ROOT != "/workspace" and str(_RESOLVED_DIR) == "/app" and "/workspace" not in sys.path:
+    sys.path.append("/workspace")
 
 # Re-exports for backward compatibility with existing tests and scripts
 from tools.bridge_state import (  # noqa: F401
