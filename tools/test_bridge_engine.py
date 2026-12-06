@@ -229,7 +229,9 @@ class TestBridgeEngine(unittest.IsolatedAsyncioTestCase):
             "event": "result",
             "result": {"conversation_id": "conv-new-999", "status": "SUCCESS"},
         }
-        self.coordinator.process_stream_event(result_ev)
+        with patch("tools.bridge_engine.set_channel_session_id") as mock_set_sess:
+            self.coordinator.process_stream_event(result_ev)
+            mock_set_sess.assert_called_once_with(self.coordinator.channel_id, "home", "conv-new-999")
         self.assertIsNotNone(self.coordinator.result_received_at)
         self.assertEqual(self.coordinator.current_action, "Finalizing output...")
 
@@ -415,13 +417,15 @@ class TestBridgeEngine(unittest.IsolatedAsyncioTestCase):
         proc = MagicMock()
         proc.pid = 9999
 
-        resp = await self.coordinator.execute_stream_loop(
-            proc=proc,
-            stdout_reader=reader,
-            stream_parser=parser,
-            timer=timer,
-            rules={"live_status_ticker_enabled": False},
-        )
+        with patch("tools.bridge_engine.set_channel_session_id") as mock_set_sess:
+            resp = await self.coordinator.execute_stream_loop(
+                proc=proc,
+                stdout_reader=reader,
+                stream_parser=parser,
+                timer=timer,
+                rules={"live_status_ticker_enabled": False},
+            )
+            mock_set_sess.assert_any_call(self.coordinator.channel_id, "home", "conv-warm-222")
         self.assertEqual(resp, "Loop test done")
         self.assertEqual(self.coordinator.conv_id, "conv-warm-222")
 

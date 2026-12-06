@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 import time
 from datetime import datetime, timedelta
@@ -21,10 +22,48 @@ from zoneinfo import ZoneInfo
 PT_TZ = ZoneInfo("America/Los_Angeles")
 
 # Persistent storage directories and config files
-DATA_DIR = Path("/workspace/data")
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+DATA_DIR = Path(os.getenv("ZERO_BRIDGE_DATA_DIR", "/workspace/data"))
+_LIVE_WORKSPACE_DATA_DIR = Path("/workspace/data").resolve()
+
+
+def _is_test_runtime() -> bool:
+    """Return True when executing under pytest/unittest unless live bridge writes are explicitly enabled."""
+    if os.environ.get("ALLOW_LIVE_BRIDGE_STATE_WRITES") == "1":
+        return False
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    if os.environ.get("TESTING") == "1":
+        return True
+    argv0 = str(sys.argv[0]).lower() if sys.argv else ""
+    if any(tok in argv0 for tok in ("pytest", "py.test", "unittest")):
+        return True
+    if len(sys.argv) >= 3 and str(sys.argv[1]) == "-m" and str(sys.argv[2]).lower() in {"pytest", "py.test", "unittest"}:
+        return True
+    if argv0 and Path(argv0).name.startswith("test_") and "unittest" in sys.modules:
+        return True
+    return False
+
+
+def _is_live_workspace_data_write_blocked(target_path: Path | str | None) -> bool:
+    """Return True when a test runtime attempts to write inside live /workspace/data."""
+    if not target_path or not _is_test_runtime():
+        return False
+    try:
+        return Path(target_path).resolve().is_relative_to(_LIVE_WORKSPACE_DATA_DIR)
+    except OSError:
+        try:
+            abs_target = os.path.abspath(os.fspath(target_path))
+            abs_root = os.path.abspath(os.fspath(_LIVE_WORKSPACE_DATA_DIR))
+            return abs_target == abs_root or abs_target.startswith(abs_root + os.sep)
+        except Exception:
+            return False
+
+
+if not _is_live_workspace_data_write_blocked(DATA_DIR):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
 ATTACHMENTS_DIR = DATA_DIR / "attachments"
-ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+if not _is_live_workspace_data_write_blocked(ATTACHMENTS_DIR):
+    ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
 
 _IS_VULCAN_BOOT = (
     os.getenv("AGENT_ROLE", "").strip().lower() == "vulcan"
@@ -335,8 +374,10 @@ def is_reply_to_zero(msg, bot=None) -> bool:
 
 def record_restart_intent(reason: str, initiator: str = "user"):
     """Persist reason for restart before rebooting to enable rich startup briefings."""
+    if _is_live_workspace_data_write_blocked(RESTART_INTENT_FILE):
+        return
     try:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        RESTART_INTENT_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(RESTART_INTENT_FILE, "w") as f:
             json.dump({
                 "reason": str(reason),
@@ -473,6 +514,8 @@ def record_in_flight(
     from_choice_button: bool = False,
 ) -> int | None:
     """Atomically record an in-flight turn with monotonic turn_seq under fcntl.flock."""
+    if _is_live_workspace_data_write_blocked(IN_FLIGHT_FILE):
+        return None
     try:
         with _in_flight_file_lock() as lock_fd:
             data = _read_in_flight_locked()
@@ -514,6 +557,8 @@ def record_in_flight(
 
 def reap_stale_in_flight_entries(max_age_seconds: float = 1800.0) -> list[str]:
     """Evict stale or already-completed channel entries from in_flight_turn.json using turn_seq CAS."""
+    if _is_live_workspace_data_write_blocked(IN_FLIGHT_FILE):
+        return []
     reaped: list[str] = []
     try:
         with _in_flight_file_lock():
@@ -597,8 +642,10 @@ def reap_stale_in_flight_entries(max_age_seconds: float = 1800.0) -> list[str]:
 
 def record_daemon_pids(pids: list[int] | set[int] | dict[str, int]) -> None:
     """Atomically record persistent worker PIDs for watchdog discovery."""
+    if _is_live_workspace_data_write_blocked(DAEMON_PIDS_FILE):
+        return
     try:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        DAEMON_PIDS_FILE.parent.mkdir(parents=True, exist_ok=True)
         if isinstance(pids, dict):
             pid_list = [int(v) for v in pids.values() if v is not None and str(v).isdigit()]
         else:
@@ -680,8 +727,10 @@ def get_bot_stats() -> dict:
 
 def increment_bot_messages(count: int = 1) -> int:
     """Atomically increment all-time message count and persist to disk."""
+    if _is_live_workspace_data_write_blocked(BOT_STATS_FILE):
+        return get_bot_stats().get("all_time_messages_sent", 5026)
     try:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        BOT_STATS_FILE.parent.mkdir(parents=True, exist_ok=True)
         stats = get_bot_stats()
         stats["all_time_messages_sent"] = stats.get("all_time_messages_sent", 5026) + count
         stats["updated_at"] = time.time()
@@ -697,6 +746,8 @@ def increment_bot_messages(count: int = 1) -> int:
 
 def clear_in_flight(channel_id: int | str = None, expected_turn_seq: int | None = None) -> bool:
     """Atomically clear in-flight turn for a channel under fcntl.flock, fencing on expected_turn_seq if set."""
+    if _is_live_workspace_data_write_blocked(IN_FLIGHT_FILE):
+        return False
     try:
         with _in_flight_file_lock():
             if not IN_FLIGHT_FILE.exists():
@@ -785,6 +836,8 @@ def get_session_metadata(sess_key: str) -> dict:
 
 def set_session_metadata(sess_key: str, data: dict):
     """Atomically set metadata fields for a specific session key."""
+    if _is_live_workspace_data_write_blocked(SESSION_METADATA_FILE):
+        return
     try:
         d = {}
         if SESSION_METADATA_FILE.exists():
@@ -814,6 +867,8 @@ def increment_session_turn(sess_key: str) -> int:
 
 def reset_session_meta(sess_key: str):
     """Reset turn counter and record compaction timestamp."""
+    if _is_live_workspace_data_write_blocked(SESSION_METADATA_FILE):
+        return
     set_session_metadata(sess_key, {"turns": 0, "last_compacted": int(time.time())})
 
 
@@ -832,6 +887,8 @@ def get_reset_session_keys() -> set[str]:
 
 def add_reset_session_key(key: str | int):
     """Persist a session key to be reset on next turn."""
+    if _is_live_workspace_data_write_blocked(RESET_SESSION_KEYS_FILE):
+        return
     try:
         keys = get_reset_session_keys()
         keys.add(str(key))
@@ -845,6 +902,8 @@ def add_reset_session_key(key: str | int):
 
 def remove_reset_session_key(key: str | int):
     """Remove a session key from the pending reset list."""
+    if _is_live_workspace_data_write_blocked(RESET_SESSION_KEYS_FILE):
+        return
     try:
         keys = get_reset_session_keys()
         keys.discard(str(key))
@@ -858,6 +917,8 @@ def remove_reset_session_key(key: str | int):
 
 def clear_reset_session_keys():
     """Clear all pending reset session keys."""
+    if _is_live_workspace_data_write_blocked(RESET_SESSION_KEYS_FILE):
+        return
     try:
         if RESET_SESSION_KEYS_FILE.exists():
             RESET_SESSION_KEYS_FILE.unlink()
@@ -1068,6 +1129,8 @@ def get_channel_session_id(channel_id: int | str, mode: str, target_channel_id: 
 
 def set_channel_session_id(channel_id: int | str, mode: str, conv_id: str, target_channel_id: int = TARGET_CHANNEL_ID):
     """Atomically record conversation ID mapping for a channel or thread."""
+    if _is_live_workspace_data_write_blocked(SESSIONS_FILE):
+        return
     try:
         d = {}
         if SESSIONS_FILE.exists():
@@ -1100,31 +1163,47 @@ def set_channel_session_id(channel_id: int | str, mode: str, conv_id: str, targe
 
 def clear_channel_session_id(channel_id: int | str, mode: str, target_channel_id: int = TARGET_CHANNEL_ID):
     """Clear conversation ID mapping and reset session metadata."""
+    if _is_live_workspace_data_write_blocked(SESSIONS_FILE):
+        return
     try:
         key = _resolve_session_key(channel_id, mode, target_channel_id)
-        old_conv_id = None
+        keys_to_clear = [key]
+        if int(channel_id) == FORGE_CHANNEL_ID and is_vulcan_agent():
+            fallback_key = get_home_session_key()
+            if fallback_key not in keys_to_clear:
+                keys_to_clear.append(fallback_key)
+
+        cleared_keys: list[str] = []
+        removed_by_key: dict[str, str] = {}
         if SESSIONS_FILE.exists():
             with open(SESSIONS_FILE) as f:
                 d = json.load(f)
-            if key in d:
-                old_conv_id = d[key]
-                del d[key]
+            for k in keys_to_clear:
+                if k in d:
+                    cleared_keys.append(k)
+                    if d[k]:
+                        removed_by_key[k] = d[k]
+                    del d[k]
+            if cleared_keys:
                 tmp = SESSIONS_FILE.with_suffix(".tmp")
                 with open(tmp, "w") as f:
                     json.dump(d, f, indent=2)
                 tmp.replace(SESSIONS_FILE)
-                print(f"[BridgeState] Cleared session mapping for: {key}")
-        reset_session_meta(key)
-        if old_conv_id:
-            meta = get_session_metadata(key)
-            hist = list(meta.get("conv_history", []))
-            if not hist or hist[-1] != old_conv_id:
-                hist.append(old_conv_id)
-            set_session_metadata(key, {
-                "parent_conv_id": old_conv_id,
-                "conv_id": None,
-                "conv_history": hist[-10:]
-            })
+                print(f"[BridgeState] Cleared session mapping for: {', '.join(cleared_keys)}")
+
+        for k in keys_to_clear:
+            reset_session_meta(k)
+            old_conv_id = removed_by_key.get(k)
+            if old_conv_id:
+                meta = get_session_metadata(k)
+                hist = list(meta.get("conv_history", []))
+                if not hist or hist[-1] != old_conv_id:
+                    hist.append(old_conv_id)
+                set_session_metadata(k, {
+                    "parent_conv_id": old_conv_id,
+                    "conv_id": None,
+                    "conv_history": hist[-10:]
+                })
     except Exception as e:
         print(f"[BridgeState] Failed clearing session mapping: {e}")
 
@@ -1169,6 +1248,8 @@ def set_active_model(model_name: str) -> str:
 
 def save_runtime_config():
     """Save runtime settings (like active model) to persistent storage."""
+    if _is_live_workspace_data_write_blocked(CONFIG_FILE):
+        return
     try:
         cfg = {}
         if CONFIG_FILE.exists():
@@ -1218,6 +1299,8 @@ class PersistentTurnQueue:
         return items
 
     def _persist(self):
+        if _is_live_workspace_data_write_blocked(self.filepath):
+            return
         try:
             serializable = []
             for it in self.pending_items:
@@ -1282,6 +1365,8 @@ class PersistentTurnQueue:
 
 def update_beacon(state: str = "IDLE", prompt: str = "", channel_id: int | str = None):
     """Update liveness beacon timestamp and state for watchdog monitoring."""
+    if _is_live_workspace_data_write_blocked(BEACON_FILE):
+        return
     try:
         clean_prompt = prompt or ""
         if "[CURRENT USER PROMPT]:" in clean_prompt:
@@ -1320,6 +1405,8 @@ def update_beacon(state: str = "IDLE", prompt: str = "", channel_id: int | str =
 
 def update_gateway_heartbeat(bot=None, status: str = "connected") -> dict:
     """Update dynamic Discord gateway heartbeat and latency in liveness_beacon.json."""
+    if _is_live_workspace_data_write_blocked(BEACON_FILE):
+        return {}
     data = {}
     try:
         if BEACON_FILE.exists():

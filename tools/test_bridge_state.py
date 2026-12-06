@@ -580,6 +580,102 @@ class TestBridgeState(unittest.IsolatedAsyncioTestCase):
         baseball_thread = DummyChannel(999999999, parent_id=1548196929308065893)
         self.assertFalse(bs.is_home_channel(baseball_thread))
 
+    def test_live_workspace_data_write_blocked_under_test_runtime(self):
+        from unittest.mock import patch
+
+        live_dir = Path("/workspace/data")
+        live_sessions = live_dir / "sessions.json"
+        tmp_sessions = self.temp_path / "sessions.json"
+
+        with patch.dict(os.environ, {"PYTEST_CURRENT_TEST": "tools/test_bridge_state.py::test_guard"}, clear=False):
+            os.environ.pop("ALLOW_LIVE_BRIDGE_STATE_WRITES", None)
+            self.assertTrue(bs._is_test_runtime())
+            self.assertTrue(bs._is_live_workspace_data_write_blocked(live_sessions))
+            self.assertFalse(bs._is_live_workspace_data_write_blocked(tmp_sessions))
+
+            # Temp-path writes continue to work normally under PYTEST_CURRENT_TEST
+            bs.SESSIONS_FILE = tmp_sessions
+            bs.set_channel_session_id(112233, "home", "conv-tmp-ok")
+            self.assertEqual(bs.get_channel_session_id(112233, "home"), "conv-tmp-ok")
+
+            # Live /workspace/data/* writes are refused cleanly without touching disk
+            bs.DATA_DIR = live_dir
+            bs.SESSIONS_FILE = live_sessions
+            bs.SESSION_METADATA_FILE = live_dir / "session_metadata.json"
+            bs.IN_FLIGHT_FILE = live_dir / "in_flight_turn.json"
+            bs.BEACON_FILE = live_dir / "liveness_beacon.json"
+            bs.CONFIG_FILE = live_dir / "runtime_config.json"
+            bs.RESET_SESSION_KEYS_FILE = live_dir / "reset_session_keys.json"
+            bs.RESTART_INTENT_FILE = live_dir / "restart_intent.json"
+            bs.DAEMON_PIDS_FILE = live_dir / "daemon_pids.json"
+            bs.BOT_STATS_FILE = live_dir / "bot_stats.json"
+
+            with patch("tools.bridge_state.json.dump") as mock_dump:
+                bs.set_channel_session_id(999999999, "home", "conv-live-leak")
+                bs.clear_channel_session_id(999999999, "home")
+                bs.set_session_metadata("999999999", {"turns": 1})
+                bs.reset_session_meta("999999999")
+                self.assertIsNone(bs.record_in_flight(999999999, "leak", conv_id="conv-leak"))
+                self.assertFalse(bs.clear_in_flight(999999999))
+                self.assertEqual(bs.reap_stale_in_flight_entries(), [])
+                bs.record_daemon_pids([12345])
+                bs.add_reset_session_key("999999999")
+                bs.remove_reset_session_key("999999999")
+                bs.clear_reset_session_keys()
+                bs.save_runtime_config()
+                bs.increment_bot_messages(1)
+                bs.record_restart_intent("test")
+                bs.update_beacon("IDLE", "test")
+                self.assertEqual(bs.update_gateway_heartbeat(), {})
+                q = bs.PersistentTurnQueue(live_dir / "turn_queue.json")
+                q._persist()
+                mock_dump.assert_not_called()
+
+        # Explicit opt-in override or non-test runtime allows writes
+        with patch.dict(os.environ, {"PYTEST_CURRENT_TEST": "test", "ALLOW_LIVE_BRIDGE_STATE_WRITES": "1"}, clear=False):
+            self.assertFalse(bs._is_test_runtime())
+            self.assertFalse(bs._is_live_workspace_data_write_blocked(live_sessions))
+
+        env_clean = {k: v for k, v in os.environ.items() if k not in ("PYTEST_CURRENT_TEST", "TESTING", "ALLOW_LIVE_BRIDGE_STATE_WRITES")}
+        with patch.dict(os.environ, env_clean, clear=True), patch.object(sys, "argv", ["tools/bridge_daemons.py"]):
+            self.assertFalse(bs._is_test_runtime())
+
+    def test_vulcan_clear_channel_session_id_clears_home_fallback_key(self):
+        os.environ["AGENT_ROLE"] = "vulcan"
+
+        # Case 1: Both str(FORGE_CHANNEL_ID) and 'vulcan-home' present
+        bs.SESSIONS_FILE.write_text(
+            json.dumps({
+                str(bs.FORGE_CHANNEL_ID): "conv-forge-dead",
+                "vulcan-home": "conv-vulcan-dead",
+                "other-channel": "conv-keep",
+            }),
+            encoding="utf-8",
+        )
+        bs.clear_channel_session_id(bs.FORGE_CHANNEL_ID, "home")
+        self.assertIsNone(bs.get_channel_session_id(bs.FORGE_CHANNEL_ID, "home"))
+        saved = json.loads(bs.SESSIONS_FILE.read_text(encoding="utf-8"))
+        self.assertNotIn(str(bs.FORGE_CHANNEL_ID), saved)
+        self.assertNotIn("vulcan-home", saved)
+        self.assertEqual(saved.get("other-channel"), "conv-keep")
+        self.assertEqual(bs.get_session_parent_id(str(bs.FORGE_CHANNEL_ID)), "conv-forge-dead")
+        self.assertEqual(bs.get_session_parent_id("vulcan-home"), "conv-vulcan-dead")
+        self.assertEqual(bs.get_session_metadata("vulcan-home").get("turns"), 0)
+
+        # Case 2: Only 'vulcan-home' present (fallback-key resurrection scenario)
+        bs.SESSIONS_FILE.write_text(
+            json.dumps({"vulcan-home": "conv-vulcan-only"}),
+            encoding="utf-8",
+        )
+        self.assertEqual(bs.get_channel_session_id(bs.FORGE_CHANNEL_ID, "home"), "conv-vulcan-only")
+        bs.clear_channel_session_id(bs.FORGE_CHANNEL_ID, "home")
+        self.assertIsNone(bs.get_channel_session_id(bs.FORGE_CHANNEL_ID, "home"))
+        saved2 = json.loads(bs.SESSIONS_FILE.read_text(encoding="utf-8"))
+        self.assertNotIn("vulcan-home", saved2)
+        self.assertEqual(bs.get_session_parent_id("vulcan-home"), "conv-vulcan-only")
+        self.assertIsNone(bs.get_session_metadata("vulcan-home").get("conv_id"))
+        self.assertEqual(bs.get_session_metadata("vulcan-home").get("turns"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

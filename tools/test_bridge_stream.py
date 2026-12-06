@@ -1315,7 +1315,7 @@ class TestBridgeStreamEngineIntegration(unittest.IsolatedAsyncioTestCase):
         proc.pid = 9991
         mock_recycle = AsyncMock()
 
-        with self.assertRaises(RuntimeError) as ctx:
+        with patch("tools.bridge_engine.set_channel_session_id"), self.assertRaises(RuntimeError) as ctx:
             await coord.execute_stream_loop(
                 proc=proc,
                 stdout_reader=reader,
@@ -1360,14 +1360,15 @@ class TestBridgeStreamEngineIntegration(unittest.IsolatedAsyncioTestCase):
         proc.pid = 9992
         mock_recycle = AsyncMock()
 
-        resp = await coord.execute_stream_loop(
-            proc=proc,
-            stdout_reader=reader,
-            stream_parser=parser,
-            timer=timer,
-            rules={"live_status_ticker_enabled": False},
-            on_recycle=mock_recycle,
-        )
+        with patch("tools.bridge_engine.set_channel_session_id"):
+            resp = await coord.execute_stream_loop(
+                proc=proc,
+                stdout_reader=reader,
+                stream_parser=parser,
+                timer=timer,
+                rules={"live_status_ticker_enabled": False},
+                on_recycle=mock_recycle,
+            )
 
         self.assertEqual(resp, "Build succeeded.")
         mock_recycle.assert_not_called()
