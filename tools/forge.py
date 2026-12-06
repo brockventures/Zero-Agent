@@ -513,6 +513,39 @@ def _resolve_enqueue_spec_author(plan: dict) -> str:
     return _resolve_build_spec_author(plan)
 
 
+def _resolve_job_author(meta: Any) -> str:
+    """Resolve the launching agent ('zero', 'ivy', or 'vulcan') from detached job metadata.
+
+    Respects explicit `created_by` / `spec_author` on `meta`, and falls back
+    deterministically via `channel` / `channel_id` (`baseball` / `BASEBALL_CHANNEL_ID` -> 'ivy',
+    `forge` / `FORGE_CHANNEL_ID` -> 'vulcan', else 'zero') without consulting `_get_current_agent_key()`.
+    """
+    if isinstance(meta, dict):
+        record: dict[str, Any] = meta
+    elif isinstance(meta, sqlite3.Row) or hasattr(meta, "keys"):
+        try:
+            record = dict(meta)
+        except Exception:
+            record = {}
+    else:
+        record = {}
+
+    for key in ("created_by", "spec_author"):
+        author = _normalize_spec_author(record.get(key))
+        if author:
+            return author
+
+    raw_ch = record.get("channel")
+    if raw_ch in (None, ""):
+        raw_ch = record.get("channel_id")
+    norm_ch = str(raw_ch or "").strip().lstrip("<").rstrip(">").lstrip("#").strip().lower()
+    if norm_ch in ("baseball", str(BASEBALL_CHANNEL_ID)):
+        return "ivy"
+    if norm_ch in ("forge", str(FORGE_CHANNEL_ID)):
+        return "vulcan"
+    return "zero"
+
+
 def _get_ancestor_pids() -> set[int]:
     """Return the set of ancestor PIDs up to PID 1 for the current process."""
     pids = set()
@@ -5718,7 +5751,7 @@ def render_job_widget_embed(task_id: str, db_path: Path | str = FORGE_DB_PATH) -
     cmd_line = f"**Command:** `{cmd_snippet}`" if cmd_snippet else ""
 
     # Tail up to 4 non-banner lines from log_file, bounding per-line & total output length
-    tail_lines = _extract_job_log_tail(meta.get("log_file"))
+    tail_lines = _extract_job_log_tail(meta.get("log_file"), max_lines=4)
 
     desc_parts = [header_line]
     if cmd_line:
@@ -5769,8 +5802,12 @@ def _is_runner_banner_line(line: str) -> bool:
     )
 
 
-def _extract_job_log_tail(log_file: Optional[str]) -> list[str]:
-    """Tail up to 4 non-banner lines from a detached job log file."""
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_BOX_DRAWING_PREFIX_RE = re.compile(r"^[\s\u2500-\u257f]+")
+
+
+def _extract_job_log_tail(log_file: Optional[str], max_lines: int = 5) -> list[str]:
+    """Tail up to `max_lines` cleaned non-banner lines from a detached job log file."""
     tail_lines: list[str] = []
     if log_file:
         lp = Path(log_file)
@@ -5778,12 +5815,18 @@ def _extract_job_log_tail(log_file: Optional[str]) -> list[str]:
             try:
                 with open(lp, "r", encoding="utf-8", errors="replace") as lf:
                     for line in lf:
-                        if not _is_runner_banner_line(line):
-                            s = line.rstrip()
-                            tail_lines.append(s[:100] + ("..." if len(s) > 100 else ""))
+                        cleaned = _ANSI_ESCAPE_RE.sub("", line)
+                        cleaned = _BOX_DRAWING_PREFIX_RE.sub("", cleaned)
+                        cleaned = " ".join(cleaned.split())
+                        if not cleaned or _is_runner_banner_line(cleaned):
+                            continue
+                        if len(cleaned) > 90:
+                            cleaned = cleaned[:87].rstrip() + "..."
+                        tail_lines.append(cleaned)
             except Exception:
                 pass
-    return tail_lines[-4:]
+    limit = max(1, int(max_lines))
+    return tail_lines[-limit:]
 
 
 def _format_json_outcome_from_dict(data: dict[str, Any]) -> str:
@@ -6071,8 +6114,8 @@ def render_job_widget_v2_payload(
         outcome_summary = ""
         tail_lines = _extract_job_log_tail(meta.get("log_file"))
         recent_out = "\n".join(tail_lines)
-        if len(recent_out) > 280:
-            recent_out = recent_out[:277] + "..."
+        if len(recent_out) > 360:
+            recent_out = recent_out[:357].rstrip() + "..."
 
     is_terminal = status in TERMINAL_JOB_STATUSES
     if is_terminal:
@@ -6087,15 +6130,15 @@ def render_job_widget_v2_payload(
         )
         footer_text = f"-# Finished <t:{finish_epoch}:t> · Duration {dur_str} · Auto-clears in 1h"
     else:
-        footer_text = f"-# Started <t:{start_epoch}:t>"
+        footer_text = f"-# Started <t:{start_epoch}:t> · Elapsed {dur_str}"
 
-    command = str(meta.get("command") or "").strip()
+    raw_summary = meta.get("summary") or meta.get("description")
 
-    def _assemble_payload(title_max: int, cmd_max: int, summary_max: int) -> dict:
+    def _assemble_payload(title_max: int, desc_max: int, summary_max: int) -> dict:
         safe_title = _v2_truncate_text(meta.get("name") or "Background Task", title_max)
 
         if status == "completed":
-            subtitle = f"-# ✅ {state_label} · `{repo_name}` · {origin_ref}"
+            subtitle = f"-# ✅ Background Job · {state_label} · `{repo_name}` · {origin_ref}"
             if summary_url:
                 subtitle += f" · [View Summary](<{summary_url}>)"
             header_text = f"## {safe_title}\n{subtitle}"
@@ -6113,17 +6156,27 @@ def render_job_widget_v2_payload(
             ]
             return _wrap_v2_container(children, accent_color)
 
-        header_text = f"## {safe_title}\n-# {state_label} · `{repo_name}` · {origin_ref}"
-        cmd_snippet = _v2_truncate_text(command, cmd_max) if command else ""
-        step_label = f"`{cmd_snippet}`" if cmd_snippet else safe_title
+        header_text = f"## {safe_title}\n-# Background Job · {state_label} · `{repo_name}` · {origin_ref}"
+        short_summary = _v2_truncate_text(raw_summary, desc_max) if raw_summary else ""
 
-        if status in ("starting", "running"):
-            verb = "starting" if status == "starting" else "started"
-            step_text = f"🔄 **{step_label}**\n-# {verb} <t:{start_epoch}:R>"
-        elif status in ("failed", "timed_out", "unknown_exit"):
-            step_text = f"❌ **{step_label}**"
+        if status == "starting":
+            step_text = f"🔄 {short_summary}" if short_summary else "🔄 Starting background job..."
+        elif status == "running":
+            step_text = f"🔄 {short_summary}" if short_summary else "🔄 Running in background"
+        elif status == "failed":
+            exit_code = meta.get("exit_code")
+            if exit_code is not None and str(exit_code).strip() != "":
+                step_text = f"❌ Failed (exit code {exit_code})"
+            else:
+                step_text = "❌ Failed"
+        elif status == "timed_out":
+            step_text = "❌ Timed out"
+        elif status == "unknown_exit":
+            step_text = "❌ Interrupted"
+        elif status == "cancelled":
+            step_text = "🛑 Cancelled"
         else:
-            step_text = f"🛑 **{step_label}**"
+            step_text = f"🔄 {short_summary}" if short_summary else f"🔄 {state_label}"
 
         children = [
             _v2_header_component(header_text, avatar_url),
@@ -6187,7 +6240,13 @@ def post_or_update_job_widget(
                 except Exception:
                     pass
 
-            avatar_url = _resolve_vulcan_avatar_url(token, db_path=db_path, forge_channel_id=forge_channel_id)
+            job_author = _resolve_job_author(meta)
+            avatar_url = _resolve_agent_avatar_url(
+                job_author,
+                token,
+                db_path=db_path,
+                forge_channel_id=forge_channel_id,
+            )
             payload = render_job_widget_v2_payload(task_id, db_path=db_path, avatar_url=avatar_url)
 
             if msg_id:
@@ -6447,11 +6506,11 @@ def _extract_v2_text_displays(components: Any) -> list[str]:
 
 
 _CHECKLIST_HEADER_STATUS_RE = re.compile(
-    r"^-#\s+(Completed|Partially Completed|Failed|Timed Out|Continued in Thread|In Progress)\b",
+    r"^-#\s+(?:✅\s+)?(?:Background Job\s+·\s+)?(Completed|Partially Completed|Failed|Timed Out|Continued in Thread|In Progress|Starting|Running|Cancelled|Interrupted)\b",
     re.MULTILINE,
 )
 _CHECKLIST_FOOTER_RE = re.compile(
-    r"^-#\s+(?:Finished\s+<t:\d+:t>\s+·\s+Duration\b|Started\s+<t:\d+:[Rt]>)",
+    r"^-#\s+(?:Finished\s+<t:\d+:t>\s+·\s+Duration\b|Started\s+<t:\d+:[Rt]>(?:\s+·\s+Elapsed\b)?)",
     re.MULTILINE,
 )
 _CHECKLIST_HEADERLESS_FOOTER_RE = re.compile(
@@ -6479,6 +6538,7 @@ _CHECKLIST_TERMINAL_STATES: frozenset[str] = frozenset(
         "Failed",
         "Timed Out",
         "Continued in Thread",
+        "Cancelled",
         "Interrupted",
     }
 )
@@ -13442,6 +13502,7 @@ def start_job(
     db_path: Path | str = FORGE_DB_PATH,
     batch_state_path: Path | str = "/tmp/batch_guard_state.json",
     skip_preflight: bool = False,
+    created_by: Optional[str] = None,
 ) -> dict:
     """Spawn a detached background shell job backed by `forge_jobs` and return its metadata immediately."""
     try:
@@ -13481,11 +13542,17 @@ def start_job(
 
                 is_prod = _is_prod_forge_env(db_path)
                 offload_dispatched = bool(is_prod or _is_post_offload_turn_lock_active(batch_state_path))
+                resolved_created_by = (
+                    _normalize_spec_author(created_by)
+                    or _normalize_spec_author(_get_current_agent_key())
+                    or _resolve_job_author({"channel": channel})
+                )
                 meta = {
                     "task_id": task_id,
                     "name": name_clean,
                     "command": command,
                     "channel": channel,
+                    "created_by": resolved_created_by,
                     "timeout": int(timeout),
                     "cwd": cwd,
                     "status": "starting",

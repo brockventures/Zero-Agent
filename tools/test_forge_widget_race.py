@@ -487,9 +487,16 @@ def test_render_job_widget_v2_payload_lifecycle_and_log_filtering(tmp_path: Path
     assert c_active["accent_color"] == forge_mod.FORGE_V2_COLOR_RUNNING
     assert c_active["components"][0]["type"] == 9
     active_texts = [c["content"] for c in c_active["components"] if c["type"] == 10]
-    assert any("🔄 **`pytest tools/test_forge_widget_race.py -q`**" in t and f"<t:{int(now - 25.0)}:R>" in t for t in active_texts)
+    active_header = c_active["components"][0]["components"][0]["content"]
+    assert active_header == (
+        f"## Detached Verification Sweep\n"
+        f"-# Background Job · Running · `Zero-Agent` · <#{forge_mod.ZERO_OPS_CHANNEL_ID}>"
+    )
+    assert any("🔄 Running in background" == t for t in active_texts)
+    assert not any("pytest tools/test_forge_widget_race.py -q" in t for t in active_texts)
+    assert not any(":R>" in t for t in active_texts)
     assert any("2 passed in 0.5s" in t and "--- [Detached Runner]" not in t for t in active_texts)
-    assert active_texts[-1] == f"-# Started <t:{int(now - 25.0)}:t>"
+    assert active_texts[-1] == f"-# Started <t:{int(now - 25.0)}:t> · Elapsed 25s"
 
     meta["status"] = "completed"
     meta["end_time"] = now
@@ -499,7 +506,7 @@ def test_render_job_widget_v2_payload_lifecycle_and_log_filtering(tmp_path: Path
     c_done = done_payload["components"][0]
     assert c_done["accent_color"] == forge_mod.FORGE_V2_COLOR_COMPLETED
     done_texts = [c["content"] for c in c_done["components"] if c["type"] == 10]
-    assert f"-# ✅ Completed · `Zero-Agent` · <#{forge_mod.ZERO_OPS_CHANNEL_ID}>" in done_texts[0]
+    assert f"-# ✅ Background Job · Completed · `Zero-Agent` · <#{forge_mod.ZERO_OPS_CHANNEL_ID}>" in done_texts[0]
     assert not any("pytest tools/test_forge_widget_race.py -q" in t for t in done_texts)
     assert not any("· *25s*" in t for t in done_texts)
     assert not any("**Recent Output:**" in t for t in done_texts)
@@ -765,7 +772,12 @@ def test_render_job_widget_v2_terminal_finish_epoch_fallbacks_and_active_preserv
         db_path=db_path,
     )
     starting_payload = forge_mod.render_job_widget_v2_payload(starting_id, db_path=db_path, now=now)
-    assert starting_payload["components"][0]["components"][-1]["content"] == f"-# Started <t:{int(now - 5.0)}:t>"
+    starting_texts = [c["content"] for c in starting_payload["components"][0]["components"] if c["type"] == 10]
+    assert starting_texts[0] == f"## Boot Job\n-# Background Job · Starting · `Zero-Agent` · <#{forge_mod.ZERO_OPS_CHANNEL_ID}>"
+    assert starting_texts[1] == "🔄 Starting background job..."
+    assert not any("echo boot" in t for t in starting_texts)
+    assert not any(":R>" in t for t in starting_texts)
+    assert starting_texts[-1] == f"-# Started <t:{int(now - 5.0)}:t> · Elapsed 5s"
 
     # Terminal failed job without end_time falls back to start_time + max(0.0, duration_seconds)
     no_end_id = "dt-failed-no-end"
@@ -940,7 +952,7 @@ def test_render_job_widget_v2_completed_clean_card_vs_failed_trace_and_links(
     done_texts = [c["content"] for c in done_payload["components"][0]["components"] if c["type"] == 10]
     assert done_texts[0] == (
         "## Hearth Daily Theme\n"
-        "-# ✅ Completed · `Zero-Agent` · <#1544955535722545253> · [View Summary](<https://example.com/reports/daily-theme>)"
+        "-# ✅ Background Job · Completed · `Zero-Agent` · <#1544955535722545253> · [View Summary](<https://example.com/reports/daily-theme>)"
     )
     assert done_texts[1] == "Alpine Slate · 2026-12-06\nSynced dashboard theme"
     assert done_texts[2] == f"-# Finished <t:{int(now)}:t> · Duration 2m 56s · Auto-clears in 1h"
@@ -969,7 +981,7 @@ def test_render_job_widget_v2_completed_clean_card_vs_failed_trace_and_links(
     empty_texts = [c["content"] for c in empty_payload["components"][0]["components"] if c["type"] == 10]
     assert empty_texts[1] == "Finished cleanly."
 
-    # Failed job preserves raw command and Recent Output trace, without duplicate inline duration
+    # Failed job hides raw command, surfaces clean status + Recent Output trace, without duplicate inline duration
     fail_id = "dt-polished-fail"
     fail_dir = tasks_dir / fail_id
     fail_dir.mkdir(parents=True, exist_ok=True)
@@ -993,8 +1005,239 @@ def test_render_job_widget_v2_completed_clean_card_vs_failed_trace_and_links(
     )
     fail_payload = forge_mod.render_job_widget_v2_payload(fail_id, db_path=db_path, now=now)
     fail_texts = [c["content"] for c in fail_payload["components"][0]["components"] if c["type"] == 10]
-    assert fail_texts[0] == "## Broken Job\n-# Failed · `Zero-Agent` · <#1544955535722545253>"
-    assert fail_texts[1] == "❌ **`python3 tools/broken.py --strict`**"
+    assert fail_texts[0] == "## Broken Job\n-# Background Job · Failed · `Zero-Agent` · <#1544955535722545253>"
+    assert fail_texts[1] == "❌ Failed"
+    assert not any("broken.py" in t for t in fail_texts)
     assert "· *42s*" not in fail_texts[1]
     assert "**Recent Output:**\n```text\nTraceback (most recent call last):\nRuntimeError: boom\n```" == fail_texts[2]
     assert fail_texts[3] == f"-# Finished <t:{int(now)}:t> · Duration 42s · Auto-clears in 1h"
+
+
+def test_resolve_job_author_and_start_job_created_by(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(forge_mod, "_get_current_agent_key", lambda: "vulcan")
+
+    assert forge_mod._resolve_job_author({"created_by": "Ivy", "channel": "zero-ops"}) == "ivy"
+    assert forge_mod._resolve_job_author({"spec_author": "ZERO", "channel": "baseball"}) == "zero"
+    assert forge_mod._resolve_job_author({"channel": "baseball"}) == "ivy"
+    assert forge_mod._resolve_job_author({"channel": "#Baseball"}) == "ivy"
+    assert forge_mod._resolve_job_author({"channel": f"<#{forge_mod.BASEBALL_CHANNEL_ID}>"}) == "ivy"
+    assert forge_mod._resolve_job_author({"channel": forge_mod.BASEBALL_CHANNEL_ID}) == "ivy"
+    assert forge_mod._resolve_job_author({"channel": "forge"}) == "vulcan"
+    assert forge_mod._resolve_job_author({"channel": f"<#{forge_mod.FORGE_CHANNEL_ID}>"}) == "vulcan"
+    assert forge_mod._resolve_job_author({"channel": "zero-ops"}) == "zero"
+    assert forge_mod._resolve_job_author(None) == "zero"
+
+    db_path = tmp_path / "forge_job_author.db"
+    forge_mod.init_forge_db(db_path)
+    monkeypatch.setattr(forge_mod, "TASKS_DIR", tmp_path / "tasks")
+
+    class _DummyProc:
+        pid = 42424
+
+    monkeypatch.setattr(forge_mod.subprocess, "Popen", lambda *a, **kw: _DummyProc())
+    monkeypatch.setattr(forge_mod, "sync_forge_channel_header", lambda **kw: None)
+
+    monkeypatch.setattr(forge_mod, "_get_current_agent_key", lambda: "ivy")
+    meta_ivy = forge_mod.start_job(
+        command="echo hello",
+        channel="baseball",
+        name="Ivy Job",
+        db_path=db_path,
+        skip_preflight=True,
+    )
+    assert meta_ivy["created_by"] == "ivy"
+
+    meta_explicit = forge_mod.start_job(
+        command="echo override",
+        channel="zero-ops",
+        name="Explicit Zero Job",
+        db_path=db_path,
+        skip_preflight=True,
+        created_by="zero",
+    )
+    assert meta_explicit["created_by"] == "zero"
+
+
+def test_post_or_update_job_widget_uses_launching_agent_avatar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "forge_job_avatar.db"
+    forge_mod.init_forge_db(db_path)
+    monkeypatch.setattr(forge_mod, "TASKS_DIR", tmp_path / "tasks")
+    monkeypatch.setattr(forge_mod, "_get_discord_token", lambda for_forge_channel=True: "bot-tok")
+    monkeypatch.setattr(forge_mod, "_get_vulcan_webhook", lambda **kw: None)
+
+    avatar_calls: list[str] = []
+    posted_payloads: list[dict] = []
+
+    def fake_resolve_avatar(agent_key: str | None, token: str | None, **kw: object) -> str:
+        avatar_calls.append(str(agent_key))
+        return f"https://cdn.discordapp.com/avatars/{agent_key}/hash.png?size=128"
+
+    def fake_post(payload: dict, **kw: object) -> int:
+        posted_payloads.append(payload)
+        return 777001
+
+    monkeypatch.setattr(forge_mod, "_resolve_agent_avatar_url", fake_resolve_avatar)
+    monkeypatch.setattr(forge_mod, "_post_forge_channel_message", fake_post)
+
+    task_id = "dt-ivy-avatar"
+    forge_mod._write_job_meta(
+        task_id,
+        {
+            "task_id": task_id,
+            "name": "Morning Statcast Sync",
+            "command": "python3 tools/sync.py",
+            "channel": "baseball",
+            "cwd": "/workspace",
+            "status": "running",
+            "start_time": time.time() - 10.0,
+        },
+        db_path=db_path,
+    )
+
+    msg_id = forge_mod.post_or_update_job_widget(task_id, db_path=db_path)
+    assert msg_id == 777001
+    assert avatar_calls == ["ivy"]
+    header_sec = posted_payloads[0]["components"][0]["components"][0]
+    assert header_sec["type"] == 9
+    assert header_sec["accessory"]["media"]["url"] == "https://cdn.discordapp.com/avatars/ivy/hash.png?size=128"
+
+
+def test_extract_job_log_tail_strips_ansi_and_box_drawing(tmp_path: Path) -> None:
+    log_file = tmp_path / "noisy_ansi.log"
+    log_file.write_text(
+        "\x1b[90m--- [Detached Runner] Started ---\x1b[0m\n"
+        "├──────────────────────────────┤\n"
+        "│   \n"
+        "\x1b[36m│\x1b[0m  ├── \x1b[1mStep 1:\x1b[0m   fetching   data\n"
+        "└── Step 2: processing\n"
+        "│ Step 3: validating\n"
+        "Step 4: ok\n"
+        "Step 5: " + ("x" * 100) + "\n",
+        encoding="utf-8",
+    )
+    tail = forge_mod._extract_job_log_tail(str(log_file))
+    assert len(tail) == 5
+    assert tail[0] == "Step 1: fetching data"
+    assert tail[1] == "Step 2: processing"
+    assert tail[2] == "Step 3: validating"
+    assert tail[3] == "Step 4: ok"
+    assert len(tail[4]) == 90
+    assert tail[4].endswith("...")
+    assert "\x1b" not in "\n".join(tail)
+
+
+def test_render_job_widget_v2_status_variants_and_stale_checklist_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+
+    db_path = tmp_path / "forge_job_variants.db"
+    forge_mod.init_forge_db(db_path)
+    tasks_dir = tmp_path / "tasks"
+    monkeypatch.setattr(forge_mod, "TASKS_DIR", tasks_dir)
+    now = 1_760_010_000.0
+
+    # Running job with summary override + 5-line 360-char output cap
+    run_id = "dt-var-run"
+    run_dir = tasks_dir / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    run_log = run_dir / "run.log"
+    run_log.write_text("\n".join(f"Line {i}: " + ("a" * 80) for i in range(6)) + "\n", encoding="utf-8")
+    forge_mod._write_job_meta(
+        run_id,
+        {
+            "task_id": run_id,
+            "name": "Sync Job",
+            "command": "bash tools/secret_cmd.sh",
+            "summary": "Syncing nightly\n  warehouse tables",
+            "channel": "zero-ops",
+            "cwd": "/workspace",
+            "status": "running",
+            "start_time": now - 15.0,
+            "log_file": str(run_log),
+        },
+        db_path=db_path,
+    )
+    run_payload = forge_mod.render_job_widget_v2_payload(run_id, db_path=db_path, now=now)
+    run_texts = [c["content"] for c in run_payload["components"][0]["components"] if c["type"] == 10]
+    assert run_texts[1] == "🔄 Syncing nightly warehouse tables"
+    assert not any("secret_cmd.sh" in t for t in run_texts)
+    recent_block = run_texts[2].split("**Recent Output:**\n```text\n", 1)[1].rsplit("\n```", 1)[0]
+    assert len(recent_block) <= 360
+    assert run_texts[-1] == f"-# Started <t:{int(now - 15.0)}:t> · Elapsed 15s"
+
+    # Failed with exit_code=0, exit_code=2, timed_out, unknown_exit, cancelled
+    for idx, (st, extra, expected_step) in enumerate(
+        [
+            ("failed", {"exit_code": 0}, "❌ Failed (exit code 0)"),
+            ("failed", {"exit_code": 2}, "❌ Failed (exit code 2)"),
+            ("timed_out", {}, "❌ Timed out"),
+            ("unknown_exit", {}, "❌ Interrupted"),
+            ("cancelled", {}, "🛑 Cancelled"),
+        ]
+    ):
+        jid = f"dt-var-{idx}"
+        forge_mod._write_job_meta(
+            jid,
+            {
+                "task_id": jid,
+                "name": f"Variant {idx}",
+                "command": "echo hidden",
+                "channel": "zero-ops",
+                "cwd": "/workspace",
+                "status": st,
+                "start_time": now - 20.0,
+                "end_time": now,
+                "duration_seconds": 20.0,
+                **extra,
+            },
+            db_path=db_path,
+        )
+        p = forge_mod.render_job_widget_v2_payload(jid, db_path=db_path, now=now)
+        texts = [c["content"] for c in p["components"][0]["components"] if c["type"] == 10]
+        assert texts[1] == expected_step
+        assert not any("hidden" in t for t in texts)
+
+    # Stale checklist detector recognizes polished active & terminal detached job cards
+    cutoff = now - 3600.0
+    expired_iso = datetime.fromtimestamp(now - 3700.0, tz=UTC).isoformat()
+    orphan_iso = datetime.fromtimestamp(now - 7300.0, tz=UTC).isoformat()
+
+    def _as_msg(payload: dict, ts_iso: str) -> dict:
+        return {
+            "id": "88000001",
+            "timestamp": ts_iso,
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": payload["components"],
+        }
+
+    assert forge_mod.is_stale_forge_checklist_card(_as_msg(run_payload, expired_iso), cutoff, now) is False
+    assert forge_mod.is_stale_forge_checklist_card(_as_msg(run_payload, orphan_iso), cutoff, now) is True
+
+    for term_id in ("dt-var-1", "dt-var-4"):
+        tp = forge_mod.render_job_widget_v2_payload(term_id, db_path=db_path, now=now)
+        assert forge_mod.is_stale_forge_checklist_card(_as_msg(tp, expired_iso), cutoff, now) is True
+
+    # Completed job card is also recognized as terminal by stale checklist detector
+    comp_id = "dt-var-comp"
+    forge_mod._write_job_meta(
+        comp_id,
+        {
+            "task_id": comp_id,
+            "name": "Done Job",
+            "command": "true",
+            "channel": "zero-ops",
+            "cwd": "/workspace",
+            "status": "completed",
+            "start_time": now - 10.0,
+            "end_time": now,
+            "duration_seconds": 10.0,
+        },
+        db_path=db_path,
+    )
+    cp = forge_mod.render_job_widget_v2_payload(comp_id, db_path=db_path, now=now)
+    assert forge_mod.is_stale_forge_checklist_card(_as_msg(cp, expired_iso), cutoff, now) is True

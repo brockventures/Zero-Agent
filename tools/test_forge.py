@@ -9909,9 +9909,9 @@ def test_widget_v2_active_footers_use_static_clock_timestamps(tmp_path):
 
     job_payload = forge_mod.render_job_widget_v2_payload(job_id, db_path=db_p, now=now)
     job_footer = job_payload["components"][0]["components"][-1]["content"]
-    assert job_footer == f"-# Started <t:{start_epoch}:t>"
+    assert job_footer == f"-# Started <t:{start_epoch}:t> · Elapsed 45s"
 
-    # Checklist stale-card detector still recognizes static :t> active footers
+    # Checklist stale-card detector still recognizes static :t> active footers (build and job cards)
     assert forge_mod.is_stale_forge_checklist_card(
         {
             "id": "6000000001",
@@ -9928,6 +9928,18 @@ def test_widget_v2_active_footers_use_static_clock_timestamps(tmp_path):
                     ],
                 }
             ],
+        },
+        cutoff=now - 3600.0,
+        now=now + 8000.0,
+    )
+    assert forge_mod.is_stale_forge_checklist_card(
+        {
+            "id": "6000000002",
+            "timestamp": "2023-11-14T22:13:20+00:00",
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": job_payload["components"],
         },
         cutoff=now - 3600.0,
         now=now + 8000.0,
