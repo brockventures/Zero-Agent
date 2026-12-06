@@ -59,6 +59,10 @@ _INTERNAL_ENVELOPE_PREFIXES: tuple[str, ...] = (
     "[RECENT DISCORD",
     "[ZERO VAULT",
     "[SYSTEM REBOOT",
+    "[PREVIOUS SESSION CARRY-FORWARD",
+    "[USER MID-TURN STEERING UPDATE]",
+    "[ORIGINAL IN-FLIGHT TASK",
+    "[NEW DIRECTIVE RECEIVED MID-TURN]",
 )
 
 _SILENT_ENVELOPE_MARKERS: tuple[str, ...] = (
@@ -94,18 +98,32 @@ def sanitize_checklist_title(title: str | None = None, *, prompt: str | None = N
     if not source:
         return "Active Task"
 
-    # Extract explicit FORGE build titles before stripping leading bracket headers.
+    steering_matches = list(
+        re.finditer(r"\[NEW DIRECTIVE RECEIVED MID-TURN\]:", source)
+    )
+    marker_matches = list(
+        re.finditer(r"(?:\[CURRENT USER PROMPT\]:|--- END [^\r\n]*?---)", source)
+    )
+    if steering_matches and (
+        not marker_matches or steering_matches[-1].start() > marker_matches[-1].start()
+    ):
+        directive = source[steering_matches[-1].end() :]
+        crit_idx = directive.find("CRITICAL INSTRUCTIONS FOR REVISED TURN:")
+        if crit_idx != -1:
+            directive = directive[:crit_idx]
+        directive = directive.strip()
+        if len(directive) >= 2 and directive[0] == directive[-1] and directive[0] in ('"', "'"):
+            directive = directive[1:-1].strip()
+        source = directive
+    elif marker_matches:
+        source = source[marker_matches[-1].end() :].strip()
+
+    # Extract explicit FORGE build titles only after slicing to the active prompt segment.
     build_match = re.search(r"\*\*Build Title:\*\*\s*([^\r\n]+)", source)
     if build_match:
         build_title = build_match.group(1).strip()
         if build_title:
             return build_title
-
-    marker_matches = list(
-        re.finditer(r"(?:\[CURRENT USER PROMPT\]:|--- END [^\r\n]*?---)", source)
-    )
-    if marker_matches:
-        source = source[marker_matches[-1].end() :].strip()
 
     lines = source.splitlines()
     idx = 0

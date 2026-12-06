@@ -834,6 +834,73 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
             "Active Task",
         )
 
+        # Compacted session carry-forward containing an old **Build Title:** must not hijack live prompt
+        compacted_prompt = (
+            "[PREVIOUS SESSION CARRY-FORWARD CONTEXT]:\n"
+            "[FORGE BUILD COMPLETION ENVELOPE]\n"
+            "**Build Title:** Polish Ivy V2 Checklist Cards: Static Finish Time & Single-Step Header\n"
+            "Summary of prior build.\n"
+            "--- END CARRY-FORWARD ---\n"
+            "[CURRENT USER PROMPT]:\n"
+            "Queue Auto-Reload Card Upgrade"
+        )
+        compacted_title = sanitize_checklist_title(prompt=compacted_prompt)
+        self.assertNotIn("Polish Ivy", compacted_title)
+        self.assertEqual(compacted_title, "Queue Auto Reload Card Upgrade")
+        # Passing the compacted prompt as `title` with prompt=None also triggers sanitization
+        self.assertEqual(sanitize_checklist_title(compacted_prompt), "Queue Auto Reload Card Upgrade")
+
+        # Post-compaction FORGE completion envelope still extracts the NEW build title
+        post_compaction_forge = sanitize_checklist_title(
+            prompt=(
+                "[PREVIOUS SESSION CARRY-FORWARD CONTEXT]:\n"
+                "**Build Title:** Old Build Header That Must Be Ignored\n"
+                "[CURRENT USER PROMPT]:\n"
+                "[FORGE BUILD COMPLETION ENVELOPE]\n"
+                "**Build Title:** New Active Build Header\n"
+                "Completed successfully."
+            )
+        )
+        self.assertEqual(post_compaction_forge, "New Active Build Header")
+
+        # Mid-turn steering prompt extracts clean new directive (and ignores earlier compacted steering blocks)
+        steering_prompt = (
+            "[PREVIOUS SESSION CARRY-FORWARD CONTEXT]:\n"
+            "[NEW DIRECTIVE RECEIVED MID-TURN]:\n"
+            '"Old compacted steering directive"\n\n'
+            "CRITICAL INSTRUCTIONS FOR REVISED TURN:\n"
+            "1. Old rule.\n\n"
+            "[USER MID-TURN STEERING UPDATE]\n"
+            "[ORIGINAL IN-FLIGHT TASK BEING EXECUTED]:\n"
+            '"[CURRENT USER PROMPT]: Audit nginx logs"\n\n'
+            "[NEW DIRECTIVE RECEIVED MID-TURN]:\n"
+            '"Verify DNS failover rules"\n\n'
+            "CRITICAL INSTRUCTIONS FOR REVISED TURN:\n"
+            "1. Absorb the new directive immediately.\n"
+        )
+        steering_title = sanitize_checklist_title(prompt=steering_prompt)
+        self.assertNotIn("Old compacted", steering_title)
+        self.assertNotIn("Audit", steering_title)
+        self.assertNotIn("CRITICAL INSTRUCTIONS", steering_title)
+        self.assertEqual(steering_title, "Verify Dns Failover Rules")
+        # Passing the mid-turn steering prompt as `title` with prompt=None also sanitizes cleanly
+        self.assertEqual(sanitize_checklist_title(steering_prompt), "Verify Dns Failover Rules")
+
+        # Normal prompt after a compacted mid-turn steering block uses [CURRENT USER PROMPT]:
+        post_steering_normal = sanitize_checklist_title(
+            prompt=(
+                "[PREVIOUS SESSION CARRY-FORWARD CONTEXT]:\n"
+                "[USER MID-TURN STEERING UPDATE]\n"
+                "[NEW DIRECTIVE RECEIVED MID-TURN]:\n"
+                '"Old steered task from earlier turn"\n\n'
+                "CRITICAL INSTRUCTIONS FOR REVISED TURN:\n"
+                "1. Old instruction.\n\n"
+                "[CURRENT USER PROMPT]:\n"
+                "Check UPS battery status"
+            )
+        )
+        self.assertEqual(post_steering_normal, "Ups Battery Status Check")
+
     async def test_explicit_mode_signature_ignores_changing_current_action(self):
         ctrl = ChecklistCardController(
             title="Explicit Signature Card",
