@@ -1096,6 +1096,77 @@ def _resolve_agent_avatar_url(
     return _resolve_vulcan_avatar_url(token, db_path=db_path, forge_channel_id=forge_channel_id)
 
 
+_PUSH_PREVIEW_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_PUSH_PREVIEW_PREFIX_RE = re.compile(r"^\s*(?:-#|#+)\s*")
+_PUSH_PREVIEW_MD_TOKEN_RE = re.compile(r"\*\*|\*|__|~~|`|#")
+
+
+def _strip_push_preview_markdown(text: str) -> str:
+    """Strip common Discord markdown formatting while keeping readable text."""
+    cleaned = _PUSH_PREVIEW_MD_LINK_RE.sub(r"\1", str(text or ""))
+    cleaned = _PUSH_PREVIEW_PREFIX_RE.sub("", cleaned)
+    cleaned = _PUSH_PREVIEW_MD_TOKEN_RE.sub("", cleaned)
+    return " ".join(cleaned.split())
+
+
+def _truncate_push_preview(text: str, max_chars: int = 120) -> str:
+    """Normalize whitespace and cap preview text at `max_chars` with `...`."""
+    cleaned = " ".join(str(text or "").split())
+    if max_chars <= 0:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 3:
+        return cleaned[:max_chars]
+    cut = cleaned[: max_chars - 3].rstrip()
+    if not cut:
+        return cleaned[:max_chars]
+    return f"{cut}..."
+
+
+def _iter_v2_text_displays(components: Any) -> list[str]:
+    """Collect TextDisplay (type 10) content strings in document order from Components V2 trees."""
+    if not isinstance(components, list):
+        return []
+    texts: list[str] = []
+    for item in components:
+        if not isinstance(item, dict):
+            continue
+        comp_type = item.get("type")
+        if comp_type == 10:
+            content = item.get("content")
+            if isinstance(content, str):
+                texts.append(content)
+        elif comp_type in (17, 9) or isinstance(item.get("components"), list):
+            texts.extend(_iter_v2_text_displays(item.get("components")))
+    return texts
+
+
+def _extract_v2_push_preview(payload: dict, max_chars: int = 120) -> str:
+    """Extract a concise plain-text notification preview from a Components V2 payload."""
+    if not isinstance(payload, dict):
+        return ""
+    for text in _iter_v2_text_displays(payload.get("components")):
+        for raw_line in text.splitlines():
+            if not raw_line.strip():
+                continue
+            cleaned = _strip_push_preview_markdown(raw_line)
+            if cleaned:
+                return _truncate_push_preview(cleaned, max_chars=max_chars)
+    return ""
+
+
+def _build_forge_card_push_preview(prefix: str, title: str, max_chars: int = 120) -> str:
+    """Build a single-line plain-text push preview like `FORGE Build: <title>`."""
+    clean_prefix = _strip_push_preview_markdown(prefix)
+    clean_title = _strip_push_preview_markdown(title)
+    if clean_prefix and clean_title:
+        combined = f"{clean_prefix}: {clean_title}"
+    else:
+        combined = clean_prefix or clean_title
+    return _truncate_push_preview(combined, max_chars=max_chars)
+
+
 def _sanitize_forge_payload(payload: dict) -> tuple[dict, bool]:
     """Return `(send_payload, is_v2)` stripping empty `content`/`embeds` keys on Components V2 payloads."""
     is_v2 = bool(int(payload.get("flags") or 0) & DISCORD_IS_COMPONENTS_V2_FLAG)
@@ -1113,32 +1184,114 @@ def _post_forge_channel_message(
     forge_channel_id: int,
     token: Optional[str],
     db_path: Path | str = FORGE_DB_PATH,
+    preview_text: Optional[str] = None,
 ) -> Optional[int]:
-    """Post a message/embed/V2 card to #forge using Vulcan's webhook profile (with bot token fallback)."""
+    """Post a message/embed/V2 card to #forge using Vulcan's webhook profile (with bot token fallback).
+
+    For Components V2 payloads, sends a plain-text push preview first and immediately upgrades
+    that message in-place via PATCH so mobile clients render a readable notification body.
+    """
     send_payload, is_v2 = _sanitize_forge_payload(payload)
+    preview = ((preview_text or "").strip() or _extract_v2_push_preview(send_payload)) if is_v2 else ""
+
+    def _send_via_transport(
+        *,
+        post_url: str,
+        direct_v2_url: str,
+        patch_url_fmt: str,
+        delete_url_fmt: str,
+        headers: Optional[dict[str, str]] = None,
+        post_prefix: Optional[dict[str, Any]] = None,
+    ) -> Optional[int]:
+        req_kw: dict[str, Any] = {"headers": headers} if headers else {}
+        prefix = post_prefix or {}
+
+        if is_v2 and preview and not _is_live_discord_blocked(requests.patch):
+            preview_msg_id: Optional[int] = None
+            try:
+                step1_payload = {
+                    **prefix,
+                    "content": preview,
+                    "allowed_mentions": {"parse": []},
+                }
+                resp1 = requests.post(post_url, json=step1_payload, timeout=10, **req_kw)
+                if resp1.status_code < 300:
+                    data1 = resp1.json()
+                    raw_id = data1.get("id") if isinstance(data1, dict) else None
+                    if raw_id is not None:
+                        preview_msg_id = int(raw_id)
+            except Exception:
+                preview_msg_id = None
+
+            if preview_msg_id is not None:
+                upgrade_ok = False
+                try:
+                    patch_payload = {
+                        **send_payload,
+                        "content": None,
+                        "embeds": [],
+                        "attachments": [],
+                    }
+                    resp2 = requests.patch(
+                        patch_url_fmt.format(msg_id=preview_msg_id),
+                        json=patch_payload,
+                        timeout=10,
+                        **req_kw,
+                    )
+                    if resp2.status_code < 300:
+                        upgrade_ok = True
+                        return preview_msg_id
+                except Exception:
+                    pass
+                if not upgrade_ok and not _is_live_discord_blocked(requests.delete):
+                    try:
+                        requests.delete(
+                            delete_url_fmt.format(msg_id=preview_msg_id),
+                            timeout=10,
+                            **req_kw,
+                        )
+                    except Exception:
+                        pass
+
+        try:
+            direct_url = direct_v2_url if is_v2 else post_url
+            direct_payload = {**prefix, **send_payload}
+            resp = requests.post(direct_url, json=direct_payload, timeout=10, **req_kw)
+            if resp.status_code < 300:
+                data = resp.json()
+                raw_id = data.get("id") if isinstance(data, dict) else None
+                if raw_id is not None:
+                    return int(raw_id)
+        except Exception:
+            pass
+        return None
+
     wh = _get_vulcan_webhook(db_path=db_path, forge_channel_id=forge_channel_id)
     if wh:
         if _is_live_discord_blocked(requests.post):
             return None
-        try:
-            wh_url = f"https://discord.com/api/v10/webhooks/{wh['id']}/{wh['token']}?wait=true"
-            if is_v2:
-                wh_url += "&with_components=true"
-            wh_payload = {"username": wh.get("name", "Vulcan"), **send_payload}
-            resp = requests.post(wh_url, json=wh_payload, timeout=10)
-            if resp.status_code < 300:
-                return int(resp.json()["id"])
-        except Exception:
-            pass
+        wh_base = f"https://discord.com/api/v10/webhooks/{wh['id']}/{wh['token']}"
+        wh_msg_id = _send_via_transport(
+            post_url=f"{wh_base}?wait=true",
+            direct_v2_url=f"{wh_base}?wait=true&with_components=true",
+            patch_url_fmt=f"{wh_base}/messages/{{msg_id}}?with_components=true",
+            delete_url_fmt=f"{wh_base}/messages/{{msg_id}}",
+            post_prefix={"username": wh.get("name", "Vulcan")},
+        )
+        if wh_msg_id is not None:
+            return wh_msg_id
 
     if not token or _is_live_discord_blocked(requests.post):
         return None
     headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json"}
-    url = f"https://discord.com/api/v10/channels/{forge_channel_id}/messages"
-    resp = requests.post(url, headers=headers, json=send_payload, timeout=10)
-    if resp.status_code < 300:
-        return int(resp.json()["id"])
-    return None
+    bot_base = f"https://discord.com/api/v10/channels/{forge_channel_id}/messages"
+    return _send_via_transport(
+        post_url=bot_base,
+        direct_v2_url=bot_base,
+        patch_url_fmt=f"{bot_base}/{{msg_id}}",
+        delete_url_fmt=f"{bot_base}/{{msg_id}}",
+        headers=headers,
+    )
 
 
 def _patch_forge_channel_message(
@@ -5594,12 +5747,14 @@ def post_or_update_build_widget(
 
     with get_db_connection(db_path) as conn:
         row = conn.execute(
-            "SELECT forge_message_id, plan_json, origin_channel_id FROM forge_builds WHERE id = ?",
+            "SELECT title, forge_message_id, plan_json, origin_channel_id FROM forge_builds WHERE id = ?",
             (build_id,),
         ).fetchone()
         if not row:
             return None
         msg_id = row["forge_message_id"]
+
+    build_preview = _build_forge_card_push_preview("FORGE Build", row["title"] or build_id)
 
     spec_author = _resolve_build_spec_author(row)
     avatar_url = _resolve_agent_avatar_url(
@@ -5683,6 +5838,7 @@ def post_or_update_build_widget(
                 forge_channel_id=forge_channel_id,
                 token=token,
                 db_path=db_path,
+                preview_text=build_preview,
             )
             if new_msg_id is not None and int(new_msg_id) > 0:
                 final_msg_id = int(new_msg_id)
@@ -6271,11 +6427,16 @@ def post_or_update_job_widget(
                 if patch_code != 404:
                     return int(msg_id)
 
+            job_preview = _build_forge_card_push_preview(
+                "Background Job",
+                str(meta.get("name") or "").strip() or "Background Task",
+            )
             new_msg_id = _post_forge_channel_message(
                 payload=payload,
                 forge_channel_id=forge_channel_id,
                 token=token,
                 db_path=db_path,
+                preview_text=job_preview,
             )
             if new_msg_id:
                 try:

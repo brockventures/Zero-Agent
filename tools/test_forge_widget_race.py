@@ -79,7 +79,13 @@ def test_concurrent_post_or_update_build_widget_posts_once(tmp_path: Path, monke
     results: list[int | None] = [None, None]
     errors: list[BaseException] = []
 
-    def fake_post(payload: dict, forge_channel_id: int, token: str | None, db_path: Path | str = "") -> int:
+    def fake_post(
+        payload: dict,
+        forge_channel_id: int,
+        token: str | None,
+        db_path: Path | str = "",
+        preview_text: str | None = None,
+    ) -> int:
         with call_lock:
             post_calls.append(payload)
         post_entered.set()
@@ -557,15 +563,31 @@ def test_webhook_with_components_query_and_v2_payload_sanitization(tmp_path: Pat
     }
     msg_id = forge_mod._post_forge_channel_message(v2_payload, forge_mod.FORGE_CHANNEL_ID, token="bot-tok", db_path=db_path)
     assert msg_id == 9001
+    assert len(seen_posts) == 1
     post_url, post_json = seen_posts[0]
-    assert post_url == "https://discord.com/api/v10/webhooks/555/sec-tok?wait=true&with_components=true"
-    assert "content" not in post_json
+    assert post_url == "https://discord.com/api/v10/webhooks/555/sec-tok?wait=true"
+    assert post_json == {
+        "username": "Vulcan",
+        "content": "hi",
+        "allowed_mentions": {"parse": []},
+    }
+    assert "flags" not in post_json
     assert "embeds" not in post_json
-    assert post_json["flags"] == forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG
+    assert "components" not in post_json
+
+    assert len(seen_patches) == 1
+    upgrade_url, upgrade_json = seen_patches[0]
+    assert upgrade_url == "https://discord.com/api/v10/webhooks/555/sec-tok/messages/9001?with_components=true"
+    assert "username" not in upgrade_json
+    assert upgrade_json["content"] is None
+    assert upgrade_json["embeds"] == []
+    assert upgrade_json["attachments"] == []
+    assert upgrade_json["flags"] == forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG
+    assert upgrade_json["components"] == v2_payload["components"]
 
     ok_patch, code = forge_mod._patch_forge_channel_message(9001, v2_payload, forge_mod.FORGE_CHANNEL_ID, token="bot-tok", db_path=db_path)
     assert (ok_patch, code) == (True, 200)
-    patch_url, patch_json = seen_patches[0]
+    patch_url, patch_json = seen_patches[1]
     assert patch_url == "https://discord.com/api/v10/webhooks/555/sec-tok/messages/9001?with_components=true"
     assert "content" not in patch_json
     assert "embeds" not in patch_json
@@ -573,7 +595,7 @@ def test_webhook_with_components_query_and_v2_payload_sanitization(tmp_path: Pat
     # HTTP 400 from webhook must surface directly (not masked by bot token 403)
     ok_400, code_400 = forge_mod._patch_forge_channel_message(400, v2_payload, forge_mod.FORGE_CHANNEL_ID, token="bot-tok", db_path=db_path)
     assert (ok_400, code_400) == (False, 400)
-    assert len(seen_patches) == 2
+    assert len(seen_patches) == 3
 
 
 def test_build_and_job_widgets_fallback_to_legacy_embed_on_http_400(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1241,3 +1263,274 @@ def test_render_job_widget_v2_status_variants_and_stale_checklist_card(
     )
     cp = forge_mod.render_job_widget_v2_payload(comp_id, db_path=db_path, now=now)
     assert forge_mod.is_stale_forge_checklist_card(_as_msg(cp, expired_iso), cutoff, now) is True
+
+
+def test_extract_v2_push_preview_and_build_card_preview_helpers() -> None:
+    # Section (9) -> TextDisplay (10), leading empty lines, malformed entries, markdown & link unwrapping
+    payload_section = {
+        "flags": forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG,
+        "components": [
+            "malformed-entry",
+            {
+                "type": 17,
+                "components": [
+                    {
+                        "type": 9,
+                        "components": [
+                            {
+                                "type": 10,
+                                "content": "\n  \n## **Build** `snake_case_mod` *v2* __ok__ ~~old~~ [PR #9](<https://example.com/9>)\n-# subtitle",
+                            }
+                        ],
+                    }
+                ],
+            },
+        ],
+    }
+    assert forge_mod._extract_v2_push_preview(payload_section) == "Build snake_case_mod v2 ok old PR 9"
+
+    # Direct TextDisplay (10) with -# prefix and 120-char truncation without trailing whitespace before '...'
+    long_words = " ".join(["alpha"] * 30)
+    payload_direct = {
+        "flags": forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG,
+        "components": [
+            {"type": 17, "components": [{"type": 10, "content": f"-#   {long_words}\nsecond line"}]},
+        ],
+    }
+    extracted = forge_mod._extract_v2_push_preview(payload_direct)
+    assert len(extracted) <= 120
+    assert extracted.endswith("...")
+    assert not extracted[:-3].endswith(" ")
+    assert not extracted.startswith("-#")
+
+    # _build_forge_card_push_preview strips markdown, avoids trailing ': ' on empty title, and caps at 120 chars
+    assert (
+        forge_mod._build_forge_card_push_preview("FORGE Build", "## **Fix** `auth` [Doc](<https://example.com>)")
+        == "FORGE Build: Fix auth Doc"
+    )
+    assert forge_mod._build_forge_card_push_preview("FORGE Build", "   **   ") == "FORGE Build"
+    long_card = forge_mod._build_forge_card_push_preview("Background Job", "word " * 40)
+    assert len(long_card) <= 120
+    assert long_card.endswith("...")
+    assert not long_card[:-3].endswith(" ")
+
+
+def test_post_forge_channel_message_bot_token_two_step_and_legacy_single_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "forge_bot_preview.db"
+    forge_mod.init_forge_db(db_path)
+    monkeypatch.setattr(forge_mod, "_get_vulcan_webhook", lambda db_path=None, forge_channel_id=None: None)
+
+    posts: list[tuple[str, dict | None, dict]] = []
+    patches: list[tuple[str, dict | None, dict]] = []
+    deletes: list[str] = []
+
+    class _Resp:
+        def __init__(self, status_code: int, body: dict | None = None) -> None:
+            self.status_code = status_code
+            self._body = body or {}
+
+        def json(self) -> dict:
+            return self._body
+
+    def fake_post(url: str, headers: dict | None = None, json: dict | None = None, timeout: int = 10) -> _Resp:
+        posts.append((url, headers, dict(json or {})))
+        return _Resp(200, {"id": str(5000 + len(posts))})
+
+    def fake_patch(url: str, headers: dict | None = None, json: dict | None = None, timeout: int = 10) -> _Resp:
+        patches.append((url, headers, dict(json or {})))
+        return _Resp(200, {})
+
+    def fake_delete(url: str, headers: dict | None = None, timeout: int = 10) -> _Resp:
+        deletes.append(url)
+        return _Resp(204)
+
+    monkeypatch.setattr(forge_mod.requests, "post", fake_post)
+    monkeypatch.setattr(forge_mod.requests, "patch", fake_patch)
+    monkeypatch.setattr(forge_mod.requests, "delete", fake_delete)
+
+    v2_payload = {
+        "flags": forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG,
+        "content": "",
+        "embeds": [],
+        "components": [{"type": 17, "accent_color": 0x7AA2F7, "components": [{"type": 10, "content": "## Card"}]}],
+    }
+    msg_id = forge_mod._post_forge_channel_message(
+        v2_payload,
+        forge_mod.FORGE_CHANNEL_ID,
+        token="bot-tok",
+        db_path=db_path,
+        preview_text="FORGE Build: @everyone Check",
+    )
+    assert msg_id == 5001
+    assert len(posts) == 1
+    assert len(patches) == 1
+    assert deletes == []
+
+    expected_headers = {"Authorization": "Bot bot-tok", "Content-Type": "application/json"}
+    assert posts[0][0] == f"https://discord.com/api/v10/channels/{forge_mod.FORGE_CHANNEL_ID}/messages"
+    assert posts[0][1] == expected_headers
+    assert posts[0][2] == {
+        "content": "FORGE Build: @everyone Check",
+        "allowed_mentions": {"parse": []},
+    }
+
+    assert patches[0][0] == f"https://discord.com/api/v10/channels/{forge_mod.FORGE_CHANNEL_ID}/messages/5001"
+    assert patches[0][1] == expected_headers
+    assert patches[0][2]["content"] is None
+    assert patches[0][2]["embeds"] == []
+    assert patches[0][2]["attachments"] == []
+    assert patches[0][2]["flags"] == forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG
+    assert patches[0][2]["components"] == v2_payload["components"]
+
+    # Non-V2 legacy embed posts directly in a single POST without PATCH
+    legacy_payload = {"content": "", "embeds": [{"title": "Legacy Embed", "color": 0x7AA2F7}]}
+    legacy_id = forge_mod._post_forge_channel_message(
+        legacy_payload,
+        forge_mod.FORGE_CHANNEL_ID,
+        token="bot-tok",
+        db_path=db_path,
+        preview_text="Should Be Ignored",
+    )
+    assert legacy_id == 5002
+    assert len(posts) == 2
+    assert len(patches) == 1
+    assert posts[1][2] == legacy_payload
+
+
+def test_post_forge_channel_message_patch_failure_deletes_and_falls_back_to_direct_v2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "forge_patch_fallback.db"
+    forge_mod.init_forge_db(db_path)
+
+    class _Resp:
+        def __init__(self, status_code: int, body: dict | None = None) -> None:
+            self.status_code = status_code
+            self._body = body or {}
+
+        def json(self) -> dict:
+            return self._body
+
+    # 1. Webhook: Step 2 PATCH returns 400 -> DELETE preview -> direct V2 POST with ?wait=true&with_components=true
+    monkeypatch.setattr(
+        forge_mod,
+        "_get_vulcan_webhook",
+        lambda db_path=None, forge_channel_id=None: {"id": "555", "token": "sec-tok", "name": "Vulcan"},
+    )
+    wh_posts: list[tuple[str, dict]] = []
+    wh_deletes: list[str] = []
+
+    def wh_post(url: str, json: dict | None = None, timeout: int = 10) -> _Resp:
+        wh_posts.append((url, dict(json or {})))
+        return _Resp(200, {"id": str(6000 + len(wh_posts))})
+
+    def wh_patch(url: str, json: dict | None = None, timeout: int = 10) -> _Resp:
+        return _Resp(400)
+
+    def wh_delete(url: str, timeout: int = 10) -> _Resp:
+        wh_deletes.append(url)
+        return _Resp(204)
+
+    monkeypatch.setattr(forge_mod.requests, "post", wh_post)
+    monkeypatch.setattr(forge_mod.requests, "patch", wh_patch)
+    monkeypatch.setattr(forge_mod.requests, "delete", wh_delete)
+
+    v2_payload = {
+        "flags": forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG,
+        "content": "",
+        "embeds": [],
+        "components": [{"type": 17, "accent_color": 0x7AA2F7, "components": [{"type": 10, "content": "Hello"}]}],
+    }
+    wh_msg_id = forge_mod._post_forge_channel_message(v2_payload, forge_mod.FORGE_CHANNEL_ID, token="bot-tok", db_path=db_path)
+    assert wh_msg_id == 6002
+    assert wh_deletes == ["https://discord.com/api/v10/webhooks/555/sec-tok/messages/6001"]
+    assert wh_posts[0][0] == "https://discord.com/api/v10/webhooks/555/sec-tok?wait=true"
+    assert wh_posts[1][0] == "https://discord.com/api/v10/webhooks/555/sec-tok?wait=true&with_components=true"
+    assert wh_posts[1][1]["username"] == "Vulcan"
+    assert wh_posts[1][1]["flags"] == forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG
+
+    # 2. Bot token: Step 2 PATCH raises exception -> DELETE preview -> direct V2 POST
+    monkeypatch.setattr(forge_mod, "_get_vulcan_webhook", lambda db_path=None, forge_channel_id=None: None)
+    bot_posts: list[tuple[str, dict | None, dict]] = []
+    bot_deletes: list[tuple[str, dict | None]] = []
+
+    def bot_post(url: str, headers: dict | None = None, json: dict | None = None, timeout: int = 10) -> _Resp:
+        bot_posts.append((url, headers, dict(json or {})))
+        return _Resp(200, {"id": str(7000 + len(bot_posts))})
+
+    def bot_patch(url: str, headers: dict | None = None, json: dict | None = None, timeout: int = 10) -> _Resp:
+        raise RuntimeError("transient patch timeout")
+
+    def bot_delete(url: str, headers: dict | None = None, timeout: int = 10) -> _Resp:
+        bot_deletes.append((url, headers))
+        return _Resp(204)
+
+    monkeypatch.setattr(forge_mod.requests, "post", bot_post)
+    monkeypatch.setattr(forge_mod.requests, "patch", bot_patch)
+    monkeypatch.setattr(forge_mod.requests, "delete", bot_delete)
+
+    bot_msg_id = forge_mod._post_forge_channel_message(v2_payload, forge_mod.FORGE_CHANNEL_ID, token="bot-tok", db_path=db_path)
+    assert bot_msg_id == 7002
+    expected_headers = {"Authorization": "Bot bot-tok", "Content-Type": "application/json"}
+    assert bot_deletes == [(f"https://discord.com/api/v10/channels/{forge_mod.FORGE_CHANNEL_ID}/messages/7001", expected_headers)]
+    assert len(bot_posts) == 2
+    assert bot_posts[1][1] == expected_headers
+    assert bot_posts[1][2]["flags"] == forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG
+
+
+def test_post_or_update_build_and_job_widgets_pass_explicit_push_preview_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "forge_widget_previews.db"
+    forge_mod.init_forge_db(db_path)
+    monkeypatch.setattr(forge_mod, "TASKS_DIR", tmp_path / "tasks")
+    monkeypatch.setattr(forge_mod, "_get_discord_token", lambda for_forge_channel=True: "bot-tok")
+    monkeypatch.setattr(forge_mod, "_get_vulcan_webhook", lambda **kw: None)
+    monkeypatch.setattr(forge_mod, "_resolve_agent_avatar_url", lambda *a, **kw: None)
+
+    captured: list[str | None] = []
+
+    def fake_post(payload: dict, **kw: object) -> int:
+        captured.append(kw.get("preview_text"))  # type: ignore[arg-type]
+        return 88000 + len(captured)
+
+    monkeypatch.setattr(forge_mod, "_post_forge_channel_message", fake_post)
+
+    # Build with markdown title
+    build_id = "fg-prev-build"
+    _insert_test_build(db_path, build_id, forge_message_id=None)
+    with forge_mod.get_db_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE forge_builds SET title = ? WHERE id = ?",
+            ("**Add** `Plain-Text` Push Preview", build_id),
+        )
+    assert forge_mod.post_or_update_build_widget(build_id, db_path=db_path) == 88001
+    assert captured[0] == "FORGE Build: Add Plain-Text Push Preview"
+
+    # Build with empty title falls back to build_id
+    empty_title_id = "fg-prev-empty"
+    _insert_test_build(db_path, empty_title_id, forge_message_id=None)
+    with forge_mod.get_db_connection(db_path) as conn:
+        conn.execute("UPDATE forge_builds SET title = '' WHERE id = ?", (empty_title_id,))
+    assert forge_mod.post_or_update_build_widget(empty_title_id, db_path=db_path) == 88002
+    assert captured[1] == f"FORGE Build: {empty_title_id}"
+
+    # Detached job passes Background Job: <name>
+    task_id = "dt-prev-job"
+    forge_mod._write_job_meta(
+        task_id,
+        {
+            "task_id": task_id,
+            "name": "## Nightly **Sync**",
+            "command": "echo hi",
+            "channel": "zero-ops",
+            "cwd": "/workspace",
+            "status": "running",
+            "start_time": time.time() - 5.0,
+        },
+        db_path=db_path,
+    )
+    assert forge_mod.post_or_update_job_widget(task_id, db_path=db_path) == 88003
+    assert captured[2] == "Background Job: Nightly Sync"
