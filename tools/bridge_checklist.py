@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -47,6 +48,86 @@ _IGNORED_AUTO_STEP_LABELS: frozenset[str] = frozenset(
         "updating task checklist",
     }
 )
+
+_INTERNAL_ENVELOPE_PREFIXES: tuple[str, ...] = (
+    "[FORGE",
+    "[System Time",
+    "[GIF Cadence",
+    "[Bridge Execution",
+    "[ACTIVE MEMORY",
+    "[DISCORD MESSAGE",
+    "[RECENT DISCORD",
+    "[ZERO VAULT",
+    "[SYSTEM REBOOT",
+)
+
+_SILENT_ENVELOPE_MARKERS: tuple[str, ...] = (
+    "[FORGE BUILD FAILURE ENVELOPE",
+    "[SYSTEM REBOOT & STARTUP EVENT]",
+)
+
+
+def is_internal_silent_envelope(prompt: str | None) -> bool:
+    """Return True when prompt is an internal silent envelope that suppresses checklist cards."""
+    if not isinstance(prompt, str) or not prompt:
+        return False
+    return any(marker in prompt for marker in _SILENT_ENVELOPE_MARKERS)
+
+
+def _has_internal_envelope_marker(text: str) -> bool:
+    folded = text.casefold()
+    return any(prefix.casefold() in folded for prefix in _INTERNAL_ENVELOPE_PREFIXES)
+
+
+def sanitize_checklist_title(title: str | None = None, *, prompt: str | None = None) -> str:
+    """Resolve a clean human-readable card title, stripping internal system/FORGE headers."""
+    if isinstance(title, str):
+        clean_title = title.strip()
+        if clean_title and not _has_internal_envelope_marker(clean_title):
+            return clean_title
+
+    source = (
+        prompt.strip()
+        if isinstance(prompt, str) and prompt.strip()
+        else (title.strip() if isinstance(title, str) else "")
+    )
+    if not source:
+        return "Active Task"
+
+    # Extract explicit FORGE build titles before stripping leading bracket headers.
+    build_match = re.search(r"\*\*Build Title:\*\*\s*([^\r\n]+)", source)
+    if build_match:
+        build_title = build_match.group(1).strip()
+        if build_title:
+            return build_title
+
+    marker_matches = list(
+        re.finditer(r"(?:\[CURRENT USER PROMPT\]:|--- END [^\r\n]*?---)", source)
+    )
+    if marker_matches:
+        source = source[marker_matches[-1].end() :].strip()
+
+    lines = source.splitlines()
+    idx = 0
+    in_header_block = False
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if not stripped:
+            idx += 1
+            continue
+        if re.match(r"^\[[^\]]+\]", stripped):
+            in_header_block = True
+            idx += 1
+            continue
+        if in_header_block and stripped.startswith(("•", "- ", "* ")):
+            idx += 1
+            continue
+        break
+
+    cleaned = "\n".join(lines[idx:]).strip()
+    if not cleaned:
+        return "Active Task"
+    return generate_concise_thread_title(cleaned) or "Active Task"
 
 _DISCORD_OP_ERRORS = (
     discord.DiscordException,
@@ -518,7 +599,11 @@ def build_checklist_layout_view(
             f"## {safe_title}",
             f"-# {state_label} · {tracker.done_count} of {tracker.total_count} completed",
         ]
-        if safe_action and (not tracker.finalized or state_override is not None):
+        show_action = bool(safe_action) and (
+            state_override is not None
+            or (not tracker.finalized and not tracker.explicit_mode)
+        )
+        if show_action:
             header_lines.append(f"-# {safe_action}")
 
         header_display = discord.ui.TextDisplay(content="\n".join(header_lines))
@@ -609,19 +694,14 @@ class ChecklistCardController:
         tracker: ChecklistTracker | None = None,
         message: Any | None = None,
         avatar_url: str | None = None,
+        allow_auto_tool_steps: bool = False,
         auto_activate_min_steps: int = 3,
         auto_activate_min_seconds: float = 8.0,
         auto_activate_min_steps_with_time: int = 2,
     ) -> None:
-        if title and str(title).strip():
-            resolved_title = str(title).strip()
-        elif prompt:
-            resolved_title = generate_concise_thread_title(prompt)
-        else:
-            resolved_title = "General Task Execution"
-
-        self.title: str = resolved_title
-        self.enabled: bool = bool(enabled)
+        self.title: str = sanitize_checklist_title(title, prompt=prompt)
+        self.enabled: bool = bool(enabled) and not is_internal_silent_envelope(prompt)
+        self.allow_auto_tool_steps: bool = bool(allow_auto_tool_steps)
         self.min_edit_interval: float = max(0.0, float(min_edit_interval))
         self.tracker: ChecklistTracker = (
             tracker if tracker is not None else ChecklistTracker(turn_start_time=turn_start_time)
@@ -637,9 +717,14 @@ class ChecklistCardController:
         self._last_rendered_sig: tuple[Any, ...] | None = None
 
     def _current_signature(self, current_action: str) -> tuple[Any, ...]:
+        normalized_action = (
+            ""
+            if self.tracker.explicit_mode
+            else (current_action.strip() if current_action else "")
+        )
         return (
             tuple((s.title, s.status) for s in self.tracker.steps),
-            current_action.strip() if current_action else "",
+            normalized_action,
             self.tracker.finalized,
             self.tracker.final_state,
         )
@@ -654,17 +739,19 @@ class ChecklistCardController:
         return self.tracker.apply_steps(steps, now=now)
 
     def ingest_tool_action(self, action_label: str, now: float | None = None) -> bool:
-        """Record an implicit tool-call step when explicit `update_steps` has not been used."""
-        if not self.enabled or self.tracker.explicit_mode:
+        """Record an implicit tool-call step when opted in and explicit `update_steps` is unused."""
+        if not self.enabled or not self.allow_auto_tool_steps or self.tracker.explicit_mode:
             return False
         return self.tracker.record_auto_step(action_label, now=now)
 
     def should_render(self, now: float | None = None) -> bool:
-        """Return True when the checklist card meets explicit or multi-step auto-render gates."""
+        """Return True when the checklist card meets explicit or opted-in auto-render gates."""
         if not self.enabled or not self.tracker.steps:
             return False
         if self.tracker.explicit_mode or self.message is not None:
             return True
+        if not self.allow_auto_tool_steps:
+            return False
         ts = float(now) if now is not None else time.time()
         step_count = len(self.tracker.steps)
         if step_count >= self.auto_activate_min_steps:

@@ -29,6 +29,8 @@ from tools.bridge_checklist import (
     build_checklist_layout_view,
     extract_update_steps_payload,
     format_step_duration,
+    is_internal_silent_envelope,
+    sanitize_checklist_title,
 )
 
 
@@ -265,6 +267,19 @@ class TestChecklistLayoutView(unittest.TestCase):
         self.assertIn("⏭️ ~~Optional lint~~", joined)
         self.assertIn("❌ **Smoke test** · *5s*", joined)
         self.assertIn("-# Started <t:1700000000:R>", joined)
+        # Explicit mode omits raw current_action when state_override is None
+        self.assertNotIn("Running alembic upgrade", joined)
+
+        # state_override retains current_action subtitle (e.g. thread migration note)
+        migrated_view = build_checklist_layout_view(
+            tracker,
+            title="Database Migration Rollout",
+            current_action="Continued in thread",
+            now=1700000050.0,
+            state_override="Continued in Thread",
+        )
+        migrated_joined = "\n".join(_extract_view_texts(migrated_view))
+        self.assertIn("-# Continued in thread", migrated_joined)
 
         # Finalized states and accent colors
         t_done = ChecklistTracker(turn_start_time=1000.0)
@@ -596,11 +611,37 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         thread_target.send.assert_awaited_once()
 
     async def test_auto_activation_thresholds_and_avatar_forwarding(self):
+        # Default allow_auto_tool_steps=False ignores raw tool actions completely
+        default_ctrl = ChecklistCardController(
+            title="Explicit Default Card",
+            turn_start_time=1000.0,
+            min_edit_interval=0.0,
+            avatar_url="https://cdn.example.com/avatar.png",
+        )
+        default_target = MagicMock()
+        default_target.reply = AsyncMock()
+        default_status = MagicMock()
+        default_status.delete = AsyncMock()
+        for idx, action in enumerate(
+            ("Reading: a.py...", "Searching: b...", "Running: pytest..."), start=1
+        ):
+            self.assertFalse(default_ctrl.ingest_tool_action(action, now=1000.0 + idx * 5))
+        self.assertEqual(default_ctrl.tracker.steps, [])
+        self.assertFalse(default_ctrl.should_render(now=1030.0))
+        self.assertEqual(
+            await default_ctrl.sync_card(default_target, status_msg=default_status, now=1030.0),
+            (False, False),
+        )
+        default_target.reply.assert_not_called()
+        default_status.delete.assert_not_called()
+
+        # Opt-in allow_auto_tool_steps=True preserves threshold gating and avatar forwarding
         ctrl = ChecklistCardController(
             title="Auto Trigger Card",
             turn_start_time=1000.0,
             min_edit_interval=0.0,
             avatar_url="https://cdn.example.com/avatar.png",
+            allow_auto_tool_steps=True,
         )
         target = MagicMock()
         card_msg = MagicMock()
@@ -638,6 +679,7 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
             turn_start_time=2000.0,
             min_edit_interval=0.0,
             avatar_url="https://cdn.example.com/avatar.png",
+            allow_auto_tool_steps=True,
         )
         target3 = MagicMock()
         card3 = MagicMock()
@@ -656,6 +698,102 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         final_view = card3.edit.call_args.kwargs["view"]
         final_thumbs = [item for item in final_view.walk_children() if isinstance(item, discord.ui.Thumbnail)]
         self.assertEqual(len(final_thumbs), 1)
+
+    async def test_internal_silent_envelope_and_title_sanitization(self):
+        self.assertTrue(is_internal_silent_envelope("[FORGE BUILD FAILURE ENVELOPE — id]"))
+        self.assertTrue(is_internal_silent_envelope("prefix [SYSTEM REBOOT & STARTUP EVENT] body"))
+        self.assertFalse(is_internal_silent_envelope("[FORGE BUILD COMPLETION ENVELOPE]\n**Build Title:** Test"))
+        self.assertFalse(is_internal_silent_envelope("Normal user prompt"))
+        self.assertFalse(is_internal_silent_envelope(None))
+
+        # Silent envelope disables controller even when enabled=True
+        silent_ctrl = ChecklistCardController(
+            prompt="[FORGE BUILD FAILURE ENVELOPE]\nSome stacktrace",
+            enabled=True,
+        )
+        self.assertFalse(silent_ctrl.enabled)
+        self.assertFalse(
+            silent_ctrl.ingest_event(self._make_step_event([{"title": "Retry", "status": "in_progress"}]))
+        )
+        self.assertFalse(silent_ctrl.should_render())
+
+        # Clean explicit title preserved
+        self.assertEqual(sanitize_checklist_title("  Clean Explicit Title  "), "Clean Explicit Title")
+
+        # Contaminated title ignored in favor of sanitized prompt
+        contaminated = sanitize_checklist_title(
+            "[System Time & Timezone]: Current time is 10:00 AM PT",
+            prompt=(
+                "[System Time & Timezone]: Current time is Sunday.\n\n"
+                "[Bridge Execution Invariant - Strictly Zero Internal Chatter Leaks]:\n"
+                "• Never emit interim chatter.\n"
+                "• Use update_steps for 3+ steps.\n\n"
+                "Audit nginx proxy timeout settings"
+            ),
+        )
+        self.assertNotIn("System Time", contaminated)
+        self.assertNotIn("Bridge Execution", contaminated)
+        self.assertIn("Nginx", contaminated)
+
+        # FORGE completion envelope extracts **Build Title:** before bracket stripping
+        forge_title = sanitize_checklist_title(
+            prompt=(
+                "[FORGE BUILD COMPLETION ENVELOPE]\n"
+                "**Build Title:** Switch Zero Checklist Cards\n"
+                "Summary follows."
+            )
+        )
+        self.assertEqual(forge_title, "Switch Zero Checklist Cards")
+
+        # Last [CURRENT USER PROMPT]: / --- END ... --- marker is respected
+        sliced_title = sanitize_checklist_title(
+            prompt=(
+                "[RECENT DISCORD CHANNEL CONTEXT]:\n"
+                "Ryan: old message\n"
+                "--- END CONTEXT ---\n"
+                "[ZERO VAULT ENCLAVE]:\n"
+                "• Keep secrets private\n\n"
+                "[CURRENT USER PROMPT]:\n"
+                "Deploy backup cron monitor"
+            )
+        )
+        self.assertNotIn("RECENT DISCORD", sliced_title)
+        self.assertNotIn("ZERO VAULT", sliced_title)
+        self.assertIn("Deploy", sliced_title)
+
+        # Header-only prompt falls back to Active Task
+        self.assertEqual(
+            sanitize_checklist_title(
+                prompt="[SYSTEM REBOOT & STARTUP EVENT]\n• Booted at 07:00"
+            ),
+            "Active Task",
+        )
+
+    async def test_explicit_mode_signature_ignores_changing_current_action(self):
+        ctrl = ChecklistCardController(
+            title="Explicit Signature Card",
+            turn_start_time=1000.0,
+            min_edit_interval=0.0,
+        )
+        target = MagicMock()
+        card_msg = MagicMock()
+        card_msg.edit = AsyncMock()
+        target.reply = AsyncMock(return_value=card_msg)
+
+        ctrl.ingest_event(
+            self._make_step_event([{"title": "Step 1", "status": "in_progress"}]),
+            now=1001.0,
+        )
+        self.assertEqual(
+            await ctrl.sync_card(target, current_action="Reading: a.py...", now=1001.0),
+            (True, False),
+        )
+        # Changing current_action without step change should NOT trigger an edit in explicit mode
+        self.assertEqual(
+            await ctrl.sync_card(target, current_action="Running: pytest...", now=1002.0),
+            (False, False),
+        )
+        card_msg.edit.assert_not_called()
 
 
 if __name__ == "__main__":

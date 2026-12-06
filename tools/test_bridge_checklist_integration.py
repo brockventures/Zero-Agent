@@ -472,6 +472,7 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             coord.checklist_controller.avatar_url, "https://cdn.example.com/zero-bot.png"
         )
+        self.assertFalse(coord.checklist_controller.allow_auto_tool_steps)
         coord.checklist_controller.min_edit_interval = 0.0
 
         def _tool_line(tname: str, params: dict) -> bytes:
@@ -520,37 +521,38 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
                 worker_name="zero-ops",
             )
 
+        # Raw tool calls without explicit update_steps must NOT render a checklist card
         self.assertIn("All checks verified.", output)
-        reply_target.reply.assert_awaited_once()
-        status_msg.delete.assert_awaited_once()
-        self.assertIsNone(coord.status_msg)
-        posted_view = reply_target.reply.call_args.kwargs["view"]
-        thumbs = [item for item in posted_view.walk_children() if isinstance(item, discord.ui.Thumbnail)]
-        self.assertEqual(len(thumbs), 1)
-        self.assertEqual(thumbs[0].media.url, "https://cdn.example.com/zero-bot.png")
+        reply_target.reply.assert_not_called()
+        status_msg.delete.assert_not_called()
+        self.assertIs(coord.status_msg, status_msg)
+        self.assertIsNone(coord.checklist_controller.message)
+        self.assertEqual(coord.checklist_controller.tracker.steps, [])
+        self.assertFalse(await coord.finalize_checklist_card())
 
-        self.assertTrue(await coord.finalize_checklist_card())
-        final_view = card_msg.edit.call_args.kwargs["view"]
-        self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
-        final_text = "\n".join(_extract_view_texts(final_view))
-        self.assertIn("Completed · 3 of 3 completed", final_text)
-        self.assertIn("Reading: bridge_engine.py", final_text)
-        self.assertIn("Searching: ChecklistCardController", final_text)
+        # Verify explicit update_steps renders polished V2 card (avatar, separators, pastel accent, no raw tool subtitle)
+        card_msg2 = MagicMock()
+        card_msg2.edit = AsyncMock()
+        reply_target2 = MagicMock()
+        reply_target2.reply = AsyncMock(return_value=card_msg2)
+        reply_target2._state = MagicMock()
+        reply_target2._state.user = MagicMock()
+        reply_target2._state.user.display_avatar = MagicMock()
+        reply_target2._state.user.display_avatar.url = "https://cdn.example.com/zero-bot.png"
 
-        # Verify explicit update_steps cleanly overrides prior auto steps and ignores later tool calls
         with patch("tools.bridge_engine.get_runtime_rules", return_value={}):
             coord2 = TurnCoordinator(
                 channel_id=900006,
                 prompt="Explicit override test",
                 mode="home",
-                reply_target=MagicMock(),
+                reply_target=reply_target2,
                 status_msg=None,
                 conv_id="conv-override",
             )
-        self.assertIsNone(coord2.checklist_controller.avatar_url)
+        coord2.checklist_controller.min_edit_interval = 0.0
         coord2.process_stream_event(json.loads(_tool_line("view_file", {"AbsolutePath": "/a/b.py"}).decode("utf-8")))
         self.assertFalse(coord2.checklist_controller.tracker.explicit_mode)
-        self.assertEqual(len(coord2.checklist_controller.tracker.steps), 1)
+        self.assertEqual(coord2.checklist_controller.tracker.steps, [])
 
         coord2.process_stream_event(
             json.loads(
@@ -558,22 +560,113 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
                     [
                         {"title": "Planned step 1", "status": "done"},
                         {"title": "Planned step 2", "status": "in_progress"},
+                        {"title": "Planned step 3", "status": "pending"},
                     ]
                 ).decode("utf-8")
             )
         )
         self.assertTrue(coord2.checklist_controller.tracker.explicit_mode)
-        self.assertEqual(
-            [s.title for s in coord2.checklist_controller.tracker.steps],
-            ["Planned step 1", "Planned step 2"],
-        )
+        self.assertTrue(await coord2.sync_checklist_card())
+        reply_target2.reply.assert_awaited_once()
+        posted_view = reply_target2.reply.call_args.kwargs["view"]
+        self.assertEqual(_extract_accent_color(posted_view), ACCENT_COLOR_ACTIVE)
+        thumbs = [item for item in posted_view.walk_children() if isinstance(item, discord.ui.Thumbnail)]
+        self.assertEqual(len(thumbs), 1)
+        self.assertEqual(thumbs[0].media.url, "https://cdn.example.com/zero-bot.png")
+        seps = [item for item in posted_view.walk_children() if isinstance(item, discord.ui.Separator)]
+        self.assertEqual(len(seps), 4)  # 2 boundary + 2 inter-step dividers
+        posted_text = "\n".join(_extract_view_texts(posted_view))
+        self.assertNotIn("Updating task checklist", posted_text)
+        self.assertNotIn("Reading:", posted_text)
 
-        # Subsequent implicit tool call does not clobber explicit plan
+        # Subsequent raw tool call does not clobber explicit plan or add raw tool subtitle
         coord2.process_stream_event(json.loads(_tool_line("grep_search", {"Query": "foo"}).decode("utf-8")))
         self.assertEqual(
             [s.title for s in coord2.checklist_controller.tracker.steps],
-            ["Planned step 1", "Planned step 2"],
+            ["Planned step 1", "Planned step 2", "Planned step 3"],
         )
+        coord2.process_stream_event(
+            json.loads(
+                _make_update_steps_line(
+                    [
+                        {"title": "Planned step 1", "status": "done"},
+                        {"title": "Planned step 2", "status": "done"},
+                        {"title": "Planned step 3", "status": "in_progress"},
+                    ]
+                ).decode("utf-8")
+            )
+        )
+        self.assertTrue(await coord2.finalize_checklist_card())
+        final_view = card_msg2.edit.call_args.kwargs["view"]
+        self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
+        final_text = "\n".join(_extract_view_texts(final_view))
+        self.assertNotIn("Searching:", final_text)
+
+    async def test_silent_envelope_prompts_disable_card_and_sanitize_titles(self):
+        for silent_prompt in (
+            "[FORGE BUILD FAILURE ENVELOPE — build-123]\nChunk failed",
+            "[SYSTEM REBOOT & STARTUP EVENT]\nBridge restarted",
+        ):
+            reply_target = MagicMock()
+            reply_target.reply = AsyncMock()
+            with patch("tools.bridge_engine.get_runtime_rules", return_value={}):
+                coord = TurnCoordinator(
+                    channel_id=900007,
+                    prompt=silent_prompt,
+                    mode="home",
+                    reply_target=reply_target,
+                    status_msg=None,
+                    conv_id="conv-silent",
+                )
+            self.assertFalse(coord.checklist_controller.enabled)
+            coord.process_stream_event(
+                json.loads(_make_update_steps_line([{"title": "Handle error", "status": "in_progress"}]).decode("utf-8"))
+            )
+            self.assertFalse(await coord.sync_checklist_card())
+            reply_target.reply.assert_not_called()
+
+        with patch("tools.bridge_engine.get_runtime_rules", return_value={}):
+            coord_forge = TurnCoordinator(
+                channel_id=900008,
+                prompt="[FORGE BUILD COMPLETION ENVELOPE]\n**Build Title:** Clean Build Title\nDone.",
+                mode="home",
+                reply_target=MagicMock(),
+                status_msg=None,
+                conv_id="conv-forge-ok",
+            )
+            coord_sys = TurnCoordinator(
+                channel_id=900009,
+                prompt="[System Time & Timezone]: Current time is 07:30 AM PT\n\nAudit container health",
+                mode="home",
+                reply_target=MagicMock(),
+                status_msg=None,
+                conv_id="conv-sys-title",
+            )
+        self.assertTrue(coord_forge.checklist_controller.enabled)
+        self.assertEqual(coord_forge.checklist_controller.title, "Clean Build Title")
+        self.assertTrue(coord_sys.checklist_controller.enabled)
+        self.assertNotIn("System Time", coord_sys.checklist_controller.title)
+        self.assertIn("Container", coord_sys.checklist_controller.title)
+
+    async def test_bridge_pipeline_prompt_includes_update_steps_directive(self):
+        from tools.bridge_pipeline import prepare_turn_prompt
+
+        with (
+            patch("tools.bridge_pipeline.get_gif_prompt_guidance", return_value=""),
+            patch("tools.bridge_pipeline.get_runtime_rules", return_value={"early_ack_enabled": False}),
+            patch("tools.bridge_pipeline.get_ambient_memory_context", return_value=""),
+            patch("tools.channel_history.format_unseen_delta_context", return_value=""),
+        ):
+            prepared = prepare_turn_prompt(
+                prompt="Investigate proxy timeout and restart nginx",
+                mode="home",
+                channel_id=900010,
+                sess_key="900010",
+            )
+
+        self.assertIn("[Bridge Execution Invariant - Strictly Zero Internal Chatter Leaks]:", prepared)
+        self.assertIn("update_steps", prepared)
+        self.assertIn("3+ distinct steps", prepared)
 
 
 class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
