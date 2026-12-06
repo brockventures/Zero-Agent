@@ -1558,3 +1558,294 @@ def test_clear_pending_reload_decisions_logs_http_and_missing_token_warnings(iso
         f"[FORGE] Warning: exception editing auto-cleared reload card {c_exc} "
         f"in channel {forge_mod.ZERO_OPS_CHANNEL_ID}: connection reset"
     ) in out
+
+
+# ---------------------------------------------------------------------------
+# 10. Spec author resolution, persistence & agent avatar rendering
+# ---------------------------------------------------------------------------
+
+
+def _sample_forge_plan(origin_channel_id: int, **extra) -> dict:
+    plan = {
+        "title": "Sample Spec Author Build",
+        "objective": "Verify spec author attribution.",
+        "repo": _REPO_ROOT,
+        "origin_channel_id": origin_channel_id,
+        "context_fact_sheet": ["Fact 1"],
+        "chunks": [
+            {
+                "title": "Single Chunk",
+                "target_files": ["tools/forge.py"],
+                "instructions": "Perform a clean scoped update to tools/forge.py.",
+            }
+        ],
+    }
+    plan.update(extra)
+    return plan
+
+
+def test_enqueue_build_persists_created_by_for_zero_ivy_vulcan_and_staged_plans(isolated_env, monkeypatch):
+    """enqueue_build persists created_by for Zero, Ivy, and Vulcan, and preserves it across approval staging."""
+    import tools.bridge_state as bridge_state
+
+    db_path = isolated_env["db_path"]
+    monkeypatch.setattr(forge_mod, "post_or_update_build_widget", lambda *a, **kw: None)
+    monkeypatch.setattr(forge_mod, "sync_forge_channel_header", lambda *a, **kw: False)
+    monkeypatch.setattr(forge_mod, "is_ivy_container", lambda: False)
+    monkeypatch.delenv("AGENT_ROLE", raising=False)
+    monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
+    monkeypatch.setattr(bridge_state, "is_vulcan_agent", lambda: False)
+
+    # 1. Explicit agent attribution via _get_current_agent_key / env
+    for agent_key, cid in (
+        ("zero", forge_mod.ZERO_CHAT_CHANNEL_ID),
+        ("ivy", forge_mod.BASEBALL_CHANNEL_ID),
+        ("vulcan", forge_mod.FORGE_CHANNEL_ID),
+    ):
+        monkeypatch.setenv("AGENT_NAME", agent_key)
+        res = forge_mod.enqueue_build(
+            _sample_forge_plan(cid, title=f"Build by {agent_key}"),
+            db_path=db_path,
+            post_widget=False,
+            allow_overlap=True,
+        )
+        assert res["ok"] is True
+        with forge_mod.get_db_connection(db_path) as conn:
+            row = conn.execute("SELECT plan_json, origin_channel_id FROM forge_builds WHERE id = ?", (res["build_id"],)).fetchone()
+        assert json.loads(row["plan_json"])["created_by"] == agent_key
+        assert forge_mod._resolve_build_spec_author(row) == agent_key
+
+    # 1b. Fallback via origin_channel_id when _get_current_agent_key returns empty/unknown
+    with monkeypatch.context() as mp:
+        mp.setattr(forge_mod, "_get_current_agent_key", lambda: "")
+        res_fb = forge_mod.enqueue_build(
+            _sample_forge_plan(forge_mod.BASEBALL_CHANNEL_ID, title="Fallback Ivy Build"),
+            db_path=db_path,
+            post_widget=False,
+            allow_overlap=True,
+        )
+        with forge_mod.get_db_connection(db_path) as conn:
+            row_fb = conn.execute("SELECT plan_json, origin_channel_id FROM forge_builds WHERE id = ?", (res_fb["build_id"],)).fetchone()
+        assert json.loads(row_fb["plan_json"])["created_by"] == "ivy"
+
+    # 2. Explicit spec_author overrides active agent key
+    monkeypatch.setenv("AGENT_NAME", "vulcan")
+    res_override = forge_mod.enqueue_build(
+        _sample_forge_plan(forge_mod.ZERO_CHAT_CHANNEL_ID, spec_author="  Zero "),
+        db_path=db_path,
+        post_widget=False,
+        allow_overlap=True,
+    )
+    with forge_mod.get_db_connection(db_path) as conn:
+        row_override = conn.execute(
+            "SELECT plan_json, origin_channel_id FROM forge_builds WHERE id = ?",
+            (res_override["build_id"],),
+        ).fetchone()
+    assert json.loads(row_override["plan_json"])["created_by"] == "zero"
+    assert forge_mod._resolve_build_spec_author(row_override) == "zero"
+
+    # 3. Staged approval gate retains original Zero author even if approved later in Vulcan's process
+    monkeypatch.setenv("AGENT_NAME", "zero")
+    monkeypatch.setattr(
+        forge_mod,
+        "evaluate_plan_approval_gate",
+        lambda *a, **kw: (True, ["Requires approval"]),
+    )
+    monkeypatch.setattr(forge_mod, "_post_decision_card_rest", lambda *a, **kw: None)
+    staged = forge_mod.enqueue_build(
+        _sample_forge_plan(forge_mod.ZERO_CHAT_CHANNEL_ID, title="Staged Zero Spec"),
+        db_path=db_path,
+        post_widget=False,
+        allow_overlap=True,
+        check_approval_gate=True,
+    )
+    assert staged["status"] == "awaiting_approval"
+    staged_plan = json.loads(Path(staged["plan_file"]).read_text(encoding="utf-8"))
+    assert staged_plan["created_by"] == "zero"
+
+    monkeypatch.setenv("AGENT_NAME", "vulcan")
+    approved_res = forge_mod.execute_decision(staged["decision_id"], db_path=db_path)
+    assert approved_res["ok"] is True
+    with forge_mod.get_db_connection(db_path) as conn:
+        approved_row = conn.execute(
+            "SELECT plan_json, origin_channel_id FROM forge_builds WHERE title = 'Staged Zero Spec' ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+    assert json.loads(approved_row["plan_json"])["created_by"] == "zero"
+    assert forge_mod._resolve_build_spec_author(approved_row) == "zero"
+
+
+def test_resolve_build_spec_author_explicit_and_legacy_fallback_ignores_vulcan_env(isolated_env, monkeypatch):
+    """_resolve_build_spec_author honors explicit fields and falls back via origin_channel_id even when AGENT_NAME=vulcan."""
+    db_path = isolated_env["db_path"]
+    monkeypatch.setenv("AGENT_NAME", "vulcan")
+
+    # Dict plans with explicit created_by / spec_author (case/whitespace normalized)
+    assert forge_mod._resolve_build_spec_author({"created_by": "  IVY ", "origin_channel_id": forge_mod.ZERO_OPS_CHANNEL_ID}) == "ivy"
+    assert forge_mod._resolve_build_spec_author({"spec_author": "Zero", "origin_channel_id": forge_mod.FORGE_CHANNEL_ID}) == "zero"
+    assert forge_mod._resolve_build_spec_author({"created_by": "invalid", "spec_author": "vulcan"}) == "vulcan"
+
+    # Legacy sqlite3.Row records (no created_by/spec_author in plan_json) must NOT attribute to Vulcan
+    with forge_mod.get_db_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO forge_builds (
+                id, title, objective, repo, tier, touches_core_bridge,
+                origin_channel_id, plan_json, status, created_at, updated_at
+            ) VALUES
+                ('fg-leg-ivy', 'Legacy Ivy', 'Obj', '/workspace', 2, 0, ?, '{}', 'running', 1000, 1000),
+                ('fg-leg-zero', 'Legacy Zero', 'Obj', '/workspace', 2, 0, ?, '{}', 'running', 1000, 1000),
+                ('fg-leg-vulcan', 'Legacy Vulcan', 'Obj', '/workspace', 2, 0, ?, 'not-valid-json', 'running', 1000, 1000)
+            """,
+            (forge_mod.BASEBALL_CHANNEL_ID, forge_mod.ZERO_CHAT_CHANNEL_ID, forge_mod.FORGE_CHANNEL_ID),
+        )
+        ivy_row = conn.execute("SELECT plan_json, origin_channel_id FROM forge_builds WHERE id = 'fg-leg-ivy'").fetchone()
+        zero_row = conn.execute("SELECT plan_json, origin_channel_id FROM forge_builds WHERE id = 'fg-leg-zero'").fetchone()
+        vulcan_row = conn.execute("SELECT plan_json, origin_channel_id FROM forge_builds WHERE id = 'fg-leg-vulcan'").fetchone()
+
+    assert forge_mod._resolve_build_spec_author(ivy_row) == "ivy"
+    assert forge_mod._resolve_build_spec_author(zero_row) == "zero"
+    assert forge_mod._resolve_build_spec_author(vulcan_row) == "vulcan"
+
+
+def test_resolve_agent_avatar_url_caches_handles_gif_and_falls_back(isolated_env, monkeypatch):
+    """_resolve_agent_avatar_url resolves & caches Zero/Ivy avatars via /users/{id} and falls back to Vulcan on errors."""
+    import tools.bridge_state as bridge_state
+
+    db_path = isolated_env["db_path"]
+    monkeypatch.setattr(forge_mod, "_VULCAN_AVATAR_URL_CACHE", {})
+    monkeypatch.setattr(forge_mod, "_AGENT_AVATAR_URL_CACHE", {})
+    monkeypatch.setattr(bridge_state, "ZERO_USER_ID", 1542285964213358633)
+    monkeypatch.setattr(bridge_state, "IVY_USER_ID", 1541205716948353074)
+    monkeypatch.setattr(
+        forge_mod,
+        "_resolve_vulcan_avatar_url",
+        lambda token, db_path=None, forge_channel_id=None: "https://cdn.discordapp.com/avatars/999/vulcan_fallback.png?size=128",
+    )
+
+    # Unmocked requests.get under pytest -> blocked, falls back cleanly without HTTP
+    assert (
+        forge_mod._resolve_agent_avatar_url("zero", "bot-tok-1", db_path=db_path)
+        == "https://cdn.discordapp.com/avatars/999/vulcan_fallback.png?size=128"
+    )
+
+    # Missing token skips /users/{id} and falls back to Vulcan
+    assert (
+        forge_mod._resolve_agent_avatar_url("ivy", None, db_path=db_path)
+        == "https://cdn.discordapp.com/avatars/999/vulcan_fallback.png?size=128"
+    )
+
+    # 'vulcan' delegates directly to _resolve_vulcan_avatar_url
+    assert (
+        forge_mod._resolve_agent_avatar_url("vulcan", "bot-tok-1", db_path=db_path)
+        == "https://cdn.discordapp.com/avatars/999/vulcan_fallback.png?size=128"
+    )
+
+    get_calls: list[str] = []
+    mode = {"zero": "ok_png", "ivy": "err_500"}
+
+    def fake_get(url: str, headers=None, timeout=10):
+        get_calls.append(url)
+        resp = MagicMock()
+        if url.endswith("/users/1542285964213358633"):
+            if mode["zero"] == "ok_png":
+                resp.status_code = 200
+                resp.json.return_value = {"id": "1542285964213358633", "avatar": "zero_hash_1"}
+            elif mode["zero"] == "no_avatar":
+                resp.status_code = 200
+                resp.json.return_value = {"id": "1542285964213358633", "avatar": None}
+            return resp
+        if url.endswith("/users/1541205716948353074"):
+            if mode["ivy"] == "err_500":
+                resp.status_code = 500
+                return resp
+            if mode["ivy"] == "exc":
+                raise RuntimeError("network timeout")
+            resp.status_code = 200
+            resp.json.return_value = {"id": "1541205716948353074", "avatar": "a_ivy_anim"}
+            return resp
+        resp.status_code = 404
+        return resp
+
+    monkeypatch.setattr(forge_mod.requests, "get", fake_get)
+
+    # Zero resolves and caches .png URL (second call hits cache with 0 extra HTTP requests)
+    z1 = forge_mod._resolve_agent_avatar_url("zero", "bot-tok-1", db_path=db_path)
+    z2 = forge_mod._resolve_agent_avatar_url("zero", "bot-tok-1", db_path=db_path)
+    assert z1 == "https://cdn.discordapp.com/avatars/1542285964213358633/zero_hash_1.png?size=128"
+    assert z2 == z1
+    assert get_calls == ["https://discord.com/api/v10/users/1542285964213358633"]
+
+    # Transient HTTP 500 & exception for Ivy are NOT cached, fall back to Vulcan, and recover on next 200 (.gif)
+    assert (
+        forge_mod._resolve_agent_avatar_url("ivy", "bot-tok-1", db_path=db_path)
+        == "https://cdn.discordapp.com/avatars/999/vulcan_fallback.png?size=128"
+    )
+    mode["ivy"] = "exc"
+    assert (
+        forge_mod._resolve_agent_avatar_url("ivy", "bot-tok-1", db_path=db_path)
+        == "https://cdn.discordapp.com/avatars/999/vulcan_fallback.png?size=128"
+    )
+    mode["ivy"] = "ok_gif"
+    i1 = forge_mod._resolve_agent_avatar_url("ivy", "bot-tok-1", db_path=db_path)
+    i2 = forge_mod._resolve_agent_avatar_url("ivy", "bot-tok-1", db_path=db_path)
+    assert i1 == "https://cdn.discordapp.com/avatars/1541205716948353074/a_ivy_anim.gif?size=128"
+    assert i2 == i1
+    assert len([u for u in get_calls if u.endswith("1541205716948353074")]) == 3
+
+    # HTTP 200 with avatar=None caches negative lookup and falls back to Vulcan without re-querying
+    mode["zero"] = "no_avatar"
+    assert (
+        forge_mod._resolve_agent_avatar_url("zero", "bot-tok-2", db_path=db_path)
+        == "https://cdn.discordapp.com/avatars/999/vulcan_fallback.png?size=128"
+    )
+    assert (
+        forge_mod._resolve_agent_avatar_url("zero", "bot-tok-2", db_path=db_path)
+        == "https://cdn.discordapp.com/avatars/999/vulcan_fallback.png?size=128"
+    )
+    assert len([u for u in get_calls if u.endswith("1542285964213358633")]) == 2
+
+
+def test_post_or_update_build_widget_renders_spec_author_avatar(isolated_env, monkeypatch):
+    """post_or_update_build_widget renders the spec author's avatar URL in the Components V2 header thumbnail."""
+    db_path = isolated_env["db_path"]
+    monkeypatch.setattr(forge_mod, "_VULCAN_AVATAR_URL_CACHE", {})
+    monkeypatch.setattr(forge_mod, "_AGENT_AVATAR_URL_CACHE", {})
+    monkeypatch.setattr(forge_mod, "_get_discord_token", lambda **kw: "fake-vulcan-token")
+    monkeypatch.setattr(forge_mod, "_get_vulcan_webhook", lambda **kw: None)
+
+    with forge_mod.get_db_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO forge_builds (
+                id, title, objective, repo, tier, touches_core_bridge,
+                origin_channel_id, plan_json, status, created_at, updated_at
+            ) VALUES ('fg-widget-ivy', 'Ivy Widget Build', 'Obj', '/workspace', 2, 0, ?, ?, 'running', 1000, 1000)
+            """,
+            (forge_mod.ZERO_CHAT_CHANNEL_ID, json.dumps({"created_by": "ivy"})),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_chunks (
+                id, build_id, chunk_index, title, target_files_json, instructions, status
+            ) VALUES ('fg-widget-ivy-c0', 'fg-widget-ivy', 0, 'Chunk 0', '["tools/forge.py"]', 'Do work', 'running')
+            """
+        )
+
+    posted_payloads: list[dict] = []
+    monkeypatch.setattr(
+        forge_mod,
+        "_resolve_agent_avatar_url",
+        lambda agent_key, token, **kw: f"https://cdn.discordapp.com/avatars/test/{agent_key}.png?size=128",
+    )
+    monkeypatch.setattr(
+        forge_mod,
+        "_post_forge_channel_message",
+        lambda payload, **kw: posted_payloads.append(payload) or 555666777,
+    )
+
+    msg_id = forge_mod.post_or_update_build_widget("fg-widget-ivy", db_path=db_path)
+    assert msg_id == 555666777
+    assert len(posted_payloads) == 1
+    header = posted_payloads[0]["components"][0]["components"][0]
+    assert header["type"] == 9
+    assert header["accessory"]["media"]["url"] == "https://cdn.discordapp.com/avatars/test/ivy.png?size=128"

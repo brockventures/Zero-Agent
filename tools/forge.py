@@ -433,6 +433,86 @@ def _get_current_agent_key() -> str:
     return "zero"
 
 
+_VALID_SPEC_AUTHORS = frozenset({"zero", "ivy", "vulcan"})
+
+
+def _normalize_spec_author(value: Any) -> Optional[str]:
+    """Normalize a build spec author identifier to 'zero', 'ivy', or 'vulcan' if valid."""
+    if not isinstance(value, str):
+        return None
+    norm = value.strip().lower()
+    return norm if norm in _VALID_SPEC_AUTHORS else None
+
+
+def _resolve_build_spec_author(plan_or_build: Any) -> str:
+    """Resolve the build spec author ('zero', 'ivy', or 'vulcan') from a plan dict or forge_builds row.
+
+    Respects explicit `created_by` / `spec_author` on the record or inside `plan_json`,
+    and falls back strictly via `origin_channel_id` (`BASEBALL_CHANNEL_ID` -> 'ivy',
+    `FORGE_CHANNEL_ID` -> 'vulcan', else 'zero') without consulting `_get_current_agent_key()`.
+    """
+    if isinstance(plan_or_build, dict):
+        record: dict[str, Any] = plan_or_build
+    elif isinstance(plan_or_build, sqlite3.Row) or hasattr(plan_or_build, "keys"):
+        try:
+            record = dict(plan_or_build)
+        except Exception:
+            record = {}
+    else:
+        record = {}
+
+    for key in ("created_by", "spec_author"):
+        author = _normalize_spec_author(record.get(key))
+        if author:
+            return author
+
+    parsed_plan: dict[str, Any] = {}
+    raw_plan_json = record.get("plan_json")
+    if isinstance(raw_plan_json, dict):
+        parsed_plan = raw_plan_json
+    elif isinstance(raw_plan_json, str) and raw_plan_json.strip():
+        try:
+            loaded = json.loads(raw_plan_json)
+            if isinstance(loaded, dict):
+                parsed_plan = loaded
+        except Exception:
+            parsed_plan = {}
+
+    for key in ("created_by", "spec_author"):
+        author = _normalize_spec_author(parsed_plan.get(key))
+        if author:
+            return author
+
+    raw_cid = record.get("origin_channel_id")
+    if raw_cid in (None, "", 0):
+        raw_cid = parsed_plan.get("origin_channel_id")
+    if raw_cid in (None, "", 0):
+        raw_cid = record.get("channel_id") or parsed_plan.get("channel_id")
+
+    try:
+        cid = int(str(raw_cid).strip()) if raw_cid is not None and str(raw_cid).strip() else None
+    except (TypeError, ValueError):
+        cid = None
+
+    if cid == BASEBALL_CHANNEL_ID:
+        return "ivy"
+    if cid == FORGE_CHANNEL_ID:
+        return "vulcan"
+    return "zero"
+
+
+def _resolve_enqueue_spec_author(plan: dict) -> str:
+    """Resolve `created_by` at enqueue/stage time: explicit field, else active agent, else origin channel."""
+    for key in ("created_by", "spec_author"):
+        author = _normalize_spec_author(plan.get(key))
+        if author:
+            return author
+    cur_agent = _normalize_spec_author(_get_current_agent_key())
+    if cur_agent:
+        return cur_agent
+    return _resolve_build_spec_author(plan)
+
+
 def _get_ancestor_pids() -> set[int]:
     """Return the set of ancestor PIDs up to PID 1 for the current process."""
     pids = set()
@@ -852,6 +932,23 @@ FORGE_V2_MAX_CONTENT_CHARS = 3800
 FORGE_V2_MAX_VISIBLE_CHUNKS = 8
 
 _VULCAN_AVATAR_URL_CACHE: dict[tuple[str, str, int], Optional[str]] = {}
+_AGENT_AVATAR_URL_CACHE: dict[tuple[str, int, str], Optional[str]] = {}
+
+
+def _get_agent_discord_user_id(agent_key: str) -> Optional[int]:
+    """Return the Discord bot user ID for 'zero' or 'ivy' via bridge_state with safe constant fallbacks."""
+    norm_key = str(agent_key or "").strip().lower()
+    if norm_key not in ("zero", "ivy"):
+        return None
+    try:
+        from tools.bridge_state import IVY_USER_ID as _IVY_UID, ZERO_USER_ID as _ZERO_UID
+    except ImportError:
+        try:
+            from bridge_state import IVY_USER_ID as _IVY_UID, ZERO_USER_ID as _ZERO_UID
+        except ImportError:
+            _ZERO_UID = int(os.getenv("DISCORD_ZERO_USER_ID", os.getenv("ZERO_USER_ID", "1542285964213358633")))
+            _IVY_UID = int(os.getenv("DISCORD_IVY_USER_ID", "1541205716948353074"))
+    return int(_ZERO_UID) if norm_key == "zero" else int(_IVY_UID)
 
 
 def _resolve_vulcan_avatar_url(
@@ -915,6 +1012,55 @@ def _resolve_vulcan_avatar_url(
     if saw_ok_without_avatar:
         _VULCAN_AVATAR_URL_CACHE[cache_key] = None
     return None
+
+
+def _resolve_agent_avatar_url(
+    agent_key: Optional[str],
+    token: Optional[str],
+    *,
+    db_path: Path | str = FORGE_DB_PATH,
+    forge_channel_id: int = FORGE_CHANNEL_ID,
+) -> Optional[str]:
+    """Resolve and cache a Discord CDN avatar URL for `agent_key` ('zero', 'ivy', or 'vulcan'), falling back to Vulcan."""
+    norm_key = _normalize_spec_author(agent_key) or "vulcan"
+    if norm_key == "vulcan":
+        return _resolve_vulcan_avatar_url(token, db_path=db_path, forge_channel_id=forge_channel_id)
+
+    user_id = _get_agent_discord_user_id(norm_key)
+    if not user_id or not token:
+        return _resolve_vulcan_avatar_url(token, db_path=db_path, forge_channel_id=forge_channel_id)
+
+    if _is_live_discord_blocked(requests.get):
+        return _resolve_vulcan_avatar_url(token, db_path=db_path, forge_channel_id=forge_channel_id)
+
+    tok_key = (token or "")[:16]
+    cache_key = (norm_key, int(user_id), tok_key)
+    if cache_key in _AGENT_AVATAR_URL_CACHE:
+        cached_url = _AGENT_AVATAR_URL_CACHE[cache_key]
+        if cached_url is not None:
+            return cached_url
+        return _resolve_vulcan_avatar_url(token, db_path=db_path, forge_channel_id=forge_channel_id)
+
+    try:
+        resp = requests.get(
+            f"https://discord.com/api/v10/users/{int(user_id)}",
+            headers={"Authorization": f"Bot {token}"},
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            uid = (data.get("id") if isinstance(data, dict) else None) or str(user_id)
+            av = data.get("avatar") if isinstance(data, dict) else None
+            if uid and av:
+                ext = "gif" if str(av).startswith("a_") else "png"
+                url = f"https://cdn.discordapp.com/avatars/{uid}/{av}.{ext}?size=128"
+                _AGENT_AVATAR_URL_CACHE[cache_key] = url
+                return url
+            _AGENT_AVATAR_URL_CACHE[cache_key] = None
+    except Exception:
+        pass
+
+    return _resolve_vulcan_avatar_url(token, db_path=db_path, forge_channel_id=forge_channel_id)
 
 
 def _sanitize_forge_payload(payload: dict) -> tuple[dict, bool]:
@@ -5414,12 +5560,21 @@ def post_or_update_build_widget(
         return None
 
     with get_db_connection(db_path) as conn:
-        row = conn.execute("SELECT forge_message_id FROM forge_builds WHERE id = ?", (build_id,)).fetchone()
+        row = conn.execute(
+            "SELECT forge_message_id, plan_json, origin_channel_id FROM forge_builds WHERE id = ?",
+            (build_id,),
+        ).fetchone()
         if not row:
             return None
         msg_id = row["forge_message_id"]
 
-    avatar_url = _resolve_vulcan_avatar_url(token, db_path=db_path, forge_channel_id=forge_channel_id)
+    spec_author = _resolve_build_spec_author(row)
+    avatar_url = _resolve_agent_avatar_url(
+        spec_author,
+        token,
+        db_path=db_path,
+        forge_channel_id=forge_channel_id,
+    )
     payload = render_build_widget_v2_payload(build_id, db_path=db_path, avatar_url=avatar_url)
 
     def _patch_with_legacy_fallback(target_msg_id: int) -> tuple[bool, int]:
@@ -7091,6 +7246,8 @@ def stage_plan_approval_decision(
     valid, reason = validate_forge_plan(plan)
     if not valid:
         raise ValueError(f"Invalid ForgePlan: {reason}")
+    if isinstance(plan, dict):
+        plan["created_by"] = _resolve_enqueue_spec_author(plan)
 
     if not allow_overlap and not plan.get("allow_overlap"):
         overlaps = check_target_file_overlap(plan, db_path=db_path)
@@ -7395,6 +7552,8 @@ def _enqueue_build_impl(
     valid, reason = validate_forge_plan(plan)
     if not valid:
         raise ValueError(f"Invalid ForgePlan: {reason}")
+    if isinstance(plan, dict):
+        plan["created_by"] = _resolve_enqueue_spec_author(plan)
 
     if check_approval_gate:
         needs_approval, gate_reasons = evaluate_plan_approval_gate(
