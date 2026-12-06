@@ -8,7 +8,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
@@ -16,17 +16,23 @@ worktree_root = str(Path(__file__).resolve().parent.parent)
 if worktree_root not in sys.path:
     sys.path.insert(0, worktree_root)
 
+import tools.bridge_checklist as bridge_checklist_mod
 from tools.bridge_checklist import (
     ACCENT_COLOR_ACTIVE,
     ACCENT_COLOR_DONE,
     ACCENT_COLOR_FAILED,
+    ACCENT_COLOR_INTERRUPTED,
     ACCENT_COLOR_MIGRATED,
     ACCENT_COLOR_PARTIAL,
-    MAX_RENDERED_STEPS,
+    ACCENT_COLOR_RETRY,
     MAX_V2_COMPONENTS,
+    MAX_V2_CONTENT_CHARS,
     ChecklistCardController,
+    ChecklistStep,
     ChecklistTracker,
+    _count_v2_components,
     build_checklist_layout_view,
+    build_interrupted_checklist_view,
     extract_update_steps_payload,
     format_step_duration,
     is_internal_silent_envelope,
@@ -467,48 +473,66 @@ class TestChecklistLayoutView(unittest.TestCase):
         self.assertEqual(len(seps_12), 2)
         self.assertLessEqual(view_12.total_children_count, MAX_V2_COMPONENTS)
 
-    def test_record_auto_step_and_explicit_override(self):
-        tracker = ChecklistTracker(turn_start_time=1000.0)
-        self.assertFalse(tracker.explicit_mode)
+    def test_v2_component_ceiling_drops_dividers_and_caps_steps(self):
+        tracker_8 = ChecklistTracker(turn_start_time=1000.0)
+        tracker_8.apply_steps([{"title": f"Step {i}", "status": "done"} for i in range(1, 9)], now=1005.0)
 
-        # Empty and generic labels ignored
-        self.assertFalse(tracker.record_auto_step("", now=1001.0))
-        self.assertFalse(tracker.record_auto_step("Processing...", now=1001.0))
-        self.assertFalse(tracker.record_auto_step("Drafting response...", now=1001.0))
-        self.assertEqual(tracker.steps, [])
-
-        # First real auto step strips trailing ellipsis and starts in_progress
-        self.assertTrue(tracker.record_auto_step("Reading: bridge_engine.py...", now=1002.0))
-        self.assertEqual(len(tracker.steps), 1)
-        self.assertEqual(tracker.steps[0].title, "Reading: bridge_engine.py")
-        self.assertEqual(tracker.steps[0].status, "in_progress")
-        self.assertEqual(tracker.steps[0].started_at, 1002.0)
-
-        # Duplicate casefolded active step ignored
-        self.assertFalse(tracker.record_auto_step("reading: bridge_engine.py…", now=1003.0))
-
-        # Next auto step completes prior in_progress step
-        self.assertTrue(tracker.record_auto_step("Searching: checklist...", now=1005.0))
-        self.assertEqual(tracker.steps[0].status, "done")
-        self.assertEqual(tracker.steps[0].completed_at, 1005.0)
-        self.assertEqual(tracker.steps[1].title, "Searching: checklist")
-        self.assertEqual(tracker.steps[1].status, "in_progress")
-
-        # Capping at MAX_RENDERED_STEPS coalesces/replaces last slot cleanly
-        for idx in range(3, MAX_RENDERED_STEPS + 4):
-            self.assertTrue(tracker.record_auto_step(f"Tool step {idx}...", now=1005.0 + idx))
-        self.assertEqual(len(tracker.steps), MAX_RENDERED_STEPS)
-        self.assertEqual(tracker.steps[-1].title, f"Tool step {MAX_RENDERED_STEPS + 3}")
-        self.assertEqual(tracker.steps[-1].status, "in_progress")
-
-        # Explicit apply_steps sets explicit_mode and blocks further auto steps
-        self.assertTrue(
-            tracker.apply_steps([{"title": "Explicit step", "status": "in_progress"}], now=1050.0)
+        # With default MAX_V2_COMPONENTS=40, 8 steps with avatar keep 9 separators (22 components)
+        full_view = build_checklist_layout_view(
+            tracker_8, "Eight Steps", now=1010.0, avatar_url="https://cdn.example.com/zero.png"
         )
-        self.assertTrue(tracker.explicit_mode)
-        self.assertEqual(len(tracker.steps), 1)
-        self.assertFalse(tracker.record_auto_step("Ignored auto step...", now=1051.0))
-        self.assertEqual(len(tracker.steps), 1)
+        self.assertEqual(_count_v2_components(full_view), 22)
+
+        # Tight cap (20): drops inter-step dividers first while keeping all 8 steps (16 components)
+        with patch.object(bridge_checklist_mod, "MAX_V2_COMPONENTS", 20):
+            no_div_view = build_checklist_layout_view(
+                tracker_8, "Eight Steps", now=1010.0, avatar_url="https://cdn.example.com/zero.png"
+            )
+        self.assertLessEqual(_count_v2_components(no_div_view), 20)
+        self.assertLessEqual(no_div_view.content_length(), MAX_V2_CONTENT_CHARS)
+        seps_no_div = [item for item in no_div_view.walk_children() if isinstance(item, discord.ui.Separator)]
+        self.assertEqual(len(seps_no_div), 2)
+        self.assertIn("Step 8", "\n".join(_extract_view_texts(no_div_view)))
+
+        # Even tighter cap (13): drops dividers AND reduces visible_steps with overflow notice
+        with patch.object(bridge_checklist_mod, "MAX_V2_COMPONENTS", 13):
+            capped_view = build_checklist_layout_view(
+                tracker_8, "Eight Steps", now=1010.0, avatar_url="https://cdn.example.com/zero.png"
+            )
+        self.assertLessEqual(_count_v2_components(capped_view), 13)
+        self.assertLessEqual(capped_view.content_length(), MAX_V2_CONTENT_CHARS)
+        capped_joined = "\n".join(_extract_view_texts(capped_view))
+        self.assertIn("… and ", capped_joined)
+
+    def test_dead_auto_step_code_removed(self):
+        self.assertFalse(hasattr(ChecklistTracker, "record_auto_step"))
+        self.assertFalse(hasattr(ChecklistCardController, "ingest_tool_action"))
+        self.assertFalse(hasattr(bridge_checklist_mod, "_clean_auto_step_label"))
+        self.assertFalse(hasattr(bridge_checklist_mod, "_IGNORED_AUTO_STEP_LABELS"))
+        ctrl = ChecklistCardController(title="Explicit Only")
+        self.assertFalse(hasattr(ctrl, "allow_auto_tool_steps"))
+
+    def test_build_interrupted_checklist_view(self):
+        view = build_interrupted_checklist_view(
+            "[System Time & Timezone]: 10:00 AM PT\n\nDeploy backup monitor",
+            reason="Host container restarted",
+            now=1700000123.0,
+            avatar_url="https://cdn.example.com/zero.png",
+        )
+        self.assertIsInstance(view, discord.ui.LayoutView)
+        self.assertIsNone(view.timeout)
+        self.assertLessEqual(_count_v2_components(view), MAX_V2_COMPONENTS)
+        self.assertLessEqual(view.content_length(), MAX_V2_CONTENT_CHARS)
+        container = next(c for c in view.children if isinstance(c, discord.ui.Container))
+        self.assertEqual(container.accent_color, ACCENT_COLOR_INTERRUPTED)
+        texts = "\n".join(_extract_view_texts(view))
+        self.assertNotIn("System Time", texts)
+        self.assertIn("Deploy Backup Monitor", texts)
+        self.assertIn("-# Interrupted", texts)
+        self.assertIn("⚠️ Host container restarted", texts)
+        self.assertIn("-# Interrupted <t:1700000123:t>", texts)
+        thumbs = [item for item in view.walk_children() if isinstance(item, discord.ui.Thumbnail)]
+        self.assertEqual(len(thumbs), 1)
 
 
 class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
@@ -675,94 +699,222 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         self.assertIs(ctrl.message, thread_msg)
         thread_target.send.assert_awaited_once()
 
-    async def test_auto_activation_thresholds_and_avatar_forwarding(self):
-        # Default allow_auto_tool_steps=False ignores raw tool actions completely
-        default_ctrl = ChecklistCardController(
-            title="Explicit Default Card",
-            turn_start_time=1000.0,
-            min_edit_interval=0.0,
-            avatar_url="https://cdn.example.com/avatar.png",
-        )
-        default_target = MagicMock()
-        default_target.reply = AsyncMock()
-        default_status = MagicMock()
-        default_status.delete = AsyncMock()
-        for idx, action in enumerate(
-            ("Reading: a.py...", "Searching: b...", "Running: pytest..."), start=1
-        ):
-            self.assertFalse(default_ctrl.ingest_tool_action(action, now=1000.0 + idx * 5))
-        self.assertEqual(default_ctrl.tracker.steps, [])
-        self.assertFalse(default_ctrl.should_render(now=1030.0))
-        self.assertEqual(
-            await default_ctrl.sync_card(default_target, status_msg=default_status, now=1030.0),
-            (False, False),
-        )
-        default_target.reply.assert_not_called()
-        default_status.delete.assert_not_called()
-
-        # Opt-in allow_auto_tool_steps=True preserves threshold gating and avatar forwarding
+    async def test_avatar_forwarding_on_explicit_steps_and_finalize(self):
         ctrl = ChecklistCardController(
-            title="Auto Trigger Card",
-            turn_start_time=1000.0,
+            title="Explicit Avatar Card",
+            turn_start_time=2000.0,
             min_edit_interval=0.0,
             avatar_url="https://cdn.example.com/avatar.png",
-            allow_auto_tool_steps=True,
         )
         target = MagicMock()
         card_msg = MagicMock()
         card_msg.edit = AsyncMock()
         target.reply = AsyncMock(return_value=card_msg)
-        status_msg = MagicMock()
-        status_msg.delete = AsyncMock()
 
-        # 1 auto step: below threshold -> does not render
-        self.assertTrue(ctrl.ingest_tool_action("Reading: config.py...", now=1001.0))
-        self.assertFalse(ctrl.should_render(now=1002.0))
-        self.assertEqual(await ctrl.sync_card(target, status_msg=status_msg, now=1002.0), (False, False))
+        # Does not render before explicit update_steps arrives
+        self.assertFalse(ctrl.should_render(now=2000.5))
+        self.assertEqual(await ctrl.sync_card(target, now=2000.5), (False, False))
         target.reply.assert_not_called()
 
-        # 2 auto steps at < 8s: still below threshold -> does not render
-        self.assertTrue(ctrl.ingest_tool_action("Searching: host...", now=1004.0))
-        self.assertFalse(ctrl.should_render(now=1005.0))
-        self.assertEqual(await ctrl.sync_card(target, status_msg=status_msg, now=1005.0), (False, False))
-        target.reply.assert_not_called()
-
-        # 2 auto steps at >= 8s: meets time-gated threshold -> renders with avatar!
-        self.assertTrue(ctrl.should_render(now=1008.0))
-        updated, consumed = await ctrl.sync_card(target, status_msg=status_msg, now=1008.0)
-        self.assertEqual((updated, consumed), (True, True))
-        target.reply.assert_awaited_once()
-        status_msg.delete.assert_awaited_once()
+        # Explicit update_steps renders immediately with avatar thumbnail
+        self.assertTrue(
+            ctrl.ingest_event(
+                self._make_step_event([{"title": "Verify build", "status": "in_progress"}]),
+                now=2001.0,
+            )
+        )
+        self.assertTrue(ctrl.should_render(now=2001.0))
+        self.assertEqual(await ctrl.sync_card(target, now=2001.0), (True, False))
         posted_view = target.reply.call_args.kwargs["view"]
         thumbs = [item for item in posted_view.walk_children() if isinstance(item, discord.ui.Thumbnail)]
         self.assertEqual(len(thumbs), 1)
         self.assertEqual(thumbs[0].media.url, "https://cdn.example.com/avatar.png")
 
-        # 3 auto steps triggers immediately regardless of elapsed time
-        ctrl3 = ChecklistCardController(
-            title="Fast 3-Step Card",
-            turn_start_time=2000.0,
-            min_edit_interval=0.0,
-            avatar_url="https://cdn.example.com/avatar.png",
-            allow_auto_tool_steps=True,
-        )
-        target3 = MagicMock()
-        card3 = MagicMock()
-        card3.edit = AsyncMock()
-        target3.reply = AsyncMock(return_value=card3)
-        ctrl3.ingest_tool_action("Reading: a.py...", now=2000.2)
-        ctrl3.ingest_tool_action("Editing: a.py...", now=2000.4)
-        self.assertFalse(ctrl3.should_render(now=2000.5))
-        ctrl3.ingest_tool_action("Running: pytest...", now=2000.6)
-        self.assertTrue(ctrl3.should_render(now=2000.6))
-        self.assertEqual(await ctrl3.sync_card(target3, now=2000.6), (True, False))
-        target3.reply.assert_awaited_once()
-
         # Finalize preserves avatar thumbnail on final edit
-        self.assertTrue(await ctrl3.finalize(now=2001.5))
-        final_view = card3.edit.call_args.kwargs["view"]
+        self.assertTrue(await ctrl.finalize(now=2002.5))
+        final_view = card_msg.edit.call_args.kwargs["view"]
         final_thumbs = [item for item in final_view.walk_children() if isinstance(item, discord.ui.Thumbnail)]
         self.assertEqual(len(final_thumbs), 1)
+
+    async def test_silent_envelope_suppression_survives_set_enabled(self):
+        silent_ctrl = ChecklistCardController(
+            prompt="[FORGE BUILD FAILURE ENVELOPE]\nSome stacktrace",
+            enabled=True,
+        )
+        self.assertTrue(silent_ctrl._suppressed_by_envelope)
+        self.assertFalse(silent_ctrl.enabled)
+        silent_ctrl.set_enabled(True)
+        self.assertFalse(silent_ctrl.enabled)
+
+        normal_ctrl = ChecklistCardController(prompt="Check nginx proxy", enabled=True)
+        self.assertFalse(normal_ctrl._suppressed_by_envelope)
+        self.assertTrue(normal_ctrl.enabled)
+        normal_ctrl.set_enabled(False)
+        self.assertFalse(normal_ctrl.enabled)
+        normal_ctrl.set_enabled(True)
+        self.assertTrue(normal_ctrl.enabled)
+
+    async def test_steering_handoff_adopted_sync_and_zero_step_finalize(self):
+        # Turn 1 posts a live card
+        turn1 = ChecklistCardController(
+            prompt="Audit nginx logs",
+            min_edit_interval=1.5,
+            turn_start_time=100.0,
+        )
+        turn1.ingest_event(
+            self._make_step_event(
+                [
+                    {"title": "Read access log", "status": "done"},
+                    {"title": "Check error patterns", "status": "in_progress"},
+                ]
+            ),
+            now=101.0,
+        )
+        target = MagicMock()
+        card_msg = MagicMock()
+        card_msg.edit = AsyncMock()
+        target.reply = AsyncMock(return_value=card_msg)
+        await turn1.sync_card(target, now=101.0)
+
+        # Mid-turn steer pauses spinners with 'Updating Plan' and returns (msg, steps)
+        msg, inherited_steps = await turn1.prepare_for_steering(now=102.0)
+        self.assertIs(msg, card_msg)
+        self.assertIsNone(turn1.message)
+        self.assertEqual(len(inherited_steps), 2)
+        steer_view = card_msg.edit.call_args.kwargs["view"]
+        steer_texts = "\n".join(_extract_view_texts(steer_view))
+        self.assertIn("-# Updating Plan", steer_texts)
+        self.assertIn("Updating plan with new instructions", steer_texts)
+        self.assertIn("⏸️ **Check error patterns**", steer_texts)
+
+        # prepare_for_steering when no message was posted returns (None, steps)
+        no_msg_ctrl = ChecklistCardController(prompt="No card yet")
+        self.assertEqual(await no_msg_ctrl.prepare_for_steering(), (None, []))
+
+        # Turn 2 adopts (msg, inherited_steps): first sync bypasses throttle and updates title + steps in-place
+        turn2 = ChecklistCardController(
+            prompt="Verify DNS failover rules",
+            min_edit_interval=10.0,
+            turn_start_time=102.5,
+            message=msg,
+            inherited_steps=inherited_steps,
+        )
+        status_msg = MagicMock()
+        status_msg.delete = AsyncMock()
+        turn2.ingest_event(
+            self._make_step_event([{"title": "Inspect CoreDNS config", "status": "in_progress"}]),
+            now=102.6,
+        )
+        updated, consumed = await turn2.sync_card(target, status_msg=status_msg, now=102.6)
+        self.assertEqual((updated, consumed), (True, True))
+        target.reply.assert_awaited_once()  # Still only the original reply; no duplicate card!
+        status_msg.delete.assert_awaited_once()
+        adopted_view = card_msg.edit.call_args.kwargs["view"]
+        adopted_texts = "\n".join(_extract_view_texts(adopted_view))
+        self.assertIn("Verify DNS Failover Rules", adopted_texts)
+        self.assertIn("Inspect CoreDNS config", adopted_texts)
+        self.assertNotIn("Updating Plan", adopted_texts)
+
+        # Case A: Adopted message finalized with ZERO new steps uses inherited_steps cleanly
+        card_msg_a = MagicMock()
+        card_msg_a.edit = AsyncMock()
+        turn_zero_with_inherited = ChecklistCardController(
+            prompt="Quick follow-up question",
+            turn_start_time=200.0,
+            message=card_msg_a,
+            inherited_steps=[
+                ChecklistStep(title="Read access log", status="done", started_at=190.0, completed_at=195.0),
+                ChecklistStep(title="Check error patterns", status="in_progress", started_at=195.0),
+            ],
+        )
+        self.assertTrue(await turn_zero_with_inherited.finalize(now=205.0))
+        final_a_view = card_msg_a.edit.call_args.kwargs["view"]
+        final_a_container = next(c for c in final_a_view.children if isinstance(c, discord.ui.Container))
+        self.assertEqual(final_a_container.accent_color, ACCENT_COLOR_DONE)
+        final_a_texts = "\n".join(_extract_view_texts(final_a_view))
+        self.assertIn("-# Completed · 2 of 2 completed", final_a_texts)
+        self.assertIn("✅ Check error patterns", final_a_texts)
+        self.assertNotIn("Updating Plan", final_a_texts)
+
+        # Case B: Adopted message finalized with ZERO new steps and NO inherited steps renders clean Completed
+        card_msg_b = MagicMock()
+        card_msg_b.edit = AsyncMock()
+        turn_zero_empty = ChecklistCardController(
+            prompt="Quick follow-up question",
+            turn_start_time=300.0,
+            message=card_msg_b,
+            inherited_steps=None,
+        )
+        self.assertTrue(await turn_zero_empty.finalize(now=310.0))
+        final_b_view = card_msg_b.edit.call_args.kwargs["view"]
+        final_b_container = next(c for c in final_b_view.children if isinstance(c, discord.ui.Container))
+        self.assertEqual(final_b_container.accent_color, ACCENT_COLOR_DONE)
+        final_b_texts = "\n".join(_extract_view_texts(final_b_view))
+        self.assertIn("-# Completed", final_b_texts)
+        self.assertNotIn("0 of 0 completed", final_b_texts)
+        self.assertNotIn("Waiting for steps", final_b_texts)
+        self.assertIn("-# Task completed.", final_b_texts)
+        self.assertIn("-# Finished <t:310:t> · Duration 10s", final_b_texts)
+
+        # Double steering before new steps arrive preserves inherited_steps
+        card_msg_c = MagicMock()
+        card_msg_c.edit = AsyncMock()
+        turn_double = ChecklistCardController(
+            prompt="Steer 2",
+            turn_start_time=400.0,
+            message=card_msg_c,
+            inherited_steps=[ChecklistStep(title="Original step", status="in_progress", started_at=395.0)],
+        )
+        re_msg, re_steps = await turn_double.prepare_for_steering(now=401.0)
+        self.assertIs(re_msg, card_msg_c)
+        self.assertEqual([s.title for s in re_steps], ["Original step"])
+
+    async def test_prepare_for_retry_and_in_place_reuse(self):
+        ctrl = ChecklistCardController(
+            prompt="Run integration checks",
+            min_edit_interval=0.0,
+            turn_start_time=100.0,
+        )
+        self.assertIsNone(await ctrl.prepare_for_retry())
+
+        target = MagicMock()
+        card_msg = MagicMock()
+        card_msg.edit = AsyncMock()
+        target.reply = AsyncMock(return_value=card_msg)
+        ctrl.ingest_event(
+            self._make_step_event([{"title": "Fetch upstream data", "status": "in_progress"}]),
+            now=101.0,
+        )
+        await ctrl.sync_card(target, now=101.0)
+
+        retry_msg = await ctrl.prepare_for_retry(reason="Upstream stream interruption", now=105.0)
+        self.assertIs(retry_msg, card_msg)
+        self.assertIsNone(ctrl.message)
+        retry_view = card_msg.edit.call_args.kwargs["view"]
+        retry_container = next(c for c in retry_view.children if isinstance(c, discord.ui.Container))
+        self.assertEqual(retry_container.accent_color, ACCENT_COLOR_RETRY)
+        retry_texts = "\n".join(_extract_view_texts(retry_view))
+        self.assertIn("-# Retrying", retry_texts)
+        self.assertIn("-# Upstream stream interruption", retry_texts)
+        self.assertIn("⏸️ **Fetch upstream data**", retry_texts)
+
+        # Retry attempt adopts the same message and completes cleanly in-place
+        retry_ctrl = ChecklistCardController(
+            prompt="Run integration checks",
+            min_edit_interval=5.0,
+            turn_start_time=105.0,
+            message=retry_msg,
+        )
+        retry_ctrl.ingest_event(
+            self._make_step_event([{"title": "Fetch upstream data", "status": "done"}]),
+            now=106.0,
+        )
+        self.assertEqual(await retry_ctrl.sync_card(target, now=106.0), (True, False))
+        self.assertTrue(await retry_ctrl.finalize(now=107.0))
+        target.reply.assert_awaited_once()
+        final_view = card_msg.edit.call_args.kwargs["view"]
+        final_container = next(c for c in final_view.children if isinstance(c, discord.ui.Container))
+        self.assertEqual(final_container.accent_color, ACCENT_COLOR_DONE)
 
     async def test_internal_silent_envelope_and_title_sanitization(self):
         self.assertTrue(is_internal_silent_envelope("[FORGE BUILD FAILURE ENVELOPE — id]"))
@@ -846,9 +998,9 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         )
         compacted_title = sanitize_checklist_title(prompt=compacted_prompt)
         self.assertNotIn("Polish Ivy", compacted_title)
-        self.assertEqual(compacted_title, "Queue Auto Reload Card Upgrade")
+        self.assertEqual(compacted_title, "Queue Auto-Reload Card Upgrade")
         # Passing the compacted prompt as `title` with prompt=None also triggers sanitization
-        self.assertEqual(sanitize_checklist_title(compacted_prompt), "Queue Auto Reload Card Upgrade")
+        self.assertEqual(sanitize_checklist_title(compacted_prompt), "Queue Auto-Reload Card Upgrade")
 
         # Post-compaction FORGE completion envelope still extracts the NEW build title
         post_compaction_forge = sanitize_checklist_title(
@@ -882,9 +1034,9 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Old compacted", steering_title)
         self.assertNotIn("Audit", steering_title)
         self.assertNotIn("CRITICAL INSTRUCTIONS", steering_title)
-        self.assertEqual(steering_title, "Verify Dns Failover Rules")
+        self.assertEqual(steering_title, "Verify DNS Failover Rules")
         # Passing the mid-turn steering prompt as `title` with prompt=None also sanitizes cleanly
-        self.assertEqual(sanitize_checklist_title(steering_prompt), "Verify Dns Failover Rules")
+        self.assertEqual(sanitize_checklist_title(steering_prompt), "Verify DNS Failover Rules")
 
         # Normal prompt after a compacted mid-turn steering block uses [CURRENT USER PROMPT]:
         post_steering_normal = sanitize_checklist_title(
@@ -899,7 +1051,60 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
                 "Check UPS battery status"
             )
         )
-        self.assertEqual(post_steering_normal, "Ups Battery Status Check")
+        self.assertEqual(post_steering_normal, "Check UPS Battery Status")
+
+        # Ivy upstream escalation + proxy header + mentions + unseen messages + active memory stripped cleanly
+        ivy_escalation_prompt = (
+            "[System Time & Timezone]: Current time is Sunday, Dec 6, 2026 10:00 AM PT.\n\n"
+            "[GIF Cadence Tracker (Channel: 1544953279664889888)]: 2 message(s) since last reaction GIF.\n\n"
+            "[ACTIVE MEMORY CONTEXT]:\n"
+            "• **[Memory Entry](file:///tmp/mem.md)**: Prior context note.\n\n"
+            "--- UNSEEN CHANNEL MESSAGES SINCE LAST TURN (#zero-ops, 1 messages, PT timezone) ---\n"
+            "[09:58] Ryan: earlier chat\n"
+            "--- END UNSEEN CHANNEL MESSAGES ---\n\n"
+            "[UPSTREAM INFRASTRUCTURE ESCALATION FROM IVY (discord-ivy-agent) IN #zero-ops]:\n"
+            "Ivy has escalated a shared /opt/zero read-only file bug, hook issue, or host-level blocker. "
+            "Verify the root cause, apply and test the fix in /workspace, commit & push to main (which updates /opt/zero live inside Ivy's container), and report the resolution concisely.\n\n"
+            "📡 **[Ivy Escalation from #baseball]:**\n"
+            "<@123456789012345678> Please fix stale cron lock in <#987654321098765432>"
+        )
+        ivy_title = sanitize_checklist_title(prompt=ivy_escalation_prompt)
+        self.assertNotIn("UPSTREAM", ivy_title.upper())
+        self.assertNotIn("Ivy", ivy_title)
+        self.assertNotIn("UNSEEN", ivy_title)
+        self.assertNotIn("ACTIVE MEMORY", ivy_title)
+        self.assertNotIn("123456789012345678", ivy_title)
+        self.assertNotIn("987654321098765432", ivy_title)
+        self.assertIn("Fix Stale Cron Lock", ivy_title)
+        self.assertEqual(sanitize_checklist_title(ivy_escalation_prompt), ivy_title)
+
+        # Nested [USER MID-TURN STEERING UPDATE] with inner unseen block extracts latest directive
+        nested_steering_prompt = (
+            "[USER MID-TURN STEERING UPDATE]\n"
+            "[ORIGINAL IN-FLIGHT TASK BEING EXECUTED]:\n"
+            '"[USER MID-TURN STEERING UPDATE]\n'
+            "[ORIGINAL IN-FLIGHT TASK BEING EXECUTED]:\n"
+            '\"Old initial prompt\"\n'
+            "[NEW DIRECTIVE RECEIVED MID-TURN]:\n"
+            '\"First steering update\"\n'
+            "CRITICAL INSTRUCTIONS FOR REVISED TURN:\n"
+            '1. Old rule."\n\n'
+            "[NEW DIRECTIVE RECEIVED MID-TURN]:\n"
+            '"--- UNSEEN CHANNEL MESSAGES SINCE LAST TURN (#zero-chat, 1 messages, PT timezone) ---\n'
+            "[10:01] Ryan: ignore me\n"
+            "--- END UNSEEN CHANNEL MESSAGES ---\n"
+            "[System Time & Timezone]: Current time is 10:02 AM PT.\n"
+            '<@!111222333444555666> Check <@&777888999000111222> Plex container logs"\n\n'
+            "CRITICAL INSTRUCTIONS FOR REVISED TURN:\n"
+            "1. Absorb the new directive immediately.\n"
+        )
+        nested_title = sanitize_checklist_title(prompt=nested_steering_prompt)
+        self.assertNotIn("First steering", nested_title)
+        self.assertNotIn("UNSEEN", nested_title)
+        self.assertNotIn("System Time", nested_title)
+        self.assertNotIn("111222333444555666", nested_title)
+        self.assertNotIn("777888999000111222", nested_title)
+        self.assertIn("Plex Container Logs", nested_title)
 
     async def test_explicit_mode_signature_ignores_changing_current_action(self):
         ctrl = ChecklistCardController(

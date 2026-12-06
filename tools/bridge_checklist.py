@@ -34,20 +34,13 @@ ACCENT_COLOR_DONE: int = 0x73DACA
 ACCENT_COLOR_PARTIAL: int = 0xE0AF68
 ACCENT_COLOR_FAILED: int = 0xF7768E
 ACCENT_COLOR_MIGRATED: int = 0x9AA5CE
+ACCENT_COLOR_RETRY: int = 0xE0AF68
+ACCENT_COLOR_INTERRUPTED: int = 0xF7768E
 
 MAX_RENDERED_STEPS: int = 12
 MAX_V2_COMPONENTS: int = 40
 MAX_V2_CONTENT_CHARS: int = 3800
 MAX_STEP_DIVIDERS_THRESHOLD: int = 8
-
-_IGNORED_AUTO_STEP_LABELS: frozenset[str] = frozenset(
-    {
-        "processing",
-        "drafting response",
-        "finalizing output",
-        "updating task checklist",
-    }
-)
 
 _INTERNAL_ENVELOPE_PREFIXES: tuple[str, ...] = (
     "[FORGE",
@@ -60,9 +53,18 @@ _INTERNAL_ENVELOPE_PREFIXES: tuple[str, ...] = (
     "[ZERO VAULT",
     "[SYSTEM REBOOT",
     "[PREVIOUS SESSION CARRY-FORWARD",
+    "[CURRENT USER PROMPT]",
     "[USER MID-TURN STEERING UPDATE]",
+    "[MID-TURN GROUP CONVERSATION UPDATE]",
     "[ORIGINAL IN-FLIGHT TASK",
     "[NEW DIRECTIVE RECEIVED MID-TURN]",
+    "[UPSTREAM INFRASTRUCTURE ESCALATION",
+    "[CRAB CAVERN MULTI-AGENT",
+    "[INBOUND MESSAGE",
+    "--- UNSEEN CHANNEL MESSAGES",
+    "--- END UNSEEN CHANNEL MESSAGES",
+    "📡 **[Ivy Escalation",
+    "**[Ivy Escalation",
 )
 
 _SILENT_ENVELOPE_MARKERS: tuple[str, ...] = (
@@ -83,6 +85,36 @@ def _has_internal_envelope_marker(text: str) -> bool:
     return any(prefix.casefold() in folded for prefix in _INTERNAL_ENVELOPE_PREFIXES)
 
 
+_UNSEEN_MESSAGES_BLOCK_RE = re.compile(
+    r"---\s*UNSEEN CHANNEL MESSAGES\b.*?---\s*END UNSEEN CHANNEL MESSAGES\s*---",
+    re.DOTALL | re.IGNORECASE,
+)
+_IVY_UPSTREAM_ESCALATION_RE = re.compile(
+    r"\[UPSTREAM INFRASTRUCTURE ESCALATION[^\]]*\]:?(?:[ \t]*\n+[ \t]*Ivy has escalated[^\n]*)?",
+    re.IGNORECASE,
+)
+_IVY_PROXY_ESCALATION_RE = re.compile(
+    r"(?:📡[ \t]*)?\*\*\[Ivy Escalation[^\]]*\]:?\*\*",
+    re.IGNORECASE,
+)
+_WRAPPER_SECTION_BLOCK_RE = re.compile(
+    r"(?m)^\[(?:System Time|GIF Cadence|Bridge Execution|ACTIVE MEMORY|PREVIOUS SESSION CARRY-FORWARD|ZERO VAULT|DISCORD MESSAGE|RECENT DISCORD|SYSTEM REBOOT)[^\]]*\]:?[^\n]*(?:\n[ \t]*(?:[•\-\*]|[ \t]{2,})[^\n]*)*",
+    re.IGNORECASE,
+)
+_DISCORD_MENTION_RE = re.compile(r"<(?:@!?|#|@&)\d+>")
+
+
+def _strip_internal_wrapper_blocks(text: str) -> str:
+    """Remove known bridge metadata wrappers from a prompt slice."""
+    cleaned = _IVY_UPSTREAM_ESCALATION_RE.sub("", text)
+    cleaned = _IVY_PROXY_ESCALATION_RE.sub("", cleaned)
+    cleaned = _WRAPPER_SECTION_BLOCK_RE.sub("", cleaned)
+    crit_idx = cleaned.find("CRITICAL INSTRUCTIONS FOR REVISED TURN:")
+    if crit_idx != -1:
+        cleaned = cleaned[:crit_idx]
+    return cleaned.strip()
+
+
 def sanitize_checklist_title(title: str | None = None, *, prompt: str | None = None) -> str:
     """Resolve a clean human-readable card title, stripping internal system/FORGE headers."""
     if isinstance(title, str):
@@ -98,11 +130,20 @@ def sanitize_checklist_title(title: str | None = None, *, prompt: str | None = N
     if not source:
         return "Active Task"
 
+    # Remove unseen-message blocks before slicing steering/prompt markers so nested
+    # unseen blocks inside a steered directive cannot shadow the latest directive.
+    source = _UNSEEN_MESSAGES_BLOCK_RE.sub("", source).strip()
+    if not source:
+        return "Active Task"
+
     steering_matches = list(
         re.finditer(r"\[NEW DIRECTIVE RECEIVED MID-TURN\]:", source)
     )
     marker_matches = list(
-        re.finditer(r"(?:\[CURRENT USER PROMPT\]:|--- END [^\r\n]*?---)", source)
+        re.finditer(
+            r"(?:\[CURRENT USER PROMPT\]:|--- END [^\r\n]*?---|\[INBOUND MESSAGE[^\]]*\]:)",
+            source,
+        )
     )
     if steering_matches and (
         not marker_matches or steering_matches[-1].start() > marker_matches[-1].start()
@@ -125,6 +166,10 @@ def sanitize_checklist_title(title: str | None = None, *, prompt: str | None = N
         if build_title:
             return build_title
 
+    source = _strip_internal_wrapper_blocks(source)
+    if not source:
+        return "Active Task"
+
     lines = source.splitlines()
     idx = 0
     in_header_block = False
@@ -143,6 +188,7 @@ def sanitize_checklist_title(title: str | None = None, *, prompt: str | None = N
         break
 
     cleaned = "\n".join(lines[idx:]).strip()
+    cleaned = _DISCORD_MENTION_RE.sub(" ", cleaned).strip()
     if not cleaned:
         return "Active Task"
     return generate_concise_thread_title(cleaned) or "Active Task"
@@ -178,21 +224,6 @@ def _normalize_http_url(url: Any) -> str | None:
     if cleaned.startswith(("https://", "http://")):
         return cleaned
     return None
-
-
-def _clean_auto_step_label(label: Any) -> str:
-    """Normalize an implicit tool-call action label; return '' for empty/generic labels."""
-    if not isinstance(label, str):
-        return ""
-    cleaned = " ".join(label.split())
-    while cleaned.endswith(("...", "…")):
-        if cleaned.endswith("..."):
-            cleaned = cleaned[:-3].strip()
-        else:
-            cleaned = cleaned[:-1].strip()
-    if not cleaned or cleaned.casefold() in _IGNORED_AUTO_STEP_LABELS:
-        return ""
-    return cleaned
 
 
 def _normalize_status(raw_status: Any) -> str:
@@ -335,42 +366,6 @@ class ChecklistTracker:
             return False
 
         self.steps = parsed
-        return True
-
-    def record_auto_step(self, label: str, now: float | None = None) -> bool:
-        """Record an implicit tool-call step when explicit `update_steps` has not been used."""
-        if self.finalized or self.explicit_mode:
-            return False
-
-        clean_label = _clean_auto_step_label(label)
-        if not clean_label:
-            return False
-
-        if (
-            self.steps
-            and self.steps[-1].status == "in_progress"
-            and self.steps[-1].title.casefold() == clean_label.casefold()
-        ):
-            return False
-
-        ts = float(now) if now is not None else time.time()
-        for existing in self.steps:
-            if existing.status == "in_progress":
-                existing.status = "done"
-                if existing.started_at is None:
-                    existing.started_at = ts
-                existing.completed_at = ts
-
-        new_step = ChecklistStep(
-            title=clean_label,
-            status="in_progress",
-            started_at=ts,
-            completed_at=None,
-        )
-        if len(self.steps) >= MAX_RENDERED_STEPS:
-            self.steps[-1] = new_step
-        else:
-            self.steps.append(new_step)
         return True
 
     def finalize(
@@ -589,6 +584,29 @@ def _format_step_line(
     return f"○ {title}"
 
 
+def _count_v2_components(view: discord.ui.LayoutView) -> int:
+    """Count total Components V2 items recursively inside a LayoutView."""
+    total = getattr(view, "total_children_count", None)
+    if isinstance(total, int):
+        return total
+    return sum(1 for _ in view.walk_children())
+
+
+def _clone_steps(steps: list[ChecklistStep] | None) -> list[ChecklistStep]:
+    """Return shallow copies of ChecklistStep entries so trackers do not alias."""
+    if not steps:
+        return []
+    return [
+        ChecklistStep(
+            title=s.title,
+            status=s.status,
+            started_at=s.started_at,
+            completed_at=s.completed_at,
+        )
+        for s in steps
+    ]
+
+
 def build_checklist_layout_view(
     tracker: ChecklistTracker,
     title: str,
@@ -609,13 +627,19 @@ def build_checklist_layout_view(
     )
     valid_avatar_url = _normalize_http_url(avatar_url)
 
-    def _assemble_view(title_max: int, action_max: int, step_max: int) -> discord.ui.LayoutView:
+    def _assemble_view(
+        title_max: int,
+        action_max: int,
+        step_max: int,
+        max_steps: int,
+        allow_dividers: bool,
+    ) -> discord.ui.LayoutView:
         safe_title = _truncate_text(title or "General Task Execution", title_max)
         safe_action = _truncate_text(current_action, action_max) if current_action else ""
 
         header_status = (
             f"-# {state_label}"
-            if tracker.total_count == 1
+            if tracker.total_count <= 1
             else f"-# {state_label} · {tracker.done_count} of {tracker.total_count} completed"
         )
         header_lines = [
@@ -644,11 +668,25 @@ def build_checklist_layout_view(
             discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small),
         ]
 
-        visible_steps = tracker.steps[:MAX_RENDERED_STEPS]
-        if not visible_steps:
-            children.append(discord.ui.TextDisplay(content="-# Waiting for steps..."))
+        visible_steps = tracker.steps[:max_steps] if max_steps > 0 else []
+        if not tracker.steps:
+            if tracker.finalized:
+                summary_line = (
+                    "-# Task failed."
+                    if tracker.final_state == "failed"
+                    else (
+                        "-# Task timed out."
+                        if tracker.final_state == "timed_out"
+                        else "-# Task completed."
+                    )
+                )
+                children.append(discord.ui.TextDisplay(content=summary_line))
+            else:
+                children.append(discord.ui.TextDisplay(content="-# Waiting for steps..."))
         else:
-            include_step_dividers = 1 < len(visible_steps) <= MAX_STEP_DIVIDERS_THRESHOLD
+            include_step_dividers = (
+                allow_dividers and 1 < len(visible_steps) <= MAX_STEP_DIVIDERS_THRESHOLD
+            )
             for idx, step in enumerate(visible_steps):
                 children.append(
                     discord.ui.TextDisplay(
@@ -696,20 +734,68 @@ def build_checklist_layout_view(
         view.add_item(container)
         return view
 
-    for title_max, action_max, step_max in (
-        (120, 120, 180),
-        (90, 90, 110),
-        (60, 60, 50),
-    ):
-        view = _assemble_view(title_max, action_max, step_max)
-        if view.content_length() <= MAX_V2_CONTENT_CHARS:
+    def _fits_v2_limits(candidate: discord.ui.LayoutView) -> bool:
+        return (
+            candidate.content_length() <= MAX_V2_CONTENT_CHARS
+            and _count_v2_components(candidate) <= MAX_V2_COMPONENTS
+        )
+
+    step_cap = min(MAX_RENDERED_STEPS, len(tracker.steps)) if tracker.steps else 0
+    budgets = ((120, 120, 180), (90, 90, 110), (60, 60, 50), (40, 40, 30))
+
+    for title_max, action_max, step_max in budgets:
+        view = _assemble_view(title_max, action_max, step_max, step_cap, allow_dividers=True)
+        if _fits_v2_limits(view):
             return view
 
-    return _assemble_view(40, 40, 30)
+    for max_steps in range(step_cap, -1, -1):
+        for title_max, action_max, step_max in budgets:
+            view = _assemble_view(title_max, action_max, step_max, max_steps, allow_dividers=False)
+            if _fits_v2_limits(view):
+                return view
+
+    return _assemble_view(40, 40, 30, 0, allow_dividers=False)
+
+
+def build_interrupted_checklist_view(
+    title: str,
+    reason: str = "Interrupted by restart",
+    now: float | None = None,
+    avatar_url: str | None = None,
+) -> discord.ui.LayoutView:
+    """Build a standalone Components V2 LayoutView marking an active checklist card as interrupted."""
+    ts = float(now) if now is not None else time.time()
+    clean_title = sanitize_checklist_title(title) if title else "Active Task"
+    safe_title = _truncate_text(clean_title or "Active Task", 120)
+    safe_reason = _truncate_text(reason or "Interrupted by restart", 180)
+    valid_avatar_url = _normalize_http_url(avatar_url)
+
+    header_display = discord.ui.TextDisplay(content=f"## {safe_title}\n-# Interrupted")
+    header_item: discord.ui.Item[Any]
+    if valid_avatar_url is not None:
+        header_item = discord.ui.Section(
+            header_display,
+            accessory=discord.ui.Thumbnail(media=valid_avatar_url),
+        )
+    else:
+        header_item = header_display
+
+    epoch = int(ts)
+    children: list[discord.ui.Item[Any]] = [
+        header_item,
+        discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small),
+        discord.ui.TextDisplay(content=f"⚠️ {safe_reason}"),
+        discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small),
+        discord.ui.TextDisplay(content=f"-# Interrupted <t:{epoch}:t>"),
+    ]
+    container = discord.ui.Container(*children, accent_color=ACCENT_COLOR_INTERRUPTED)
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(container)
+    return view
 
 
 class ChecklistCardController:
-    """Async lifecycle manager for posting, throttling, migrating, and finalizing a V2 checklist card."""
+    """Async lifecycle manager for posting, throttling, migrating, steering, and finalizing a V2 checklist card."""
 
     def __init__(
         self,
@@ -721,28 +807,26 @@ class ChecklistCardController:
         turn_start_time: float | None = None,
         tracker: ChecklistTracker | None = None,
         message: Any | None = None,
+        inherited_steps: list[ChecklistStep] | None = None,
         avatar_url: str | None = None,
-        allow_auto_tool_steps: bool = False,
-        auto_activate_min_steps: int = 3,
-        auto_activate_min_seconds: float = 8.0,
-        auto_activate_min_steps_with_time: int = 2,
     ) -> None:
         self.title: str = sanitize_checklist_title(title, prompt=prompt)
-        self.enabled: bool = bool(enabled) and not is_internal_silent_envelope(prompt)
-        self.allow_auto_tool_steps: bool = bool(allow_auto_tool_steps)
+        self._suppressed_by_envelope: bool = is_internal_silent_envelope(prompt)
+        self.enabled: bool = bool(enabled) and not self._suppressed_by_envelope
         self.min_edit_interval: float = max(0.0, float(min_edit_interval))
         self.tracker: ChecklistTracker = (
             tracker if tracker is not None else ChecklistTracker(turn_start_time=turn_start_time)
         )
         self.message: Any | None = message
+        self._inherited_steps: list[ChecklistStep] = _clone_steps(inherited_steps)
+        self._needs_adopted_sync: bool = message is not None
         self.avatar_url: str | None = _normalize_http_url(avatar_url)
-        self.auto_activate_min_steps: int = max(1, int(auto_activate_min_steps))
-        self.auto_activate_min_seconds: float = max(0.0, float(auto_activate_min_seconds))
-        self.auto_activate_min_steps_with_time: int = max(
-            1, int(auto_activate_min_steps_with_time)
-        )
         self.last_edit_time: float = 0.0
         self._last_rendered_sig: tuple[Any, ...] | None = None
+
+    def set_enabled(self, enabled: bool) -> None:
+        """Update controller enablement while preserving silent-envelope suppression."""
+        self.enabled = bool(enabled) and not self._suppressed_by_envelope
 
     def _current_signature(self, current_action: str) -> tuple[Any, ...]:
         normalized_action = (
@@ -751,6 +835,7 @@ class ChecklistCardController:
             else (current_action.strip() if current_action else "")
         )
         return (
+            self.title,
             tuple((s.title, s.status) for s in self.tracker.steps),
             normalized_action,
             self.tracker.finalized,
@@ -766,28 +851,9 @@ class ChecklistCardController:
             return False
         return self.tracker.apply_steps(steps, now=now)
 
-    def ingest_tool_action(self, action_label: str, now: float | None = None) -> bool:
-        """Record an implicit tool-call step when opted in and explicit `update_steps` is unused."""
-        if not self.enabled or not self.allow_auto_tool_steps or self.tracker.explicit_mode:
-            return False
-        return self.tracker.record_auto_step(action_label, now=now)
-
     def should_render(self, now: float | None = None) -> bool:
-        """Return True when the checklist card meets explicit or opted-in auto-render gates."""
-        if not self.enabled or not self.tracker.steps:
-            return False
-        if self.tracker.explicit_mode or self.message is not None:
-            return True
-        if not self.allow_auto_tool_steps:
-            return False
-        ts = float(now) if now is not None else time.time()
-        step_count = len(self.tracker.steps)
-        if step_count >= self.auto_activate_min_steps:
-            return True
-        return (
-            step_count >= self.auto_activate_min_steps_with_time
-            and (ts - self.tracker.turn_start_time) >= self.auto_activate_min_seconds
-        )
+        """Return True when the checklist card is enabled and has explicit steps to render."""
+        return bool(self.enabled and self.tracker.steps)
 
     async def _send_initial_card(
         self, target: Any, view: discord.ui.LayoutView
@@ -850,11 +916,12 @@ class ChecklistCardController:
 
             return True, consumed_status_msg
 
-        if not force and (ts - self.last_edit_time) < self.min_edit_interval:
+        bypass_throttle = force or self._needs_adopted_sync
+        if not bypass_throttle and (ts - self.last_edit_time) < self.min_edit_interval:
             return False, False
 
         sig = self._current_signature(current_action)
-        if not force and sig == self._last_rendered_sig:
+        if not bypass_throttle and sig == self._last_rendered_sig:
             return False, False
 
         view = build_checklist_layout_view(
@@ -870,9 +937,107 @@ class ChecklistCardController:
             logger.debug("Checklist card edit failed: %s", exc)
             return False, False
 
+        was_adopted_sync = self._needs_adopted_sync
+        self._needs_adopted_sync = False
         self.last_edit_time = ts
         self._last_rendered_sig = sig
-        return True, False
+
+        consumed_status_msg = False
+        if was_adopted_sync and status_msg is not None:
+            if hasattr(status_msg, "delete") and callable(status_msg.delete):
+                try:
+                    await status_msg.delete()
+                except _DISCORD_OP_ERRORS as exc:
+                    logger.debug("Failed deleting replaced status_msg: %s", exc)
+            consumed_status_msg = True
+
+        return True, consumed_status_msg
+
+    def _build_transition_view(
+        self,
+        *,
+        state_override: str,
+        accent_color_override: int,
+        action_note: str,
+        ts: float,
+    ) -> discord.ui.LayoutView:
+        steps_for_view = self.tracker.steps or self._inherited_steps
+        view_tracker = (
+            self.tracker
+            if self.tracker.steps
+            else ChecklistTracker(
+                turn_start_time=self.tracker.turn_start_time,
+                steps=_clone_steps(steps_for_view),
+                explicit_mode=bool(steps_for_view),
+            )
+        )
+        return build_checklist_layout_view(
+            view_tracker,
+            self.title,
+            current_action=action_note,
+            now=ts,
+            state_override=state_override,
+            accent_color_override=accent_color_override,
+            pause_spinners=True,
+            avatar_url=self.avatar_url,
+        )
+
+    async def prepare_for_steering(
+        self,
+        note: str = "Updating plan with new instructions…",
+        now: float | None = None,
+    ) -> tuple[Any | None, list[ChecklistStep]]:
+        """Pause spinners in-place with an 'Updating Plan' state and release message ownership."""
+        ts = float(now) if now is not None else time.time()
+        msg = self.message
+        steps = _clone_steps(self.tracker.steps or self._inherited_steps)
+        self.message = None
+        self._needs_adopted_sync = False
+        self.last_edit_time = 0.0
+        self._last_rendered_sig = None
+
+        if msg is None:
+            return None, steps
+
+        view = self._build_transition_view(
+            state_override="Updating Plan",
+            accent_color_override=ACCENT_COLOR_ACTIVE,
+            action_note=note,
+            ts=ts,
+        )
+        try:
+            await msg.edit(view=view)
+        except _DISCORD_OP_ERRORS as exc:
+            logger.debug("Checklist card steering prepare edit failed: %s", exc)
+        return msg, steps
+
+    async def prepare_for_retry(
+        self,
+        reason: str = "Retrying…",
+        now: float | None = None,
+    ) -> Any | None:
+        """Pause spinners in-place with a 'Retrying' state and release message ownership."""
+        ts = float(now) if now is not None else time.time()
+        msg = self.message
+        self.message = None
+        self._needs_adopted_sync = False
+        self.last_edit_time = 0.0
+        self._last_rendered_sig = None
+
+        if msg is None:
+            return None
+
+        view = self._build_transition_view(
+            state_override="Retrying",
+            accent_color_override=ACCENT_COLOR_RETRY,
+            action_note=reason,
+            ts=ts,
+        )
+        try:
+            await msg.edit(view=view)
+        except _DISCORD_OP_ERRORS as exc:
+            logger.debug("Checklist card retry prepare edit failed: %s", exc)
+        return msg
 
     async def detach_for_thread_migration(
         self,
@@ -886,6 +1051,7 @@ class ChecklistCardController:
         ts = float(now) if now is not None else time.time()
         old_msg = self.message
         self.message = None
+        self._needs_adopted_sync = False
         self.last_edit_time = 0.0
         self._last_rendered_sig = None
 
@@ -916,14 +1082,18 @@ class ChecklistCardController:
         now: float | None = None,
     ) -> bool:
         """Finalize tracker state and force a final Components V2 card edit."""
-        if not self.enabled or not self.tracker.steps:
-            return False
-
         ts = float(now) if now is not None else time.time()
-        self.tracker.finalize(now=ts, failed=failed, timed_out=timed_out)
-
         if self.message is None:
+            if not self.enabled or not self.tracker.steps:
+                return False
+            self.tracker.finalize(now=ts, failed=failed, timed_out=timed_out)
             return False
+
+        if not self.tracker.steps and self._inherited_steps:
+            self.tracker.steps = _clone_steps(self._inherited_steps)
+            self.tracker.explicit_mode = True
+
+        self.tracker.finalize(now=ts, failed=failed, timed_out=timed_out)
 
         view = build_checklist_layout_view(
             self.tracker,
@@ -938,6 +1108,7 @@ class ChecklistCardController:
             logger.debug("Checklist card final edit failed: %s", exc)
             return False
 
+        self._needs_adopted_sync = False
         self.last_edit_time = ts
         self._last_rendered_sig = self._current_signature("")
         return True
