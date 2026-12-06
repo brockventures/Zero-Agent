@@ -668,3 +668,118 @@ def test_public_only_auto_enforced_in_crab_cavern_env_and_cli(tmp_path, monkeypa
     assert [c["channel_id"] for c in payload["channel"]] == ["1534452820995080192"]
 
 
+def test_is_brief_intake_memory_entry():
+    from tools.transcript_index import _is_brief_intake_memory_entry
+
+    assert _is_brief_intake_memory_entry("/workspace/memory/private/brief/intake/gmail/msg1.md", "private/brief/intake/gmail") is True
+    assert _is_brief_intake_memory_entry("/workspace/memory/private/brief/intake/note.md", "private/brief/intake") is True
+    assert _is_brief_intake_memory_entry("memory/private/brief/intake/timer/t1.md", None) is True
+    assert _is_brief_intake_memory_entry(r"private\brief\intake\discord\m1.md", "") is True
+    assert _is_brief_intake_memory_entry("/workspace/memory/public/../private/brief/intake/sneaky.md", "public") is True
+    assert _is_brief_intake_memory_entry("brief/intake/sub/item.md", None) is True
+    assert _is_brief_intake_memory_entry("/workspace/memory/other/foo.md", "private/brief/intake/gmail") is True
+
+    assert _is_brief_intake_memory_entry("/workspace/memory/private/brief/preferences.md", "private/brief") is False
+    assert _is_brief_intake_memory_entry("/workspace/memory/private/brief/people.md", "private/brief") is False
+    assert _is_brief_intake_memory_entry("/workspace/memory/private/brief/task/todo.md", "private/brief/task") is False
+    assert _is_brief_intake_memory_entry("/workspace/memory/private/brief/intake_summary.md", "private/brief/intake_summary") is False
+    assert _is_brief_intake_memory_entry("/workspace/memory/private/user_ryan.md", "private") is False
+    assert _is_brief_intake_memory_entry("/workspace/memory/public/arch.md", "public") is False
+    assert _is_brief_intake_memory_entry(None, None) is False
+
+
+def test_exclude_brief_intake_filtering_across_modes_and_null_category(tmp_path, monkeypatch):
+    """Verify exclude_brief_intake=True excludes private/brief/intake/* across modes while preserving preferences, task, null-category rows, and default searchability."""
+    import tools.transcript_index as ti
+
+    monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
+    monkeypatch.setenv("TRANSCRIPT_DISABLE_PROXY", "1")
+
+    db_file = str(tmp_path / "brief_intake_filter.db")
+    mem_dir = tmp_path / "memory"
+    (mem_dir / "private" / "brief" / "intake" / "gmail").mkdir(parents=True)
+    (mem_dir / "private" / "brief" / "intake" / "timer").mkdir(parents=True)
+    (mem_dir / "private" / "brief" / "task").mkdir(parents=True)
+    (mem_dir / "public").mkdir(parents=True)
+
+    # Create 30 brief intake files to verify crowding resistance
+    for i in range(30):
+        (mem_dir / "private" / "brief" / "intake" / "gmail" / f"email_{i}.md").write_text(
+            f"---\ntitle: Brief Email {i}\n---\ncobalt_brief_marker untrusted gmail intake payload {i}.\n"
+        )
+    (mem_dir / "private" / "brief" / "intake" / "timer" / "timer_1.md").write_text(
+        "---\ntitle: Brief Timer Note\n---\ncobalt_brief_marker timer intake log.\n"
+    )
+
+    # Allowed non-intake Brief files & standard memories
+    (mem_dir / "private" / "brief" / "preferences.md").write_text(
+        "---\ntitle: Brief Preferences\n---\ncobalt_brief_marker user brief preferences.\n"
+    )
+    (mem_dir / "private" / "brief" / "task" / "todo.md").write_text(
+        "---\ntitle: Brief Task Todo\n---\ncobalt_brief_marker brief active task.\n"
+    )
+    (mem_dir / "private" / "user_note.md").write_text(
+        "---\ntitle: Private User Note\n---\ncobalt_brief_marker private durable memory.\n"
+    )
+    (mem_dir / "public" / "shared_note.md").write_text(
+        "---\ntitle: Public Shared Note\n---\ncobalt_brief_marker public durable note.\n"
+    )
+
+    monkeypatch.setattr(ti, "MEMORY_DIR", str(mem_dir))
+    indexer = TranscriptIndexer(db_file, use_proxy=False)
+    try:
+        stats = indexer.sync_all(force=True, embed=True, scope="memory")
+        assert stats["memory_files_indexed"] == 35
+
+        # Insert an FTS row with NULL category to verify SQLite COALESCE NULL-safety
+        null_fp = str(mem_dir / "private" / "null_cat_note.md")
+        with indexer.con:
+            indexer.con.execute(
+                "INSERT INTO memory_fts (file_path, file_name, category, title, description, content) VALUES (?, ?, ?, ?, ?, ?)",
+                (null_fp, "null_cat_note.md", None, "Null Category Note", "", "cobalt_brief_marker null category durable fact."),
+            )
+
+        # 1. Default search (exclude_brief_intake=False) still finds Brief intake notes on explicit demand
+        res_default = indexer.search("cobalt_brief_marker", target="memory", mode="fts", limit=10)
+        assert any("/brief/intake/" in m["file_path"] for m in res_default["memory"])
+        res_explicit_intake = indexer.search("untrusted gmail intake payload", target="memory", mode="fts", limit=5)
+        assert len(res_explicit_intake["memory"]) >= 1
+        assert all("/brief/intake/" in m["file_path"] for m in res_explicit_intake["memory"])
+
+        # 2. Filtered search (exclude_brief_intake=True) excludes brief/intake across all available modes
+        modes = ["fts", "hybrid"]
+        if indexer.has_vec:
+            modes.append("vector")
+        for mode in modes:
+            res_filtered = indexer.search(
+                "cobalt_brief_marker",
+                target="memory",
+                mode=mode,
+                limit=5,
+                exclude_brief_intake=True,
+            )
+            paths = [m["file_path"] for m in res_filtered["memory"]]
+            assert len(paths) >= 4
+            assert not any("/brief/intake/" in p for p in paths)
+            assert str(mem_dir / "private" / "brief" / "preferences.md") in paths
+            assert str(mem_dir / "private" / "brief" / "task" / "todo.md") in paths
+            assert str(mem_dir / "private" / "user_note.md") in paths
+            assert str(mem_dir / "public" / "shared_note.md") in paths
+            if mode in ("fts", "hybrid"):
+                assert null_fp in paths
+
+        # 3. Combining public_only=True and exclude_brief_intake=True
+        res_pub = indexer.search(
+            "cobalt_brief_marker",
+            target="memory",
+            mode="fts",
+            limit=5,
+            public_only=True,
+            exclude_brief_intake=True,
+        )
+        assert [m["file_path"] for m in res_pub["memory"]] == [str(mem_dir / "public" / "shared_note.md")]
+    finally:
+        indexer.close()
+
+
+

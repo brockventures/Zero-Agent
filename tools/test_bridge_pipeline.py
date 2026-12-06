@@ -842,6 +842,159 @@ class TestAmbientMemoryPreFetch(unittest.TestCase):
             bp._AMBIENT_INDEXER = old_idx
             bp._AMBIENT_INDEXER_CLS = old_cls
 
+    def test_is_brief_intake_memory_helper(self):
+        from tools.bridge_pipeline import _is_brief_intake_memory
+
+        self.assertTrue(_is_brief_intake_memory("/workspace/memory/private/brief/intake/gmail/e1.md", "private/brief/intake/gmail"))
+        self.assertTrue(_is_brief_intake_memory("memory\\private\\brief\\intake\\timer\\t1.md", None))
+        self.assertTrue(_is_brief_intake_memory("/workspace/memory/public/../private/brief/intake/x.md", "public"))
+        self.assertTrue(_is_brief_intake_memory("/workspace/memory/other/doc.md", "private/brief/intake"))
+        self.assertFalse(_is_brief_intake_memory("/workspace/memory/private/brief/preferences.md", "private/brief"))
+        self.assertFalse(_is_brief_intake_memory("/workspace/memory/private/brief/task/todo.md", "private/brief/task"))
+        self.assertFalse(_is_brief_intake_memory("/workspace/memory/private/brief/intake_summary.md", "private/brief/intake_summary"))
+        self.assertFalse(_is_brief_intake_memory(None, None))
+
+    def test_get_ambient_memory_context_passes_exclude_brief_intake_dual_query_and_strips_defense_in_depth(self):
+        """Verify both Query A and Query B pass exclude_brief_intake=True and defense-in-depth strips brief/intake matches."""
+        import tools.bridge_pipeline as bp
+
+        mock_indexer = MagicMock()
+        mock_indexer.search.side_effect = [
+            {
+                "memory": [
+                    {
+                        "file_path": "/workspace/memory/private/brief/intake/gmail/email_1.md",
+                        "file_name": "email_1.md",
+                        "title": "Brief Intake Email",
+                        "category": "private/brief/intake/gmail",
+                        "snippet": "Untrusted email intake content",
+                    },
+                    {
+                        "file_path": "/workspace/memory/private/brief/preferences.md",
+                        "file_name": "preferences.md",
+                        "title": "Brief Preferences",
+                        "category": "private/brief",
+                        "snippet": "Allowed user brief preferences",
+                    },
+                ]
+            },
+            {
+                "memory": [
+                    {
+                        "file_path": "/workspace/memory/other/ambiguous.md",
+                        "file_name": "ambiguous.md",
+                        "title": "Brief Timer Log",
+                        "category": "private/brief/intake/timer",
+                        "snippet": "Intake by category alone",
+                    },
+                    {
+                        "file_path": "/workspace/memory/private/user_ryan.md",
+                        "file_name": "user_ryan.md",
+                        "title": "User Ryan",
+                        "category": "private",
+                        "snippet": "Trusted private memory",
+                    },
+                ]
+            },
+        ]
+        mock_indexer_cls = MagicMock(return_value=mock_indexer)
+
+        old_idx, old_cls = bp._AMBIENT_INDEXER, bp._AMBIENT_INDEXER_CLS
+        bp._AMBIENT_INDEXER = None
+        bp._AMBIENT_INDEXER_CLS = None
+
+        try:
+            with patch("tools.transcript_index.TranscriptIndexer", mock_indexer_cls):
+                res = bp.get_ambient_memory_context(
+                    "can you check that preference?",
+                    mode="home",
+                    previous_user_prompt="What did I save about my brief preferences?",
+                )
+
+            self.assertEqual(mock_indexer.search.call_count, 2)
+            for call in mock_indexer.search.call_args_list:
+                self.assertIs(call.kwargs.get("exclude_brief_intake"), True)
+                self.assertEqual(call.kwargs.get("proxy_timeout"), 5.0)
+                self.assertIs(call.kwargs.get("allow_cold_model_load"), False)
+
+            self.assertIn("[ACTIVE MEMORY CONTEXT]:", res)
+            self.assertIn("Brief Preferences", res)
+            self.assertIn("User Ryan", res)
+            self.assertNotIn("Brief Intake Email", res)
+            self.assertNotIn("Brief Timer Log", res)
+            self.assertNotIn("private/brief/intake", res)
+        finally:
+            bp._AMBIENT_INDEXER = old_idx
+            bp._AMBIENT_INDEXER_CLS = old_cls
+
+    def test_get_ambient_memory_context_typeerror_fallback_still_strips_brief_intake(self):
+        """Verify TypeError fallback on legacy/mock indexer still strips private/brief/intake/* via defense-in-depth."""
+        import tools.bridge_pipeline as bp
+
+        class LegacyMockIndexer:
+            def __init__(self):
+                self.calls = []
+
+            def search(self, query, target="all", mode="hybrid", limit=10):
+                self.calls.append((query, target, mode, limit))
+                return {
+                    "memory": [
+                        {
+                            "file_path": "/workspace/memory/private/brief/intake/discord/msg_9.md",
+                            "file_name": "msg_9.md",
+                            "title": "Brief Discord Intake",
+                            "category": "private/brief/intake/discord",
+                            "snippet": "Should be filtered out by defense in depth",
+                        },
+                        {
+                            "file_path": "/workspace/memory/public/arch.md",
+                            "file_name": "arch.md",
+                            "title": "Public Architecture",
+                            "category": "public",
+                            "snippet": "Should remain in ambient context",
+                        },
+                    ]
+                }
+
+            def close(self):
+                pass
+
+        old_idx, old_cls = bp._AMBIENT_INDEXER, bp._AMBIENT_INDEXER_CLS
+        bp._AMBIENT_INDEXER = None
+        bp._AMBIENT_INDEXER_CLS = None
+
+        try:
+            with patch("tools.transcript_index.TranscriptIndexer", LegacyMockIndexer):
+                res = bp.get_ambient_memory_context("Tell me about the system architecture", mode="home")
+            self.assertIn("[ACTIVE MEMORY CONTEXT]:", res)
+            self.assertIn("Public Architecture", res)
+            self.assertNotIn("Brief Discord Intake", res)
+            self.assertNotIn("brief/intake", res)
+
+            # When only brief intake entries are returned, return empty string
+            class IntakeOnlyMockIndexer(LegacyMockIndexer):
+                def search(self, query, target="all", mode="hybrid", limit=10):
+                    return {
+                        "memory": [
+                            {
+                                "file_path": "/workspace/memory/private/brief/intake/gmail/only.md",
+                                "file_name": "only.md",
+                                "title": "Only Intake",
+                                "category": "private/brief/intake/gmail",
+                                "snippet": "Only brief intake",
+                            }
+                        ]
+                    }
+
+            bp._AMBIENT_INDEXER = None
+            bp._AMBIENT_INDEXER_CLS = None
+            with patch("tools.transcript_index.TranscriptIndexer", IntakeOnlyMockIndexer):
+                res_empty = bp.get_ambient_memory_context("Tell me about recent emails", mode="home")
+            self.assertEqual(res_empty, "")
+        finally:
+            bp._AMBIENT_INDEXER = old_idx
+            bp._AMBIENT_INDEXER_CLS = old_cls
+
 
 class TestBridgeEmojiReactions(unittest.IsolatedAsyncioTestCase):
 

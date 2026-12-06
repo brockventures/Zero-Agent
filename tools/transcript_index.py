@@ -101,6 +101,25 @@ def _is_public_memory_entry(file_path: Optional[str], category: Optional[str]) -
     return cat in allowed_tiers or cat.startswith("public/") or cat.startswith("crab_cavern/")
 
 
+def _is_brief_intake_memory_entry(file_path: Optional[str], category: Optional[str]) -> bool:
+    """Return True if a memory entry belongs to Brief intake logs (private/brief/intake/*)."""
+    cat = (category or "").strip().replace("\\", "/").strip("/").lower()
+    if cat == "private/brief/intake" or cat.startswith("private/brief/intake/"):
+        return True
+
+    raw_fp = (file_path or "").strip().replace("\\", "/")
+    if not raw_fp:
+        return False
+    norm_fp = os.path.normpath(raw_fp).replace("\\", "/").lower()
+    return (
+        "/memory/private/brief/intake/" in norm_fp
+        or "/brief/intake/" in norm_fp
+        or norm_fp.startswith("memory/private/brief/intake/")
+        or norm_fp.startswith("private/brief/intake/")
+        or norm_fp.startswith("brief/intake/")
+    )
+
+
 def compute_recency_multiplier(
     age_days: float,
     floor: float = RECENCY_DECAY_FLOOR,
@@ -886,6 +905,7 @@ class TranscriptIndexer:
         proxy_timeout: float = 8.0,
         allow_cold_model_load: bool = True,
         public_only: bool = False,
+        exclude_brief_intake: bool = False,
     ) -> Dict[str, Any]:
         """Execute BM25, dense vector, or Reciprocal Rank Fusion hybrid search."""
         t_start = time.perf_counter()
@@ -952,7 +972,14 @@ class TranscriptIndexer:
         # 1. Search Memory
         if target in ("all", "memory"):
             results["memory"] = self._search_memory_target(
-                fts_query, query_bytes, limit, mode, rrf_k, candidate_k, public_only=effective_public_only
+                fts_query,
+                query_bytes,
+                limit,
+                mode,
+                rrf_k,
+                candidate_k,
+                public_only=effective_public_only,
+                exclude_brief_intake=bool(exclude_brief_intake),
             )
 
         # 2. Search Transcripts
@@ -982,44 +1009,50 @@ class TranscriptIndexer:
         rrf_k: int,
         candidate_k: int,
         public_only: bool = False,
+        exclude_brief_intake: bool = False,
     ) -> List[dict]:
         cursor = self.con.cursor()
         bm25_matches: List[dict] = []
         vec_matches: List[dict] = []
-        fetch_k = max(candidate_k * 10, 250) if public_only else candidate_k
+        fetch_k = max(candidate_k * 10, 250) if (public_only or exclude_brief_intake) else candidate_k
 
         # A. FTS5 BM25
         if mode in ("hybrid", "fts") and fts_query:
             try:
+                where_clauses = ["memory_fts MATCH ?"]
                 if public_only:
-                    q = """
-                        SELECT file_path, file_name, category, title, description,
-                               snippet(memory_fts, 5, '«b»', '«/b»', '...', 32) as match_content,
-                               bm25(memory_fts) as rank
-                        FROM memory_fts
-                        WHERE memory_fts MATCH ?
-                          AND (
+                    where_clauses.append(
+                        """(
                             file_path LIKE '%/memory/public/%'
                             OR file_path LIKE '%/memory/crab_cavern/%'
                             OR LOWER(category) IN ('public', 'crab_cavern')
                             OR LOWER(category) LIKE 'public/%'
                             OR LOWER(category) LIKE 'crab_cavern/%'
-                          )
-                        ORDER BY rank ASC
-                        LIMIT ?
-                    """
-                else:
-                    q = """
-                        SELECT file_path, file_name, category, title, description,
-                               snippet(memory_fts, 5, '«b»', '«/b»', '...', 32) as match_content,
-                               bm25(memory_fts) as rank
-                        FROM memory_fts
-                        WHERE memory_fts MATCH ?
-                        ORDER BY rank ASC
-                        LIMIT ?
-                    """
+                        )"""
+                    )
+                if exclude_brief_intake:
+                    where_clauses.append(
+                        """(
+                            LOWER(COALESCE(file_path, '')) NOT LIKE '%/memory/private/brief/intake/%'
+                            AND LOWER(COALESCE(file_path, '')) NOT LIKE '%/brief/intake/%'
+                            AND LOWER(COALESCE(category, '')) != 'private/brief/intake'
+                            AND LOWER(COALESCE(category, '')) NOT LIKE 'private/brief/intake/%'
+                        )"""
+                    )
+                where_sql = " AND ".join(where_clauses)
+                q = f"""
+                    SELECT file_path, file_name, category, title, description,
+                           snippet(memory_fts, 5, '«b»', '«/b»', '...', 32) as match_content,
+                           bm25(memory_fts) as rank
+                    FROM memory_fts
+                    WHERE {where_sql}
+                    ORDER BY rank ASC
+                    LIMIT ?
+                """
                 for row in cursor.execute(q, (fts_query, fetch_k)):
                     if public_only and not _is_public_memory_entry(row[0], row[2]):
+                        continue
+                    if exclude_brief_intake and _is_brief_intake_memory_entry(row[0], row[2]):
                         continue
                     bm25_matches.append({
                         "file_path": row[0],
@@ -1063,6 +1096,8 @@ class TranscriptIndexer:
                         c_row = chunk_map.get(cid)
                         if c_row:
                             if public_only and not _is_public_memory_entry(c_row[0], c_row[2]):
+                                continue
+                            if exclude_brief_intake and _is_brief_intake_memory_entry(c_row[0], c_row[2]):
                                 continue
                             vec_matches.append({
                                 "chunk_id": cid,

@@ -298,6 +298,25 @@ _AMBIENT_INDEXER = None
 _AMBIENT_INDEXER_CLS = None
 
 
+def _is_brief_intake_memory(file_path: str | None, category: str | None = None) -> bool:
+    """Return True if a memory entry belongs to Brief intake logs (private/brief/intake/*)."""
+    cat = (category or "").strip().replace("\\", "/").strip("/").lower()
+    if cat == "private/brief/intake" or cat.startswith("private/brief/intake/"):
+        return True
+
+    raw_fp = (file_path or "").strip().replace("\\", "/")
+    if not raw_fp:
+        return False
+    norm_fp = os.path.normpath(raw_fp).replace("\\", "/").lower()
+    return (
+        "/memory/private/brief/intake/" in norm_fp
+        or "/brief/intake/" in norm_fp
+        or norm_fp.startswith("memory/private/brief/intake/")
+        or norm_fp.startswith("private/brief/intake/")
+        or norm_fp.startswith("brief/intake/")
+    )
+
+
 def get_ambient_memory_context(
     prompt: str,
     mode: str = "home",
@@ -353,6 +372,7 @@ def get_ambient_memory_context(
                     limit=limit + 3,
                     proxy_timeout=5.0,
                     allow_cold_model_load=False,
+                    exclude_brief_intake=True,
                 )
             except TypeError:
                 res_a = indexer.search(clean_p[:200], target="memory", mode="hybrid", limit=limit + 3)
@@ -389,6 +409,7 @@ def get_ambient_memory_context(
                         limit=limit + 3,
                         proxy_timeout=5.0,
                         allow_cold_model_load=False,
+                        exclude_brief_intake=True,
                     )
                 except TypeError:
                     res_b = indexer.search(combo_query, target="memory", mode="hybrid", limit=limit + 3)
@@ -431,6 +452,10 @@ def get_ambient_memory_context(
 
                 # Skip root index files and symlinks to prefer substantive content docs
                 if fn in ("MEMORY.md", "MEMORY_PRIVATE.md", "MEMORY_PUBLIC.md", "VAULT.md") or os.path.islink(fp):
+                    continue
+
+                # Exclude untrusted/noisy Brief intake logs from ambient recall
+                if _is_brief_intake_memory(fp, m.get("category", "")):
                     continue
 
                 # Air-gap security enforcement
