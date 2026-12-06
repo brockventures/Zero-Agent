@@ -822,3 +822,231 @@ def test_dispatch_build_completion_skip_auto_reload_and_baseball_defer(isolated_
         "reason": "FORGE build fg-ivy-defer (Ivy Core Sync)",
         "target_agent": "ivy",
     }
+
+
+# ---------------------------------------------------------------------------
+# 8. Multi-agent bridge_reload execution & non-self reload guard
+# ---------------------------------------------------------------------------
+
+
+def test_ensure_decision_action_clarity_bridge_reload_agent_specific():
+    """_ensure_decision_action_clarity emits agent-specific Approve Action text for bridge_reload."""
+    zero_default = forge_mod._ensure_decision_action_clarity("Reload needed.", "bridge_reload", {})
+    zero_explicit = forge_mod._ensure_decision_action_clarity(
+        "Reload needed.", "bridge_reload", {"target_agent": "zero"}
+    )
+    vulcan_text = forge_mod._ensure_decision_action_clarity(
+        "Reload needed.", "bridge_reload", {"target_agent": "vulcan"}
+    )
+    ivy_text = forge_mod._ensure_decision_action_clarity(
+        "Reload needed.", "bridge_reload", {"target_agent": "ivy"}
+    )
+
+    assert "**Approve Action:** Trigger Zero in-place bridge reload" in zero_default
+    assert "**Approve Action:** Trigger Zero in-place bridge reload" in zero_explicit
+    assert "**Approve Action:** Trigger Vulcan in-place bridge reload" in vulcan_text
+    assert "**Approve Action:** Restart Ivy Discord bridge via Host 2 Docker Compose" in ivy_text
+
+
+def test_execute_approval_card_bridge_reload_zero_and_vulcan_flags(isolated_env, tmp_path, monkeypatch):
+    """execute_approval_card writes agent-specific reload flags and returns target_agent for zero and vulcan."""
+    db_path = isolated_env["db_path"]
+    fake_data_dir = tmp_path / "data"
+    fake_data_dir.mkdir(parents=True, exist_ok=True)
+    ws_data_dir = tmp_path / "ws_data"
+    ws_data_dir.mkdir(parents=True, exist_ok=True)
+
+    real_path = Path
+
+    def _safe_path(arg, *args):
+        p = real_path(arg, *args)
+        if str(p) in ("/workspace/data", "/workspace/data/reload_bridge.flag", "/workspace/data/reload_vulcan.flag"):
+            return ws_data_dir if str(p) == "/workspace/data" else ws_data_dir / p.name
+        return p
+
+    monkeypatch.setattr(forge_mod, "DATA_DIR", fake_data_dir)
+    monkeypatch.setattr(forge_mod, "Path", _safe_path)
+    monkeypatch.setattr(forge_mod, "sync_forge_channel_header", lambda **kw: False)
+
+    z_card = forge_mod.stage_decision(
+        category="bridge_reload",
+        title="Reload Zero Bridge",
+        summary="Reload Zero.",
+        handler_type="bridge_reload",
+        payload={"build_id": "fg-z-exec", "target_agent": "zero"},
+        channel_id=forge_mod.ZERO_OPS_CHANNEL_ID,
+        db_path=db_path,
+    )
+    z_res = forge_mod.execute_approval_card(z_card["decision_id"], db_path=db_path)
+
+    assert z_res["ok"] is True
+    assert z_res["target_agent"] == "zero"
+    assert z_res["receipt"] == "Triggered Zero in-place bridge reload"
+    assert (fake_data_dir / "reload_bridge.flag").exists()
+    assert (ws_data_dir / "reload_bridge.flag").exists()
+    assert not (fake_data_dir / "reload_vulcan.flag").exists()
+    assert not (ws_data_dir / "reload_vulcan.flag").exists()
+
+    v_card = forge_mod.stage_decision(
+        category="bridge_reload",
+        title="Reload Vulcan Bridge",
+        summary="Reload Vulcan.",
+        handler_type="bridge_reload",
+        payload={"build_id": "fg-v-exec", "target_agent": "vulcan"},
+        channel_id=forge_mod.FORGE_CHANNEL_ID,
+        db_path=db_path,
+    )
+    v_res = forge_mod.execute_approval_card(v_card["decision_id"], db_path=db_path)
+
+    assert v_res["ok"] is True
+    assert v_res["target_agent"] == "vulcan"
+    assert v_res["receipt"] == "Triggered Vulcan in-place bridge reload (applies within 15s)"
+    assert (fake_data_dir / "reload_vulcan.flag").exists()
+    assert (ws_data_dir / "reload_vulcan.flag").exists()
+
+
+def test_execute_approval_card_bridge_reload_ivy_ssh(isolated_env, monkeypatch):
+    """execute_approval_card restarts Ivy on Host 2 via nas_config.run_ssh and restores FORGE_APPROVED_CARD_EXECUTION."""
+    import os
+    import tools.nas_config as nas_config
+
+    db_path = isolated_env["db_path"]
+    monkeypatch.setattr(forge_mod, "sync_forge_channel_header", lambda **kw: False)
+    monkeypatch.setattr(nas_config, "HOST_2_IP", "198.51.100.84")
+    monkeypatch.setattr(nas_config, "HOST_2_DOCKER_ROOT", "/srv/docker-nvme")
+    monkeypatch.setattr(nas_config, "DOCKER_ROOT", "/srv/docker")
+    monkeypatch.delenv("IVY_COMPOSE_DIR", raising=False)
+    monkeypatch.delenv("IVY_COMPOSE_FILE", raising=False)
+    monkeypatch.delenv("IVY_COMPOSE_SERVICE", raising=False)
+    monkeypatch.delenv("FORGE_APPROVED_CARD_EXECUTION", raising=False)
+
+    ssh_calls: list[tuple] = []
+
+    def _fake_run_ssh(host, remote_cmd, timeout=120, **kwargs):
+        ssh_calls.append((host, remote_cmd, timeout, os.environ.get("FORGE_APPROVED_CARD_EXECUTION")))
+        return 0, "restarted", ""
+
+    monkeypatch.setattr(nas_config, "run_ssh", _fake_run_ssh)
+
+    ivy_card = forge_mod.stage_decision(
+        category="bridge_reload",
+        title="Reload Ivy Bridge",
+        summary="Restart Ivy.",
+        handler_type="bridge_reload",
+        payload={"build_id": "fg-i-exec", "target_agent": "ivy"},
+        channel_id=forge_mod.BASEBALL_CHANNEL_ID,
+        db_path=db_path,
+    )
+    res = forge_mod.execute_approval_card(ivy_card["decision_id"], db_path=db_path)
+
+    assert res["ok"] is True
+    assert res["target_agent"] == "ivy"
+    assert res["receipt"] == "Restarted Ivy bridge cleanly via Host 2 Docker Compose"
+    assert "FORGE_APPROVED_CARD_EXECUTION" not in os.environ
+    assert len(ssh_calls) == 1
+    host, cmd, timeout, approved_env = ssh_calls[0]
+    assert host == "198.51.100.84"
+    assert timeout == 60
+    assert approved_env == "1"
+    assert "cd /srv/docker-nvme/discord-ivy-agent" in cmd
+    assert "docker compose -f /srv/docker-nvme/discord-ivy-agent/docker-compose.yml restart ivy-baseball-agent" in cmd
+
+    # Verify non-zero exit returns failed status with concise stderr and restores prior env value
+    monkeypatch.setenv("FORGE_APPROVED_CARD_EXECUTION", "0")
+    monkeypatch.setattr(
+        nas_config,
+        "run_ssh",
+        lambda host, remote_cmd, timeout=120, **kwargs: (1, "", "no such service: ivy-baseball-agent"),
+    )
+    fail_card = forge_mod.stage_decision(
+        category="bridge_reload",
+        title="Reload Ivy Bridge Fail",
+        summary="Restart Ivy fail.",
+        handler_type="bridge_reload",
+        payload={"build_id": "fg-i-fail", "target_agent": "ivy"},
+        channel_id=forge_mod.BASEBALL_CHANNEL_ID,
+        db_path=db_path,
+    )
+    fail_res = forge_mod.execute_approval_card(fail_card["decision_id"], db_path=db_path)
+
+    assert fail_res["ok"] is False
+    assert fail_res["status"] == "failed"
+    assert fail_res["target_agent"] == "ivy"
+    assert "exit 1" in fail_res["receipt"]
+    assert "no such service" in fail_res["receipt"]
+    assert os.environ.get("FORGE_APPROVED_CARD_EXECUTION") == "0"
+
+
+def test_bridge_on_button_interaction_non_self_reload_guard(monkeypatch):
+    """Approving a non-self bridge_reload card (e.g. Vulcan/Ivy on Zero) must never clear flags or reload self."""
+    import asyncio
+    from unittest.mock import AsyncMock
+    import discord
+    import tools.bridge as bridge
+
+    def _run_click(res_payload: dict, current_agent: str):
+        interaction = MagicMock()
+        interaction.type = discord.InteractionType.component
+        interaction.data = {"custom_id": "forge_approve:dec-reload-test"}
+        interaction.user = MagicMock()
+        interaction.user.id = bridge.OWNER_USER_ID
+        interaction.user.display_name = "Owner"
+        interaction.channel = MagicMock()
+        interaction.response = MagicMock()
+        interaction.response.is_done = MagicMock(return_value=False)
+        interaction.response.defer = AsyncMock()
+        interaction.followup = MagicMock()
+        interaction.followup.send = AsyncMock()
+        interaction.message = MagicMock()
+        interaction.message.embeds = []
+        interaction.message.content = "Reload Card"
+        interaction.message.edit = AsyncMock()
+
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__.return_value = mock_conn
+        mock_ctx.__exit__.return_value = False
+
+        clear_mock = MagicMock()
+        reload_mock = AsyncMock()
+        monkeypatch.setattr(forge_mod, "get_db_connection", lambda *a, **kw: mock_ctx)
+        monkeypatch.setattr(forge_mod, "execute_decision", lambda *a, **kw: dict(res_payload))
+        monkeypatch.setattr(forge_mod, "_get_current_agent_key", lambda: current_agent)
+        monkeypatch.setattr(bridge, "_clear_reload_flags", clear_mock)
+        monkeypatch.setattr(bridge, "_execute_reload", reload_mock)
+
+        asyncio.run(bridge.on_button_interaction(interaction))
+        return clear_mock, reload_mock
+
+    # 1. Zero handling Vulcan card -> must NOT clear Zero flags or reload Zero
+    clear_v, reload_v = _run_click(
+        {"ok": True, "handler_type": "bridge_reload", "target_agent": "vulcan", "formatted_card": "Done"},
+        current_agent="zero",
+    )
+    clear_v.assert_not_called()
+    reload_v.assert_not_awaited()
+
+    # 2. Zero handling Ivy card -> must NOT clear Zero flags or reload Zero
+    clear_i, reload_i = _run_click(
+        {"ok": True, "handler_type": "bridge_reload", "target_agent": "ivy", "formatted_card": "Done"},
+        current_agent="zero",
+    )
+    clear_i.assert_not_called()
+    reload_i.assert_not_awaited()
+
+    # 3. Zero handling Zero card -> MUST clear flags and reload self
+    clear_z, reload_z = _run_click(
+        {"ok": True, "handler_type": "bridge_reload", "target_agent": "zero", "formatted_card": "Done"},
+        current_agent="zero",
+    )
+    assert clear_z.call_count == 2
+    reload_z.assert_awaited_once()
+
+    # 4. Vulcan handling Vulcan card -> MUST clear flags and reload self
+    clear_vv, reload_vv = _run_click(
+        {"ok": True, "handler_type": "bridge_reload", "target_agent": "vulcan", "formatted_card": "Done"},
+        current_agent="vulcan",
+    )
+    assert clear_vv.call_count == 2
+    reload_vv.assert_awaited_once()

@@ -13175,11 +13175,13 @@ def _ensure_decision_action_clarity(
         pr_num = p.get("pr_number") or ""
         action_text = f"Merge PR #{pr_num}" if pr_num else "Merge pull request"
     elif handler == "bridge_reload":
-        target_agent = str(p.get("target_agent") or "").strip().lower()
-        if target_agent in ("zero", "vulcan", "ivy"):
-            action_text = f"Trigger {target_agent.title()} bridge reload"
+        target_agent = _resolve_reload_decision_agent({"payload": p})
+        if target_agent == "vulcan":
+            action_text = "Trigger Vulcan in-place bridge reload"
+        elif target_agent == "ivy":
+            action_text = "Restart Ivy Discord bridge via Host 2 Docker Compose"
         else:
-            action_text = "Trigger in-place bridge reload"
+            action_text = "Trigger Zero in-place bridge reload"
     elif handler == "file_delete":
         paths = p.get("paths") or p.get("files") or ([p["path"]] if p.get("path") else [])
         if paths:
@@ -13780,6 +13782,7 @@ def execute_approval_card(
     handler = row["handler_type"]
     ok = False
     receipt = ""
+    reload_target_agent: Optional[str] = None
     env = os.environ.copy()
     env["FORGE_APPROVED_CARD_EXECUTION"] = "1"
 
@@ -13838,7 +13841,6 @@ def execute_approval_card(
                     ok = proc.returncode == 0
                     receipt = f"`{cmd_display}` succeeded" if ok else f"`{cmd_display}` failed: {proc.stderr[:160]}"
                 else:
-                    import shlex
                     from tools import nas_config
 
                     host_key = requested_host.lower()
@@ -13876,19 +13878,63 @@ def execute_approval_card(
             receipt = f"Merged PR #{pr_num} in `{Path(repo_dir).name}`"
 
         elif handler == "bridge_reload":
-            ts_str = str(time.time())
-            reload_flag = DATA_DIR / "reload_bridge.flag"
-            reload_flag.parent.mkdir(parents=True, exist_ok=True)
-            reload_flag.write_text(ts_str, encoding="utf-8")
-            ws_reload_flag = Path("/workspace/data/reload_bridge.flag")
-            if ws_reload_flag != reload_flag:
+            target_agent = _resolve_reload_decision_agent({"payload": payload, "channel_id": row["channel_id"]})
+            reload_target_agent = target_agent
+            if target_agent in ("zero", "vulcan"):
+                flag_name = "reload_vulcan.flag" if target_agent == "vulcan" else "reload_bridge.flag"
+                ts_str = str(time.time())
+                reload_flag = DATA_DIR / flag_name
+                reload_flag.parent.mkdir(parents=True, exist_ok=True)
+                reload_flag.write_text(ts_str, encoding="utf-8")
+                ws_reload_flag = Path("/workspace/data") / flag_name
+                if ws_reload_flag != reload_flag:
+                    try:
+                        ws_reload_flag.parent.mkdir(parents=True, exist_ok=True)
+                        ws_reload_flag.write_text(ts_str, encoding="utf-8")
+                    except Exception:
+                        pass
+                ok = True
+                receipt = (
+                    "Triggered Vulcan in-place bridge reload (applies within 15s)"
+                    if target_agent == "vulcan"
+                    else "Triggered Zero in-place bridge reload"
+                )
+            else:
                 try:
-                    ws_reload_flag.parent.mkdir(parents=True, exist_ok=True)
-                    ws_reload_flag.write_text(ts_str, encoding="utf-8")
-                except Exception:
-                    pass
-            ok = True
-            receipt = "Triggered in-place bridge reload"
+                    from tools import nas_config
+                except ImportError:
+                    import nas_config  # type: ignore
+
+                h2_docker_root = getattr(nas_config, "HOST_2_DOCKER_ROOT", None) or nas_config.DOCKER_ROOT
+                ivy_compose_dir = (os.environ.get("IVY_COMPOSE_DIR") or "").strip() or f"{h2_docker_root}/discord-ivy-agent"
+                ivy_compose_file = (
+                    (os.environ.get("IVY_COMPOSE_FILE") or "").strip() or f"{ivy_compose_dir}/docker-compose.yml"
+                )
+                ivy_service = (os.environ.get("IVY_COMPOSE_SERVICE") or "").strip() or "ivy-baseball-agent"
+                remote_cmd = (
+                    f"export PATH=/usr/local/bin:$PATH && cd {shlex.quote(ivy_compose_dir)} && "
+                    f"docker compose -f {shlex.quote(ivy_compose_file)} restart {shlex.quote(ivy_service)}"
+                )
+                prev_approved = os.environ.get("FORGE_APPROVED_CARD_EXECUTION")
+                os.environ["FORGE_APPROVED_CARD_EXECUTION"] = "1"
+                try:
+                    rc, _stdout, stderr = nas_config.run_ssh(nas_config.HOST_2_IP, remote_cmd, timeout=60)
+                finally:
+                    if prev_approved is None:
+                        os.environ.pop("FORGE_APPROVED_CARD_EXECUTION", None)
+                    else:
+                        os.environ["FORGE_APPROVED_CARD_EXECUTION"] = prev_approved
+                ok = rc == 0
+                err_detail = (stderr or "").strip()[:160]
+                receipt = (
+                    "Restarted Ivy bridge cleanly via Host 2 Docker Compose"
+                    if ok
+                    else (
+                        f"Ivy Docker Compose restart failed (exit {rc}): {err_detail}"
+                        if err_detail
+                        else f"Ivy Docker Compose restart failed (exit {rc})"
+                    )
+                )
 
         elif handler == "file_delete":
             cmd = payload.get("command", "")
@@ -14027,6 +14073,8 @@ def execute_approval_card(
         "formatted_card": format_decision_card_text(updated_row) if updated_row else "",
         "formatted_embed": render_decision_card_embed(updated_row) if updated_row else {},
     }
+    if handler == "bridge_reload":
+        res_dict["target_agent"] = reload_target_agent or _resolve_reload_decision_agent(updated_row or row)
     if not ok:
         res_dict["error"] = receipt
     return res_dict

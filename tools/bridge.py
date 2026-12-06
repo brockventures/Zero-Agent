@@ -1035,7 +1035,13 @@ async def on_button_interaction(interaction: discord.Interaction):
             except Exception as exc:
                 res = {"ok": False, "error": str(exc)}
 
-            if action_prefix == "forge_approve" and res.get("ok") and res.get("handler_type") == "bridge_reload":
+            is_self_reload = (
+                action_prefix == "forge_approve"
+                and bool(res.get("ok"))
+                and res.get("handler_type") == "bridge_reload"
+                and str(res.get("target_agent") or "zero").strip().lower() == tools.forge._get_current_agent_key()
+            )
+            if is_self_reload:
                 _clear_reload_flags()
 
             is_already_executing = (not res.get("ok")) and ("already executing" in str(res.get("error", "")))
@@ -1069,7 +1075,7 @@ async def on_button_interaction(interaction: discord.Interaction):
                 except Exception:
                     pass
 
-            if action_prefix == "forge_approve" and res.get("ok") and res.get("handler_type") == "bridge_reload":
+            if is_self_reload:
                 try:
                     _clear_reload_flags()
                     initiator_name = str(
