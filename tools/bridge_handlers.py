@@ -33,8 +33,10 @@ from tools.bridge_commands import (
     QuickChoiceView,
     execute_bridge_reload,
     execute_container_restart,  # noqa: F401
+    get_pending_reload_request,
     handle_button_choice,  # noqa: F401
     handle_operator_command,
+    mark_reload_request_applied,
 )
 from tools.bridge_state import (
     get_in_flight,
@@ -377,12 +379,22 @@ def is_bridge_busy(home_queue=None, ext_queue=None, exclude_channel_id: int | No
             ch_name = primary_ch_label if str(cid) == str(primary_cid) else f"channel:{cid}"
             if ch_name not in busy:
                 busy.append(ch_name)
-    try:
-        from tools.forge import has_active_forge_builds
-        for b_label in has_active_forge_builds():
-            busy.append(f"#forge:{b_label}")
-    except Exception:
-        pass
+    if not is_ivy_agent() and role != "ivy":
+        try:
+            from tools.forge import has_active_forge_builds
+            for b_label in has_active_forge_builds():
+                busy.append(f"#forge:{b_label}")
+        except Exception:
+            pass
+    if role == "zero" and not is_vulcan_agent() and not is_ivy_agent():
+        try:
+            import tools.bridge_voice as _bv
+
+            voice_mgr = getattr(_bv, "_voice_manager", None)
+            if voice_mgr is not None and getattr(voice_mgr, "is_active", False):
+                busy.append("#zero-voice")
+        except Exception:
+            pass
     return busy
 
 
@@ -637,26 +649,56 @@ async def run_channel_turn_worker(
                 channel_active_status_msgs.pop(channel_id, None)
                 ch_queue.task_done()
 
-            # Immediate post-turn check for reload flag (defer if neighbor channels are busy)
+            # Immediate post-turn check for reload flag or monotonic reload ledger (defer if busy)
             reload_flag = DATA_DIR / "reload_bridge.flag"
-            if reload_flag.exists():
+            active_role = get_active_agent_role()
+            try:
+                pending_req = get_pending_reload_request(active_role, data_dir=DATA_DIR)
+            except Exception:
+                pending_req = None
+            if reload_flag.exists() or pending_req:
                 other_busy = is_bridge_busy(
                     home_queue=home_queue,
                     ext_queue=ext_queue,
                     exclude_channel_id=channel_id,
                 )
                 if other_busy:
-                    print(f"[Channel Worker {channel_id}] Post-turn reload flag detected, but bridge channels are busy ({other_busy}). Deferring reload.")
-                else:
+                    print(
+                        f"[Channel Worker {channel_id}] Post-turn reload pending, "
+                        f"but bridge channels are busy ({other_busy}). Deferring reload."
+                    )
+                elif reload_flag.exists():
                     try:
                         reload_flag.unlink()
                     except Exception:
                         pass
+                    if pending_req and pending_req.get("request_id"):
+                        try:
+                            mark_reload_request_applied(
+                                active_role,
+                                pending_req["request_id"],
+                                auto=False,
+                                data_dir=DATA_DIR,
+                            )
+                        except Exception:
+                            pass
                     print(f"[Channel Worker {channel_id}] Post-turn reload flag detected (all channels idle). Executing in-place reload...")
                     if reload_fn:
                         await reload_fn(None, initiator="agent", force=True, reason="Post-turn in-place reload flag")
                     else:
                         await execute_bridge_reload(bot, None, initiator="agent", force=True, reason="Post-turn in-place reload flag")
+                elif pending_req:
+                    req_id = pending_req["request_id"]
+                    req_reason = pending_req.get("reason") or "Post-turn ledger auto-reload"
+                    mark_reload_request_applied(active_role, req_id, auto=True, data_dir=DATA_DIR)
+                    print(
+                        f"[Channel Worker {channel_id}] Post-turn reload request {req_id} "
+                        f"detected (all channels idle). Executing in-place reload..."
+                    )
+                    if reload_fn:
+                        await reload_fn(None, initiator="auto-reload", force=True, reason=req_reason, announce=False)
+                    else:
+                        await execute_bridge_reload(bot, None, initiator="auto-reload", force=True, reason=req_reason, announce=False)
 
     finally:
         channel_worker_tasks.pop(channel_id, None)

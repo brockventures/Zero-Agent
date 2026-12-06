@@ -13,6 +13,7 @@ Core Responsibilities:
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
 import re
@@ -20,8 +21,9 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import discord
 
@@ -35,10 +37,12 @@ from tools.bridge_state import (
     TARGET_CHANNEL_ID,
     VAULT_CHANNEL_ID,
     clear_channel_session_id,
+    get_active_agent_role,
     get_active_model,
     get_runtime_rules,
     is_container_restart_intent,
     is_home_channel,
+    is_ivy_agent,
     is_reload_intent,
     is_vulcan_agent,
     mark_pending_choice_button_turn,
@@ -48,10 +52,23 @@ from tools.bridge_state import (
 
 PROCESSED_INTERACTIONS: set[int] = set()
 _reload_in_progress: bool = False
+_PROCESS_BOOT_TIME: float = time.time()
+
+RELOAD_REQUESTS_FILENAME = "bridge_reload_requests.json"
+SHARED_ZERO_DATA_DIR = Path("/opt/zero/workspace/data")
+_VALID_RELOAD_ROLES: tuple[str, ...] = ("zero", "vulcan", "ivy")
+_AUTO_RELOAD_MAX_AGE_SECONDS: float = 600.0
+_AUTO_RELOAD_CIRCUIT_BREAKER_LIMIT: int = 3
+_AUTO_RELOAD_CIRCUIT_BREAKER_WINDOW_SECONDS: float = 180.0
+_AUTO_RELOAD_APPLIED_MAX_ENTRIES: int = 64
 
 
 def _clear_reload_flags() -> None:
-    """Unlink pending reload_bridge.flag across configured and canonical data directories."""
+    """Unlink legacy reload_bridge.flag across configured and canonical data directories.
+
+    Never unlinks bridge_reload_requests.json or per-role bridge_reload_applied_*.json
+    ledgers, which are shared and monotonic across Zero, Vulcan, and Ivy.
+    """
     import tools.bridge_state as _bs
 
     bridge_mod = sys.modules.get("tools.bridge")
@@ -74,6 +91,267 @@ def _clear_reload_flags() -> None:
                 flag_path.unlink()
         except OSError:
             pass
+
+
+def _resolve_reload_data_dir(data_dir: Path | str | None = None) -> Path:
+    """Resolve the writable data directory for reload ledgers, honoring test overrides."""
+    if data_dir is not None:
+        return Path(data_dir)
+    import tools.bridge_state as _bs
+
+    live_data_dir = getattr(_bs, "_LIVE_WORKSPACE_DATA_DIR", Path("/workspace/data"))
+    local_dir = Path(DATA_DIR)
+    if local_dir != live_data_dir:
+        return local_dir
+    state_dir = Path(getattr(_bs, "DATA_DIR", local_dir))
+    if state_dir != live_data_dir:
+        return state_dir
+    return local_dir
+
+
+def _normalize_reload_role(role: str | None) -> str:
+    """Normalize a single agent role to 'zero', 'vulcan', or 'ivy'."""
+    norm = str(role or "").strip().lower()
+    if norm in _VALID_RELOAD_ROLES:
+        return norm
+    resolved = str(get_active_agent_role() or "zero").strip().lower()
+    return resolved if resolved in _VALID_RELOAD_ROLES else "zero"
+
+
+def _normalize_target_agents(agents: str | list[str] | tuple[str, ...] | set[str]) -> list[str]:
+    """Normalize target agent list, expanding 'all' and preserving valid order."""
+    if isinstance(agents, str):
+        raw_items = [tok.strip().lower() for tok in agents.split(",") if tok.strip()]
+    else:
+        raw_items = [str(tok).strip().lower() for tok in (agents or []) if str(tok).strip()]
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        expanded = _VALID_RELOAD_ROLES if item == "all" else (item,)
+        for role in expanded:
+            if role in _VALID_RELOAD_ROLES and role not in seen:
+                seen.add(role)
+                result.append(role)
+    return result
+
+
+def _applied_ledger_path(role: str, data_dir: Path | str | None = None) -> Path:
+    """Return the writable per-role applied reload ledger path inside DATA_DIR."""
+    norm_role = _normalize_reload_role(role)
+    return _resolve_reload_data_dir(data_dir) / f"bridge_reload_applied_{norm_role}.json"
+
+
+def _read_json_dict_safe(path: Path) -> dict[str, Any] | None:
+    """Safely read a JSON dictionary from disk without raising on missing/unreadable/corrupt files."""
+    try:
+        if not path.exists():
+            return None
+        raw = path.read_text(encoding="utf-8")
+        if not raw.strip():
+            return {}
+        loaded = json.loads(raw)
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _locked_update_json_dict(path: Path, updater: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
+    """Atomically read-modify-write a JSON dictionary using an advisory file lock and os.replace."""
+    import tools.bridge_state as _bs
+
+    is_blocked_fn = getattr(_bs, "_is_live_workspace_data_write_blocked", None)
+    if callable(is_blocked_fn) and is_blocked_fn(path):
+        return {}
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            current = _read_json_dict_safe(path)
+            if current is None:
+                current = {}
+            updated = updater(dict(current))
+            tmp_path.write_text(json.dumps(updated, indent=2), encoding="utf-8")
+            os.replace(tmp_path, path)
+            return updated
+        finally:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def queue_bridge_reload_request(
+    agents: str | list[str] | tuple[str, ...] | set[str],
+    reason: str,
+    build_id: str | None = None,
+    initiator: str = "forge",
+    data_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Atomically record a monotonic reload request per target agent in bridge_reload_requests.json."""
+    target_agents = _normalize_target_agents(agents)
+    if not target_agents:
+        return {"queued": False, "request_id": None, "agents": [], "ledger_path": None}
+
+    now_ts = time.time()
+    request_id = f"{int(now_ts * 1000)}-{uuid.uuid4().hex[:8]}"
+    ledger_path = _resolve_reload_data_dir(data_dir) / RELOAD_REQUESTS_FILENAME
+
+    def _updater(data: dict[str, Any]) -> dict[str, Any]:
+        agents_map = data.get("agents")
+        if not isinstance(agents_map, dict):
+            agents_map = {}
+        for agent in target_agents:
+            agents_map[agent] = {
+                "request_id": request_id,
+                "requested_at": now_ts,
+                "reason": str(reason or "Bridge reload requested"),
+                "build_id": build_id,
+                "initiator": str(initiator or "forge"),
+            }
+        data["version"] = 1
+        data["updated_at"] = now_ts
+        data["agents"] = agents_map
+        return data
+
+    updated = _locked_update_json_dict(ledger_path, _updater)
+    return {
+        "queued": bool(updated),
+        "request_id": request_id,
+        "requested_at": now_ts,
+        "agents": target_agents,
+        "ledger_path": str(ledger_path),
+    }
+
+
+def mark_reload_request_applied(
+    role: str,
+    request_id: str,
+    auto: bool = True,
+    data_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Persist an applied reload request_id into the agent's writable per-role ledger before execv."""
+    norm_role = _normalize_reload_role(role)
+    applied_path = _applied_ledger_path(norm_role, data_dir=data_dir)
+    req_id_str = str(request_id or "").strip()
+    now_ts = time.time()
+
+    def _updater(data: dict[str, Any]) -> dict[str, Any]:
+        raw_entries = data.get("entries")
+        entries = [e for e in raw_entries if isinstance(e, dict) and e.get("request_id")] if isinstance(raw_entries, list) else []
+        if req_id_str and not any(str(e.get("request_id")) == req_id_str for e in entries):
+            entries.append(
+                {
+                    "request_id": req_id_str,
+                    "applied_at": now_ts,
+                    "auto": bool(auto),
+                }
+            )
+        entries = entries[-_AUTO_RELOAD_APPLIED_MAX_ENTRIES:]
+        data["version"] = 1
+        data["role"] = norm_role
+        data["updated_at"] = now_ts
+        data["entries"] = entries
+        return data
+
+    return _locked_update_json_dict(applied_path, _updater)
+
+
+def get_pending_reload_request(
+    role: str,
+    boot_time: float | None = None,
+    data_dir: Path | str | None = None,
+    shared_data_dir: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Return the newest unapplied reload request for `role`, respecting TTL and loop circuit breaker."""
+    norm_role = _normalize_reload_role(role)
+    effective_boot_time = _PROCESS_BOOT_TIME if boot_time is None else float(boot_time)
+    now_ts = time.time()
+    local_dir = _resolve_reload_data_dir(data_dir)
+
+    applied_data = _read_json_dict_safe(_applied_ledger_path(norm_role, data_dir=local_dir)) or {}
+    raw_entries = applied_data.get("entries")
+    entries = [e for e in raw_entries if isinstance(e, dict)] if isinstance(raw_entries, list) else []
+
+    applied_ids: set[str] = set()
+    recent_auto_count = 0
+    for entry in entries:
+        req_id = str(entry.get("request_id") or "").strip()
+        if req_id:
+            applied_ids.add(req_id)
+        if bool(entry.get("auto")):
+            try:
+                applied_at = float(entry.get("applied_at", 0.0))
+            except (TypeError, ValueError):
+                applied_at = 0.0
+            if applied_at > 0 and (now_ts - applied_at) <= _AUTO_RELOAD_CIRCUIT_BREAKER_WINDOW_SECONDS:
+                recent_auto_count += 1
+
+    if recent_auto_count >= _AUTO_RELOAD_CIRCUIT_BREAKER_LIMIT:
+        print(
+            f"[Bridge] Auto-reload circuit breaker active for {norm_role}: "
+            f"{recent_auto_count} auto-reloads in the last "
+            f"{int(_AUTO_RELOAD_CIRCUIT_BREAKER_WINDOW_SECONDS)}s; suppressing pending reload."
+        )
+        return None
+
+    candidate_dirs: list[Path] = [local_dir]
+    if shared_data_dir is not None:
+        candidate_dirs.append(Path(shared_data_dir))
+    elif norm_role == "ivy":
+        candidate_dirs.append(Path(SHARED_ZERO_DATA_DIR))
+
+    seen_files: set[Path] = set()
+    candidates: list[dict[str, Any]] = []
+    min_requested_at = effective_boot_time - _AUTO_RELOAD_MAX_AGE_SECONDS
+
+    for base_dir in candidate_dirs:
+        req_file = base_dir / RELOAD_REQUESTS_FILENAME
+        try:
+            resolved_key = req_file.resolve()
+        except OSError:
+            resolved_key = req_file
+        if resolved_key in seen_files:
+            continue
+        seen_files.add(resolved_key)
+
+        ledger = _read_json_dict_safe(req_file)
+        if not ledger:
+            continue
+        agents_map = ledger.get("agents")
+        entry = None
+        if isinstance(agents_map, dict) and isinstance(agents_map.get(norm_role), dict):
+            entry = agents_map.get(norm_role)
+        elif isinstance(ledger.get(norm_role), dict):
+            entry = ledger.get(norm_role)
+        if not isinstance(entry, dict):
+            continue
+
+        req_id = str(entry.get("request_id") or "").strip()
+        if not req_id or req_id in applied_ids:
+            continue
+        try:
+            requested_at = float(entry.get("requested_at", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if requested_at <= 0.0 or requested_at < min_requested_at:
+            continue
+
+        cand = dict(entry)
+        cand["request_id"] = req_id
+        cand["requested_at"] = requested_at
+        candidates.append(cand)
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda item: (float(item["requested_at"]), str(item["request_id"])))
+    return candidates[-1]
 
 
 MODEL_ALIASES: dict[str, str] = {
@@ -243,19 +521,30 @@ class QuickChoiceView(discord.ui.View):
 
 
 def _agent_display_name() -> str:
-    """Return the active bot display name ('Vulcan' in discord-vulcan-agent, else 'Zero')."""
-    default_name = "Vulcan" if is_vulcan_agent() else "Zero"
+    """Return the active bot display name ('Vulcan', 'Ivy', or 'Zero')."""
+    if is_vulcan_agent():
+        default_name = "Vulcan"
+    elif is_ivy_agent():
+        default_name = "Ivy"
+    else:
+        default_name = "Zero"
     return os.getenv("AGENT_NAME", default_name).strip() or default_name
 
 
 def _docker_container_name() -> str:
     """Return the active Host 2 Docker container name for this agent."""
-    return "discord-vulcan-agent" if is_vulcan_agent() else "discord-antigravity-agent"
+    if is_vulcan_agent():
+        return "discord-vulcan-agent"
+    if is_ivy_agent():
+        return "discord-ivy-agent"
+    return "discord-antigravity-agent"
 
 
 async def _auto_clear_pending_reload_decisions(reason: str) -> None:
     """Best-effort dismiss pending bridge_reload Decision Cards for the active agent before reload/restart."""
     if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("FORGE_TEST_AUTOCLEAR_RELOAD"):
+        return
+    if is_ivy_agent():
         return
     try:
         from tools.forge import clear_pending_reload_decisions_for_agent
@@ -285,6 +574,14 @@ async def execute_bridge_reload(
     _reload_in_progress = True
     _clear_reload_flags()
     try:
+        if initiator != "auto-reload":
+            try:
+                active_role = get_active_agent_role()
+                pending_req = get_pending_reload_request(active_role)
+                if pending_req and pending_req.get("request_id"):
+                    mark_reload_request_applied(active_role, pending_req["request_id"], auto=False)
+            except Exception:
+                pass
         record_restart_intent(reason, initiator=initiator)
         if channel and announce:
             try:
@@ -292,23 +589,27 @@ async def execute_bridge_reload(
             except Exception:
                 pass
 
-        # 0. Pre-Reload Git Synchronization: Auto-sync architecture changes to origin/main
-        try:
-            from tools.bridge_git_sync import sync_git_on_reload
-            sync_res = await asyncio.to_thread(sync_git_on_reload, reason=reason, initiator=initiator)
-            if sync_res.get("synced"):
-                print(f"[Bridge] 🚀 Pre-reload git sync: {sync_res.get('message')}")
-            elif sync_res.get("clean"):
-                print(f"[Bridge] 🟢 Pre-reload git sync: {sync_res.get('message')}")
-            elif sync_res.get("error"):
-                print(f"[Bridge] ⚠️ Pre-reload git sync notice: {sync_res.get('message')}")
-                if channel:
-                    try:
-                        await channel.send(f"⚠️ **Git Sync Notice:** {sync_res.get('message')}")
-                    except Exception:
-                        pass
-        except Exception as gse:
-            print(f"[Bridge] Warning during pre-reload git sync: {gse}")
+        # 0. Pre-Reload Git Synchronization: Auto-sync architecture changes to origin/main.
+        # Ivy mounts Zero's tree read-only at /opt/zero and performs fast in-place reloads.
+        if is_ivy_agent():
+            print("[Bridge] Skipping pre-reload git sync in Ivy mode (read-only shared tree).")
+        else:
+            try:
+                from tools.bridge_git_sync import sync_git_on_reload
+                sync_res = await asyncio.to_thread(sync_git_on_reload, reason=reason, initiator=initiator)
+                if sync_res.get("synced"):
+                    print(f"[Bridge] 🚀 Pre-reload git sync: {sync_res.get('message')}")
+                elif sync_res.get("clean"):
+                    print(f"[Bridge] 🟢 Pre-reload git sync: {sync_res.get('message')}")
+                elif sync_res.get("error"):
+                    print(f"[Bridge] ⚠️ Pre-reload git sync notice: {sync_res.get('message')}")
+                    if channel:
+                        try:
+                            await channel.send(f"⚠️ **Git Sync Notice:** {sync_res.get('message')}")
+                        except Exception:
+                            pass
+            except Exception as gse:
+                print(f"[Bridge] Warning during pre-reload git sync: {gse}")
 
         # Terminate persistent daemons, warm classifier, and active child process groups cleanly
         try:
