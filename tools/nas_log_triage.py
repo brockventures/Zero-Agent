@@ -252,7 +252,7 @@ except Exception:
     pass
 
 MAX_STREAM_BYTES = 25 * 1024 * 1024
-MAX_STREAM_SEC = 5.0
+MAX_STREAM_SEC = 7.0
 
 def inspect_container(target):
     cname, status = target
@@ -315,6 +315,7 @@ def inspect_container(target):
         valid_samples.append(msg[:200])
 
     stream_capped = False
+    stream_timed_out = False
     stream_lines = 0
     stream_bytes = 0
     tail_lines = 0
@@ -378,7 +379,7 @@ def inspect_container(target):
             if stdout_pipe is not None:
                 for raw_line in _iter_lines(stdout_pipe):
                     if timed_out.is_set() or time.monotonic() >= deadline:
-                        stream_capped = True
+                        stream_timed_out = True
                         break
                     if isinstance(raw_line, bytes):
                         line_bytes = len(raw_line)
@@ -389,20 +390,23 @@ def inspect_container(target):
                     stream_lines += 1
                     stream_bytes += line_bytes
                     process_line(rl)
-                    if stream_bytes >= MAX_STREAM_BYTES or timed_out.is_set() or time.monotonic() >= deadline:
+                    if stream_bytes >= MAX_STREAM_BYTES:
                         stream_capped = True
                         break
+                    if timed_out.is_set() or time.monotonic() >= deadline:
+                        stream_timed_out = True
+                        break
             if timed_out.is_set() or time.monotonic() >= deadline:
-                stream_capped = True
+                stream_timed_out = True
         except Exception:
             pass
         finally:
             if timer is not None:
                 timer.cancel()
             if timed_out.is_set():
-                stream_capped = True
+                stream_timed_out = True
             if proc is not None:
-                if not stream_capped:
+                if not stream_capped and not stream_timed_out:
                     try:
                         proc.wait(timeout=0.5)
                     except Exception:
@@ -459,6 +463,7 @@ def inspect_container(target):
         'container': cname,
         'scan_mode': scan_mode,
         'stream_capped': stream_capped,
+        'stream_timed_out': stream_timed_out,
         'stream_lines': stream_lines,
         'stream_bytes': stream_bytes,
         'last_log_age_sec': last_log_age_sec,
@@ -495,6 +500,7 @@ for nm, tstat in tail_stats.items():
     meta = inspect_meta.get(nm, {})
     s_mode = tstat.get('scan_mode', 'stream_24h')
     s_capped = bool(tstat.get('stream_capped', False))
+    s_timed_out = bool(tstat.get('stream_timed_out', False))
     s_lines = int(tstat.get('stream_lines', 0) or 0)
     s_bytes = int(tstat.get('stream_bytes', 0) or 0)
     t_lines = int(tstat.get('tail_lines', 0) or 0)
@@ -509,6 +515,7 @@ for nm, tstat in tail_stats.items():
         'container': nm,
         'scan_mode': s_mode,
         'stream_capped': s_capped,
+        'stream_timed_out': s_timed_out,
         'stream_lines': s_lines,
         'stream_bytes': s_bytes,
         'last_log_age_sec': tstat.get('last_log_age_sec'),
@@ -802,6 +809,7 @@ def evaluate_log_velocity(
         scan_mode = str(item.get("scan_mode") or "").strip()
         stream_bytes = int(item.get("stream_bytes", 0) or 0)
         stream_capped = bool(item.get("stream_capped", False))
+        stream_timed_out = bool(item.get("stream_timed_out", False))
         tail_lines = int(item.get("tail_lines", 250 if "tail_bytes" in item and "tail_lines" not in item else 0) or 0)
         tail_bytes = int(item.get("tail_bytes", 0) or 0)
         tail_span_sec = float(item.get("tail_span_sec", 0.0) or 0.0)
@@ -865,6 +873,8 @@ def evaluate_log_velocity(
             }
             if stream_capped:
                 alert["stream_capped"] = True
+            if stream_timed_out:
+                alert["stream_timed_out"] = True
             alerts.append(alert)
 
     is_test_runner = (

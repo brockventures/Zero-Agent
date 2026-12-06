@@ -549,31 +549,54 @@ class TestNasLogTriage(unittest.TestCase):
         alerts = evaluate_log_velocity(metrics)
         self.assertEqual(alerts, [])
 
-    def test_evaluate_log_velocity_stream_24h_flags_real_flood_and_capped(self):
+    def test_evaluate_log_velocity_stream_24h_flags_real_flood_and_byte_capped_only(self):
         metrics = {
             "198.51.100.10": {
                 "flooder": {
                     "container": "flooder",
                     "scan_mode": "stream_24h",
                     "stream_capped": False,
+                    "stream_timed_out": False,
                     "stream_lines": 12000,
                     "stream_bytes": 6 * 1024 * 1024,
                     "log_size_bytes": 0,
                     "sample_line": "Spamming debug events",
                 },
-                "time-capped": {
-                    "container": "time-capped",
+                "byte-capped": {
+                    "container": "byte-capped",
                     "scan_mode": "stream_24h",
                     "stream_capped": True,
+                    "stream_timed_out": False,
+                    "stream_lines": 50000,
+                    "stream_bytes": 25 * 1024 * 1024,
+                    "log_size_bytes": 0,
+                    "sample_line": "Hit 25MB byte ceiling",
+                },
+                "slow-timeout-low-volume": {
+                    "container": "slow-timeout-low-volume",
+                    "scan_mode": "stream_24h",
+                    "stream_capped": False,
+                    "stream_timed_out": True,
                     "stream_lines": 4000,
                     "stream_bytes": 2 * 1024 * 1024,
                     "log_size_bytes": 0,
-                    "sample_line": "Slow stalled pipe",
+                    "sample_line": "Slow disk read timed out under threshold",
+                },
+                "slow-timeout-high-volume": {
+                    "container": "slow-timeout-high-volume",
+                    "scan_mode": "stream_24h",
+                    "stream_capped": False,
+                    "stream_timed_out": True,
+                    "stream_lines": 15000,
+                    "stream_bytes": 6 * 1024 * 1024,
+                    "log_size_bytes": 0,
+                    "sample_line": "Slow disk read timed out above threshold",
                 },
                 "normal": {
                     "container": "normal",
                     "scan_mode": "stream_24h",
                     "stream_capped": False,
+                    "stream_timed_out": False,
                     "stream_lines": 1000,
                     "stream_bytes": 512 * 1024,
                     "log_size_bytes": 0,
@@ -583,9 +606,10 @@ class TestNasLogTriage(unittest.TestCase):
         }
         alerts = evaluate_log_velocity(metrics)
         by_name = {a["container"]: a for a in alerts}
-        self.assertEqual(set(by_name), {"flooder", "time-capped"})
+        self.assertEqual(set(by_name), {"flooder", "byte-capped", "slow-timeout-high-volume"})
         self.assertEqual(by_name["flooder"]["est_mb_per_day"], 6.0)
-        self.assertTrue(by_name["time-capped"]["stream_capped"])
+        self.assertTrue(by_name["byte-capped"]["stream_capped"])
+        self.assertNotIn("slow-timeout-low-volume", by_name)
 
     def test_evaluate_log_velocity_disk_delta_overrides_tail_burst(self):
         with tempfile.TemporaryDirectory() as tmpdir:
