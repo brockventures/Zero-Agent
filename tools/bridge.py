@@ -68,6 +68,7 @@ from tools.bridge_state import (  # noqa: F401
     is_ivy_agent,
     get_active_agent_role,
     get_home_session_key,
+    get_primary_channel_id,
     get_role_sidecar_jobs,
     parse_silence_until,
     sync_credentials,
@@ -194,12 +195,51 @@ def _is_busy() -> list[str]:
     return is_bridge_busy(home_turn_queue, ext_turn_queue)
 
 
+_DISPATCHED_DECISION_WAKES: dict[str, float] = {}
+_DECISION_WAKE_DEDUP_CAP = 2048
+
+
 async def _dispatch_scheduled(
     prompt: str,
     job_name: str = "Sidecar",
     channel_id: int | None = None,
     job_id: str | None = None,
 ):
+    if job_id and str(job_id).startswith("dec-wake-"):
+        if not bot or not home_turn_queue:
+            return
+        default_target_cid = get_primary_channel_id()
+        target_cid = int(channel_id or default_target_cid)
+        try:
+            ch = bot.get_channel(target_cid) or await bot.fetch_channel(target_cid)
+        except Exception as e:
+            print(f"[Bridge] Could not fetch channel {target_cid} for decision wake {job_id}: {e}")
+            return
+        if not ch:
+            print(f"[Bridge] Could not fetch channel {target_cid} for decision wake {job_id}")
+            return
+        mode = (
+            "home"
+            if (
+                target_cid == default_target_cid
+                or target_cid == TARGET_CHANNEL_ID
+                or is_home_channel(ch)
+                or is_home_channel(target_cid)
+            )
+            else "external"
+        )
+        await home_turn_queue.put({
+            "prompt": prompt,
+            "status_msg": None,
+            "reply_target": ch,
+            "attachments": [],
+            "is_steer": False,
+            "mode": mode,
+            "channel_id": target_cid,
+            "model_override": None,
+            "job_id": job_id,
+        })
+        return
     await dispatch_scheduled_prompt(
         prompt=prompt,
         job_name=job_name,
@@ -1196,6 +1236,37 @@ async def on_button_interaction(interaction: discord.Interaction):
                     )
                 except Exception as re_err:
                     print(f"[Bridge] Error executing reload from Decision Card {decision_id}: {re_err}")
+
+            wake_prompt = str(res.get("wake_prompt") or "").strip()
+            if (
+                action_prefix == "forge_approve"
+                and bool(res.get("ok"))
+                and bool(wake_prompt)
+                and not is_self_reload
+                and not res.get("fenced")
+            ):
+                wake_key = f"dec-wake-{decision_id}"
+                if wake_key not in _DISPATCHED_DECISION_WAKES:
+                    target_ch_raw = (
+                        res.get("channel_id")
+                        or getattr(interaction, "channel_id", None)
+                        or getattr(getattr(interaction, "channel", None), "id", None)
+                    )
+                    if target_ch_raw is not None:
+                        if len(_DISPATCHED_DECISION_WAKES) >= _DECISION_WAKE_DEDUP_CAP:
+                            _DISPATCHED_DECISION_WAKES.pop(next(iter(_DISPATCHED_DECISION_WAKES)), None)
+                        _DISPATCHED_DECISION_WAKES[wake_key] = time.time()
+                        try:
+                            target_ch = int(target_ch_raw)
+                            await _dispatch_scheduled(
+                                prompt=wake_prompt,
+                                job_name=f"Decision Card Wake ({decision_id})",
+                                channel_id=target_ch,
+                                job_id=wake_key,
+                            )
+                        except Exception as wake_err:
+                            _DISPATCHED_DECISION_WAKES.pop(wake_key, None)
+                            print(f"[Bridge] Error dispatching wake_prompt for Decision Card {decision_id}: {wake_err}")
 
 
 @bot.event
