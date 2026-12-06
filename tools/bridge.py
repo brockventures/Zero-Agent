@@ -627,7 +627,7 @@ async def slash_quota_autocomplete(interaction: discord.Interaction, current: st
     name="reload",
     description=f"Reload {_get_default_agent_display_name()} bridge in-place or restart the Docker container",
 )
-@app_commands.describe(mode="in-place (fast execv reload) or container (full Docker restart)")
+@app_commands.describe(mode="in-place (fast execv reload), all (Zero, Vulcan & Ivy), or container (full Docker restart)")
 async def slash_reload(interaction: discord.Interaction, mode: str = "in-place"):
     ok, err = _check_slash_authorized(interaction)
     if not ok:
@@ -643,6 +643,54 @@ async def slash_reload(interaction: discord.Interaction, mode: str = "in-place")
         await execute_container_restart(interaction.channel, initiator=initiator_name, reason="Slash command /reload container")
         return
 
+    if m == "all":
+        from tools.bridge_commands import mark_reload_request_applied, queue_bridge_reload_request
+
+        current_role = get_active_agent_role()
+        peers = [r for r in ("zero", "vulcan", "ivy") if r != current_role]
+        peer_labels = ", ".join(r.title() for r in peers)
+        queued_ok = False
+        req_id = None
+        custom_data_dir = DATA_DIR if Path(DATA_DIR) != Path("/workspace/data") else None
+        try:
+            q_kwargs = {
+                "reason": f"Slash command /reload all from {initiator_name}",
+                "initiator": initiator_name,
+            }
+            if custom_data_dir is not None:
+                q_kwargs["data_dir"] = custom_data_dir
+            q_res = queue_bridge_reload_request(["zero", "vulcan", "ivy"], **q_kwargs)
+            queued_ok = bool(isinstance(q_res, dict) and q_res.get("queued"))
+            req_id = q_res.get("request_id") if isinstance(q_res, dict) else None
+        except Exception as q_err:
+            print(f"[Bridge] Warning queueing /reload all ledger request on {current_role}: {q_err}")
+
+        if req_id:
+            try:
+                m_kwargs = {"auto": False}
+                if custom_data_dir is not None:
+                    m_kwargs["data_dir"] = custom_data_dir
+                mark_reload_request_applied(current_role, str(req_id), **m_kwargs)
+            except Exception as m_err:
+                print(f"[Bridge] Warning marking /reload all request applied on {current_role}: {m_err}")
+
+        if queued_ok:
+            await interaction.followup.send(
+                f"🔄 Reloading {agent_name} bridge in-place and queued idle-gated reloads for {peer_labels}..."
+            )
+        else:
+            await interaction.followup.send(
+                f"🔄 Reloading {agent_name} bridge in-place (shared reload ledger unavailable/read-only from {agent_name}; peer agents {peer_labels} were not queued)..."
+            )
+        await _execute_reload(
+            channel=interaction.channel,
+            initiator=initiator_name,
+            force=True,
+            reason="Slash command /reload all",
+            announce=False,
+        )
+        return
+
     await interaction.followup.send(f"🔄 Reloading {agent_name} bridge in-place...")
     await _execute_reload(channel=interaction.channel, initiator=initiator_name, force=True, reason="Slash command /reload in-place", announce=False)
 
@@ -651,6 +699,7 @@ async def slash_reload(interaction: discord.Interaction, mode: str = "in-place")
 async def slash_reload_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
     options = [
         ("in-place (Fast zero-downtime process execv reload)", "in-place"),
+        ("all (Idle-gated in-place reload of Zero, Vulcan & Ivy together)", "all"),
         ("container (Full Docker container restart on Host 2)", "container"),
     ]
     cur = current.lower().strip()

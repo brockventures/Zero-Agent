@@ -598,10 +598,19 @@ def test_detect_reload_target_agents_modules_and_exclusions():
     ):
         assert forge_mod._detect_reload_target_agents("/workspace", [mod]) == ["zero"]
 
-    # Shared Zero + Vulcan live modules (including backslash path normalization)
+    # Shared Zero + Vulcan + Ivy bridge*.py modules (excluding Zero-only modules)
     for mod in (
         "tools/bridge.py",
         "tools\\bridge_checklist.py",
+        "tools/bridge_commands.py",
+        "tools/bridge_handlers.py",
+        "tools/bridge_scheduler.py",
+        "tools/bridge_state.py",
+    ):
+        assert forge_mod._detect_reload_target_agents("/workspace", [mod]) == ["zero", "vulcan", "ivy"]
+
+    # Shared Zero + Vulcan exact live modules (e.g. forge.py stays zero + vulcan)
+    for mod in (
         "tools/channel_history.py",
         "tools/outbox.py",
         "tools/forge.py",
@@ -610,6 +619,7 @@ def test_detect_reload_target_agents_modules_and_exclusions():
 
     # Zero/Vulcan repo aliases
     assert forge_mod._detect_reload_target_agents("zero-agent", ["tools/outbox.py"]) == ["zero", "vulcan"]
+    assert forge_mod._detect_reload_target_agents("zero-agent", ["tools/bridge_state.py"]) == ["zero", "vulcan", "ivy"]
     assert forge_mod._detect_reload_target_agents("discord-agy-agent", ["classifier.py"]) == ["zero"]
 
     # Ivy repo or repos/ivy-agent/ subpath
@@ -684,10 +694,80 @@ def test_detect_touches_core_bridge_ignores_false_override_and_honors_skip_auto_
     assert forge_mod._detect_touches_core_bridge(test_only_plan) is False
 
 
+def test_dispatch_build_completion_queues_auto_reload_by_default(isolated_env, tmp_path, monkeypatch):
+    """By default (auto_reload_on_bridge_merge=True), build completion queues idle-gated reload without Decision Cards."""
+    import tools.bridge_state as bridge_state
+
+    db_path = isolated_env["db_path"]
+    fake_data_dir = tmp_path / "data"
+    fake_data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(forge_mod, "DATA_DIR", fake_data_dir)
+    monkeypatch.setattr(bridge_state, "DATA_DIR", fake_data_dir)
+    monkeypatch.setattr("tools.bridge_state.get_runtime_rules", lambda: {})
+
+    build_id = "fg-auto-reload-1"
+    sibling_id = "fg-auto-reload-sibling"
+    with forge_mod.get_db_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO forge_builds (
+                id, title, objective, repo, tier, touches_core_bridge,
+                origin_channel_id, origin_thread_id, plan_json, status,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, '/workspace', 3, 0, ?, NULL, '{}', 'completed', 1000, 1000)
+            """,
+            (build_id, "Unified Bridge Update", "Unified Bridge Update", forge_mod.ZERO_OPS_CHANNEL_ID),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_chunks (
+                id, build_id, chunk_index, title, target_files_json,
+                instructions, status
+            ) VALUES (?, ?, 0, 'Chunk 0', ?, 'Update bridge handlers', 'merged')
+            """,
+            (f"{build_id}-c0", build_id, json.dumps(["tools/bridge_handlers.py"])),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_builds (
+                id, title, objective, repo, tier, touches_core_bridge,
+                origin_channel_id, origin_thread_id, plan_json, status,
+                created_at, updated_at
+            ) VALUES (?, 'Queued Sibling', 'Queued Sibling', '/workspace', 2, 0, ?, NULL, '{}', 'queued', 1001, 1001)
+            """,
+            (sibling_id, forge_mod.ZERO_OPS_CHANNEL_ID),
+        )
+
+    post_pending_calls: list[dict] = []
+    outbox_calls: list[dict] = []
+    monkeypatch.setattr(forge_mod, "post_pending_decision_cards", lambda **kw: post_pending_calls.append(kw) or [])
+    monkeypatch.setattr("tools.outbox.queue_outbox_message", lambda **kw: outbox_calls.append(kw) or {"ok": True})
+
+    assert forge_mod.dispatch_build_completion_to_origin(build_id, db_path=db_path) is True
+    assert post_pending_calls == []
+
+    with forge_mod.get_db_connection(db_path) as conn:
+        decision_rows = conn.execute("SELECT * FROM forge_decisions WHERE category = 'bridge_reload'").fetchall()
+    assert decision_rows == []
+
+    ledger_path = fake_data_dir / "bridge_reload_requests.json"
+    assert ledger_path.exists()
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert set(ledger["agents"].keys()) == {"zero", "vulcan", "ivy"}
+    assert ledger["agents"]["zero"]["build_id"] == build_id
+    assert ledger["agents"]["ivy"]["initiator"] == "forge"
+
+    envelope = outbox_calls[0]["content"]
+    assert "Idle-gated automatic in-place reload has been queued for Zero, Vulcan, Ivy" in envelope
+    assert "no approval needed" in envelope
+    assert "idle-gating will automatically defer the reload" in envelope
+
+
 def test_dispatch_build_completion_stages_per_agent_reload_cards(isolated_env, monkeypatch):
-    """dispatch_build_completion_to_origin auto-detects affected agents and stages one atomic card per agent."""
+    """When auto_reload_on_bridge_merge=False, dispatch_build_completion_to_origin stages one card per agent."""
     db_path = isolated_env["db_path"]
     build_id = "fg-multi-reload-1"
+    monkeypatch.setattr("tools.bridge_state.get_runtime_rules", lambda: {"auto_reload_on_bridge_merge": False})
 
     with forge_mod.get_db_connection(db_path) as conn:
         conn.execute(
@@ -747,15 +827,21 @@ def test_dispatch_build_completion_stages_per_agent_reload_cards(isolated_env, m
     assert by_agent["ivy"]["title"] == "Reload Ivy Bridge: Upgrade Checklist & Ivy Sync"
     assert "**Approve Action:** Reloads the Zero Discord bridge" in by_agent["zero"]["summary"]
     assert "**Approve Action:** Reloads the Vulcan FORGE bridge" in by_agent["vulcan"]["summary"]
-    assert "**Approve Action:** Restarts the Ivy Discord bridge container" in by_agent["ivy"]["summary"]
+    assert "**Approve Action:** Reloads the Ivy Discord bridge in-place" in by_agent["ivy"]["summary"]
 
     envelope = outbox_calls[0]["content"]
     assert "Zero, Vulcan, Ivy (3 cards)" in envelope
 
 
-def test_dispatch_build_completion_skip_auto_reload_and_baseball_defer(isolated_env, monkeypatch):
-    """skip_auto_reload suppresses reload cards, and #baseball Ivy builds defer REST posting when token is absent."""
+def test_dispatch_build_completion_skip_auto_reload_and_baseball_defer(isolated_env, tmp_path, monkeypatch):
+    """skip_auto_reload suppresses both auto-reload and reload cards; #baseball defers card posting when disabled."""
+    import tools.bridge_state as bridge_state
+
     db_path = isolated_env["db_path"]
+    fake_data_dir = tmp_path / "data"
+    fake_data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(forge_mod, "DATA_DIR", fake_data_dir)
+    monkeypatch.setattr(bridge_state, "DATA_DIR", fake_data_dir)
 
     with forge_mod.get_db_connection(db_path) as conn:
         conn.execute(
@@ -804,9 +890,13 @@ def test_dispatch_build_completion_skip_auto_reload_and_baseball_defer(isolated_
     monkeypatch.setattr(forge_mod, "post_pending_decision_cards", lambda **kw: pending_calls.append(kw) or [])
     monkeypatch.setattr("tools.outbox.queue_outbox_message", lambda **kw: outbox_calls.append(kw) or {"ok": True})
 
+    monkeypatch.setattr("tools.bridge_state.get_runtime_rules", lambda: {"auto_reload_on_bridge_merge": True})
     assert forge_mod.dispatch_build_completion_to_origin("fg-skip-reload", db_path=db_path) is True
     assert "bridge_reload" not in outbox_calls[0]["content"]
+    assert "auto-reload" not in outbox_calls[0]["content"].lower()
+    assert not (fake_data_dir / "bridge_reload_requests.json").exists()
 
+    monkeypatch.setattr("tools.bridge_state.get_runtime_rules", lambda: {"auto_reload_on_bridge_merge": False})
     assert forge_mod.dispatch_build_completion_to_origin("fg-ivy-defer", db_path=db_path) is True
     assert rest_calls == []
     assert pending_calls == []
@@ -838,14 +928,23 @@ def test_ensure_decision_action_clarity_bridge_reload_agent_specific():
     vulcan_text = forge_mod._ensure_decision_action_clarity(
         "Reload needed.", "bridge_reload", {"target_agent": "vulcan"}
     )
-    ivy_text = forge_mod._ensure_decision_action_clarity(
+    ivy_inplace_text = forge_mod._ensure_decision_action_clarity(
         "Reload needed.", "bridge_reload", {"target_agent": "ivy"}
+    )
+    ivy_container_text = forge_mod._ensure_decision_action_clarity(
+        "Reload needed.", "bridge_reload", {"target_agent": "ivy", "restart_container": True}
+    )
+    all_text = forge_mod._ensure_decision_action_clarity(
+        "Reload needed.", "bridge_reload", {"target_agent": "all"}
     )
 
     assert "**Approve Action:** Trigger Zero in-place bridge reload" in zero_default
     assert "**Approve Action:** Trigger Zero in-place bridge reload" in zero_explicit
     assert "**Approve Action:** Trigger Vulcan in-place bridge reload" in vulcan_text
-    assert "**Approve Action:** Restart Ivy Discord bridge via Host 2 Docker Compose" in ivy_text
+    assert "**Approve Action:** Trigger Ivy in-place bridge reload" in ivy_inplace_text
+    assert "**Approve Action:** Restart Ivy Discord bridge via Host 2 Docker Compose" in ivy_container_text
+    assert "**Approve Action:** Trigger idle-gated in-place reload for Zero, Vulcan, and Ivy" in all_text
+    assert forge_mod._resolve_reload_decision_agent({"payload": {"target_agent": "all"}}) == "all"
 
 
 def test_execute_approval_card_bridge_reload_zero_and_vulcan_flags(isolated_env, tmp_path, monkeypatch):
@@ -933,7 +1032,7 @@ def test_execute_approval_card_bridge_reload_ivy_ssh(isolated_env, monkeypatch):
         title="Reload Ivy Bridge",
         summary="Restart Ivy.",
         handler_type="bridge_reload",
-        payload={"build_id": "fg-i-exec", "target_agent": "ivy"},
+        payload={"build_id": "fg-i-exec", "target_agent": "ivy", "restart_container": True},
         channel_id=forge_mod.BASEBALL_CHANNEL_ID,
         db_path=db_path,
     )
@@ -963,7 +1062,7 @@ def test_execute_approval_card_bridge_reload_ivy_ssh(isolated_env, monkeypatch):
         title="Reload Ivy Bridge Fail",
         summary="Restart Ivy fail.",
         handler_type="bridge_reload",
-        payload={"build_id": "fg-i-fail", "target_agent": "ivy"},
+        payload={"build_id": "fg-i-fail", "target_agent": "ivy", "restart_container": True},
         channel_id=forge_mod.BASEBALL_CHANNEL_ID,
         db_path=db_path,
     )
@@ -975,6 +1074,149 @@ def test_execute_approval_card_bridge_reload_ivy_ssh(isolated_env, monkeypatch):
     assert "exit 1" in fail_res["receipt"]
     assert "no such service" in fail_res["receipt"]
     assert os.environ.get("FORGE_APPROVED_CARD_EXECUTION") == "0"
+
+
+def test_execute_decision_bridge_reload_all_and_ivy_inplace(isolated_env, tmp_path, monkeypatch):
+    """execute_decision handles target_agent='ivy' in-place and target_agent='all' via reload ledger."""
+    import tools.bridge_state as bridge_state
+    import tools.nas_config as nas_config
+
+    db_path = isolated_env["db_path"]
+    fake_data_dir = tmp_path / "data"
+    fake_data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(forge_mod, "DATA_DIR", fake_data_dir)
+    monkeypatch.setattr(bridge_state, "DATA_DIR", fake_data_dir)
+    monkeypatch.setattr(forge_mod, "sync_forge_channel_header", lambda **kw: False)
+
+    ssh_calls: list[tuple] = []
+    monkeypatch.setattr(nas_config, "run_ssh", lambda *a, **kw: ssh_calls.append(a) or (0, "", ""))
+
+    ivy_inplace_card = forge_mod.stage_decision(
+        category="bridge_reload",
+        title="Reload Ivy In-Place",
+        summary="Reload Ivy in-place.",
+        handler_type="bridge_reload",
+        payload={"build_id": "fg-i-inplace", "target_agent": "ivy"},
+        channel_id=forge_mod.BASEBALL_CHANNEL_ID,
+        db_path=db_path,
+    )
+    ivy_res = forge_mod.execute_decision(ivy_inplace_card["decision_id"], db_path=db_path)
+    assert ivy_res["ok"] is True
+    assert ivy_res["target_agent"] == "ivy"
+    assert "in-place" in ivy_res["receipt"].lower()
+    assert ssh_calls == []
+
+    ledger = json.loads((fake_data_dir / "bridge_reload_requests.json").read_text(encoding="utf-8"))
+    assert list(ledger["agents"].keys()) == ["ivy"]
+    assert ledger["agents"]["ivy"]["build_id"] == "fg-i-inplace"
+
+    # Stage a pending Zero card to verify target_agent='all' auto-clears pending reload cards across agents
+    pending_zero = forge_mod.stage_decision(
+        category="bridge_reload",
+        title="Stale Zero Card",
+        summary="Reload Zero.",
+        handler_type="bridge_reload",
+        payload={"build_id": "fg-z-stale", "target_agent": "zero"},
+        channel_id=forge_mod.ZERO_OPS_CHANNEL_ID,
+        db_path=db_path,
+    )
+    all_card = forge_mod.stage_decision(
+        category="bridge_reload",
+        title="Reload All Bridges",
+        summary="Reload Zero, Vulcan, and Ivy.",
+        handler_type="bridge_reload",
+        payload={"build_id": "fg-all-exec", "target_agent": "all"},
+        channel_id=forge_mod.ZERO_OPS_CHANNEL_ID,
+        db_path=db_path,
+    )
+    all_res = forge_mod.execute_decision(all_card["decision_id"], db_path=db_path)
+    assert all_res["ok"] is True
+    assert all_res["target_agent"] == "all"
+    assert "Zero, Vulcan, and Ivy" in all_res["receipt"]
+    assert ssh_calls == []
+
+    ledger_after = json.loads((fake_data_dir / "bridge_reload_requests.json").read_text(encoding="utf-8"))
+    assert set(ledger_after["agents"].keys()) == {"zero", "vulcan", "ivy"}
+    assert ledger_after["agents"]["zero"]["build_id"] == "fg-all-exec"
+    assert ledger_after["agents"]["vulcan"]["build_id"] == "fg-all-exec"
+    assert ledger_after["agents"]["ivy"]["build_id"] == "fg-all-exec"
+
+    with forge_mod.get_db_connection(db_path) as conn:
+        stale_row = conn.execute(
+            "SELECT status FROM forge_decisions WHERE id = ?",
+            (pending_zero["decision_id"],),
+        ).fetchone()
+    assert stale_row["status"] == "dismissed"
+
+
+def test_slash_reload_all_and_autocomplete(tmp_path, monkeypatch):
+    """/reload all queues all three agents, marks invoking agent applied before reload, and handles RO DATA_DIR."""
+    import asyncio
+    from unittest.mock import AsyncMock
+    import tools.bridge as bridge
+    import tools.bridge_commands as bc
+    import tools.bridge_state as bridge_state
+
+    async def _run():
+        choices = await bridge.slash_reload_autocomplete(MagicMock(), "")
+        values = [c.value for c in choices]
+        assert values == ["in-place", "all", "container"]
+        all_choice = next(c for c in choices if c.value == "all")
+        assert "Zero, Vulcan & Ivy" in all_choice.name
+
+        fake_data_dir = tmp_path / "rw_data"
+        fake_data_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(bridge, "DATA_DIR", fake_data_dir)
+        monkeypatch.setattr(bc, "DATA_DIR", fake_data_dir)
+        monkeypatch.setattr(bridge_state, "DATA_DIR", fake_data_dir)
+        monkeypatch.setattr(bridge, "get_active_agent_role", lambda: "zero")
+        monkeypatch.setattr(bc, "get_active_agent_role", lambda: "zero")
+        monkeypatch.setattr(bridge, "_check_slash_authorized", lambda inter: (True, ""))
+        monkeypatch.delenv("AGENT_NAME", raising=False)
+
+        observed_applied_before_reload: list[bool] = []
+
+        async def _fake_execute_reload(**kwargs):
+            pending_self = bc.get_pending_reload_request("zero", boot_time=0.0, data_dir=fake_data_dir)
+            observed_applied_before_reload.append(pending_self is None)
+
+        monkeypatch.setattr(bridge, "_execute_reload", _fake_execute_reload)
+
+        interaction = MagicMock()
+        interaction.user = MagicMock()
+        interaction.user.id = bridge.OWNER_USER_ID
+        interaction.user.display_name = "Ryan"
+        interaction.channel = MagicMock()
+        interaction.response = MagicMock()
+        interaction.response.defer = AsyncMock()
+        interaction.followup = MagicMock()
+        interaction.followup.send = AsyncMock()
+
+        await bridge.slash_reload.callback(interaction, mode="all")
+
+        assert observed_applied_before_reload == [True]
+        sent_msg = interaction.followup.send.call_args.args[0]
+        assert "Vulcan, Ivy" in sent_msg
+        assert bc.get_pending_reload_request("vulcan", boot_time=0.0, data_dir=fake_data_dir) is not None
+        assert bc.get_pending_reload_request("ivy", boot_time=0.0, data_dir=fake_data_dir) is not None
+
+        # Read-only / failing ledger from Ivy must still execute Ivy's own reload cleanly
+        monkeypatch.setattr(bridge, "get_active_agent_role", lambda: "ivy")
+        monkeypatch.setattr(
+            bc,
+            "queue_bridge_reload_request",
+            MagicMock(side_effect=PermissionError("Read-only file system")),
+        )
+        ro_reload_mock = AsyncMock()
+        monkeypatch.setattr(bridge, "_execute_reload", ro_reload_mock)
+        interaction.followup.send.reset_mock()
+
+        await bridge.slash_reload.callback(interaction, mode="all")
+        ro_reload_mock.assert_awaited_once()
+        ro_msg = interaction.followup.send.call_args.args[0]
+        assert "Ivy" in ro_msg
+
+    asyncio.run(_run())
 
 
 def test_bridge_on_button_interaction_non_self_reload_guard(monkeypatch):

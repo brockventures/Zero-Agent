@@ -4063,7 +4063,8 @@ _RELOAD_AGENT_ORDER = ("zero", "vulcan", "ivy")
 _BRIDGE_RELOAD_SUMMARIES = {
     "zero": "**Approve Action:** Reloads the Zero Discord bridge in-place to activate the update.",
     "vulcan": "**Approve Action:** Reloads the Vulcan FORGE bridge in-place to activate the update.",
-    "ivy": "**Approve Action:** Restarts the Ivy Discord bridge container on Host 2 to activate the update.",
+    "ivy": "**Approve Action:** Reloads the Ivy Discord bridge in-place to activate the update.",
+    "all": "**Approve Action:** Reloads Zero, Vulcan, and Ivy Discord bridges in-place together.",
 }
 
 
@@ -4104,7 +4105,11 @@ def _detect_reload_target_agents(
         if is_zero_vulcan_repo:
             if name in _ZERO_ONLY_BRIDGE_MODULES:
                 detected.add("zero")
-            elif name.startswith("bridge") or name in _SHARED_LIVE_EXACT_MODULES:
+            elif name.startswith("bridge"):
+                detected.add("zero")
+                detected.add("vulcan")
+                detected.add("ivy")
+            elif name in _SHARED_LIVE_EXACT_MODULES:
                 detected.add("zero")
                 detected.add("vulcan")
 
@@ -4191,6 +4196,36 @@ def _detect_touches_core_bridge(plan: dict) -> bool:
         ):
             return True
     return bool(plan.get("touches_core_bridge"))
+
+
+def _is_auto_reload_on_bridge_merge_enabled(build: sqlite3.Row | dict | None = None) -> bool:
+    """Return True when post-merge idle-gated auto-reload is enabled (defaults to True)."""
+    if build is not None:
+        plan_meta = _parse_json_value(_row_get(build, "plan_json"), {})
+        if isinstance(plan_meta, dict) and bool(plan_meta.get("skip_auto_reload")):
+            return False
+    try:
+        from tools.bridge_state import get_runtime_rules
+
+        rules = get_runtime_rules()
+        if isinstance(rules, dict) and "auto_reload_on_bridge_merge" in rules:
+            val = rules.get("auto_reload_on_bridge_merge")
+            if isinstance(val, str):
+                return val.strip().lower() not in ("false", "0", "no", "off")
+            return bool(val)
+    except Exception:
+        pass
+    return True
+
+
+def _is_restart_container_payload(payload: dict) -> bool:
+    """Return True if a bridge_reload payload explicitly requests a full Docker container restart."""
+    if not isinstance(payload, dict):
+        return False
+    raw_rc = payload.get("restart_container")
+    if isinstance(raw_rc, bool):
+        return raw_rc
+    return str(raw_rc or "").strip().lower() in ("true", "1", "yes")
 
 _CARBON_PREFLIGHT_NOTES_HEADER = "### Carbon (High) Pre-Flight Review Notes:"
 
@@ -8910,6 +8945,17 @@ def format_origin_completion_envelope(
             "SELECT * FROM forge_chunks WHERE build_id = ? ORDER BY chunk_index ASC",
             (build_id,),
         ).fetchall()
+        repo_key = _normalize_repo_basename(build["repo"])
+        active_siblings = conn.execute(
+            """
+            SELECT id, repo FROM forge_builds
+            WHERE id != ? AND status IN ('queued', 'running', 'awaiting_approval')
+            """,
+            (build_id,),
+        ).fetchall()
+        has_active_same_repo_sibling = any(
+            _normalize_repo_basename(sib["repo"]) == repo_key for sib in active_siblings
+        )
 
     fact_sheet = json.loads(build["fact_sheet_json"] or "[]")
     lines = [
@@ -8960,20 +9006,34 @@ def format_origin_completion_envelope(
             lines.append(f"- {w}")
 
     reload_agents = _detect_build_reload_agents(build, chunks)
-    if len(reload_agents) == 1:
-        agent_label = reload_agents[0].title()
-        reload_note = (
-            f"\nThis build modified core bridge files (`touches_core_bridge=true`). "
-            f"A FORGE Decision Card (`bridge_reload`) for {agent_label} has been posted to this channel "
-            "so Ryan can approve an in-place reload with one click."
-        )
-    elif len(reload_agents) > 1:
-        agents_label = ", ".join(a.title() for a in reload_agents)
-        reload_note = (
-            f"\nThis build modified core bridge files (`touches_core_bridge=true`). "
-            f"Separate FORGE Decision Cards (`bridge_reload`) for {agents_label} ({len(reload_agents)} cards) "
-            "have been posted to this channel so Ryan can approve each reload independently."
-        )
+    if reload_agents:
+        if _is_auto_reload_on_bridge_merge_enabled(build):
+            agents_label = ", ".join(a.title() for a in reload_agents)
+            defer_note = (
+                " Another build for this repository is currently queued, running, or awaiting approval, "
+                "so idle-gating will automatically defer the reload until active builds and turns finish."
+                if has_active_same_repo_sibling
+                else ""
+            )
+            reload_note = (
+                f"\nThis build modified core bridge files (`touches_core_bridge=true`). "
+                f"Idle-gated automatic in-place reload has been queued for {agents_label} "
+                f"(no approval needed — each agent will reload automatically once idle).{defer_note}"
+            )
+        elif len(reload_agents) == 1:
+            agent_label = reload_agents[0].title()
+            reload_note = (
+                f"\nThis build modified core bridge files (`touches_core_bridge=true`). "
+                f"A FORGE Decision Card (`bridge_reload`) for {agent_label} has been posted to this channel "
+                "so Ryan can approve an in-place reload with one click."
+            )
+        else:
+            agents_label = ", ".join(a.title() for a in reload_agents)
+            reload_note = (
+                f"\nThis build modified core bridge files (`touches_core_bridge=true`). "
+                f"Separate FORGE Decision Cards (`bridge_reload`) for {agents_label} ({len(reload_agents)} cards) "
+                "have been posted to this channel so Ryan can approve each reload independently."
+            )
     else:
         reload_note = ""
     autodeploy_note = ""
@@ -9017,6 +9077,17 @@ def format_origin_failure_envelope(build_id: str, db_path: Path | str = FORGE_DB
             "SELECT * FROM forge_chunks WHERE build_id = ? ORDER BY chunk_index ASC",
             (build_id,),
         ).fetchall()
+        repo_key = _normalize_repo_basename(build["repo"])
+        active_siblings = conn.execute(
+            """
+            SELECT id, repo FROM forge_builds
+            WHERE id != ? AND status IN ('queued', 'running', 'awaiting_approval')
+            """,
+            (build_id,),
+        ).fetchall()
+        has_active_same_repo_sibling = any(
+            _normalize_repo_basename(sib["repo"]) == repo_key for sib in active_siblings
+        )
 
     failed_chunk = next((c for c in chunks if c["status"] == "failed"), None)
     lines = [
@@ -9057,6 +9128,17 @@ def format_origin_handoff_envelope(
             "SELECT * FROM forge_chunks WHERE build_id = ? ORDER BY chunk_index ASC",
             (build_id,),
         ).fetchall()
+        repo_key = _normalize_repo_basename(build["repo"])
+        active_siblings = conn.execute(
+            """
+            SELECT id, repo FROM forge_builds
+            WHERE id != ? AND status IN ('queued', 'running', 'awaiting_approval')
+            """,
+            (build_id,),
+        ).fetchall()
+        has_active_same_repo_sibling = any(
+            _normalize_repo_basename(sib["repo"]) == repo_key for sib in active_siblings
+        )
 
     plan_meta = _parse_json_value(_row_get(build, "plan_json"), {})
     if not isinstance(plan_meta, dict):
@@ -9297,41 +9379,56 @@ def dispatch_build_completion_to_origin(build_id: str, db_path: Path | str = FOR
     target_ch = build["origin_thread_id"] or build["origin_channel_id"]
     reload_agents = _detect_build_reload_agents(build, chunks)
     if reload_agents:
-        try:
-            target_cid = int(target_ch)
-            defer_baseball_post = (
-                target_cid == BASEBALL_CHANNEL_ID
-                and _get_discord_token(
-                    for_forge_channel=False,
-                    for_channel_id=BASEBALL_CHANNEL_ID,
+        if _is_auto_reload_on_bridge_merge_enabled(build):
+            try:
+                from tools.bridge_commands import queue_bridge_reload_request
+
+                reload_data_dir = DATA_DIR if DATA_DIR != (WORKSPACE_DIR / "data") else None
+                queue_bridge_reload_request(
+                    reload_agents,
+                    reason=f"FORGE build {build_id} ({build['title']})",
+                    build_id=build_id,
+                    initiator="forge",
+                    data_dir=reload_data_dir,
                 )
-                is None
-            )
-            for target_agent in reload_agents:
-                agent_label = target_agent.title()
-                agent_summary = _BRIDGE_RELOAD_SUMMARIES.get(
-                    target_agent,
-                    f"**Approve Action:** Reloads the {agent_label} Discord bridge in-place to activate the update.",
+            except Exception as qr_err:
+                print(f"[FORGE] Warning queueing auto-reload for {build_id}: {qr_err}")
+        else:
+            try:
+                target_cid = int(target_ch)
+                defer_baseball_post = (
+                    target_cid == BASEBALL_CHANNEL_ID
+                    and _get_discord_token(
+                        for_forge_channel=False,
+                        for_channel_id=BASEBALL_CHANNEL_ID,
+                    )
+                    is None
                 )
-                stage_decision(
-                    category="bridge_reload",
-                    title=f"Reload {agent_label} Bridge: {build['title']}"[:100],
-                    summary=agent_summary,
-                    handler_type="bridge_reload",
-                    payload={
-                        "build_id": build_id,
-                        "reason": f"FORGE build {build_id} ({build['title']})",
-                        "target_agent": target_agent,
-                    },
-                    channel_id=target_cid,
-                    ttl_seconds=86400.0,
-                    db_path=db_path,
-                    post_to_discord=not defer_baseball_post,
-                )
-            if not defer_baseball_post:
-                post_pending_decision_cards(channel_id=target_cid, db_path=db_path)
-        except Exception as de:
-            print(f"[FORGE] Warning staging bridge_reload decision card for {build_id}: {de}")
+                for target_agent in reload_agents:
+                    agent_label = target_agent.title()
+                    agent_summary = _BRIDGE_RELOAD_SUMMARIES.get(
+                        target_agent,
+                        f"**Approve Action:** Reloads the {agent_label} Discord bridge in-place to activate the update.",
+                    )
+                    stage_decision(
+                        category="bridge_reload",
+                        title=f"Reload {agent_label} Bridge: {build['title']}"[:100],
+                        summary=agent_summary,
+                        handler_type="bridge_reload",
+                        payload={
+                            "build_id": build_id,
+                            "reason": f"FORGE build {build_id} ({build['title']})",
+                            "target_agent": target_agent,
+                        },
+                        channel_id=target_cid,
+                        ttl_seconds=86400.0,
+                        db_path=db_path,
+                        post_to_discord=not defer_baseball_post,
+                    )
+                if not defer_baseball_post:
+                    post_pending_decision_cards(channel_id=target_cid, db_path=db_path)
+            except Exception as de:
+                print(f"[FORGE] Warning staging bridge_reload decision card for {build_id}: {de}")
     try:
         from tools.outbox import queue_outbox_message
         queue_outbox_message(
@@ -13938,10 +14035,15 @@ def _ensure_decision_action_clarity(
         action_text = f"Merge PR #{pr_num}" if pr_num else "Merge pull request"
     elif handler == "bridge_reload":
         target_agent = _resolve_reload_decision_agent({"payload": p})
-        if target_agent == "vulcan":
+        if target_agent == "all":
+            action_text = "Trigger idle-gated in-place reload for Zero, Vulcan, and Ivy"
+        elif target_agent == "vulcan":
             action_text = "Trigger Vulcan in-place bridge reload"
         elif target_agent == "ivy":
-            action_text = "Restart Ivy Discord bridge via Host 2 Docker Compose"
+            if _is_restart_container_payload(p):
+                action_text = "Restart Ivy Discord bridge via Host 2 Docker Compose"
+            else:
+                action_text = "Trigger Ivy in-place bridge reload"
         else:
             action_text = "Trigger Zero in-place bridge reload"
     elif handler == "file_delete":
@@ -14764,7 +14866,32 @@ def execute_approval_card(
         elif handler == "bridge_reload":
             target_agent = _resolve_reload_decision_agent({"payload": payload, "channel_id": row["channel_id"]})
             reload_target_agent = target_agent
-            if target_agent in ("zero", "vulcan"):
+            if target_agent == "all" or (target_agent == "ivy" and not _is_restart_container_payload(payload)):
+                from tools.bridge_commands import queue_bridge_reload_request
+
+                q_kwargs: dict[str, Any] = {
+                    "reason": str(payload.get("reason") or f"Approved Decision Card {decision_id}"),
+                    "build_id": payload.get("build_id"),
+                    "initiator": "decision_card",
+                }
+                if DATA_DIR != (WORKSPACE_DIR / "data"):
+                    q_kwargs["data_dir"] = DATA_DIR
+                target_list = ["zero", "vulcan", "ivy"] if target_agent == "all" else ["ivy"]
+                q_res = queue_bridge_reload_request(target_list, **q_kwargs)
+                ok = bool(q_res.get("queued"))
+                if target_agent == "all":
+                    receipt = (
+                        "Queued idle-gated in-place reload for Zero, Vulcan, and Ivy"
+                        if ok
+                        else "Failed to queue idle-gated in-place reload for Zero, Vulcan, and Ivy"
+                    )
+                else:
+                    receipt = (
+                        "Queued Ivy in-place bridge reload (applies when idle)"
+                        if ok
+                        else "Failed to queue Ivy in-place bridge reload"
+                    )
+            elif target_agent in ("zero", "vulcan"):
                 flag_name = "reload_vulcan.flag" if target_agent == "vulcan" else "reload_bridge.flag"
                 ts_str = str(time.time())
                 reload_flag = DATA_DIR / flag_name
@@ -15047,7 +15174,7 @@ def dismiss_decision(
 
 
 def _resolve_reload_decision_agent(row_or_dict: sqlite3.Row | dict) -> str:
-    """Resolve the owning agent ('zero', 'vulcan', or 'ivy') for a bridge_reload Decision Card."""
+    """Resolve the owning agent ('zero', 'vulcan', 'ivy', or 'all') for a bridge_reload Decision Card."""
     row_dict = dict(row_or_dict) if not isinstance(row_or_dict, dict) else row_or_dict
     payload_raw = row_dict.get("payload_json")
     payload_dict: dict[str, Any] = {}
@@ -15064,7 +15191,7 @@ def _resolve_reload_decision_agent(row_or_dict: sqlite3.Row | dict) -> str:
         payload_dict = row_dict["payload"]
 
     target_agent = str(payload_dict.get("target_agent") or "").strip().lower()
-    if target_agent in ("zero", "vulcan", "ivy"):
+    if target_agent in ("zero", "vulcan", "ivy", "all"):
         return target_agent
 
     try:
@@ -15088,7 +15215,7 @@ def clear_pending_reload_decisions_for_agent(
     """Auto-dismiss all pending bridge_reload Decision Cards belonging to the specified agent."""
     if agent_name is not None and str(agent_name).strip():
         raw_agent = str(agent_name).strip().lower()
-        if raw_agent in ("zero", "vulcan", "ivy"):
+        if raw_agent in ("zero", "vulcan", "ivy", "all"):
             target_agent = raw_agent
         elif "vulcan" in raw_agent:
             target_agent = "vulcan"
@@ -15103,7 +15230,12 @@ def clear_pending_reload_decisions_for_agent(
 
     now = time.time()
     clean_reason = str(reason or "Agent reloaded").strip()[:120]
-    receipt_text = f"Auto-cleared: {target_agent.title()} reloaded ({clean_reason})"
+    if target_agent == "all":
+        receipt_text = f"Auto-cleared: All bridges reloaded ({clean_reason})"
+        match_agents = {"zero", "vulcan", "ivy", "all"}
+    else:
+        receipt_text = f"Auto-cleared: {target_agent.title()} reloaded ({clean_reason})"
+        match_agents = {target_agent}
     cleared_ids: list[str] = []
     cleared_rows: list[dict] = []
 
@@ -15115,7 +15247,7 @@ def clear_pending_reload_decisions_for_agent(
             dec_id = r["id"]
             if exclude_decision_id and dec_id == exclude_decision_id:
                 continue
-            if _resolve_reload_decision_agent(r) != target_agent:
+            if _resolve_reload_decision_agent(r) not in match_agents:
                 continue
             cur = conn.execute(
                 "UPDATE forge_decisions SET status = 'dismissed', resolved_at = ?, receipt_text = ? "
