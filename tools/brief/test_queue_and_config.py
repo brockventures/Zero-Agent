@@ -18,6 +18,7 @@ from tools.brief.config import (
     DEFAULT_CHANNEL_ID,
     DEFAULT_GATE_WRITE_TOKEN_PATH,
     DEFAULT_READONLY_TOKEN_PATH,
+    DEFAULT_SHARED_MEMORY_DIRS,
     VALID_RUNTIME_MODES,
     BriefConfig,
     ensure_memory_scaffold,
@@ -69,6 +70,10 @@ def test_brief_toml_example_is_valid_and_pii_free() -> None:
     assert parsed["calendar"]["prep_lead_min_minutes"] == 45
     assert parsed["calendar"]["prep_lead_max_minutes"] == 60
     assert parsed["calendar"]["enable_prep_triggers"] is True
+    assert parsed["memory"]["shared_read_dirs"] == [
+        "/workspace/memory/private",
+        "/workspace/memory/public",
+    ]
 
 
 def test_config_wave1_fields_defaults_and_normalization(
@@ -837,3 +842,73 @@ def test_config_channel_webhook_defaults_and_normalization(
     assert custom_cfg.use_webhook is False
     assert custom_cfg.webhook_name == "BRIEF Digest"
     assert custom_cfg.webhook_avatar_url == "https://example.com/avatar.png"
+
+
+def test_config_shared_memory_dirs_parsing_and_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("BRIEF_OWNER_EMAILS", raising=False)
+
+    # Direct construction defaults to [] and normalizes/deduplicates Path inputs
+    assert BriefConfig().shared_memory_dirs == []
+    normalized = BriefConfig(
+        shared_memory_dirs=[
+            str(tmp_path / "priv"),
+            "  ",
+            "",
+            f"{tmp_path / 'priv'}/",
+            tmp_path / "pub",
+        ],
+    )
+    assert normalized.shared_memory_dirs == [tmp_path / "priv", tmp_path / "pub"]
+    from_csv = BriefConfig(shared_memory_dirs="/tmp/alpha, /tmp/beta, /tmp/alpha")  # type: ignore[arg-type]
+    assert from_csv.shared_memory_dirs == [Path("/tmp/alpha"), Path("/tmp/beta")]
+
+    # Isolated load with custom memory_dir keeps shared_memory_dirs empty by default
+    isolated_cfg = BriefConfig.load(
+        state_dir=tmp_path / "s_iso",
+        memory_dir=tmp_path / "m_iso",
+        secrets_path=None,
+    )
+    assert isolated_cfg.shared_memory_dirs == []
+
+    # Default memory_dir without [memory].shared_read_dirs populates DEFAULT_SHARED_MEMORY_DIRS
+    no_mem_toml = tmp_path / "no_mem.toml"
+    no_mem_toml.write_text("[runtime]\nmode = 'all'\n", encoding="utf-8")
+    default_mem_cfg = BriefConfig.load(config_path=no_mem_toml, secrets_path=None)
+    assert default_mem_cfg.shared_memory_dirs == list(DEFAULT_SHARED_MEMORY_DIRS)
+
+    # Explicit [memory].shared_read_dirs = [] opts out even with default memory_dir
+    optout_toml = tmp_path / "optout.toml"
+    optout_toml.write_text("[memory]\nshared_read_dirs = []\n", encoding="utf-8")
+    optout_cfg = BriefConfig.load(config_path=optout_toml, secrets_path=None)
+    assert optout_cfg.shared_memory_dirs == []
+
+    # Explicit [memory].shared_read_dirs list & comma-separated string override isolated configs
+    list_toml = tmp_path / "mem_list.toml"
+    list_toml.write_text(
+        "[memory]\n"
+        f'shared_read_dirs = ["{tmp_path / "s1"}", "{tmp_path / "s2"}", "{tmp_path / "s1"}", ""]\n',
+        encoding="utf-8",
+    )
+    list_cfg = BriefConfig.load(
+        config_path=list_toml,
+        state_dir=tmp_path / "s_list",
+        memory_dir=tmp_path / "m_list",
+        secrets_path=None,
+    )
+    assert list_cfg.shared_memory_dirs == [tmp_path / "s1", tmp_path / "s2"]
+
+    csv_toml = tmp_path / "mem_csv.toml"
+    csv_toml.write_text(
+        f'[memory]\nshared_read_dirs = "{tmp_path / "c1"}, {tmp_path / "c2"}, {tmp_path / "c1"}"\n',
+        encoding="utf-8",
+    )
+    csv_cfg = BriefConfig.load(
+        config_path=csv_toml,
+        state_dir=tmp_path / "s_csv",
+        memory_dir=tmp_path / "m_csv",
+        secrets_path=None,
+    )
+    assert csv_cfg.shared_memory_dirs == [tmp_path / "c1", tmp_path / "c2"]

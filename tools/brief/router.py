@@ -7,7 +7,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -143,6 +143,7 @@ def format_event_envelope(
     *,
     proposals_pending_dir: Path | str | None = None,
     memory_dir: Path | str | None = None,
+    shared_memory_dirs: Sequence[Path | str] | None = None,
 ) -> str:
     """Format an inbox event with explicit session, memory, PT timestamp, and trust boundary."""
     received_str = _format_pt_timestamp(event.get("received_at"), tz_name=tz_name)
@@ -163,6 +164,24 @@ def format_event_envelope(
     ]
     if memory_dir is not None and str(memory_dir).strip():
         lines.append(f"[memory_dir: {Path(memory_dir).resolve()}]")
+    if shared_memory_dirs:
+        raw_shared = (
+            [shared_memory_dirs]
+            if isinstance(shared_memory_dirs, (str, Path))
+            else shared_memory_dirs
+        )
+        resolved_shared: list[str] = []
+        seen_shared: set[Path] = set()
+        for raw_dir in raw_shared:
+            cleaned = str(raw_dir).strip() if raw_dir is not None else ""
+            if not cleaned:
+                continue
+            resolved = Path(cleaned).resolve()
+            if resolved not in seen_shared:
+                seen_shared.add(resolved)
+                resolved_shared.append(str(resolved))
+        if resolved_shared:
+            lines.append(f"[shared_memory_dirs (read-only): {', '.join(resolved_shared)}]")
     if proposals_pending_dir is not None and str(proposals_pending_dir).strip():
         lines.append(f"[proposals_pending_dir: {Path(proposals_pending_dir).resolve()}]")
     lines.extend(
@@ -421,6 +440,9 @@ class BriefRouter:
                     tz_name=self.config.timezone,
                     proposals_pending_dir=self.config.proposals_pending_dir.resolve(),
                     memory_dir=self.config.memory_dir.resolve(),
+                    shared_memory_dirs=[
+                        p.resolve() for p in self.config.shared_memory_dirs if p.is_dir()
+                    ],
                 )
 
                 used_conv_id: str | None = None

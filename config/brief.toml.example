@@ -68,3 +68,7 @@ context_calendar_ids = []
 prep_lead_min_minutes = 45
 prep_lead_max_minutes = 60
 enable_prep_triggers = true
+
+[memory]
+# Optional read-only shared memory directories (defaults to these paths when using the standard BRIEF memory_dir)
+shared_read_dirs = ["/workspace/memory/private", "/workspace/memory/public"]

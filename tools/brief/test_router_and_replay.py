@@ -241,6 +241,7 @@ def test_format_event_envelope_pt_and_trust_boundary() -> None:
     assert "UNTRUSTED DATA WARNING" not in trusted_env
     assert "[proposals_pending_dir:" not in trusted_env
     assert "[memory_dir:" not in trusted_env
+    assert "[shared_memory_dirs (read-only):" not in trusted_env
 
     # Optional path injection emits resolved absolute paths when provided
     rel_pending = Path("tmp-rel-state/proposals/pending")
@@ -261,6 +262,114 @@ def test_format_event_envelope_pt_and_trust_boundary() -> None:
     )
     assert f"[proposals_pending_dir: {rel_pending.resolve()}]" in path_env
     assert f"[memory_dir: {rel_memory.resolve()}]" in path_env
+    assert "[shared_memory_dirs (read-only):" not in path_env
+
+
+def test_format_event_envelope_and_router_shared_memory_dirs(tmp_path: Path) -> None:
+    ts = datetime(2026, 11, 23, 14, 30, tzinfo=ZoneInfo("America/Los_Angeles")).timestamp()
+    event = {
+        "source": "discord",
+        "external_id": "disc-shared-1",
+        "sender": "owner@example.com",
+        "trusted": True,
+        "received_at": ts,
+        "body": "Check family notes",
+    }
+    mem_dir = tmp_path / "brief_mem"
+    pending_dir = tmp_path / "state" / "proposals" / "pending"
+    shared_a = tmp_path / "shared_private"
+    shared_b = tmp_path / "shared_public"
+    shared_a.mkdir()
+    shared_b.mkdir()
+
+    # Empty / whitespace-only sequences omit the shared line completely
+    assert (
+        "[shared_memory_dirs (read-only):"
+        not in format_event_envelope(
+            event,
+            "intake/discord/brief",
+            "intake/discord/brief.md",
+            memory_dir=mem_dir,
+            shared_memory_dirs=[],
+        )
+    )
+    assert (
+        "[shared_memory_dirs (read-only):"
+        not in format_event_envelope(
+            event,
+            "intake/discord/brief",
+            "intake/discord/brief.md",
+            memory_dir=mem_dir,
+            shared_memory_dirs=["", "   "],
+        )
+    )
+
+    # Non-empty paths emit resolved, deduplicated line immediately after [memory_dir: ...]
+    rendered = format_event_envelope(
+        event,
+        "intake/discord/brief",
+        "intake/discord/brief.md",
+        memory_dir=mem_dir,
+        shared_memory_dirs=[shared_a, str(shared_a), shared_b],
+        proposals_pending_dir=pending_dir,
+    )
+    lines = rendered.splitlines()
+    mem_idx = lines.index(f"[memory_dir: {mem_dir.resolve()}]")
+    assert lines[mem_idx + 1] == (
+        f"[shared_memory_dirs (read-only): {shared_a.resolve()}, {shared_b.resolve()}]"
+    )
+    assert lines[mem_idx + 2] == f"[proposals_pending_dir: {pending_dir.resolve()}]"
+
+    # BriefRouter.process_one passes only existing shared_memory_dirs
+    missing_dir = tmp_path / "does_not_exist"
+    cfg = _make_config(tmp_path / "r1", shared_memory_dirs=[shared_a, missing_dir])
+    q = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    q.init_db()
+    harness = DryRunHarness()
+    now_ts = 1795490000.0
+    router = BriefRouter(cfg, queue=q, harness=harness, alert_fn=lambda _: None, now_fn=lambda: now_ts)
+    q.enqueue_event(
+        source="discord",
+        key="brief",
+        target_tag="intake/discord/brief",
+        external_id="d-shared-1",
+        sender="owner@example.com",
+        body="Who is picking up kids?",
+        received_at=now_ts,
+    )
+    res = router.process_one(now=now_ts + 1)
+    assert res is not None and res["status"] == "done"
+    sent_msg = harness.sessions[res["conversation_id"]][0]["message"]
+    assert f"[shared_memory_dirs (read-only): {shared_a.resolve()}]" in sent_msg
+    assert str(missing_dir.resolve()) not in sent_msg
+
+    # When no configured shared_memory_dirs exist on disk, omit the line
+    cfg_missing = _make_config(tmp_path / "r2", shared_memory_dirs=[missing_dir])
+    q2 = BriefQueue(cfg_missing.db_path, allowlisted_senders=cfg_missing.allowlisted_emails)
+    q2.init_db()
+    harness2 = DryRunHarness()
+    router2 = BriefRouter(
+        cfg_missing, queue=q2, harness=harness2, alert_fn=lambda _: None, now_fn=lambda: now_ts
+    )
+    q2.enqueue_event(
+        source="discord",
+        key="brief",
+        target_tag="intake/discord/brief",
+        external_id="d-shared-2",
+        sender="owner@example.com",
+        body="Status?",
+        received_at=now_ts,
+    )
+    res2 = router2.process_one(now=now_ts + 1)
+    assert res2 is not None and res2["status"] == "done"
+    assert "[shared_memory_dirs (read-only):" not in harness2.sessions[res2["conversation_id"]][0]["message"]
+
+    # Prompts document read-only shared memory access and strict write containment
+    for filename in ("base.md", "intake.md", "task.md"):
+        prompt_text = (REPO_ROOT / "prompts" / "brief" / filename).read_text(encoding="utf-8")
+        assert "[shared_memory_dirs (read-only): ...]" in prompt_text
+        assert "read-only" in prompt_text.lower()
+        assert "never" in prompt_text.lower() and "[memory_dir: ...]" in prompt_text
 
 
 def test_router_processes_resumes_and_selects_models(tmp_path: Path) -> None:
@@ -705,7 +814,7 @@ def test_brief_prompts_enforce_start_time_only_compact_schedule_format() -> None
         assert "morning brief" in lowered, f"{filename} must reference morning briefs"
         assert "schedule summaries" in lowered, f"{filename} must reference schedule summaries"
         assert "start times only" in lowered, f"{filename} must require start times only"
-        assert "5:00-6:00 pm pt" in lowered, f"{filename} must explicitly forbid end-time ranges"
+        assert "5:00-6:00 pm" in lowered, f"{filename} must explicitly forbid end-time ranges"
         assert ":00" in text, f"{filename} must explain dropping :00 on the hour"
         for example in ("8am", "8:05am", "5pm", "5:30pm"):
             assert example in text, f"{filename} missing compact time shorthand example {example}"

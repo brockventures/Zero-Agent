@@ -17,6 +17,10 @@ from typing import Any
 DEFAULT_CHANNEL_ID = 1574655816236269569
 DEFAULT_STATE_DIR = Path("/workspace/data/brief")
 DEFAULT_MEMORY_DIR = Path("/workspace/memory/private/brief")
+DEFAULT_SHARED_MEMORY_DIRS: tuple[Path, ...] = (
+    Path("/workspace/memory/private"),
+    Path("/workspace/memory/public"),
+)
 DEFAULT_SECRETS_PATH = Path("/secrets/env.json")
 DEFAULT_READONLY_TOKEN_PATH = Path("/secrets/brief_readonly_token.json")
 DEFAULT_GATE_WRITE_TOKEN_PATH = Path("/secrets/brief_write_token.json")
@@ -185,6 +189,34 @@ def _parse_protected_senders(raw: Any) -> list[str]:
     return result
 
 
+def _parse_path_list(raw: Any) -> list[Path]:
+    if not raw:
+        return []
+    items: list[Any]
+    if isinstance(raw, Path):
+        items = [raw]
+    elif isinstance(raw, str):
+        items = raw.split(",")
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        return []
+
+    seen: set[Path] = set()
+    result: list[Path] = []
+    for item in items:
+        if item is None:
+            continue
+        cleaned = str(item).strip()
+        if not cleaned:
+            continue
+        path = Path(cleaned)
+        if path not in seen:
+            seen.add(path)
+            result.append(path)
+    return result
+
+
 def _resolve_optional_path(
     primary_section: Mapping[str, Any],
     fallback_section: Mapping[str, Any],
@@ -333,6 +365,7 @@ class BriefConfig:
     # Runtime filesystem directories
     state_dir: Path = DEFAULT_STATE_DIR
     memory_dir: Path = DEFAULT_MEMORY_DIR
+    shared_memory_dirs: list[Path] = field(default_factory=list)
     prompts_dir: Path = DEFAULT_PROMPTS_DIR
     config_path: Path | None = None
 
@@ -349,6 +382,7 @@ class BriefConfig:
         self.webhook_avatar_url = str(self.webhook_avatar_url or "").strip()
         self.state_dir = Path(self.state_dir)
         self.memory_dir = Path(self.memory_dir)
+        self.shared_memory_dirs = _parse_path_list(self.shared_memory_dirs)
         self.prompts_dir = Path(self.prompts_dir)
         self.readonly_token_path = Path(self.readonly_token_path)
         self.allow_shared_readonly_fallback = bool(self.allow_shared_readonly_fallback)
@@ -556,6 +590,7 @@ class BriefConfig:
         calendar = data.get("calendar", {})
         timers = data.get("timers", {})
         social = data.get("social", {})
+        memory = data.get("memory", {})
         if not isinstance(runtime, dict):
             runtime = {}
         if not isinstance(channel, dict):
@@ -578,6 +613,8 @@ class BriefConfig:
             timers = {}
         if not isinstance(social, dict):
             social = {}
+        if not isinstance(memory, dict):
+            memory = {}
 
         toml_emails = _parse_email_list(owner.get("allowlisted_emails", []))
         vip_emails = _parse_email_list(owner.get("vip_senders", []))
@@ -654,6 +691,12 @@ class BriefConfig:
             DEFAULT_FRIENDS_MD_PATH,
             is_isolated=is_isolated,
         )
+        if "shared_read_dirs" in memory:
+            shared_memory_dirs = _parse_path_list(memory.get("shared_read_dirs"))
+        elif resolved_memory.resolve() == DEFAULT_MEMORY_DIR.resolve():
+            shared_memory_dirs = list(DEFAULT_SHARED_MEMORY_DIRS)
+        else:
+            shared_memory_dirs = []
 
         return cls(
             runtime_mode=str(raw_runtime_mode),
@@ -748,6 +791,7 @@ class BriefConfig:
             friends_md_path=friends_md_path,
             state_dir=resolved_state,
             memory_dir=resolved_memory,
+            shared_memory_dirs=shared_memory_dirs,
             prompts_dir=resolved_prompts,
             config_path=chosen_path,
         )
