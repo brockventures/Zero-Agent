@@ -28,6 +28,7 @@ import difflib
 import fcntl
 import fnmatch
 import glob
+import inspect
 import json
 import os
 import re
@@ -42,6 +43,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timezone
 from pathlib import Path
@@ -7318,8 +7320,9 @@ def evaluate_plan_approval_gate(
     - Explicit Bypass:
       1. plan['approved'] is True or plan['skip_approval'] is True when FORGE_APPROVED_CARD_EXECUTION=1.
       2. Plan is a retry: plan['is_retry'] is True or bool(str(plan.get('retry_of_build_id') or '').strip()).
-      3. Active in-flight turn in a home channel has from_choice_button=True, contains '[FORGE BUILD FAILURE ENVELOPE', matches an explicit approval directive, OR plan['approved'] is True with an active non-question human home turn in in_flight_turn.json.
-      4. Recent failed build in forge_builds for the same origin_channel_id and repo updated within 7200s.
+      3. DB-verified edited Decision Card launch: plan['approved_edit_of_decision_id'] matches a forge_decisions row with handler_type='forge_enqueue', status='edited_approved', and resolved_at within the last 1800s.
+      4. Active in-flight turn in a home channel has from_choice_button=True, contains '[FORGE BUILD FAILURE ENVELOPE', matches an explicit approval directive, OR plan['approved'] is True with an active non-question human home turn in in_flight_turn.json.
+      5. Recent failed build in forge_builds for the same origin_channel_id and repo updated within 7200s.
     - Require Approval (Stage Decision Card):
       1. Explicit requires_approval=True (overrides retry bypass).
       2. Multi-chunk pipeline (>=2 chunks or tier >= 3).
@@ -7337,6 +7340,31 @@ def evaluate_plan_approval_gate(
         # 1. Direct retry flags in plan
         if plan.get("is_retry") is True or bool(str(plan.get("retry_of_build_id") or "").strip()):
             return False, []
+
+        # 1b. DB-verified plain-English edit launch bypass
+        edited_dec_id = str(plan.get("approved_edit_of_decision_id") or "").strip()
+        if edited_dec_id and db_path:
+            try:
+                db_p = Path(db_path)
+                if db_p.exists():
+                    with get_db_connection(db_path) as conn:
+                        cutoff_ts = time.time() - 1800.0
+                        row = conn.execute(
+                            """
+                            SELECT 1 FROM forge_decisions
+                            WHERE id = ?
+                              AND handler_type = 'forge_enqueue'
+                              AND status = 'edited_approved'
+                              AND resolved_at IS NOT NULL
+                              AND resolved_at >= ?
+                            LIMIT 1
+                            """,
+                            (edited_dec_id, cutoff_ts),
+                        ).fetchone()
+                        if row:
+                            return False, []
+            except Exception:
+                pass
 
         # 2. Check for choice-button provenance, failure envelope, or approval directives in in_flight_turn.json
         try:
@@ -16042,6 +16070,423 @@ class ForgeDecisionEditModal(discord.ui.Modal):
                     await interaction.message.edit(content=res["formatted_card"], view=view)
             except Exception:
                 pass
+
+
+def _format_modal_label(prefix: str, text: str, max_len: int = 45) -> str:
+    """Format a Discord modal TextInput label guaranteed to fit within max_len characters."""
+    clean_prefix = str(prefix or "")
+    clean_text = " ".join(str(text or "").split())
+    if not clean_text:
+        raw = clean_prefix.rstrip(": ").strip() or "Field"
+    else:
+        raw = f"{clean_prefix}{clean_text}"
+    if len(raw) <= max_len:
+        return raw
+    if max_len <= 3:
+        return raw[:max_len]
+    return raw[: max_len - 3].rstrip() + "..."
+
+
+def _summarize_chunk_for_edit_modal(chunk: dict, max_len: int = 900) -> str:
+    """Build a clean plain-English summary of a ForgePlan chunk for Discord modal editing."""
+    if not isinstance(chunk, dict):
+        return ""
+    title = " ".join(str(chunk.get("title") or "").split())
+    instr = str(
+        chunk.get("instructions")
+        or chunk.get("description")
+        or chunk.get("prompt")
+        or chunk.get("objective")
+        or ""
+    ).strip()
+    files = _normalize_file_list(chunk.get("target_files") or chunk.get("files") or [])
+
+    lines: list[str] = []
+    if title:
+        lines.append(title)
+    if instr:
+        clean_instr = re.sub(r"\n{3,}", "\n\n", instr)
+        if not title or clean_instr.casefold() != title.casefold():
+            lines.append(clean_instr)
+    if files:
+        file_preview = ", ".join(files[:5])
+        if len(files) > 5:
+            file_preview += f" (+{len(files) - 5} more)"
+        lines.append(f"Files: {file_preview}")
+
+    summary = "\n".join(lines).strip()
+    if len(summary) <= max_len:
+        return summary
+    if max_len <= 3:
+        return summary[:max_len]
+    return summary[: max_len - 3].rstrip() + "..."
+
+
+def _load_plan_chunks_from_payload(current_payload: dict) -> tuple[dict, list[dict]]:
+    """Load the ForgePlan dict and its chunk list from a forge_enqueue Decision Card payload."""
+    if not isinstance(current_payload, dict):
+        return {}, []
+    plan_data = current_payload.get("plan")
+    plan_file = current_payload.get("plan_file") or current_payload.get("plan_path")
+    if plan_file and not (isinstance(plan_data, dict) and plan_data):
+        try:
+            p_obj = Path(str(plan_file).strip())
+            if not p_obj.is_absolute():
+                p_obj = WORKSPACE_DIR / p_obj
+            parsed = json.loads(p_obj.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                plan_data = parsed
+        except Exception:
+            return {}, []
+    if not isinstance(plan_data, dict):
+        return {}, []
+    raw_chunks = plan_data.get("chunks")
+    chunks = [c for c in raw_chunks if isinstance(c, dict)] if isinstance(raw_chunks, list) else []
+    return plan_data, chunks
+
+
+def _build_plan_revision_wake_prompt(
+    decision_id: str,
+    plan_file: str,
+    plan_dict: dict,
+    step_changes: list[dict],
+    extra_notes: str,
+) -> str:
+    """Build the [DECISION CARD EDIT LAUNCH] agent wake prompt for an edited FORGE build plan."""
+    plan_title = str((plan_dict or {}).get("title") or "FORGE Build").strip()
+    plan_ref = str(plan_file or "").strip() or "(inline plan payload)"
+    origin_cid = str((plan_dict or {}).get("origin_channel_id") or "").strip()
+    repo_str = str((plan_dict or {}).get("repo") or "").strip()
+
+    lines: list[str] = [
+        f"[DECISION CARD EDIT LAUNCH] Decision `{decision_id}` was edited and approved by Ryan.",
+        f"Build Title: {plan_title}",
+        f"Base Plan File: {plan_ref}",
+    ]
+    if repo_str:
+        lines.append(f"Repo: {repo_str}")
+    if origin_cid:
+        lines.append(f"Origin Channel ID: {origin_cid}")
+
+    lines.append("")
+    lines.append("Requested Plain-English Step Changes:")
+    if step_changes:
+        for sc in step_changes:
+            step_num = sc.get("step_number", "?")
+            sc_title = str(sc.get("title") or "").strip()
+            status = str(sc.get("status") or "unchanged").strip().lower()
+            label = f"Step {step_num}" + (f" ({sc_title})" if sc_title else "")
+            if status == "removed":
+                lines.append(f"- {label}: REMOVED (drop this step from the revised plan)")
+            elif status == "edited":
+                updated_txt = str(sc.get("updated") or "").strip()
+                lines.append(f"- {label}: EDITED -> {updated_txt[:600]}")
+            else:
+                lines.append(f"- {label}: UNCHANGED (keep as-is)")
+    else:
+        lines.append("- (No individual step diffs; apply the revision notes below.)")
+
+    clean_notes = str(extra_notes or "").strip()
+    if clean_notes:
+        lines.append("")
+        lines.append(f"Extra Notes / Additional Instructions:\n{clean_notes[:1200]}")
+
+    lines.extend(
+        [
+            "",
+            "Mandatory Next Actions (Direct Recompile & Launch — NO second approval gate):",
+            f"1. Load `{plan_ref}` and apply all step edits, removals, and extra notes to `chunks`.",
+            f"2. Set `\"approved_edit_of_decision_id\": \"{decision_id}\"` and `\"serialize_repo\": true` on the revised ForgePlan dict (and ensure `requires_approval` is not true).",
+            "3. Validate the revised plan with `validate_forge_plan(plan)` from `tools/forge.py`.",
+            "4. Enqueue and launch directly into #forge (`enqueue_build(plan, check_approval_gate=True)` or `python3 /workspace/tools/forge.py enqueue <revised_plan.json>`); the DB-verified edit bypass will launch immediately without re-staging an approval card.",
+        ]
+    )
+
+    prompt = "\n".join(lines).strip()
+    if len(prompt) > 3900:
+        prompt = prompt[:3897].rstrip() + "..."
+    return prompt
+
+
+def _apply_plan_edit_decision_in_db(
+    decision_id: str,
+    step_changes: list[dict],
+    extra_notes: str,
+    wake_prompt: str,
+    db_path: Path | str,
+) -> dict:
+    """Atomically transition a pending forge_enqueue Decision Card to edited_approved."""
+    now = time.time()
+    receipt = "Recompiling edited plan & launching straight into #forge..."
+    with get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT * FROM forge_decisions WHERE id = ?", (decision_id,)).fetchone()
+        if not row:
+            return {"ok": False, "not_found": True, "error": f"Decision `{decision_id}` not found."}
+        try:
+            payload_obj = json.loads(row["payload_json"] or "{}")
+            if not isinstance(payload_obj, dict):
+                payload_obj = {}
+        except Exception:
+            payload_obj = {}
+        payload_obj["edited_steps"] = step_changes
+        if extra_notes:
+            payload_obj["extra_notes"] = extra_notes
+
+        cur = conn.execute(
+            "UPDATE forge_decisions "
+            "SET status = 'edited_approved', resolved_at = ?, receipt_text = ?, "
+            "payload_json = ?, wake_prompt = ? "
+            "WHERE id = ? AND status = 'pending'",
+            (now, receipt, json.dumps(payload_obj), wake_prompt[:4000], decision_id),
+        )
+        updated_row = conn.execute("SELECT * FROM forge_decisions WHERE id = ?", (decision_id,)).fetchone()
+        if cur.rowcount == 0:
+            cur_status = updated_row["status"] if updated_row else row["status"]
+            return {
+                "ok": False,
+                "already_resolved": True,
+                "status": cur_status,
+                "error": f"Decision `{decision_id}` has already been resolved (status: `{cur_status}`).",
+                "formatted_embed": render_decision_card_embed(updated_row) if updated_row else {},
+                "formatted_card": format_decision_card_text(updated_row) if updated_row else "",
+            }
+
+        return {
+            "ok": True,
+            "decision_id": decision_id,
+            "status": "edited_approved",
+            "channel_id": int(updated_row["channel_id"]),
+            "formatted_embed": render_decision_card_embed(updated_row),
+            "formatted_card": format_decision_card_text(updated_row),
+        }
+
+
+class ForgePlanEditModal(discord.ui.Modal):
+    """Plain-English Discord Modal for editing multi-step FORGE build Decision Cards."""
+
+    def __init__(
+        self,
+        decision_id: str,
+        current_payload: dict,
+        *,
+        db_path: Path | str = FORGE_DB_PATH,
+        on_wake_callback: Optional[Callable[[str, int, str], Awaitable[Any]]] = None,
+        channel_id: Optional[int] = None,
+        title: str = "",
+        summary: str = "",
+    ):
+        super().__init__(title="Edit Build Steps")
+        self.decision_id = decision_id
+        self.current_payload = dict(current_payload or {})
+        self.db_path = db_path
+        self.on_wake_callback = on_wake_callback
+        self.channel_id = channel_id
+        self.card_title = title
+        self.card_summary = summary
+
+        self.plan_file = str(
+            self.current_payload.get("plan_file") or self.current_payload.get("plan_path") or ""
+        ).strip()
+        self.plan_dict, self.chunks = _load_plan_chunks_from_payload(self.current_payload)
+
+        self._step_entries: list[tuple[int, str, str, discord.ui.TextInput]] = []
+        self.step_inputs: list[discord.ui.TextInput] = []
+        self._single_fallback_mode = False
+        self._extra_default = ""
+
+        if not self.chunks:
+            self._single_fallback_mode = True
+            self.extra_input = discord.ui.TextInput(
+                label="Requested Changes (Plain English)",
+                style=discord.TextStyle.paragraph,
+                required=True,
+                max_length=2000,
+                placeholder="Describe what to change, add, or remove in this build...",
+            )
+            self.add_item(self.extra_input)
+        else:
+            for idx, chunk in enumerate(self.chunks[:4]):
+                ch_title = str(chunk.get("title") or "").strip()
+                label = _format_modal_label(f"Step {idx + 1}: ", ch_title, max_len=45)
+                default_val = _summarize_chunk_for_edit_modal(chunk, max_len=900)
+                ti = discord.ui.TextInput(
+                    label=label,
+                    style=discord.TextStyle.paragraph,
+                    default=default_val,
+                    required=False,
+                    max_length=1500,
+                    placeholder="Edit this step in plain English, or clear box to drop it",
+                )
+                self.add_item(ti)
+                self.step_inputs.append(ti)
+                self._step_entries.append((idx, ch_title, default_val, ti))
+
+            if len(self.chunks) > 4:
+                overflow_chunks = self.chunks[4:]
+                per_chunk_budget = max(120, 3500 // len(overflow_chunks))
+                overflow_lines = [
+                    f"Step {4 + offset + 1}: {_summarize_chunk_for_edit_modal(ch, max_len=per_chunk_budget)}"
+                    for offset, ch in enumerate(overflow_chunks)
+                ]
+                overflow_default = "\n\n".join(overflow_lines).strip()
+                if len(overflow_default) > 3950:
+                    overflow_default = overflow_default[:3947].rstrip() + "..."
+                self._extra_default = overflow_default
+                overflow_label = _format_modal_label(
+                    f"Steps 5-{len(self.chunks)} & Extra Notes", "", max_len=45
+                )
+                self.extra_input = discord.ui.TextInput(
+                    label=overflow_label,
+                    style=discord.TextStyle.paragraph,
+                    default=overflow_default,
+                    required=False,
+                    max_length=4000,
+                    placeholder="Edit steps 5+ or add notes (clear box to drop steps 5+)",
+                )
+            else:
+                self.extra_input = discord.ui.TextInput(
+                    label="Extra Notes / Add Step (Optional)",
+                    style=discord.TextStyle.paragraph,
+                    default="",
+                    required=False,
+                    max_length=1500,
+                    placeholder="Add extra requirements, constraints, or new steps...",
+                )
+            self.add_item(self.extra_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if int(interaction.user.id) != OWNER_USER_ID:
+            await interaction.response.send_message(
+                "⛔ Only the system owner may edit and approve FORGE Decision Cards.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer()
+
+        step_changes: list[dict] = []
+        for idx, ch_title, default_val, ti in self._step_entries:
+            raw_val = (ti.value or "").strip()
+            orig_val = (default_val or "").strip()
+            if not raw_val:
+                status = "removed"
+            elif raw_val == orig_val:
+                status = "unchanged"
+            else:
+                status = "edited"
+            step_changes.append(
+                {
+                    "step_number": idx + 1,
+                    "chunk_index": idx,
+                    "title": ch_title,
+                    "status": status,
+                    "original": orig_val,
+                    "updated": raw_val,
+                }
+            )
+
+        extra_raw = (self.extra_input.value or "").strip()
+        extra_default = (self._extra_default or "").strip()
+        extra_notes = ""
+
+        if self._single_fallback_mode:
+            if not extra_raw:
+                await interaction.followup.send(
+                    "⚠️ Please describe your requested changes before submitting.",
+                    ephemeral=True,
+                )
+                return
+            extra_notes = extra_raw
+        elif len(self.chunks) > 4:
+            if not extra_raw:
+                for idx in range(4, len(self.chunks)):
+                    ch_title = str(self.chunks[idx].get("title") or "").strip()
+                    step_changes.append(
+                        {
+                            "step_number": idx + 1,
+                            "chunk_index": idx,
+                            "title": ch_title,
+                            "status": "removed",
+                            "original": _summarize_chunk_for_edit_modal(self.chunks[idx], max_len=400),
+                            "updated": "",
+                        }
+                    )
+            elif extra_raw == extra_default:
+                for idx in range(4, len(self.chunks)):
+                    ch_title = str(self.chunks[idx].get("title") or "").strip()
+                    step_changes.append(
+                        {
+                            "step_number": idx + 1,
+                            "chunk_index": idx,
+                            "title": ch_title,
+                            "status": "unchanged",
+                            "original": "",
+                            "updated": "",
+                        }
+                    )
+            else:
+                step_changes.append(
+                    {
+                        "step_number": f"5-{len(self.chunks)}",
+                        "chunk_index": 4,
+                        "title": f"Steps 5-{len(self.chunks)}",
+                        "status": "edited",
+                        "original": extra_default,
+                        "updated": extra_raw,
+                    }
+                )
+                extra_notes = f"Steps 5-{len(self.chunks)} & Extra Notes:\n{extra_raw}"
+        else:
+            extra_notes = extra_raw
+
+        if (
+            not self._single_fallback_mode
+            and step_changes
+            and all(sc.get("status") == "removed" for sc in step_changes)
+            and not extra_notes
+        ):
+            await interaction.followup.send(
+                "⚠️ All build steps were cleared and no extra notes were provided. Use Dismiss to cancel this build, or keep at least one step or note.",
+                ephemeral=True,
+            )
+            return
+
+        wake_prompt = _build_plan_revision_wake_prompt(
+            self.decision_id,
+            self.plan_file,
+            self.plan_dict,
+            step_changes,
+            extra_notes,
+        )
+
+        db_res = await asyncio.to_thread(
+            _apply_plan_edit_decision_in_db,
+            self.decision_id,
+            step_changes,
+            extra_notes,
+            wake_prompt,
+            self.db_path,
+        )
+        if not db_res.get("ok"):
+            if db_res.get("already_resolved"):
+                await _finalize_decision_card_message(interaction.message, db_res)
+            else:
+                await _disable_decision_card_buttons(interaction.message)
+            await interaction.followup.send(
+                f"⚠️ {db_res.get('error', 'Could not apply edited plan.')}",
+                ephemeral=True,
+            )
+            return
+
+        await _finalize_decision_card_message(interaction.message, db_res)
+        target_channel_id = (
+            int(self.channel_id)
+            if self.channel_id is not None
+            else int(db_res.get("channel_id") or getattr(interaction, "channel_id", None) or ZERO_CHAT_CHANNEL_ID)
+        )
+        if self.on_wake_callback is not None:
+            cb_res = self.on_wake_callback(wake_prompt, target_channel_id, self.decision_id)
+            if inspect.isawaitable(cb_res):
+                await cb_res
 
 
 _DATE_ONLY_MODAL_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
