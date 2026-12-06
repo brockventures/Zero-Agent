@@ -93,18 +93,64 @@ class TestHardcodedRuleFixes(unittest.TestCase):
         self.assertEqual(WarmClassifierDaemon().max_turns, 8)
 
     def test_thread_titling_rate_limit_collision_removed(self):
-        """Verify rate limit and 429 prompts do not get misattributed to Arr Media Indexer."""
+        """Verify keyword-table domain hijacking is completely removed from generate_concise_thread_title."""
+        from tools import bridge_formatting
         from tools.bridge_formatting import generate_concise_thread_title
+
+        self.assertFalse(hasattr(bridge_formatting, "_THREAD_TITLE_DOMAIN_RULES"))
 
         title_429 = generate_concise_thread_title("We are hitting a 429 error on the Discord gateway")
         self.assertNotIn("Arr Media Indexer", title_429)
+        self.assertEqual(title_429, "Hitting 429 Error on Discord Gateway")
 
         title_rate = generate_concise_thread_title("Investigate rate limit policies for the Gemini API")
         self.assertNotIn("Arr Media Indexer", title_rate)
+        self.assertEqual(title_rate, "Investigate Rate Limit Policies for Gemini API")
 
-        # Sonarr/Prowlarr specific prompts still match
+        # Sonarr prompts derive directly from the prompt rather than a canned domain rule
         title_sonarr = generate_concise_thread_title("Check sonarr logs for download failures")
-        self.assertEqual(title_sonarr, "Arr Media Indexer and Server Alerts")
+        self.assertNotIn("Arr Media Indexer", title_sonarr)
+        self.assertEqual(title_sonarr, "Check Sonarr Logs for Download Failures")
+
+        # Explicit regressions against unanchored substring collisions and Discord ID leaks
+        cases = [
+            (
+                "Audit system resources across Host 2 containers",
+                "Google Messages RCS",
+                "Audit System Resources Across Host 2",
+            ),
+            (
+                "Verify telemetry sources in the weekly digest",
+                "Google Messages RCS",
+                "Verify Telemetry Sources in Weekly Digest",
+            ),
+            (
+                "Check SQLite timestamps for missed cron alerts",
+                "Plex Media Server",
+                "Check SQLite Timestamps for Missed Cron Alerts",
+            ),
+            (
+                "Refactor baseball box score parser in <#1548196929308065893>",
+                "Big Board Scraping",
+                "Refactor Baseball Box Score Parser",
+            ),
+            (
+                "Inspect worker restart backoff after OOM failure",
+                "Bridge Lifecycle",
+                "Inspect Worker Restart Backoff After OOM",
+            ),
+            (
+                "Benchmark sqlite compaction on V2 checklist store",
+                "Rolling Memory Architecture",
+                "Benchmark Sqlite Compaction on V2 Checklist Store",
+            ),
+        ]
+        for prompt_text, forbidden_canned, expected in cases:
+            out = generate_concise_thread_title(prompt_text)
+            self.assertNotIn(forbidden_canned, out)
+            self.assertNotIn("1548196929308065893", out)
+            self.assertLessEqual(len(out), 60)
+            self.assertEqual(out, expected)
 
     def test_couple_display_formatting_clean(self):
         """Verify format_couple_display_name works cleanly without name exclusions."""

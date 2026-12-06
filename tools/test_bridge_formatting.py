@@ -503,18 +503,64 @@ class TestBridgeFormatting(unittest.TestCase):
         self.assertIn("[REDACTED_API_KEY]", key_scrubbed)
 
     def test_generate_concise_thread_title(self):
+        from tools.bridge_formatting import synthesize_thread_title
+
         prompt = "please check the kia ev9 market listings and dealership alerts"
         title = generate_concise_thread_title(prompt)
-        self.assertEqual(title, "Kia EV9 Dealership Listings Market Monitor")
+        self.assertNotEqual(title, "Kia EV9 Dealership Listings Market Monitor")
+        self.assertTrue(title.startswith("Check Kia EV9 Market Listings"))
+        self.assertIn("EV9", title)
+        self.assertLessEqual(len(title), 60)
+        self.assertTrue(5 <= len(title.split()) <= 7)
 
         prompt2 = "can we investigate why tautulli plex transcode is failing on host1"
         title2 = generate_concise_thread_title(prompt2)
-        self.assertEqual(title2, "Plex Media Server Alerts and Transcoding")
+        self.assertNotEqual(title2, "Plex Media Server Alerts and Transcoding")
+        self.assertEqual(title2, "Investigate Tautulli Plex Transcode Failing on Host1")
+        self.assertLessEqual(len(title2), 60)
 
         prompt3 = "Analyze and refactor the database connector pool timeout"
         title3 = generate_concise_thread_title(prompt3)
-        self.assertTrue(len(title3.split()) >= 3)
-        self.assertNotIn("analyze", title3.lower())
+        self.assertEqual(title3, "Analyze and Refactor Database Connector Pool Timeout")
+        self.assertTrue(title3.startswith("Analyze and Refactor"))
+        self.assertLessEqual(len(title3), 60)
+
+        # Links, URLs, Discord mentions, filler prefixes, and acronyms
+        noisy = (
+            "Hey, I need you to please audit [the V2 API](https://example.com/docs) "
+            "in <#1548196929308065893> <@1542285964213358633> https://status.example.org/sql"
+        )
+        noisy_title = generate_concise_thread_title(noisy)
+        self.assertEqual(noisy_title, "Audit V2 API")
+        self.assertNotIn("1548196929308065893", noisy_title)
+        self.assertNotIn("1542285964213358633", noisy_title)
+        self.assertNotIn("https", noisy_title.lower())
+
+        # Empty or mention/URL-only prompts fall back cleanly
+        self.assertEqual(generate_concise_thread_title(""), "General Task Execution")
+        self.assertEqual(
+            generate_concise_thread_title("<#1548196929308065893> https://example.com"),
+            "General Task Execution",
+        )
+
+        # Acronym preservation across all supported uppercase acronyms
+        acronym_title_1 = generate_concise_thread_title("fix pr ui sql url forge")
+        for acr in ("PR", "UI", "SQL", "URL", "FORGE"):
+            self.assertIn(acr, acronym_title_1)
+        acronym_title_2 = generate_concise_thread_title("check gpu dns ssl ssh db")
+        for acr in ("GPU", "DNS", "SSL", "SSH", "DB"):
+            self.assertIn(acr, acronym_title_2)
+        acronym_title_3 = generate_concise_thread_title("audit nas sms rcs api v2")
+        for acr in ("NAS", "SMS", "RCS", "API", "V2"):
+            self.assertIn(acr, acronym_title_3)
+
+        # synthesize_thread_title preserves acronyms and strips mentions
+        synth = synthesize_thread_title(
+            "check status",
+            "### Fix FORGE V2 API Timeout in <#1548196929308065893>\nDetails below.",
+        )
+        self.assertEqual(synth, "Fix FORGE V2 API Timeout")
+        self.assertNotIn("1548196929308065893", synth)
 
     @patch("urllib.request.urlopen")
     def test_sanitize_reaction_gifs(self, mock_urlopen):
@@ -1106,7 +1152,7 @@ class TestBridgeFormatting(unittest.TestCase):
         self.assertEqual(DEFAULT_WORKER_MODEL, "gemini-4-hydrogen-high")
         self.assertEqual(ESCALATION_WORKER_MODEL, "gemini-4-neon-medium")
         self.assertEqual(FINAL_ESCALATION_WORKER_MODEL, "gemini-4-neon-high")
-        self.assertEqual(PREFLIGHT_ARCHITECT_MODEL, "gemini-4-neon-high")
+        self.assertEqual(PREFLIGHT_ARCHITECT_MODEL, "gemini-4-neon-medium")
 
         self.assertEqual(resolve_worker_model_for_attempt(None, attempt=1, max_attempts=3), "gemini-4-hydrogen-high")
         self.assertEqual(resolve_worker_model_for_attempt(None, attempt=2, max_attempts=3), "gemini-4-neon-medium")
@@ -1144,7 +1190,7 @@ class TestBridgeFormatting(unittest.TestCase):
             max_attempts=3,
             rejected_models={"gemini-4-hydrogen-high", "gemini-4-neon-medium", "gemini-4-neon-high"},
         )
-        self.assertEqual(fb4, "gemini-4-argon-high")
+        self.assertEqual(fb4, "gemini-4-carbon-high")
 
     def test_forge_circuit_breakers(self):
         """Verify preflight_check_verification_cmd, is_non_retryable_chunk_failure, worktree recovery, and node_modules symlinking."""

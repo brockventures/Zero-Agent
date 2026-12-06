@@ -15,8 +15,8 @@ import urllib.request
 
 # Re-export pure security, leak detection, code-span shielding, and secret scrubbing symbols
 from tools.bridge_safety import (  # noqa: F401
-    CLI_LEAK_LINE_PATTERNS,
     _CODE_SPAN_RE,
+    CLI_LEAK_LINE_PATTERNS,
     _get_scrub_targets,
     dedup_repetitive_patterns,
     is_internal_cli_leak,
@@ -85,9 +85,7 @@ def convert_markdown_tables(text: str) -> str:
             check_headers = headers[2:] if has_section_col else headers[1:]
             other_headers = [re.sub(r"[^a-z0-9_-]", "", h.lower().strip()) for h in check_headers]
 
-            if has_section_col:
-                is_comparison = True
-            elif len(headers) >= 3 and not any(oh in attr_words for oh in other_headers):
+            if has_section_col or (len(headers) >= 3 and not any(oh in attr_words for oh in other_headers)):
                 is_comparison = True
 
             current_group = ""
@@ -317,10 +315,13 @@ def format_for_discord(text: str) -> str:
 
     # 6. Convert bare @peer mentions and repair any LLM-stuttered snowflake IDs while code spans are masked
     try:
-        from tools.handoff import convert_bare_peer_mentions, repair_corrupted_snowflakes
+        from tools.handoff import (
+            convert_bare_peer_mentions,
+            repair_corrupted_snowflakes,
+        )
         text = convert_bare_peer_mentions(text)
         text = repair_corrupted_snowflakes(text)
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
 
     # 6b. Strip trailing streaming block-cursor glyphs (e.g. U+258B ▋) while code spans are masked
@@ -348,7 +349,7 @@ def format_for_discord(text: str) -> str:
     try:
         from tools.handoff import ensure_handoff_mentions
         text = ensure_handoff_mentions(text)
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
 
     return text.strip()
@@ -398,7 +399,7 @@ def sanitize_reaction_gifs(text: str) -> str:
                             final_dest_url = final_url
                     else:
                         is_ok = True
-        except Exception:
+        except Exception:  # noqa: BLE001
             is_ok = False
 
         if is_ok and final_dest_url != url:
@@ -415,7 +416,7 @@ def sanitize_reaction_gifs(text: str) -> str:
                 else:
                     masked_text = re.sub(rf"(?:^|\n)[^\n]*{re.escape(url)}[^\n]*(?:\n|$)", "\n", masked_text)
                     continue
-            except Exception:
+            except Exception:  # noqa: BLE001
                 masked_text = re.sub(rf"(?:^|\n)[^\n]*{re.escape(url)}[^\n]*(?:\n|$)", "\n", masked_text)
                 continue
 
@@ -669,17 +670,16 @@ def chunk_text(text: str, max_len: int = 1980) -> list[str]:
                 current_len += len(rem)
             continue
 
-        if current_len + len(line) + overhead > max_len:
-            if current_chunk:
-                if in_code_block:
-                    current_chunk.append("\n```\n")
-                chunks.append(_finalize_chunk(current_chunk))
-                current_chunk = []
-                current_len = 0
-                if in_code_block:
-                    prefix = f"```{code_lang}\n"
-                    current_chunk.append(prefix)
-                    current_len = len(prefix)
+        if current_len + len(line) + overhead > max_len and current_chunk:
+            if in_code_block:
+                current_chunk.append("\n```\n")
+            chunks.append(_finalize_chunk(current_chunk))
+            current_chunk = []
+            current_len = 0
+            if in_code_block:
+                prefix = f"```{code_lang}\n"
+                current_chunk.append(prefix)
+                current_len = len(prefix)
 
         if is_code_fence:
             if not in_code_block:
@@ -703,7 +703,7 @@ def convert_markdown_to_mobile_html(md_text: str) -> str:
     try:
         import markdown
         body = markdown.markdown(md_text, extensions=["tables", "fenced_code", "nl2br"])
-    except Exception:
+    except Exception:  # noqa: BLE001
         body = f"<pre>{html.escape(md_text)}</pre>"
 
     return f"""<!DOCTYPE html>
@@ -864,9 +864,7 @@ def clean_discord_latex(text: str) -> str:
         if _KNOWN_LATEX_CMD_RE.search(s):
             # Reject if it also contains non-LaTeX regex/path escapes like \s, \d, \w, \n, \b
             stripped_known = _KNOWN_LATEX_CMD_RE.sub("", s)
-            if "\\" in stripped_known:
-                return False
-            return True
+            return "\\" not in stripped_known
         # Reject any other string containing backslashes (e.g. regexes \s, \d or Windows paths)
         if "\\" in s:
             return False
@@ -877,12 +875,10 @@ def clean_discord_latex(text: str) -> str:
         if re.match(r"^[a-zA-Z0-9]+(?:\^[0-9a-zA-Z+\-]+|_[0-9a-zA-Z+\-]+)+$", s):
             return True
         # (d) Clean mathematical equation/comparison (must contain =, ^, <, >, ±, ×, ÷, ≤, ≥, ≠, or ≈, and no slashes/colons/tildes)
-        if (
+        return bool(
             re.match(r"^[a-zA-Z0-9\s\+\-\*=\^_\(\)\.,<>±×÷≤≥≠≈]+$", s)
             and any(op in s for op in ("=", "^", "<", ">", "±", "×", "÷", "≤", "≥", "≠", "≈"))
-        ):
-            return True
-        return False
+        )
 
     def _replace_inline_dollar_math(m: re.Match) -> str:
         inner = m.group(1)
@@ -919,78 +915,171 @@ def clean_discord_latex(text: str) -> str:
     return restore_code_spans(text, code_spans, prefix="\x00LATEX_SPAN_")
 
 
-_THREAD_TITLE_DOMAIN_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("birthday", "birthdays", "bday", "friends and family", "friends & family"), "Friends and Family Contacts and Birthdays"),
-    (("ev9", "kia ev9", "marketcheck"), "Kia EV9 Dealership Listings Market Monitor"),
-    (("compaction", "rolling context", "context size", "wedged", "turn counter", "prefill"), "Context Compaction and Rolling Memory Architecture"),
-    (("tautulli", "plex status", "plex transcode", "plex down", "pms"), "Plex Media Server Alerts and Transcoding"),
-    (("sonarr", "radarr", "prowlarr", "indexer"), "Arr Media Indexer and Server Alerts"),
-    (("youtube music", "liked songs", "music playlist", "prime416"), "YouTube Music Playlist Sync and Discovery"),
-    (("google sheet", "sheets api", "push friends to sheets"), "Google Sheets Friends and Family Sync"),
-    (("openmessage", "sms", "rcs", "google message"), "Google Messages RCS and SMS Integration"),
-    (("d&d", "dungeons and dragons", "tabletop", "campaign lore"), "Dungeons and Dragons Lore and Notes"),
-    (("memory doctor", "doctor audit", "audit sidecar"), "Homelab Memory Store Health and Audit"),
-    (("reboot", "restart", "beacon", "in-flight"), "Bridge Lifecycle and Restart Architecture Engine"),
-    (("baseball", "big board", "stat blast", "scrapegurus"), "Baseball Analytics and Big Board Scraping"),
-    (("thread naming", "naming triggers", "auto-rename", "threaded convos"), "Thread Naming and Escalation Timeout Tuning"),
-)
-
 _THREAD_PROMPT_CLEAN_RULES: tuple[tuple[re.Pattern, str], ...] = (
-    (re.compile(r"^(thread:|parallel:|\/goal|\/plan|\/deep-research)\s*", re.IGNORECASE), ""),
-    (re.compile(r"\[Attached file\(s\)[^\]]+\]"), ""),
     (re.compile(r"\[PREVIOUS SESSION CARRY-FORWARD CONTEXT\]:.*?(?=\[CURRENT USER PROMPT\]:|$)", re.DOTALL), ""),
     (re.compile(r"\[CURRENT USER PROMPT\]:\s*"), ""),
-    (re.compile(r"[#*_`~]"), ""),
+    (re.compile(r"\[Attached file\(s\)[^\]]+\]"), ""),
+    (re.compile(r"^(?:thread:|parallel:|/(?:goal|plan|deep-research|boost|grill-me|swarm|teamwork)\b)\s*", re.IGNORECASE), ""),
 )
 
 _THREAD_CONVERSATIONAL_PREFIX_RE = re.compile(
-    r"^(we talked about|i'm concerned because|immediately some of those are|can you|could you|please|i need|i want to|i want|how do we|why would|what about|did we get|hey also|ok so|let's|lets|can we|we should|i think|is there a way to)\s+",
+    r"^(?:"
+    r"we talked about|i'?m concerned because|immediately some of those are|"
+    r"i would like you to|i'd like you to|i need you to|i want you to|"
+    r"is there a way to|how do we|how can we|why would|what about|did we get|"
+    r"can you|could you|would you|will you|can we|could we|should we|we should|"
+    r"we need to|we are|we're|i need to|i want to|i need|i want|i think|"
+    r"hey there|hey also|hey|hi|hello|ok so|okay so|ok|okay|please|just|let'?s|"
+    r"here'?s|so|well"
+    r")(?:\s*[,:\-—!]+\s*|\s+|$)",
     re.IGNORECASE,
 )
 
+_TITLE_UPPER_ACRONYMS: frozenset[str] = frozenset({
+    "api", "pr", "ev9", "v2", "ui", "nas", "sql", "url", "forge",
+    "gpu", "dns", "ssl", "ssh", "db", "sms", "rcs",
+    "cpu", "ram", "ssd", "cli", "llm", "mcp", "json", "html", "pdf",
+    "http", "https", "ip", "id", "ids", "v1", "v3", "ota", "fcm", "adb",
+    "cad", "stl", "mlb", "ci", "cd", "ai", "iot", "vpn", "lan", "wan",
+})
 
-def generate_concise_thread_title(prompt: str, target_words: int = 6) -> str:
-    """Generate a clean, synthesized 5-6 word semantic thread title from the original prompt subject."""
-    if not prompt:
-        return "General Task Execution"
+_TITLE_LOWER_CONNECTORS: frozenset[str] = frozenset({
+    "and", "or", "for", "of", "in", "on", "at", "to", "with", "from", "by", "via", "vs",
+})
 
-    clean = prompt
+_TITLE_FILLER_WORDS: frozenset[str] = frozenset({
+    "a", "an", "the", "just", "really", "basically", "actually", "please",
+    "very", "quite", "some", "here", "heres", "there", "that", "this",
+    "it", "its", "is", "are", "was", "were", "be", "been", "being",
+    "what", "which", "who", "whom", "why", "how", "when", "where",
+    "my", "our", "your", "me", "we", "you", "they", "them", "their",
+    "do", "does", "did", "have", "has", "had", "got", "get",
+    "ok", "okay", "so", "well", "hey", "now", "too", "also",
+})
+
+
+def _strip_title_noise(text: str) -> str:
+    """Strip links, bare URLs, Discord mentions, markdown tokens, and leading filler."""
+    clean = text.strip()
     for pat, repl in _THREAD_PROMPT_CLEAN_RULES:
         clean = pat.sub(repl, clean).strip()
 
-    clean_stripped = _THREAD_CONVERSATIONAL_PREFIX_RE.sub("", clean).strip()
-    low = clean_stripped.lower()
+    # Convert markdown links [label](url) -> label before stripping bare URLs
+    clean = re.sub(r"\[([^\[\]]+)\]\([^)]*\)", r"\1", clean)
+    # Strip bare URLs (<https://...>, https://..., file://...)
+    clean = re.sub(r"<(?:https?|file)://[^>]+>|(?:https?|file)://\S+", " ", clean)
+    # Strip Discord mention tokens (<@123>, <@!123>, <#123>, <@&123>) BEFORE stripping '#'
+    clean = re.sub(r"<(?:@!?|#|@&)\d+>", " ", clean)
+    # Strip custom Discord emoji markup (<:name:123>, <a:name:123>) -> name
+    clean = re.sub(r"<a?:([a-zA-Z0-9_]+):\d+>", r" \1 ", clean)
+    # Strip markdown formatting symbols and angle/square brackets
+    clean = re.sub(r"[#*_`~<>]", " ", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
 
-    for keywords, domain_title in _THREAD_TITLE_DOMAIN_RULES:
-        if any(k in low for k in keywords):
-            return domain_title
+    # Repeatedly strip stacked conversational filler prefixes
+    for _ in range(5):
+        stripped = _THREAD_CONVERSATIONAL_PREFIX_RE.sub("", clean).strip(" ,:-—!\t\n")
+        if stripped == clean:
+            break
+        clean = stripped
+    return clean
 
-    stopwords = {
-        "ok", "so", "heres", "here", "a", "an", "the", "new", "issue", "problem",
-        "question", "look", "looks", "like", "just", "well", "now", "hey", "can",
-        "could", "would", "should", "please", "tell", "me", "my", "we", "our",
-        "you", "your", "that", "this", "it", "its", "was", "were", "is", "are",
-        "have", "has", "had", "do", "does", "did", "to", "for", "in", "on", "at",
-        "from", "with", "about", "all", "of", "and", "or", "but", "if", "then",
-        "when", "why", "how", "what", "which", "who", "run", "perform", "check",
-        "analyze", "generate", "build", "investigate", "test", "minor", "comment",
-        "wrong", "right", "good", "bad", "too", "also", "much", "many", "really",
-        "still", "got", "get", "tried", "try", "seeing", "see", "think", "give",
-        "want", "need", "make", "take", "using", "use"
-    }
 
-    words = [w for w in re.findall(r"[a-zA-Z0-9]+", clean_stripped) if len(w) > 1]
-    meaningful = [w.capitalize() for w in words if w.lower() not in stopwords]
+def _format_title_word(word: str, *, is_first: bool, is_all_caps_prompt: bool) -> str:
+    """Format a title token while preserving uppercase acronyms and mixed-case names."""
+    parts = word.split("-")
+    formatted_parts: list[str] = []
+    for idx, part in enumerate(parts):
+        if not part:
+            continue
+        low = part.lower()
+        if low in _TITLE_UPPER_ACRONYMS:
+            formatted_parts.append(part.upper())
+        elif not is_first and idx == 0 and low in _TITLE_LOWER_CONNECTORS:
+            formatted_parts.append(low)
+        elif not is_all_caps_prompt and any(c.isupper() for c in part):
+            if part.isupper() and len(part) > 6:
+                formatted_parts.append(part.capitalize())
+            else:
+                formatted_parts.append(part)
+        else:
+            formatted_parts.append(part.capitalize())
+    return "-".join(formatted_parts)
 
-    if len(meaningful) >= 4:
-        return " ".join(meaningful[:target_words])
-    if meaningful:
-        context_words = [w.capitalize() for w in words if len(w) > 1 and w.capitalize() not in meaningful]
-        combined = meaningful + context_words
-        return " ".join(combined[:target_words])
-    if words:
-        return " ".join([w.capitalize() for w in words[:target_words]])
-    return "General Task Execution"
+
+def _build_title_from_tokens(
+    tokens: list[str],
+    *,
+    target_words: int = 6,
+    max_chars: int = 60,
+    drop_fillers: bool = True,
+) -> str:
+    """Assemble a natural-order title capped to word/char limits without trailing glue."""
+    if not tokens:
+        return ""
+
+    alpha_words = [t for t in tokens if t.isalpha() and len(t) > 1]
+    is_all_caps_prompt = len(alpha_words) >= 3 and all(t.isupper() for t in alpha_words)
+
+    filtered = [
+        t for t in tokens
+        if (len(t) > 1 or t.isdigit()) and (not drop_fillers or t.lower() not in _TITLE_FILLER_WORDS)
+    ]
+    if not filtered:
+        filtered = [t for t in tokens if len(t) > 1 or t.isdigit()]
+    if not filtered:
+        return ""
+
+    # Drop leading connectors exposed after filler/prefix removal
+    while len(filtered) > 1 and filtered[0].lower() in _TITLE_LOWER_CONNECTORS:
+        filtered.pop(0)
+
+    # Allow 1 extra connector slot when target_words >= 5 (yields 5-7 words cleanly)
+    hard_word_cap = min(7, target_words + 1) if target_words >= 5 else max(1, target_words)
+    selected: list[str] = []
+    content_count = 0
+    for tok in filtered:
+        if len(selected) >= hard_word_cap:
+            break
+        is_conn = tok.lower() in _TITLE_LOWER_CONNECTORS
+        if not is_conn and content_count >= target_words:
+            break
+        selected.append(tok)
+        if not is_conn:
+            content_count += 1
+
+    trailing_glue = _TITLE_LOWER_CONNECTORS | _TITLE_FILLER_WORDS
+    while len(selected) > 1 and selected[-1].lower() in trailing_glue:
+        selected.pop()
+
+    formatted = [
+        _format_title_word(tok, is_first=(i == 0), is_all_caps_prompt=is_all_caps_prompt)
+        for i, tok in enumerate(selected)
+    ]
+
+    while len(formatted) > 1 and len(" ".join(formatted)) > max_chars:
+        formatted.pop()
+        while len(formatted) > 1 and formatted[-1].lower() in trailing_glue:
+            formatted.pop()
+
+    title = " ".join(formatted).strip()
+    if len(title) > max_chars:
+        title = title[:max_chars].rstrip(" -")
+    return title
+
+
+def generate_concise_thread_title(prompt: str, target_words: int = 6) -> str:
+    """Generate a clean, natural 5-7 word thread title directly from the prompt."""
+    if not prompt or not prompt.strip():
+        return "General Task Execution"
+
+    clean = _strip_title_noise(prompt)
+    if not clean:
+        return "General Task Execution"
+
+    tokens = re.findall(r"[a-zA-Z0-9]+(?:['’-][a-zA-Z0-9]+)*", clean)
+    title = _build_title_from_tokens(tokens, target_words=target_words, max_chars=60, drop_fillers=True)
+    return title or "General Task Execution"
 
 
 def parse_thread_title_tag(text: str) -> tuple[str, str | None]:
@@ -1007,7 +1096,7 @@ def synthesize_thread_title(prompt: str, response: str, max_words: int = 6) -> s
     """
     Synthesize a sharp 4-6 word semantic thread title from the agent's answer/solution.
     Prioritizes explicit [THREAD_TITLE: ...] tags, leading headers/bold summaries from response,
-    and falls back to synthesized response-prompt semantics.
+    and falls back to clean prompt-derived titling.
     """
     if not response:
         return generate_concise_thread_title(prompt, target_words=max_words)
@@ -1015,10 +1104,16 @@ def synthesize_thread_title(prompt: str, response: str, max_words: int = 6) -> s
     # 1. Explicit tag
     _, explicit_tag = parse_thread_title_tag(response)
     if explicit_tag:
-        clean_tag = re.sub(r"[#*_`~]", "", explicit_tag).strip()
-        words = clean_tag.split()
-        if words:
-            return " ".join(words[:max_words])
+        clean_tag = _strip_title_noise(explicit_tag)
+        tag_tokens = re.findall(r"[a-zA-Z0-9]+(?:['’-][a-zA-Z0-9]+)*", clean_tag)
+        tag_title = _build_title_from_tokens(
+            tag_tokens,
+            target_words=max_words,
+            max_chars=60,
+            drop_fillers=False,
+        )
+        if tag_title:
+            return tag_title
 
     # 2. Extract leading bold text or markdown headers from response (ignoring generic status)
     status_prefixes = (
@@ -1033,7 +1128,7 @@ def synthesize_thread_title(prompt: str, response: str, max_words: int = 6) -> s
         # Markdown heading ### Header
         h_match = re.match(r"^#{1,3}\s+(?:\d+[\.\)]\s+)?([^\n]+)", line)
         if h_match:
-            cand_text = re.sub(r"[#*_`~]", "", h_match.group(1)).strip()
+            cand_text = _strip_title_noise(h_match.group(1))
             if not any(sp in cand_text.lower() for sp in status_prefixes) and len(cand_text.split()) >= 2:
                 candidate = cand_text
                 break
@@ -1041,15 +1136,23 @@ def synthesize_thread_title(prompt: str, response: str, max_words: int = 6) -> s
         # Leading bold **Header/Title**
         b_match = re.match(r"^\*\*(?:\d+[\.\)]\s+)?([^\*]+)\*\*", line)
         if b_match:
-            cand_text = re.sub(r"[#*_`~]", "", b_match.group(1)).strip()
+            cand_text = _strip_title_noise(b_match.group(1))
             if not any(sp in cand_text.lower() for sp in status_prefixes) and len(cand_text.split()) >= 2:
                 candidate = cand_text
                 break
 
     if candidate:
-        words = [w for w in re.findall(r"[a-zA-Z0-9_-]+", candidate) if len(w) > 1]
-        if len(words) >= 3:
-            return " ".join([w.capitalize() for w in words[:max_words]])
+        tokens = re.findall(r"[a-zA-Z0-9]+(?:['’-][a-zA-Z0-9]+)*", candidate)
+        usable = [t for t in tokens if len(t) > 1 or t.isdigit()]
+        if len(usable) >= 3:
+            cand_title = _build_title_from_tokens(
+                usable,
+                target_words=max_words,
+                max_chars=60,
+                drop_fillers=False,
+            )
+            if cand_title:
+                return cand_title
 
     # 3. Fall back to clean prompt generator
     return generate_concise_thread_title(prompt, target_words=max_words)
