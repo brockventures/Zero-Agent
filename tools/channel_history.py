@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import time
 import re
 from pathlib import Path
@@ -66,6 +67,33 @@ _seen_watermarks: dict[str, int] = {}
 _last_save_time = 0.0
 _history_loaded = False
 
+def _atomic_write_json(target_path: Path, data: object, prefix: str) -> None:
+    """Atomically write JSON data to target_path via a unique temp file and fsync."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target_path.parent,
+            prefix=prefix,
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def load_history() -> dict[str, deque]:
     """Load persistent history from disk into memory."""
     global _history_store, _history_loaded
@@ -77,7 +105,7 @@ def load_history() -> dict[str, deque]:
                 for ch_id, msgs in raw.items():
                     _history_store[str(ch_id)] = deque(msgs[-MAX_HISTORY_PER_CHANNEL:], maxlen=MAX_HISTORY_PER_CHANNEL)
         except Exception as e:
-            print(f"[ChannelHistory] Warning: Could not load history from {CHANNEL_HISTORY_FILE}: {e}")
+            print(f"[ChannelHistory] Warning: Could not load history from {CHANNEL_HISTORY_FILE}: {e}", file=sys.stderr)
     return _history_store
 
 def save_history(force: bool = False):
@@ -87,14 +115,11 @@ def save_history(force: bool = False):
     if not force and (now - _last_save_time) < 5.0:
         return
     try:
-        serializable = {ch_id: list(q) for ch_id, q in _history_store.items()}
-        tmp = CHANNEL_HISTORY_FILE.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(serializable, f, indent=2)
-        tmp.replace(CHANNEL_HISTORY_FILE)
+        serializable = {ch_id: list(q) for ch_id, q in list(_history_store.items())}
+        _atomic_write_json(CHANNEL_HISTORY_FILE, serializable, prefix=".channel_history_")
         _last_save_time = now
     except Exception as e:
-        print(f"[ChannelHistory] Warning: Could not save history to {CHANNEL_HISTORY_FILE}: {e}")
+        print(f"[ChannelHistory] Warning: Could not save history to {CHANNEL_HISTORY_FILE}: {e}", file=sys.stderr)
 
 def record_message(
     channel_id: int | str,
@@ -458,20 +483,16 @@ def load_watermarks() -> dict[str, int]:
                                 pass
                     _seen_watermarks = loaded
         except Exception as e:
-            print(f"[ChannelHistory] Warning: Could not load watermarks from {CHANNEL_WATERMARKS_FILE}: {e}")
+            print(f"[ChannelHistory] Warning: Could not load watermarks from {CHANNEL_WATERMARKS_FILE}: {e}", file=sys.stderr)
     return _seen_watermarks
 
 
 def save_watermarks() -> None:
     """Persist per-channel seen watermarks atomically to disk."""
     try:
-        CHANNEL_WATERMARKS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = CHANNEL_WATERMARKS_FILE.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_seen_watermarks, f, indent=2)
-        tmp.replace(CHANNEL_WATERMARKS_FILE)
+        _atomic_write_json(CHANNEL_WATERMARKS_FILE, dict(_seen_watermarks), prefix=".channel_watermarks_")
     except Exception as e:
-        print(f"[ChannelHistory] Warning: Could not save watermarks to {CHANNEL_WATERMARKS_FILE}: {e}")
+        print(f"[ChannelHistory] Warning: Could not save watermarks to {CHANNEL_WATERMARKS_FILE}: {e}", file=sys.stderr)
 
 
 def get_channel_watermark(channel_id: int | str) -> int | None:

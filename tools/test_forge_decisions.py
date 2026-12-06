@@ -24,6 +24,7 @@ elif sys.path[0] != _REPO_ROOT:
 from collections import deque
 import json
 import sqlite3
+import threading
 from unittest.mock import MagicMock
 import pytest
 
@@ -393,3 +394,187 @@ def test_stage_decision_rejects_inert_outbox_shell_card(isolated_env):
             db_path=isolated_env["db_path"],
             post_to_discord=False,
         )
+
+
+# ---------------------------------------------------------------------------
+# 6. Human-readable shell Decision Card receipts & atomic channel_history
+# ---------------------------------------------------------------------------
+
+
+def test_shell_decision_card_success_clean_output_has_no_exit_zero(isolated_env):
+    """Successful shell Decision Card returns clean human-readable output without 'Exit 0'."""
+    db_path = isolated_env["db_path"]
+    staged = forge_mod.stage_decision(
+        category="ops",
+        title="Sync Config",
+        summary="Run config sync script.",
+        handler_type="shell",
+        payload={"command": "printf 'Step 1 complete\\nSynced 4 config files\\n'"},
+        db_path=db_path,
+        post_to_discord=False,
+    )
+    res = forge_mod.execute_approval_card(staged["decision_id"], db_path=db_path)
+
+    assert res["ok"] is True
+    assert res["status"] == "approved"
+    assert res["receipt"] == "Synced 4 config files"
+    assert "Exit 0" not in res["receipt"]
+    assert "**Result:** Synced 4 config files" in res["formatted_card"]
+
+
+def test_shell_decision_card_success_skips_channel_history_warning(isolated_env):
+    """Shell Decision Card success skips leading [ChannelHistory] Warning and log lines."""
+    db_path = isolated_env["db_path"]
+    cmd = (
+        "printf '[ChannelHistory] Warning: Could not load history from /tmp/ch.json: Expecting value\\n"
+        "DEBUG: initializing client\\n"
+        "INFO: uploading payload\\n"
+        "Dispatched digest to #zero-ops\\n'"
+    )
+    staged = forge_mod.stage_decision(
+        category="ops",
+        title="Dispatch Digest",
+        summary="Send digest message.",
+        handler_type="shell",
+        payload={"command": cmd},
+        db_path=db_path,
+        post_to_discord=False,
+    )
+    res = forge_mod.execute_approval_card(staged["decision_id"], db_path=db_path)
+
+    assert res["ok"] is True
+    assert res["receipt"] == "Dispatched digest to #zero-ops"
+    assert "ChannelHistory" not in res["receipt"]
+
+
+def test_shell_decision_card_success_empty_output(isolated_env):
+    """Shell Decision Card success with empty output returns 'Completed successfully.'."""
+    db_path = isolated_env["db_path"]
+    staged = forge_mod.stage_decision(
+        category="ops",
+        title="Silent Touch",
+        summary="Run silent command.",
+        handler_type="shell",
+        payload={"command": "true"},
+        db_path=db_path,
+        post_to_discord=False,
+    )
+    res = forge_mod.execute_approval_card(staged["decision_id"], db_path=db_path)
+
+    assert res["ok"] is True
+    assert res["receipt"] == "Completed successfully."
+
+
+def test_shell_decision_card_success_custom_receipt_and_truncation():
+    """_format_shell_decision_receipt honors non-empty success_receipt and truncates long lines to <=240 chars."""
+    assert (
+        forge_mod._format_shell_decision_receipt(
+            0,
+            "noisy stdout",
+            "",
+            payload={"success_receipt": "  Restarted media stack cleanly.  "},
+        )
+        == "Restarted media stack cleanly."
+    )
+    # Blank/non-str success_receipt falls back to stdout
+    assert (
+        forge_mod._format_shell_decision_receipt(
+            0,
+            "Actual output line",
+            "",
+            payload={"success_receipt": "   "},
+        )
+        == "Actual output line"
+    )
+    long_line = "x" * 300
+    truncated = forge_mod._format_shell_decision_receipt(0, long_line, None)
+    assert len(truncated) <= 240
+    assert truncated.endswith("...")
+
+
+def test_shell_decision_card_failure_receipt(isolated_env):
+    """Failed shell Decision Card returns 'Failed (exit N): ...' and filters warning noise."""
+    db_path = isolated_env["db_path"]
+    staged = forge_mod.stage_decision(
+        category="ops",
+        title="Failing Job",
+        summary="Run command that exits 2.",
+        handler_type="shell",
+        payload={"command": "echo '[ChannelHistory] Warning: transient' >&2; echo 'Permission denied' >&2; exit 2"},
+        db_path=db_path,
+        post_to_discord=False,
+    )
+    res = forge_mod.execute_approval_card(staged["decision_id"], db_path=db_path)
+
+    assert res["ok"] is False
+    assert res["status"] == "failed"
+    assert res["receipt"] == "Failed (exit 2): Permission denied"
+
+    # When stderr only has warning noise, prefer non-warning line from stdout
+    receipt_from_stdout = forge_mod._format_shell_decision_receipt(
+        3,
+        "Fatal: missing token",
+        "[ChannelHistory] Warning: corrupt cache",
+    )
+    assert receipt_from_stdout == "Failed (exit 3): Fatal: missing token"
+
+    # Empty stderr and stdout
+    assert forge_mod._format_shell_decision_receipt(1, None, "") == "Failed (exit 1)."
+
+
+def test_channel_history_concurrent_atomic_save_history(isolated_env):
+    """Concurrent save_history(force=True) calls produce valid JSON without leftover .tmp files."""
+    hist_file = isolated_env["hist_file"]
+    ch._history_store["1542081375287640084"] = deque(
+        [{"id": i, "author": "Zero", "content": f"msg-{i}"} for i in range(10)],
+        maxlen=ch.MAX_HISTORY_PER_CHANNEL,
+    )
+
+    errors: list[Exception] = []
+    barrier = threading.Barrier(8)
+
+    def _worker():
+        try:
+            barrier.wait(timeout=5)
+            for _ in range(5):
+                ch.save_history(force=True)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert not errors
+    assert hist_file.exists()
+    loaded = json.loads(hist_file.read_text(encoding="utf-8"))
+    assert "1542081375287640084" in loaded
+    assert len(loaded["1542081375287640084"]) == 10
+    leftover_tmps = list(hist_file.parent.glob("*.tmp"))
+    assert leftover_tmps == []
+
+
+def test_channel_history_warnings_route_to_stderr(isolated_env, tmp_path, monkeypatch, capsys):
+    """Corrupt history/watermark load warnings go to stderr while stdout stays clean."""
+    hist_file = isolated_env["hist_file"]
+    hist_file.write_text("{corrupt json", encoding="utf-8")
+
+    wm_file = tmp_path / "test_watermarks.json"
+    wm_file.write_text("{corrupt watermarks", encoding="utf-8")
+    monkeypatch.setattr(ch, "CHANNEL_WATERMARKS_FILE", wm_file)
+
+    ch.load_history()
+    ch.load_watermarks()
+    captured = capsys.readouterr()
+
+    assert captured.out == ""
+    assert "[ChannelHistory] Warning: Could not load history" in captured.err
+    assert "[ChannelHistory] Warning: Could not load watermarks" in captured.err
+
+    # Also verify save_watermarks writes atomically with no leftover .tmp files
+    ch._seen_watermarks["1542081375287640084"] = 999
+    ch.save_watermarks()
+    assert json.loads(wm_file.read_text(encoding="utf-8")) == {"1542081375287640084": 999}
+    assert list(wm_file.parent.glob("*.tmp")) == []

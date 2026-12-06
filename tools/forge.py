@@ -13404,6 +13404,50 @@ _DOCKER_COMPOSE_ALLOWED_ACTIONS: dict[str, list[str]] = {
 }
 _DOCKER_COMPOSE_SERVICE_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 STALE_EXECUTING_DECISION_TIMEOUT_SECONDS = 900.0
+_SHELL_RECEIPT_NOISE_RE = re.compile(r"^(?:\[[^\]]+\]\s*)?(?:Warning|WARNING|DEBUG|INFO):")
+
+
+def _format_shell_decision_receipt(
+    returncode: int,
+    stdout: str | None,
+    stderr: str | None,
+    payload: dict | None = None,
+) -> str:
+    """Format a human-readable Decision Card receipt from shell command output."""
+    if returncode == 0:
+        if isinstance(payload, dict):
+            custom_receipt = payload.get("success_receipt")
+            if isinstance(custom_receipt, str) and custom_receipt.strip():
+                return custom_receipt.strip()
+
+        out_text = stdout if (stdout or "").strip() else (stderr or "")
+        lines = [ln.strip() for ln in out_text.splitlines() if ln.strip()]
+        if not lines:
+            return "Completed successfully."
+
+        meaningful = [ln for ln in lines if not _SHELL_RECEIPT_NOISE_RE.match(ln)]
+        receipt_line = meaningful[-1] if meaningful else lines[-1]
+        if len(receipt_line) > 240:
+            receipt_line = receipt_line[:237].rstrip() + "..."
+        return receipt_line
+
+    stderr_lines = [ln.strip() for ln in (stderr or "").splitlines() if ln.strip()]
+    stdout_lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    stderr_meaningful = [ln for ln in stderr_lines if not _SHELL_RECEIPT_NOISE_RE.match(ln)]
+    stdout_meaningful = [ln for ln in stdout_lines if not _SHELL_RECEIPT_NOISE_RE.match(ln)]
+
+    if stderr_meaningful:
+        err_line = stderr_meaningful[-1]
+    elif stdout_meaningful:
+        err_line = stdout_meaningful[-1]
+    elif stderr_lines:
+        err_line = stderr_lines[-1]
+    elif stdout_lines:
+        err_line = stdout_lines[-1]
+    else:
+        return f"Failed (exit {returncode})."
+
+    return f"Failed (exit {returncode}): {err_line[:220]}"
 
 
 def execute_approval_card(
@@ -13481,8 +13525,7 @@ def execute_approval_card(
             timeout_sec = int(payload.get("timeout", 180) or 180)
             proc = subprocess.run(cmd, shell=True, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout_sec)
             ok = proc.returncode == 0
-            out = (proc.stdout or proc.stderr or "").strip()
-            receipt = f"Exit 0 (`{out[:120]}`)" if ok and out else ("Exit 0" if ok else f"Exit {proc.returncode}: {out[:160]}")
+            receipt = _format_shell_decision_receipt(proc.returncode, proc.stdout, proc.stderr, payload)
 
         elif handler == "send_mail":
             to_addr = payload["to"]
