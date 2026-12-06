@@ -821,6 +821,30 @@ async def dispatch_scheduled_prompt(
             timeout=timeout,
         )
 
+    # Papercut Bug Queue Auto-Drain: silent when queue is empty, busy, or low on quota
+    if (
+        job_id == "papercut_drain"
+        or "sidecars.py papercut_drain" in (prompt or "")
+        or job_name in ("Papercut Bug Queue Auto-Drain", "papercut_drain")
+    ):
+        try:
+            from tools.sidecars import run_papercut_drain
+
+            ok, report, _ = await _run_sidecar_job_async(
+                "papercut_drain",
+                job_name or "Papercut Bug Queue Auto-Drain",
+                run_papercut_drain,
+            )
+            if report and str(report).strip() and bot:
+                ch = await get_dest_channel(ZERO_OPS_CHANNEL_ID)
+                if ch:
+                    await _send_with_push_preview(ch, str(report).strip())
+            else:
+                print(f"[Scheduler] Papercut drain checked: ok={ok} (silent).")
+        except Exception as e:
+            print(f"[Scheduler] Papercut drain execution error: {e}")
+        return
+
     if job_id == "session_rollover" or prompt == "[INTERNAL_SESSION_ROLLOVER]" or job_name in ("Session Rollover", "Daily Session Rollover"):
         try:
             from tools.session_rollover import run_daily_session_rollover

@@ -7942,7 +7942,9 @@ def format_chunk_prompt(
         f"1. Operate strictly inside `{wt_str}`.\n"
         "2. Implement ONLY the Active Chunk Specification and its unit tests.\n"
         f"3. Run `{effective_v_cmd}` until it exits 0.\n"
-        "4. Output a concise summary of changes and stop immediately."
+        "4. Output a concise summary of changes and stop immediately.\n"
+        "5. If you spot an unrelated bug outside your chunk scope, do NOT expand scope — file it via "
+        "`python3 /workspace/tools/papercuts.py file --title ... --repo ... --files ... --symptom ... --evidence ... --filed-by forge-worker`."
     )
     return "\n".join(lines)
 
@@ -9385,6 +9387,19 @@ def dispatch_build_handoff_to_origin(build_id: str, db_path: Path | str = FORGE_
         return False
 
 
+def _reconcile_papercuts_best_effort(db_path: Path | str = FORGE_DB_PATH) -> None:
+    """Best-effort sync of papercut queue entries after a FORGE build finishes or fails."""
+    try:
+        try:
+            from tools.papercuts import reconcile_papercut_builds
+        except ImportError:
+            from papercuts import reconcile_papercut_builds
+
+        reconcile_papercut_builds(db_path=db_path)
+    except Exception as exc:
+        print(f"[FORGE] Best-effort papercut reconciliation skipped: {exc}")
+
+
 def dispatch_build_failure_to_origin(build_id: str, db_path: Path | str = FORGE_DB_PATH) -> bool:
     """Wake the Argon Orchestrator in the originating channel/thread when a FORGE build fails after 3 attempts."""
     with get_db_connection(db_path) as conn:
@@ -9392,6 +9407,7 @@ def dispatch_build_failure_to_origin(build_id: str, db_path: Path | str = FORGE_
         if not build:
             return False
 
+    _reconcile_papercuts_best_effort(db_path=db_path)
     envelope = format_origin_failure_envelope(build_id, db_path=db_path)
     target_ch = build["origin_thread_id"] or build["origin_channel_id"]
     try:
@@ -9525,6 +9541,7 @@ def dispatch_build_completion_to_origin(build_id: str, db_path: Path | str = FOR
             (build_id,),
         ).fetchall()
 
+    _reconcile_papercuts_best_effort(db_path=db_path)
     plan_meta = _parse_json_value(_row_get(build, "plan_json"), {})
     if isinstance(plan_meta, dict) and str(plan_meta.get("ro_preserved_branch") or "").strip():
         return dispatch_build_handoff_to_origin(build_id, db_path=db_path)

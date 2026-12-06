@@ -79,6 +79,7 @@ HEARTBEAT_RETRY_DELAY_SECONDS = 5
 HEARTBEAT_DEGRADED_RECHECK_SECONDS = 300
 HEARTBEAT_REPEAT_ALERT_SECONDS = 7200
 MAX_LOG_ENTRIES = 200
+ZERO_OPS_CHANNEL_ID = 1544953279664889888
 
 # --------------------------------------------------------------------------
 # Allowlists & Constants
@@ -2603,6 +2604,72 @@ def run_usage_telemetry_audit(days: int | float = 7, dry_run: bool = False, test
         return False, f"⚠️ Usage telemetry audit error: {e}", {"error": str(e)}
 
 
+def run_papercut_drain(
+    max_items: int = 3,
+    dry_run: bool = False,
+    force: bool = False,
+    *args,
+    **kwargs,
+) -> tuple[bool, str, dict]:
+    """Reconcile prior builds and quietly drain verified open papercut bugs into FORGE."""
+    try:
+        from tools.papercuts import run_papercut_drain as _run_papercut_drain
+
+        return _run_papercut_drain(
+            max_items=max_items,
+            dry_run=dry_run,
+            force=force,
+            **kwargs,
+        )
+    except Exception as e:
+        log.error(f"Papercut drain sidecar failed: {e}", exc_info=True)
+        return False, f"⚠️ Papercut drain sidecar failed: {e}", {"error": str(e)}
+
+
+def register_papercut_drain_job(
+    schedule_file: Path | str | None = None,
+    interval_seconds: int = 1800,
+    enabled: bool = True,
+) -> dict:
+    """Atomically and idempotently register the periodic `papercut_drain` job in schedule.json."""
+    sched_path = Path(schedule_file) if schedule_file is not None else (DATA_DIR / "schedule.json")
+    interval = max(300, int(interval_seconds))
+    jobs = _load_schedule_entries(sched_path)
+
+    existing = next((j for j in jobs if j.get("id") == "papercut_drain"), None)
+    now = time.time()
+    job_entry = {
+        "id": "papercut_drain",
+        "name": "Papercut Bug Queue Auto-Drain",
+        "enabled": bool(enabled),
+        "schedule_type": "interval",
+        "interval_seconds": interval,
+        "channel_id": ZERO_OPS_CHANNEL_ID,
+        "prompt": (
+            "Run the quiet papercut bug queue auto-drain using "
+            "/workspace/tools/sidecars.py papercut_drain. "
+            "Silent background execution when idle, busy, or low on quota."
+        ),
+        "catchup_if_missed": False,
+    }
+    if existing is not None:
+        for preserved_key in ("last_run_ts", "last_run_at", "last_success_ts", "last_success_at", "next_run_ts"):
+            if preserved_key in existing:
+                job_entry[preserved_key] = existing[preserved_key]
+        if "next_run_ts" not in job_entry:
+            job_entry["next_run_ts"] = float(now + interval)
+        for idx, item in enumerate(jobs):
+            if item.get("id") == "papercut_drain":
+                jobs[idx] = job_entry
+                break
+    else:
+        job_entry["next_run_ts"] = float(now + interval)
+        jobs.append(job_entry)
+
+    _write_schedule_entries(sched_path, jobs)
+    return job_entry
+
+
 MAX_HEARTH_WEATHER_DEFERRED_RETRIES = 2
 HEARTH_WEATHER_DEFERRED_RETRY_DELAY_SECONDS = 45 * 60
 HEARTH_WEATHER_CHANNEL_ID = 1544953275877556334
@@ -3818,5 +3885,30 @@ if __name__ == "__main__":
         )
         if rep:
             print(rep)
+    elif action in ("papercut_drain", "papercuts_drain", "papercut"):
+        if "--register" in sys.argv:
+            entry = register_papercut_drain_job()
+            print(json.dumps(entry, indent=2))
+        else:
+            dry_run = "--dry-run" in sys.argv
+            force = "--force" in sys.argv or "-f" in sys.argv
+            max_items = 3
+            for i, arg in enumerate(sys.argv):
+                if arg == "--max-items" and i + 1 < len(sys.argv) and sys.argv[i + 1].isdigit():
+                    max_items = max(1, int(sys.argv[i + 1]))
+                elif arg.startswith("--max-items="):
+                    val = arg.split("=", 1)[1]
+                    if val.isdigit():
+                        max_items = max(1, int(val))
+            ok, rep, _ = run_sidecar_job(
+                "papercut_drain",
+                "Papercut Bug Queue Auto-Drain",
+                run_papercut_drain,
+                max_items=max_items,
+                dry_run=dry_run,
+                force=force,
+            )
+            if rep:
+                print(rep)
     else:
         print(f"Unknown action: {action}")

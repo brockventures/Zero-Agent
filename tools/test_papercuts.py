@@ -567,3 +567,202 @@ def test_cli_subcommands_roundtrip(tmp_path: Path, capsys: pytest.CaptureFixture
     resolved = json.loads(capsys.readouterr().out)
     assert resolved["status"] == "fixed"
     assert resolved["resolution_note"] == "Done"
+
+
+def test_sidecars_run_papercut_drain_and_schedule_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools import sidecars
+
+    db_path = tmp_path / "forge.db"
+    repo = _make_git_repo(tmp_path)
+    papercuts.file_papercut(
+        title="Sidecar wrapper test bug",
+        repo=str(repo),
+        target_files=["tools/sample.py"],
+        symptom="sample.py raises ValueError on empty input string",
+        evidence="ValueError at tools/sample.py:12",
+        db_path=db_path,
+    )
+    monkeypatch.setattr(papercuts, "has_active_forge_builds", lambda db_path=None: [])
+    monkeypatch.setattr(papercuts, "get_quota_remaining_pct", lambda: 80.0)
+
+    ok, report, details = sidecars.run_papercut_drain(
+        max_items=2, dry_run=True, force=False, db_path=db_path
+    )
+    assert ok is True
+    assert "[DRY-RUN]" in report
+    assert details["would_drain"] == 1
+
+    # Schedule registration is atomic and idempotent
+    sched_file = tmp_path / "schedule.json"
+    entry1 = sidecars.register_papercut_drain_job(schedule_file=sched_file, interval_seconds=1800)
+    assert entry1["id"] == "papercut_drain"
+    assert entry1["channel_id"] == sidecars.ZERO_OPS_CHANNEL_ID
+    assert "sidecars.py papercut_drain" in entry1["prompt"]
+
+    # Simulate persisted last_run_ts and re-register -> single entry, timestamps preserved
+    entries = json.loads(sched_file.read_text(encoding="utf-8"))
+    entries[0]["last_run_ts"] = 123456.0
+    entries[0]["next_run_ts"] = 125256.0
+    sched_file.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+
+    entry2 = sidecars.register_papercut_drain_job(schedule_file=sched_file, interval_seconds=1800)
+    final_entries = json.loads(sched_file.read_text(encoding="utf-8"))
+    assert len(final_entries) == 1
+    assert entry2["last_run_ts"] == 123456.0
+    assert entry2["next_run_ts"] == 125256.0
+
+
+def test_bridge_scheduler_papercut_drain_silent_and_alert_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from tools import bridge_scheduler, sidecars
+
+    monkeypatch.setattr(bridge_scheduler, "_is_ivy_mode", lambda: False)
+    bridge_scheduler.LAST_SCHEDULED_DISPATCH.clear()
+
+    sent_messages: list[tuple[int, str]] = []
+
+    def _make_bot():
+        channels: dict[int, MagicMock] = {}
+
+        def _get_channel(cid: int):
+            if cid not in channels:
+                ch = MagicMock()
+                ch.id = cid
+                ch.name = "zero-ops" if cid == bridge_scheduler.ZERO_OPS_CHANNEL_ID else "other"
+
+                async def _send(content, **kwargs):
+                    sent_messages.append((cid, content))
+                    msg = MagicMock()
+                    msg.edit = AsyncMock(return_value=msg)
+                    return msg
+
+                ch.send = _send
+                channels[cid] = ch
+            return channels[cid]
+
+        bot = MagicMock()
+        bot.get_channel = _get_channel
+        bot.fetch_channel = AsyncMock(side_effect=_get_channel)
+        return bot
+
+    # 1. Silent path: empty report posts nothing and touches no turn_queue
+    monkeypatch.setattr(
+        sidecars,
+        "run_papercut_drain",
+        lambda **kwargs: (True, "", {"drained": 0}),
+    )
+    bot = _make_bot()
+    turn_queue = asyncio.Queue()
+    asyncio.run(
+        bridge_scheduler.dispatch_scheduled_prompt(
+            prompt="Run /workspace/tools/sidecars.py papercut_drain",
+            job_name="Papercut Bug Queue Auto-Drain",
+            bot=bot,
+            turn_queue=turn_queue,
+            job_id="papercut_drain",
+        )
+    )
+    assert sent_messages == []
+    assert turn_queue.empty()
+
+    # 2. Non-silent path: reset anti-storm guard and emit report to ZERO_OPS_CHANNEL_ID
+    bridge_scheduler.LAST_SCHEDULED_DISPATCH.clear()
+    monkeypatch.setattr(
+        sidecars,
+        "run_papercut_drain",
+        lambda **kwargs: (True, "🩹 Drained 1 papercut(s) into FORGE build `fg-test`", {"drained": 1}),
+    )
+    asyncio.run(
+        bridge_scheduler.dispatch_scheduled_prompt(
+            prompt="Run /workspace/tools/sidecars.py papercut_drain",
+            job_name="Papercut Bug Queue Auto-Drain",
+            bot=bot,
+            turn_queue=turn_queue,
+            job_id="papercut_drain",
+        )
+    )
+    assert len(sent_messages) == 1
+    assert sent_messages[0][0] == bridge_scheduler.ZERO_OPS_CHANNEL_ID
+    assert "Drained 1 papercut" in sent_messages[0][1]
+
+    # 3. Outbox completion envelope mentioning papercut_drain must bypass interceptor
+    bridge_scheduler.LAST_SCHEDULED_DISPATCH.clear()
+    called_drain = False
+
+    def _fail_if_called(**kwargs):
+        nonlocal called_drain
+        called_drain = True
+        return (True, "should not run", {})
+
+    monkeypatch.setattr(sidecars, "run_papercut_drain", _fail_if_called)
+    asyncio.run(
+        bridge_scheduler.dispatch_scheduled_prompt(
+            prompt="[FORGE BUILD COMPLETE] fixed sidecars.py papercut_drain",
+            job_name="FORGE Complete",
+            bot=bot,
+            turn_queue=turn_queue,
+            channel_id=bridge_scheduler.ZERO_OPS_CHANNEL_ID,
+            job_id="outbox_turn_forge_123",
+        )
+    )
+    assert called_drain is False
+    assert turn_queue.qsize() == 1
+
+
+def test_forge_prompt_hint_and_build_reconcile_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools import forge
+
+    db_path = tmp_path / "forge.db"
+    repo = _make_git_repo(tmp_path, "forge-hook-repo")
+    monkeypatch.setattr(papercuts, "has_active_forge_builds", lambda db_path=None: [])
+    monkeypatch.setattr(papercuts, "get_quota_remaining_pct", lambda: 90.0)
+    monkeypatch.setattr(forge, "post_pending_decision_cards", lambda *a, **kw: [])
+    monkeypatch.setattr(forge, "_maybe_trigger_post_merge_autodeploy", lambda *a, **kw: {"status": "none"})
+    monkeypatch.setattr("tools.outbox.queue_outbox_message", lambda *a, **kw: None)
+
+    pc_ok = papercuts.file_papercut(
+        title="Completion hook bug",
+        repo=str(repo),
+        target_files=["mod_ok.py"],
+        symptom="mod_ok raises KeyError when config key is omitted",
+        evidence="KeyError in mod_ok.py:5",
+        db_path=db_path,
+    )
+    _, _, det_ok = papercuts.run_papercut_drain(db_path=db_path)
+    build_ok = det_ok["build_id"]
+
+    prompt = forge.format_chunk_prompt(build_ok, 0, db_path=db_path, worktree_dir=str(repo))
+    assert "papercuts.py file" in prompt
+    assert "--filed-by forge-worker" in prompt
+
+    with get_db_connection(db_path) as conn:
+        conn.execute("UPDATE forge_builds SET status = 'completed' WHERE id = ?", (build_ok,))
+    forge.dispatch_build_completion_to_origin(build_ok, db_path=db_path)
+    fixed = papercuts.list_papercuts(status="fixed", db_path=db_path)
+    assert [r["id"] for r in fixed] == [pc_ok["id"]]
+
+    pc_fail = papercuts.file_papercut(
+        title="Failure hook bug",
+        repo=str(repo),
+        target_files=["mod_fail.py"],
+        symptom="mod_fail raises RuntimeError on empty buffer",
+        evidence="RuntimeError in mod_fail.py:8",
+        db_path=db_path,
+    )
+    _, _, det_fail = papercuts.run_papercut_drain(db_path=db_path)
+    build_fail = det_fail["build_id"]
+
+    with get_db_connection(db_path) as conn:
+        conn.execute("UPDATE forge_builds SET status = 'failed' WHERE id = ?", (build_fail,))
+    forge.dispatch_build_failure_to_origin(build_fail, db_path=db_path)
+    reopened = papercuts.list_papercuts(status="open", db_path=db_path)
+    assert [r["id"] for r in reopened] == [pc_fail["id"]]
+    assert reopened[0]["attempts"] == 1
