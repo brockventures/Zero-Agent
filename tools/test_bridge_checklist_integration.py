@@ -203,6 +203,8 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
         joined = "\n".join(_extract_view_texts(final_view))
         self.assertIn("Completed · 2 of 2 completed", joined)
+        self.assertRegex(joined, r"-# Finished <t:\d+:t> · Duration ")
+        self.assertNotIn(":R>", joined)
         card_msg.delete.assert_not_called()
 
     async def test_update_steps_namespaced_sets_clean_action(self):
@@ -437,6 +439,9 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         thread_card_msg.edit.assert_awaited_once()
         final_thread_view = thread_card_msg.edit.call_args.kwargs["view"]
         self.assertEqual(_extract_accent_color(final_thread_view), ACCENT_COLOR_DONE)
+        final_thread_text = "\n".join(_extract_view_texts(final_thread_view))
+        self.assertRegex(final_thread_text, r"-# Finished <t:\d+:t> · Duration ")
+        self.assertNotIn(":R>", final_thread_text)
         self.assertEqual(root_card_msg.edit.await_count, 1)
 
     async def test_multi_step_tool_calls_auto_trigger_card_with_avatar_and_explicit_override(self):
@@ -601,6 +606,8 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
         final_text = "\n".join(_extract_view_texts(final_view))
         self.assertNotIn("Searching:", final_text)
+        self.assertRegex(final_text, r"-# Finished <t:\d+:t> · Duration ")
+        self.assertNotIn(":R>", final_text)
 
     async def test_silent_envelope_prompts_disable_card_and_sanitize_titles(self):
         for silent_prompt in (
@@ -784,6 +791,8 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
         final_text = "\n".join(_extract_view_texts(final_view))
         self.assertIn("Completed · 2 of 2 completed", final_text)
+        self.assertRegex(final_text, r"-# Finished <t:\d+:t> · Duration ")
+        self.assertNotIn(":R>", final_text)
         self.assertNotIn("🔄", final_text)
 
         # deliver_turn_output receives status_msg=None so final reply posts separately below card
@@ -846,7 +855,11 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         card_msg.edit.assert_awaited_once()
         fail_view = card_msg.edit.call_args.kwargs["view"]
         self.assertEqual(_extract_accent_color(fail_view), ACCENT_COLOR_FAILED)
-        self.assertIn("Timed Out", "\n".join(_extract_view_texts(fail_view)))
+        fail_text = "\n".join(_extract_view_texts(fail_view))
+        self.assertIn("-# Timed Out", fail_text)
+        self.assertNotIn("of 1 completed", fail_text)
+        self.assertRegex(fail_text, r"-# Finished <t:\d+:t> · Duration ")
+        self.assertNotIn(":R>", fail_text)
 
         # Verify Discord edit errors during finalize NEVER mask original exception
         card_msg_boom = MagicMock()
@@ -927,7 +940,13 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(res, "Settled output.")
         card_msg.edit.assert_awaited()
-        self.assertEqual(_extract_accent_color(card_msg.edit.call_args.kwargs["view"]), ACCENT_COLOR_DONE)
+        settled_view = card_msg.edit.call_args.kwargs["view"]
+        self.assertEqual(_extract_accent_color(settled_view), ACCENT_COLOR_DONE)
+        settled_text = "\n".join(_extract_view_texts(settled_view))
+        self.assertIn("-# Completed", settled_text)
+        self.assertNotIn("of 1 completed", settled_text)
+        self.assertRegex(settled_text, r"-# Finished <t:\d+:t> · Duration ")
+        self.assertNotIn(":R>", settled_text)
 
         # 2. Mid-turn steering exit finalizes active card cleanly
         worker2 = self._make_worker(channel_id=910004)
@@ -1057,7 +1076,10 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         card_msg.edit.assert_awaited()
         final_view = card_msg.edit.call_args.kwargs["view"]
         self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
-        self.assertIn("Completed · 2 of 2 completed", "\n".join(_extract_view_texts(final_view)))
+        final_text = "\n".join(_extract_view_texts(final_view))
+        self.assertIn("Completed · 2 of 2 completed", final_text)
+        self.assertRegex(final_text, r"-# Finished <t:\d+:t> · Duration ")
+        self.assertNotIn(":R>", final_text)
 
         deliver_mock.assert_awaited_once()
         self.assertIsNone(deliver_mock.call_args.kwargs["status_msg"])
@@ -1149,6 +1171,11 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         card_msg.edit.assert_awaited_once()
         retry_fail_view = card_msg.edit.call_args.kwargs["view"]
         self.assertEqual(_extract_accent_color(retry_fail_view), ACCENT_COLOR_FAILED)
+        retry_fail_text = "\n".join(_extract_view_texts(retry_fail_view))
+        self.assertIn("-# Failed", retry_fail_text)
+        self.assertNotIn("of 1 completed", retry_fail_text)
+        self.assertRegex(retry_fail_text, r"-# Finished <t:\d+:t> · Duration ")
+        self.assertNotIn(":R>", retry_fail_text)
         deliver_mock.assert_awaited_once()
         self.assertIsNone(deliver_mock.call_args.kwargs["status_msg"])
 

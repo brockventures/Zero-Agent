@@ -595,9 +595,14 @@ def build_checklist_layout_view(
         safe_title = _truncate_text(title or "General Task Execution", title_max)
         safe_action = _truncate_text(current_action, action_max) if current_action else ""
 
+        header_status = (
+            f"-# {state_label}"
+            if tracker.total_count == 1
+            else f"-# {state_label} · {tracker.done_count} of {tracker.total_count} completed"
+        )
         header_lines = [
             f"## {safe_title}",
-            f"-# {state_label} · {tracker.done_count} of {tracker.total_count} completed",
+            header_status,
         ]
         show_action = bool(safe_action) and (
             state_override is not None
@@ -655,11 +660,16 @@ def build_checklist_layout_view(
             discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small)
         )
 
-        start_epoch = int(tracker.turn_start_time)
         if tracker.finalized:
+            finish_epoch = (
+                int(float(tracker.finalized_at))
+                if tracker.finalized_at is not None
+                else int(ts)
+            )
             total_dur = format_step_duration(tracker.elapsed_seconds(ts))
-            footer = f"-# Started <t:{start_epoch}:R> · Duration {total_dur}"
+            footer = f"-# Finished <t:{finish_epoch}:t> · Duration {total_dur}"
         else:
+            start_epoch = int(tracker.turn_start_time)
             footer = f"-# Started <t:{start_epoch}:R>"
         children.append(discord.ui.TextDisplay(content=footer))
 

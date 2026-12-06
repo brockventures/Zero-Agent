@@ -280,6 +280,7 @@ class TestChecklistLayoutView(unittest.TestCase):
         )
         migrated_joined = "\n".join(_extract_view_texts(migrated_view))
         self.assertIn("-# Continued in thread", migrated_joined)
+        self.assertIn("-# Started <t:1700000000:R>", migrated_joined)
 
         # Finalized states and accent colors
         t_done = ChecklistTracker(turn_start_time=1000.0)
@@ -288,7 +289,12 @@ class TestChecklistLayoutView(unittest.TestCase):
         v_done = build_checklist_layout_view(t_done, "Done Card", now=1080.0)
         c_done = next(c for c in v_done.children if isinstance(c, discord.ui.Container))
         self.assertEqual(c_done.accent_color, ACCENT_COLOR_DONE)
-        self.assertIn("· Duration 1m 20s", "\n".join(_extract_view_texts(v_done)))
+        done_texts = _extract_view_texts(v_done)
+        done_joined = "\n".join(done_texts)
+        self.assertIn("-# Completed", done_texts[0])
+        self.assertNotIn("of 1 completed", done_joined)
+        self.assertIn("-# Finished <t:1080:t> · Duration 1m 20s", done_texts[-1])
+        self.assertNotIn(":R>", done_joined)
 
         t_partial = ChecklistTracker(turn_start_time=1000.0)
         t_partial.apply_steps(
@@ -298,6 +304,11 @@ class TestChecklistLayoutView(unittest.TestCase):
         v_partial = build_checklist_layout_view(t_partial, "Partial Card", now=1020.0)
         c_partial = next(c for c in v_partial.children if isinstance(c, discord.ui.Container))
         self.assertEqual(c_partial.accent_color, ACCENT_COLOR_PARTIAL)
+        partial_texts = _extract_view_texts(v_partial)
+        partial_joined = "\n".join(partial_texts)
+        self.assertIn("-# Partially Completed · 1 of 2 completed", partial_texts[0])
+        self.assertIn("-# Finished <t:1020:t> · Duration 20s", partial_texts[-1])
+        self.assertNotIn(":R>", partial_joined)
 
         t_fail = ChecklistTracker(turn_start_time=1000.0)
         t_fail.apply_steps([{"title": "A", "status": "in_progress"}], now=1010.0)
@@ -305,6 +316,60 @@ class TestChecklistLayoutView(unittest.TestCase):
         v_fail = build_checklist_layout_view(t_fail, "Failed Card", now=1020.0)
         c_fail = next(c for c in v_fail.children if isinstance(c, discord.ui.Container))
         self.assertEqual(c_fail.accent_color, ACCENT_COLOR_FAILED)
+        fail_texts = _extract_view_texts(v_fail)
+        fail_joined = "\n".join(fail_texts)
+        self.assertIn("-# Failed", fail_texts[0])
+        self.assertNotIn("of 1 completed", fail_joined)
+        self.assertIn("-# Finished <t:1020:t> · Duration 20s", fail_texts[-1])
+        self.assertNotIn(":R>", fail_joined)
+
+    def test_single_step_hides_count_and_finalized_uses_static_finish_time(self):
+        # Single-step active card omits 'X of 1 completed' and keeps Started :R>
+        t_single_active = ChecklistTracker(turn_start_time=2000.0)
+        t_single_active.apply_steps([{"title": "Solo step", "status": "in_progress"}], now=2005.0)
+        v_single_active = build_checklist_layout_view(t_single_active, "Single Active", now=2010.0)
+        single_active_texts = _extract_view_texts(v_single_active)
+        self.assertEqual(single_active_texts[0], "## Single Active\n-# In Progress")
+        self.assertNotIn("of 1 completed", "\n".join(single_active_texts))
+        self.assertEqual(single_active_texts[-1], "-# Started <t:2000:R>")
+
+        # Single-step finalized card uses finalized_at (not fallback now) for <t:...:t>
+        t_single_active.finalize(now=2045.0)
+        v_single_done = build_checklist_layout_view(t_single_active, "Single Done", now=2099.0)
+        single_done_texts = _extract_view_texts(v_single_done)
+        self.assertEqual(single_done_texts[0], "## Single Done\n-# Completed")
+        self.assertNotIn("of 1 completed", "\n".join(single_done_texts))
+        self.assertEqual(single_done_texts[-1], "-# Finished <t:2045:t> · Duration 45s")
+        self.assertNotIn(":R>", single_done_texts[-1])
+
+        # Multi-step card retains 'X of Y completed' for both active and finalized states
+        t_multi = ChecklistTracker(turn_start_time=3000.0)
+        t_multi.apply_steps(
+            [{"title": "Step 1", "status": "done"}, {"title": "Step 2", "status": "in_progress"}],
+            now=3010.0,
+        )
+        v_multi_active = build_checklist_layout_view(t_multi, "Multi Active", now=3015.0)
+        multi_active_texts = _extract_view_texts(v_multi_active)
+        self.assertEqual(multi_active_texts[0], "## Multi Active\n-# In Progress · 1 of 2 completed")
+        self.assertEqual(multi_active_texts[-1], "-# Started <t:3000:R>")
+
+        t_multi.finalize(now=3060.0)
+        v_multi_done = build_checklist_layout_view(t_multi, "Multi Done", now=3060.0)
+        multi_done_texts = _extract_view_texts(v_multi_done)
+        self.assertEqual(multi_done_texts[0], "## Multi Done\n-# Completed · 2 of 2 completed")
+        self.assertEqual(multi_done_texts[-1], "-# Finished <t:3060:t> · Duration 1m")
+        self.assertNotIn(":R>", multi_done_texts[-1])
+
+        # Manual finalized tracker without finalized_at falls back cleanly to int(ts)
+        t_manual = ChecklistTracker(turn_start_time=4000.0)
+        t_manual.apply_steps([{"title": "Manual", "status": "done"}], now=4010.0)
+        t_manual.finalized = True
+        t_manual.final_state = "done"
+        t_manual.finalized_at = None
+        v_manual = build_checklist_layout_view(t_manual, "Manual Fallback", now=4030.0)
+        manual_texts = _extract_view_texts(v_manual)
+        self.assertEqual(manual_texts[-1], "-# Finished <t:4030:t> · Duration 30s")
+        self.assertNotIn(":R>", manual_texts[-1])
 
     def test_step_cap_and_4000_char_v2_safety(self):
         tracker = ChecklistTracker(turn_start_time=1000.0)
