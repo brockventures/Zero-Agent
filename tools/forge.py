@@ -4005,16 +4005,160 @@ def build_default_verification_cmd(target_files: list[str], worktree_dir: Option
     return " && ".join(cmds)
 
 
+_IVY_REPO_BASENAMES = frozenset({"ivy-agent", "discord-ivy-agent"})
+_ZERO_VULCAN_REPO_BASENAMES = frozenset({"workspace", "zero-agent", "discord-agy-agent"})
+_IVY_LIVE_EXACT_MODULES = frozenset({
+    "ivy_daemon.py",
+    "channel_history.py",
+    "outbox.py",
+    "memory_recall.py",
+    "forge.py",
+})
+_ZERO_ONLY_BRIDGE_MODULES = frozenset({
+    "bridge_voice.py",
+    "bridge_pulse.py",
+    "bridge_watchdog.py",
+    "memory_recall.py",
+    "classifier.py",
+    "bridge_ambient.py",
+})
+_SHARED_LIVE_EXACT_MODULES = frozenset({
+    "channel_history.py",
+    "outbox.py",
+    "forge.py",
+})
+_RELOAD_AGENT_ORDER = ("zero", "vulcan", "ivy")
+_BRIDGE_RELOAD_SUMMARIES = {
+    "zero": "**Approve Action:** Reloads the Zero Discord bridge in-place to activate the update.",
+    "vulcan": "**Approve Action:** Reloads the Vulcan FORGE bridge in-place to activate the update.",
+    "ivy": "**Approve Action:** Restarts the Ivy Discord bridge container on Host 2 to activate the update.",
+}
+
+
+def _detect_reload_target_agents(
+    repo: str,
+    files: list[str],
+    *,
+    explicit_touches_core_bridge: bool = False,
+    origin_channel_id: int | None = None,
+) -> list[str]:
+    """Return deduplicated affected live agents ordered ['zero', 'vulcan', 'ivy'] from repo + file paths."""
+    repo_base = _normalize_repo_basename(repo)
+    is_ivy_repo = repo_base in _IVY_REPO_BASENAMES
+    is_zero_vulcan_repo = (
+        not repo_base
+        or repo_base in _ZERO_VULCAN_REPO_BASENAMES
+        or repo_base.startswith("forge-wt-")
+    )
+
+    detected: set[str] = set()
+    for tf in files or []:
+        norm = str(tf or "").strip().replace("\\", "/")
+        if not norm:
+            continue
+        clean_norm = norm.lstrip("./")
+        name = Path(clean_norm).name.lower()
+        if not name.endswith(".py"):
+            continue
+        if name.startswith("test_") or name.endswith("_test.py"):
+            continue
+
+        is_ivy_path = clean_norm.startswith("repos/ivy-agent/") or "/repos/ivy-agent/" in f"/{clean_norm}"
+        if is_ivy_repo or is_ivy_path:
+            if name in _IVY_LIVE_EXACT_MODULES or name.startswith("bridge"):
+                detected.add("ivy")
+            continue
+
+        if is_zero_vulcan_repo:
+            if name in _ZERO_ONLY_BRIDGE_MODULES:
+                detected.add("zero")
+            elif name.startswith("bridge") or name in _SHARED_LIVE_EXACT_MODULES:
+                detected.add("zero")
+                detected.add("vulcan")
+
+    if explicit_touches_core_bridge and not detected:
+        try:
+            cid_int = int(origin_channel_id) if origin_channel_id is not None else None
+        except (TypeError, ValueError):
+            cid_int = None
+        if cid_int == FORGE_CHANNEL_ID:
+            detected.add("vulcan")
+        elif cid_int == BASEBALL_CHANNEL_ID:
+            detected.add("ivy")
+        else:
+            detected.add("zero")
+
+    return [agent for agent in _RELOAD_AGENT_ORDER if agent in detected]
+
+
+def _detect_build_reload_agents(
+    build: sqlite3.Row | dict,
+    chunks: list[sqlite3.Row | dict] | tuple[sqlite3.Row | dict, ...],
+) -> list[str]:
+    """Resolve affected live bridge agents ['zero', 'vulcan', 'ivy'] for a persisted build and its chunks."""
+    plan_meta = _parse_json_value(_row_get(build, "plan_json"), {})
+    if isinstance(plan_meta, dict) and bool(plan_meta.get("skip_auto_reload")):
+        return []
+
+    chunk_list = list(chunks or [])
+    merged_chunks = [
+        c for c in chunk_list if str(_row_get(c, "status") or "").strip().lower() == "merged"
+    ]
+    target_chunks = merged_chunks if merged_chunks else chunk_list
+
+    build_repo = str(_row_get(build, "repo") or WORKSPACE_DIR).strip()
+    origin_raw = _row_get(build, "origin_thread_id") or _row_get(build, "origin_channel_id")
+    try:
+        origin_cid: int | None = int(origin_raw) if origin_raw is not None else None
+    except (TypeError, ValueError):
+        origin_cid = None
+
+    detected: set[str] = set()
+    for ch in target_chunks:
+        ch_repo = str(_row_get(ch, "repo") or build_repo).strip()
+        raw_files = _parse_json_value(_row_get(ch, "target_files_json"), None)
+        if raw_files is None:
+            raw_files = _row_get(ch, "target_files") or []
+        ch_files = _normalize_file_list(raw_files)
+        for agent in _detect_reload_target_agents(
+            ch_repo,
+            ch_files,
+            explicit_touches_core_bridge=False,
+            origin_channel_id=origin_cid,
+        ):
+            detected.add(agent)
+
+    if not detected and bool(_row_get(build, "touches_core_bridge", 0)):
+        for agent in _detect_reload_target_agents(
+            build_repo,
+            [],
+            explicit_touches_core_bridge=True,
+            origin_channel_id=origin_cid,
+        ):
+            detected.add(agent)
+
+    return [agent for agent in _RELOAD_AGENT_ORDER if agent in detected]
+
+
 def _detect_touches_core_bridge(plan: dict) -> bool:
-    """Detect whether any chunk targets live tools/bridge*.py or ivy_daemon.py files."""
-    if plan.get("touches_core_bridge") is not None:
-        return bool(plan.get("touches_core_bridge"))
-    for ch in plan.get("chunks", []):
-        for tf in ch.get("target_files", []):
-            norm = str(tf).replace("\\", "/")
-            if ("bridge" in norm or "ivy_daemon" in norm) and norm.endswith(".py") and not Path(norm).name.startswith("test_"):
-                return True
-    return False
+    """Detect whether any chunk targets live Zero, Vulcan, or Ivy runtime files."""
+    if not isinstance(plan, dict) or plan.get("skip_auto_reload"):
+        return False
+    default_repo = str(plan.get("repo") or "/workspace").strip()
+    origin_cid = plan.get("origin_thread_id") or plan.get("origin_channel_id")
+    for ch in plan.get("chunks") or []:
+        if not isinstance(ch, dict):
+            continue
+        ch_repo = str(ch.get("repo") or default_repo).strip()
+        ch_files = _normalize_file_list(ch.get("target_files", []))
+        if _detect_reload_target_agents(
+            ch_repo,
+            ch_files,
+            explicit_touches_core_bridge=False,
+            origin_channel_id=origin_cid,
+        ):
+            return True
+    return bool(plan.get("touches_core_bridge"))
 
 _CARBON_PREFLIGHT_NOTES_HEADER = "### Carbon (High) Pre-Flight Review Notes:"
 
@@ -8296,11 +8440,23 @@ def format_origin_completion_envelope(
         for w in drift_warnings:
             lines.append(f"- {w}")
 
-    reload_note = (
-        "\nThis build modified core bridge files (`touches_core_bridge=true`). A FORGE Decision Card (`bridge_reload`) has been posted to this channel so Ryan can approve an in-place reload with one click."
-        if build["touches_core_bridge"]
-        else ""
-    )
+    reload_agents = _detect_build_reload_agents(build, chunks)
+    if len(reload_agents) == 1:
+        agent_label = reload_agents[0].title()
+        reload_note = (
+            f"\nThis build modified core bridge files (`touches_core_bridge=true`). "
+            f"A FORGE Decision Card (`bridge_reload`) for {agent_label} has been posted to this channel "
+            "so Ryan can approve an in-place reload with one click."
+        )
+    elif len(reload_agents) > 1:
+        agents_label = ", ".join(a.title() for a in reload_agents)
+        reload_note = (
+            f"\nThis build modified core bridge files (`touches_core_bridge=true`). "
+            f"Separate FORGE Decision Cards (`bridge_reload`) for {agents_label} ({len(reload_agents)} cards) "
+            "have been posted to this channel so Ryan can approve each reload independently."
+        )
+    else:
+        reload_note = ""
     autodeploy_note = ""
     if isinstance(autodeploy_result, dict):
         ad_status = autodeploy_result.get("status")
@@ -8604,6 +8760,10 @@ def dispatch_build_completion_to_origin(build_id: str, db_path: Path | str = FOR
         build = conn.execute("SELECT * FROM forge_builds WHERE id = ?", (build_id,)).fetchone()
         if not build:
             return False
+        chunks = conn.execute(
+            "SELECT * FROM forge_chunks WHERE build_id = ? ORDER BY chunk_index ASC",
+            (build_id,),
+        ).fetchall()
 
     plan_meta = _parse_json_value(_row_get(build, "plan_json"), {})
     if isinstance(plan_meta, dict) and str(plan_meta.get("ro_preserved_branch") or "").strip():
@@ -8616,14 +8776,10 @@ def dispatch_build_completion_to_origin(build_id: str, db_path: Path | str = FOR
         autodeploy_result=autodeploy_result,
     )
     target_ch = build["origin_thread_id"] or build["origin_channel_id"]
-    if build["touches_core_bridge"]:
+    reload_agents = _detect_build_reload_agents(build, chunks)
+    if reload_agents:
         try:
             target_cid = int(target_ch)
-            target_agent = (
-                "vulcan"
-                if target_cid == FORGE_CHANNEL_ID
-                else ("ivy" if target_cid == BASEBALL_CHANNEL_ID else "zero")
-            )
             defer_baseball_post = (
                 target_cid == BASEBALL_CHANNEL_ID
                 and _get_discord_token(
@@ -8632,21 +8788,27 @@ def dispatch_build_completion_to_origin(build_id: str, db_path: Path | str = FOR
                 )
                 is None
             )
-            stage_decision(
-                category="bridge_reload",
-                title=f"Reload Bridge: {build['title']}"[:100],
-                summary="**Approve Action:** Reloads the Discord bridge in-place to activate the update.",
-                handler_type="bridge_reload",
-                payload={
-                    "build_id": build_id,
-                    "reason": f"FORGE build {build_id} ({build['title']})",
-                    "target_agent": target_agent,
-                },
-                channel_id=target_cid,
-                ttl_seconds=86400.0,
-                db_path=db_path,
-                post_to_discord=not defer_baseball_post,
-            )
+            for target_agent in reload_agents:
+                agent_label = target_agent.title()
+                agent_summary = _BRIDGE_RELOAD_SUMMARIES.get(
+                    target_agent,
+                    f"**Approve Action:** Reloads the {agent_label} Discord bridge in-place to activate the update.",
+                )
+                stage_decision(
+                    category="bridge_reload",
+                    title=f"Reload {agent_label} Bridge: {build['title']}"[:100],
+                    summary=agent_summary,
+                    handler_type="bridge_reload",
+                    payload={
+                        "build_id": build_id,
+                        "reason": f"FORGE build {build_id} ({build['title']})",
+                        "target_agent": target_agent,
+                    },
+                    channel_id=target_cid,
+                    ttl_seconds=86400.0,
+                    db_path=db_path,
+                    post_to_discord=not defer_baseball_post,
+                )
             if not defer_baseball_post:
                 post_pending_decision_cards(channel_id=target_cid, db_path=db_path)
         except Exception as de:
@@ -13013,7 +13175,11 @@ def _ensure_decision_action_clarity(
         pr_num = p.get("pr_number") or ""
         action_text = f"Merge PR #{pr_num}" if pr_num else "Merge pull request"
     elif handler == "bridge_reload":
-        action_text = "Trigger in-place bridge reload"
+        target_agent = str(p.get("target_agent") or "").strip().lower()
+        if target_agent in ("zero", "vulcan", "ivy"):
+            action_text = f"Trigger {target_agent.title()} bridge reload"
+        else:
+            action_text = "Trigger in-place bridge reload"
     elif handler == "file_delete":
         paths = p.get("paths") or p.get("files") or ([p["path"]] if p.get("path") else [])
         if paths:

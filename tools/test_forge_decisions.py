@@ -578,3 +578,247 @@ def test_channel_history_warnings_route_to_stderr(isolated_env, tmp_path, monkey
     ch.save_watermarks()
     assert json.loads(wm_file.read_text(encoding="utf-8")) == {"1542081375287640084": 999}
     assert list(wm_file.parent.glob("*.tmp")) == []
+
+
+# ---------------------------------------------------------------------------
+# 7. Multi-agent auto-reload detection & per-agent Decision Card staging
+# ---------------------------------------------------------------------------
+
+
+def test_detect_reload_target_agents_modules_and_exclusions():
+    """Verify _detect_reload_target_agents resolves Zero, Vulcan, and Ivy cleanly and skips non-live/test files."""
+    # Zero-only modules
+    for mod in (
+        "tools/bridge_voice.py",
+        "tools/bridge_pulse.py",
+        "tools/bridge_watchdog.py",
+        "tools/memory_recall.py",
+        "tools/classifier.py",
+        "tools/bridge_ambient.py",
+    ):
+        assert forge_mod._detect_reload_target_agents("/workspace", [mod]) == ["zero"]
+
+    # Shared Zero + Vulcan live modules (including backslash path normalization)
+    for mod in (
+        "tools/bridge.py",
+        "tools\\bridge_checklist.py",
+        "tools/channel_history.py",
+        "tools/outbox.py",
+        "tools/forge.py",
+    ):
+        assert forge_mod._detect_reload_target_agents("/workspace", [mod]) == ["zero", "vulcan"]
+
+    # Zero/Vulcan repo aliases
+    assert forge_mod._detect_reload_target_agents("zero-agent", ["tools/outbox.py"]) == ["zero", "vulcan"]
+    assert forge_mod._detect_reload_target_agents("discord-agy-agent", ["classifier.py"]) == ["zero"]
+
+    # Ivy repo or repos/ivy-agent/ subpath
+    for mod in ("ivy_daemon.py", "bridge.py", "channel_history.py", "outbox.py", "memory_recall.py", "forge.py"):
+        assert forge_mod._detect_reload_target_agents("/workspace/repos/ivy-agent", [mod]) == ["ivy"]
+        assert forge_mod._detect_reload_target_agents("discord-ivy-agent", [mod]) == ["ivy"]
+    assert forge_mod._detect_reload_target_agents(
+        "/workspace", ["repos\\ivy-agent\\ivy_daemon.py"]
+    ) == ["ivy"]
+
+    # Combined multi-agent build returns deduplicated canonical order ['zero', 'vulcan', 'ivy']
+    assert forge_mod._detect_reload_target_agents(
+        "/workspace",
+        ["repos/ivy-agent/ivy_daemon.py", "tools/forge.py", "tools/bridge_voice.py"],
+    ) == ["zero", "vulcan", "ivy"]
+
+    # Non-.py, test files, unrelated scripts, and unrelated repos are skipped
+    assert forge_mod._detect_reload_target_agents(
+        "/workspace",
+        [
+            "tools/bridge.md",
+            "tools/test_bridge_checklist.py",
+            "tools/forge_test.py",
+            "tools/deploy_hearth.py",
+        ],
+    ) == []
+    assert forge_mod._detect_reload_target_agents("/workspace/repos/mirrormere", ["outbox.py"]) == []
+
+    # Explicit fallback when no live files matched
+    assert forge_mod._detect_reload_target_agents(
+        "/workspace", ["docs/README.md"], explicit_touches_core_bridge=True, origin_channel_id=forge_mod.FORGE_CHANNEL_ID
+    ) == ["vulcan"]
+    assert forge_mod._detect_reload_target_agents(
+        "/workspace", ["docs/README.md"], explicit_touches_core_bridge=True, origin_channel_id=forge_mod.BASEBALL_CHANNEL_ID
+    ) == ["ivy"]
+    assert forge_mod._detect_reload_target_agents(
+        "/workspace", ["docs/README.md"], explicit_touches_core_bridge=True, origin_channel_id=forge_mod.ZERO_OPS_CHANNEL_ID
+    ) == ["zero"]
+
+
+def test_detect_touches_core_bridge_ignores_false_override_and_honors_skip_auto_reload():
+    """Explicit touches_core_bridge=False must not hide live runtime targets; skip_auto_reload=True disables it."""
+    for tf in (
+        "tools/bridge_checklist.py",
+        "tools/channel_history.py",
+        "tools/outbox.py",
+        "tools/forge.py",
+        "repos/ivy-agent/ivy_daemon.py",
+    ):
+        plan = {
+            "repo": "/workspace",
+            "touches_core_bridge": False,
+            "chunks": [{"title": "c0", "target_files": [tf]}],
+        }
+        assert forge_mod._detect_touches_core_bridge(plan) is True
+
+    # skip_auto_reload suppresses even when live bridge files & explicit True are set
+    skipped_plan = {
+        "repo": "/workspace",
+        "touches_core_bridge": True,
+        "skip_auto_reload": True,
+        "chunks": [{"title": "c0", "target_files": ["tools/bridge.py"]}],
+    }
+    assert forge_mod._detect_touches_core_bridge(skipped_plan) is False
+
+    # Test-only / doc-only plans with touches_core_bridge=False return False
+    test_only_plan = {
+        "repo": "/workspace",
+        "touches_core_bridge": False,
+        "chunks": [{"title": "c0", "target_files": ["tools/test_bridge_checklist.py", "docs/README.md"]}],
+    }
+    assert forge_mod._detect_touches_core_bridge(test_only_plan) is False
+
+
+def test_dispatch_build_completion_stages_per_agent_reload_cards(isolated_env, monkeypatch):
+    """dispatch_build_completion_to_origin auto-detects affected agents and stages one atomic card per agent."""
+    db_path = isolated_env["db_path"]
+    build_id = "fg-multi-reload-1"
+
+    with forge_mod.get_db_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO forge_builds (
+                id, title, objective, repo, tier, touches_core_bridge,
+                origin_channel_id, origin_thread_id, plan_json, status,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, '/workspace', 3, 0, ?, NULL, '{}', 'completed', 1000, 1000)
+            """,
+            (build_id, "Upgrade Checklist & Ivy Sync", "Upgrade Checklist & Ivy Sync", forge_mod.ZERO_OPS_CHANNEL_ID),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_chunks (
+                id, build_id, chunk_index, title, target_files_json,
+                instructions, status
+            ) VALUES (?, ?, 0, 'Chunk 0', ?, 'Update checklist', 'merged')
+            """,
+            (f"{build_id}-c0", build_id, json.dumps(["tools/bridge_checklist.py", "tools/channel_history.py"])),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_chunks (
+                id, build_id, chunk_index, title, target_files_json,
+                instructions, status
+            ) VALUES (?, ?, 1, 'Chunk 1', ?, 'Update ivy daemon', 'merged')
+            """,
+            (f"{build_id}-c1", build_id, json.dumps(["repos/ivy-agent/ivy_daemon.py"])),
+        )
+
+    post_pending_calls: list[dict] = []
+    outbox_calls: list[dict] = []
+    monkeypatch.setattr(forge_mod, "_get_discord_token", lambda *a, **kw: "fake-token")
+    monkeypatch.setattr(forge_mod, "_post_decision_card_rest", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        forge_mod,
+        "post_pending_decision_cards",
+        lambda **kw: post_pending_calls.append(kw) or [],
+    )
+    monkeypatch.setattr("tools.outbox.queue_outbox_message", lambda **kw: outbox_calls.append(kw) or {"ok": True})
+
+    assert forge_mod.dispatch_build_completion_to_origin(build_id, db_path=db_path) is True
+    assert len(post_pending_calls) == 1
+    assert post_pending_calls[0]["channel_id"] == forge_mod.ZERO_OPS_CHANNEL_ID
+
+    with forge_mod.get_db_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM forge_decisions WHERE category = 'bridge_reload' ORDER BY created_at ASC"
+        ).fetchall()
+
+    assert len(rows) == 3
+    by_agent = {json.loads(r["payload_json"])["target_agent"]: r for r in rows}
+    assert set(by_agent.keys()) == {"zero", "vulcan", "ivy"}
+    assert by_agent["zero"]["title"] == "Reload Zero Bridge: Upgrade Checklist & Ivy Sync"
+    assert by_agent["vulcan"]["title"] == "Reload Vulcan Bridge: Upgrade Checklist & Ivy Sync"
+    assert by_agent["ivy"]["title"] == "Reload Ivy Bridge: Upgrade Checklist & Ivy Sync"
+    assert "**Approve Action:** Reloads the Zero Discord bridge" in by_agent["zero"]["summary"]
+    assert "**Approve Action:** Reloads the Vulcan FORGE bridge" in by_agent["vulcan"]["summary"]
+    assert "**Approve Action:** Restarts the Ivy Discord bridge container" in by_agent["ivy"]["summary"]
+
+    envelope = outbox_calls[0]["content"]
+    assert "Zero, Vulcan, Ivy (3 cards)" in envelope
+
+
+def test_dispatch_build_completion_skip_auto_reload_and_baseball_defer(isolated_env, monkeypatch):
+    """skip_auto_reload suppresses reload cards, and #baseball Ivy builds defer REST posting when token is absent."""
+    db_path = isolated_env["db_path"]
+
+    with forge_mod.get_db_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO forge_builds (
+                id, title, objective, repo, tier, touches_core_bridge,
+                origin_channel_id, origin_thread_id, plan_json, status,
+                created_at, updated_at
+            ) VALUES ('fg-skip-reload', 'Skip Reload Build', 'Skip Reload Build', '/workspace', 2, 1, ?, NULL, ?, 'completed', 1000, 1000)
+            """,
+            (forge_mod.ZERO_OPS_CHANNEL_ID, json.dumps({"skip_auto_reload": True})),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_chunks (
+                id, build_id, chunk_index, title, target_files_json,
+                instructions, status
+            ) VALUES ('fg-skip-reload-c0', 'fg-skip-reload', 0, 'Chunk 0', '["tools/bridge.py"]', 'Do work', 'merged')
+            """
+        )
+
+        conn.execute(
+            """
+            INSERT INTO forge_builds (
+                id, title, objective, repo, tier, touches_core_bridge,
+                origin_channel_id, origin_thread_id, plan_json, status,
+                created_at, updated_at
+            ) VALUES ('fg-ivy-defer', 'Ivy Core Sync', 'Ivy Core Sync', '/workspace/repos/ivy-agent', 2, 0, ?, NULL, '{}', 'completed', 1000, 1000)
+            """,
+            (forge_mod.BASEBALL_CHANNEL_ID,),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_chunks (
+                id, build_id, chunk_index, title, target_files_json,
+                instructions, status
+            ) VALUES ('fg-ivy-defer-c0', 'fg-ivy-defer', 0, 'Chunk 0', '["ivy_daemon.py"]', 'Update ivy', 'merged')
+            """
+        )
+
+    rest_calls: list[tuple] = []
+    pending_calls: list[dict] = []
+    outbox_calls: list[dict] = []
+    monkeypatch.setattr(forge_mod, "_get_discord_token", lambda *a, **kw: None)
+    monkeypatch.setattr(forge_mod, "_post_decision_card_rest", lambda *a, **kw: rest_calls.append((a, kw)))
+    monkeypatch.setattr(forge_mod, "post_pending_decision_cards", lambda **kw: pending_calls.append(kw) or [])
+    monkeypatch.setattr("tools.outbox.queue_outbox_message", lambda **kw: outbox_calls.append(kw) or {"ok": True})
+
+    assert forge_mod.dispatch_build_completion_to_origin("fg-skip-reload", db_path=db_path) is True
+    assert "bridge_reload" not in outbox_calls[0]["content"]
+
+    assert forge_mod.dispatch_build_completion_to_origin("fg-ivy-defer", db_path=db_path) is True
+    assert rest_calls == []
+    assert pending_calls == []
+    assert "for Ivy" in outbox_calls[1]["content"]
+
+    with forge_mod.get_db_connection(db_path) as conn:
+        rows = conn.execute("SELECT * FROM forge_decisions WHERE category = 'bridge_reload'").fetchall()
+
+    assert len(rows) == 1
+    assert rows[0]["title"] == "Reload Ivy Bridge: Ivy Core Sync"
+    assert json.loads(rows[0]["payload_json"]) == {
+        "build_id": "fg-ivy-defer",
+        "reason": "FORGE build fg-ivy-defer (Ivy Core Sync)",
+        "target_agent": "ivy",
+    }
