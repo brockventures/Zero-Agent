@@ -263,6 +263,26 @@ def unregister_active_presence(channel_id: int, thread_id: Optional[int] = None)
 
 
 
+def _extract_bot_avatar_url(target: Any) -> Optional[str]:
+    """Safely extract the bot's display avatar HTTP(S) URL from a Discord target."""
+    if target is None:
+        return None
+    candidates = (
+        getattr(getattr(target, "_state", None), "user", None),
+        getattr(getattr(target, "guild", None), "me", None),
+    )
+    for user_obj in candidates:
+        if user_obj is None:
+            continue
+        avatar = getattr(user_obj, "display_avatar", None)
+        url = getattr(avatar, "url", None)
+        if isinstance(url, str):
+            cleaned = url.strip()
+            if cleaned.startswith(("https://", "http://")):
+                return cleaned
+    return None
+
+
 @dataclass
 class TurnCoordinator:
     """Coordinates turn lifecycle state, timeouts, thread migration, and process watchdogs."""
@@ -329,6 +349,7 @@ class TurnCoordinator:
             title=generate_concise_thread_title(self.prompt) if self.prompt else "Active Task",
             enabled=checklist_enabled,
             turn_start_time=self.turn_start_time,
+            avatar_url=_extract_bot_avatar_url(self.reply_target),
         )
 
     def refresh_activity_lease(self, proc_pid: Optional[int] = None) -> bool:
@@ -379,7 +400,7 @@ class TurnCoordinator:
     async def sync_checklist_card(self, force: bool = False) -> bool:
         """Post or edit the live Components V2 checklist card and clear consumed status_msg."""
         ctrl = getattr(self, "checklist_controller", None)
-        if ctrl is None or not ctrl.enabled or not ctrl.tracker.steps:
+        if ctrl is None or not ctrl.should_render():
             return False
         target = self.delivery_target or self.reply_target
         if target is None:
@@ -411,7 +432,7 @@ class TurnCoordinator:
     ) -> bool:
         """Throttled status message edit with clean ANSI-stripped action text."""
         ctrl = getattr(self, "checklist_controller", None)
-        if ctrl is not None and ctrl.enabled and ctrl.tracker.steps:
+        if ctrl is not None and ctrl.should_render():
             synced = await self.sync_checklist_card(force=force)
             if ctrl.message is not None:
                 return synced
@@ -716,6 +737,7 @@ class TurnCoordinator:
                 self.agent_response_done_at = None
                 tinfo = step.get("tool_info", {})
                 params = tinfo.get("parameters", {})
+                is_update_steps_call = False
                 if tname == "run_command" and "CommandLine" in params:
                     self.current_action = format_command_preview(params["CommandLine"])
                 elif tname == "view_file" and "AbsolutePath" in params:
@@ -733,8 +755,12 @@ class TurnCoordinator:
                     tname == "update_steps" or tname.endswith(":update_steps")
                 ):
                     self.current_action = "Updating task checklist..."
+                    is_update_steps_call = True
                 else:
                     self.current_action = f"Calling tool: {tname}..."
+
+                if ctrl is not None and tname and not is_update_steps_call:
+                    ctrl.ingest_tool_action(self.current_action)
 
             elif stype == "agent_response":
                 delta = step.get("text_delta") or step.get("text") or step.get("content")

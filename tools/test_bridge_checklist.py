@@ -22,6 +22,7 @@ from tools.bridge_checklist import (
     ACCENT_COLOR_FAILED,
     ACCENT_COLOR_MIGRATED,
     ACCENT_COLOR_PARTIAL,
+    MAX_RENDERED_STEPS,
     MAX_V2_COMPONENTS,
     ChecklistCardController,
     ChecklistTracker,
@@ -308,6 +309,127 @@ class TestChecklistLayoutView(unittest.TestCase):
         joined = "\n".join(_extract_view_texts(view))
         self.assertIn("… and 8 more steps", joined)
 
+    def test_pastel_palette_and_done_means_done_invariant(self):
+        self.assertEqual(ACCENT_COLOR_ACTIVE, 0x7AA2F7)
+        self.assertEqual(ACCENT_COLOR_DONE, 0x73DACA)
+        self.assertEqual(ACCENT_COLOR_PARTIAL, 0xE0AF68)
+        self.assertEqual(ACCENT_COLOR_FAILED, 0xF7768E)
+        self.assertEqual(ACCENT_COLOR_MIGRATED, 0x9AA5CE)
+
+        tracker = ChecklistTracker(turn_start_time=1000.0)
+        tracker.apply_steps(
+            [{"title": "Done step", "status": "done"}, {"title": "Pending step", "status": "pending"}],
+            now=1005.0,
+        )
+        # Simulate inconsistent manual state where finalized='done' despite pending step
+        tracker.finalized = True
+        tracker.finalized_at = 1010.0
+        tracker.final_state = "done"
+
+        view = build_checklist_layout_view(tracker, "Invariant Card", now=1010.0)
+        container = next(c for c in view.children if isinstance(c, discord.ui.Container))
+        self.assertEqual(container.accent_color, ACCENT_COLOR_PARTIAL)
+        joined = "\n".join(_extract_view_texts(view))
+        self.assertIn("-# Partially Completed ·", joined)
+        self.assertNotIn("-# Completed ·", joined)
+
+    def test_avatar_section_thumbnail_and_inter_step_dividers(self):
+        tracker_5 = ChecklistTracker(turn_start_time=1000.0)
+        tracker_5.apply_steps(
+            [{"title": f"Step {i}", "status": "done" if i < 4 else "in_progress"} for i in range(1, 6)],
+            now=1005.0,
+        )
+
+        # With valid avatar_url: header wrapped in Section + Thumbnail, 4 inter-step dividers + 2 boundary dividers = 6
+        view_with_avatar = build_checklist_layout_view(
+            tracker_5,
+            "Polished Card",
+            now=1010.0,
+            avatar_url="https://cdn.example.com/zero-avatar.png",
+        )
+        sections = [item for item in view_with_avatar.walk_children() if isinstance(item, discord.ui.Section)]
+        thumbnails = [item for item in view_with_avatar.walk_children() if isinstance(item, discord.ui.Thumbnail)]
+        seps_5 = [item for item in view_with_avatar.walk_children() if isinstance(item, discord.ui.Separator)]
+        self.assertEqual(len(sections), 1)
+        self.assertEqual(len(thumbnails), 1)
+        self.assertEqual(thumbnails[0].media.url, "https://cdn.example.com/zero-avatar.png")
+        self.assertEqual(len(seps_5), 6)
+        self.assertLessEqual(view_with_avatar.total_children_count, MAX_V2_COMPONENTS)
+
+        # Without valid avatar_url: plain TextDisplay header (no Section/Thumbnail)
+        view_no_avatar = build_checklist_layout_view(tracker_5, "Plain Header", now=1010.0, avatar_url="not-a-url")
+        self.assertEqual(
+            [item for item in view_no_avatar.walk_children() if isinstance(item, discord.ui.Section)],
+            [],
+        )
+        self.assertEqual(
+            [item for item in view_no_avatar.walk_children() if isinstance(item, discord.ui.Thumbnail)],
+            [],
+        )
+
+        # Exactly 8 steps keeps inter-step dividers (7 inter-step + 2 boundary = 9) and stays within V2 limit
+        tracker_8 = ChecklistTracker(turn_start_time=1000.0)
+        tracker_8.apply_steps([{"title": f"Step {i}", "status": "done"} for i in range(1, 9)], now=1005.0)
+        view_8 = build_checklist_layout_view(
+            tracker_8, "Eight Steps", now=1010.0, avatar_url="https://cdn.example.com/zero.png"
+        )
+        seps_8 = [item for item in view_8.walk_children() if isinstance(item, discord.ui.Separator)]
+        self.assertEqual(len(seps_8), 9)
+        self.assertLessEqual(view_8.total_children_count, MAX_V2_COMPONENTS)
+
+        # 9..12 steps omits inter-step dividers (only header + footer separators = 2)
+        tracker_12 = ChecklistTracker(turn_start_time=1000.0)
+        tracker_12.apply_steps([{"title": f"Step {i}", "status": "done"} for i in range(1, 15)], now=1005.0)
+        view_12 = build_checklist_layout_view(
+            tracker_12, "Twelve Steps", now=1010.0, avatar_url="https://cdn.example.com/zero.png"
+        )
+        seps_12 = [item for item in view_12.walk_children() if isinstance(item, discord.ui.Separator)]
+        self.assertEqual(len(seps_12), 2)
+        self.assertLessEqual(view_12.total_children_count, MAX_V2_COMPONENTS)
+
+    def test_record_auto_step_and_explicit_override(self):
+        tracker = ChecklistTracker(turn_start_time=1000.0)
+        self.assertFalse(tracker.explicit_mode)
+
+        # Empty and generic labels ignored
+        self.assertFalse(tracker.record_auto_step("", now=1001.0))
+        self.assertFalse(tracker.record_auto_step("Processing...", now=1001.0))
+        self.assertFalse(tracker.record_auto_step("Drafting response...", now=1001.0))
+        self.assertEqual(tracker.steps, [])
+
+        # First real auto step strips trailing ellipsis and starts in_progress
+        self.assertTrue(tracker.record_auto_step("Reading: bridge_engine.py...", now=1002.0))
+        self.assertEqual(len(tracker.steps), 1)
+        self.assertEqual(tracker.steps[0].title, "Reading: bridge_engine.py")
+        self.assertEqual(tracker.steps[0].status, "in_progress")
+        self.assertEqual(tracker.steps[0].started_at, 1002.0)
+
+        # Duplicate casefolded active step ignored
+        self.assertFalse(tracker.record_auto_step("reading: bridge_engine.py…", now=1003.0))
+
+        # Next auto step completes prior in_progress step
+        self.assertTrue(tracker.record_auto_step("Searching: checklist...", now=1005.0))
+        self.assertEqual(tracker.steps[0].status, "done")
+        self.assertEqual(tracker.steps[0].completed_at, 1005.0)
+        self.assertEqual(tracker.steps[1].title, "Searching: checklist")
+        self.assertEqual(tracker.steps[1].status, "in_progress")
+
+        # Capping at MAX_RENDERED_STEPS coalesces/replaces last slot cleanly
+        for idx in range(3, MAX_RENDERED_STEPS + 4):
+            self.assertTrue(tracker.record_auto_step(f"Tool step {idx}...", now=1005.0 + idx))
+        self.assertEqual(len(tracker.steps), MAX_RENDERED_STEPS)
+        self.assertEqual(tracker.steps[-1].title, f"Tool step {MAX_RENDERED_STEPS + 3}")
+        self.assertEqual(tracker.steps[-1].status, "in_progress")
+
+        # Explicit apply_steps sets explicit_mode and blocks further auto steps
+        self.assertTrue(
+            tracker.apply_steps([{"title": "Explicit step", "status": "in_progress"}], now=1050.0)
+        )
+        self.assertTrue(tracker.explicit_mode)
+        self.assertEqual(len(tracker.steps), 1)
+        self.assertFalse(tracker.record_auto_step("Ignored auto step...", now=1051.0))
+        self.assertEqual(len(tracker.steps), 1)
+
 
 class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
     def _make_step_event(self, steps: list[dict[str, str]]) -> dict:
@@ -472,6 +594,68 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((updated, consumed), (True, False))
         self.assertIs(ctrl.message, thread_msg)
         thread_target.send.assert_awaited_once()
+
+    async def test_auto_activation_thresholds_and_avatar_forwarding(self):
+        ctrl = ChecklistCardController(
+            title="Auto Trigger Card",
+            turn_start_time=1000.0,
+            min_edit_interval=0.0,
+            avatar_url="https://cdn.example.com/avatar.png",
+        )
+        target = MagicMock()
+        card_msg = MagicMock()
+        card_msg.edit = AsyncMock()
+        target.reply = AsyncMock(return_value=card_msg)
+        status_msg = MagicMock()
+        status_msg.delete = AsyncMock()
+
+        # 1 auto step: below threshold -> does not render
+        self.assertTrue(ctrl.ingest_tool_action("Reading: config.py...", now=1001.0))
+        self.assertFalse(ctrl.should_render(now=1002.0))
+        self.assertEqual(await ctrl.sync_card(target, status_msg=status_msg, now=1002.0), (False, False))
+        target.reply.assert_not_called()
+
+        # 2 auto steps at < 8s: still below threshold -> does not render
+        self.assertTrue(ctrl.ingest_tool_action("Searching: host...", now=1004.0))
+        self.assertFalse(ctrl.should_render(now=1005.0))
+        self.assertEqual(await ctrl.sync_card(target, status_msg=status_msg, now=1005.0), (False, False))
+        target.reply.assert_not_called()
+
+        # 2 auto steps at >= 8s: meets time-gated threshold -> renders with avatar!
+        self.assertTrue(ctrl.should_render(now=1008.0))
+        updated, consumed = await ctrl.sync_card(target, status_msg=status_msg, now=1008.0)
+        self.assertEqual((updated, consumed), (True, True))
+        target.reply.assert_awaited_once()
+        status_msg.delete.assert_awaited_once()
+        posted_view = target.reply.call_args.kwargs["view"]
+        thumbs = [item for item in posted_view.walk_children() if isinstance(item, discord.ui.Thumbnail)]
+        self.assertEqual(len(thumbs), 1)
+        self.assertEqual(thumbs[0].media.url, "https://cdn.example.com/avatar.png")
+
+        # 3 auto steps triggers immediately regardless of elapsed time
+        ctrl3 = ChecklistCardController(
+            title="Fast 3-Step Card",
+            turn_start_time=2000.0,
+            min_edit_interval=0.0,
+            avatar_url="https://cdn.example.com/avatar.png",
+        )
+        target3 = MagicMock()
+        card3 = MagicMock()
+        card3.edit = AsyncMock()
+        target3.reply = AsyncMock(return_value=card3)
+        ctrl3.ingest_tool_action("Reading: a.py...", now=2000.2)
+        ctrl3.ingest_tool_action("Editing: a.py...", now=2000.4)
+        self.assertFalse(ctrl3.should_render(now=2000.5))
+        ctrl3.ingest_tool_action("Running: pytest...", now=2000.6)
+        self.assertTrue(ctrl3.should_render(now=2000.6))
+        self.assertEqual(await ctrl3.sync_card(target3, now=2000.6), (True, False))
+        target3.reply.assert_awaited_once()
+
+        # Finalize preserves avatar thumbnail on final edit
+        self.assertTrue(await ctrl3.finalize(now=2001.5))
+        final_view = card3.edit.call_args.kwargs["view"]
+        final_thumbs = [item for item in final_view.walk_children() if isinstance(item, discord.ui.Thumbnail)]
+        self.assertEqual(len(final_thumbs), 1)
 
 
 if __name__ == "__main__":
