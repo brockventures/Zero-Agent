@@ -2443,42 +2443,120 @@ class TestProvisionIvy(unittest.TestCase):
     def test_render_and_validate_unified_ivy_compose(self):
         import tools.provision_ivy as pi
 
-        compose = pi.render_ivy_compose_yaml(docker_root="/opt/docker", baseball_dir="/srv/baseball")
+        compose = pi.render_ivy_compose_yaml(
+            docker_root="/opt/docker",
+            baseball_dir="/srv/baseball",
+            scratch_dir="/mnt/usb/ivy",
+        )
         validation = pi.validate_ivy_compose_yaml(compose, mode="unified")
         self.assertTrue(validation["ok"], msg=f"Validation failed: {validation['errors']}")
 
         self.assertIn("container_name: discord-ivy-agent", compose)
         self.assertIn("  ivy-baseball-agent:", compose)
-        self.assertIn("AGENT_ROLE=ivy", compose)
-        self.assertIn("AGY_EXTRA_DIRS=/baseball", compose)
-        self.assertIn("AGY_PRINT_TIMEOUT=60m", compose)
-        self.assertIn(f"DISCORD_CHANNEL_ID={bs.BASEBALL_CHANNEL_ID}", compose)
-        self.assertIn("PYTHONPATH=/opt/zero/workspace:/app:/workspace", compose)
-        self.assertIn("/opt/docker/discord-ivy-agent/workspace:/workspace", compose)
-        self.assertIn("/srv/baseball:/baseball", compose)
-        self.assertIn("/opt/docker/discord-ivy-agent/data:/workspace/data", compose)
-        self.assertIn("/opt/docker/discord-agy-agent/app/bridge.py:/app/bridge.py:ro", compose)
-        self.assertIn("/opt/docker/discord-agy-agent/app/entrypoint.sh:/app/entrypoint.sh:ro", compose)
-        self.assertIn("/opt/docker/discord-agy-agent/workspace:/opt/zero/workspace:ro", compose)
-        self.assertIn("/opt/docker/discord-agy-agent/workspace/tools:/app/tools:ro", compose)
-        self.assertNotIn("discord-agy-agent/workspace:/workspace\n", compose)
+        self.assertIn("mem_limit: 3584m", compose)
+        self.assertIn("working_dir: /workspace", compose)
+        self.assertIn('driver: "json-file"', compose)
+        self.assertIn('max-size: "10m"', compose)
+        self.assertIn('max-file: "3"', compose)
+        self.assertIn("env_file:\n      - .env", compose)
+        self.assertIn("    networks:\n      - baseball_default\n      - default", compose)
+        self.assertIn("networks:\n  baseball_default:\n    external: true", compose)
 
-    def test_validate_ivy_compose_rejects_missing_module_resolution(self):
+        for expected_env in (
+            "PYTHONUNBUFFERED=1",
+            "OMP_NUM_THREADS=2",
+            "OPENBLAS_NUM_THREADS=2",
+            "MKL_NUM_THREADS=2",
+            "AGY_PRINT_TIMEOUT=60m",
+            "AGY_MODEL=gemini-4-neon-high",
+            "DB_HOST=baseball_db",
+            "DB_PORT=5432",
+            "DB_USER=myuser",
+            "DB_PASSWORD=${DB_PASSWORD:-mypassword}",
+            "DB_NAME=baseball_data",
+            "BASEBALL_DIR=/baseball",
+            "AGENT_ROLE=ivy",
+            "AGENT_NAME=Ivy",
+            "UNIFIED_SHARED_BRIDGE=1",
+            f"DISCORD_CHANNEL_ID={bs.BASEBALL_CHANNEL_ID}",
+            f"DISCORD_IVY_USER_ID={bs.IVY_USER_ID}",
+            "AGY_EXTRA_DIRS=/baseball",
+            "DISABLE_ZERO_SIDECARS=1",
+            "GIT_TERMINAL_PROMPT=0",
+            "PYTHONPATH=/opt/zero/workspace:/app:/workspace",
+            "TZ=America/Los_Angeles",
+        ):
+            self.assertIn(expected_env, compose)
+
+        for expected_vol in (
+            "/opt/docker/discord-ivy-agent/workspace:/workspace:rw",
+            "/mnt/usb/ivy:/workspace/scratch:rw",
+            "/opt/docker/discord-ivy-agent/agents.md:/workspace/agents.md:rw",
+            "/opt/docker/discord-ivy-agent/agents.md:/workspace/AGY.md:rw",
+            "/opt/docker/discord-ivy-agent/agents.md:/workspace/GEMINI.md:rw",
+            "/opt/docker/discord-ivy-agent/gemini:/root/.gemini:rw",
+            "/opt/docker/discord-agy-agent/bridge.py:/app/bridge.py:ro",
+            "/opt/docker/discord-ivy-agent/entrypoint.sh:/app/entrypoint.sh:rw",
+            "/srv/baseball:/baseball:rw",
+            "/var/run/docker.sock:/var/run/docker.sock:rw",
+            "/opt/docker/discord-agy-agent:/opt/zero:ro",
+            "/opt/docker/discord-agy-agent/bin:/opt/agy-bin:ro",
+            "/opt/docker/discord-agy-agent/secrets/id_ed25519:/root/.ssh/id_ed25519:ro",
+        ):
+            self.assertIn(expected_vol, compose)
+
+        self.assertNotIn("discord-agy-agent/app/", compose)
+        self.assertNotIn("discord-ivy-agent/data", compose)
+        self.assertNotIn("discord-ivy-agent/secrets", compose)
+        self.assertNotIn("discord-agy-agent/workspace:/workspace", compose)
+
+        default_compose = pi.render_ivy_compose_yaml(docker_root="/opt/docker")
+        self.assertIn("/volumeUSB1/usbshare/scratch/ivy:/workspace/scratch:rw", default_compose)
+
+    def test_validate_ivy_compose_rejects_missing_module_resolution_and_legacy_mounts(self):
         import tools.provision_ivy as pi
 
-        broken = pi.render_ivy_compose_yaml(docker_root="/opt/docker").replace(
-            "      - PYTHONPATH=/opt/zero/workspace:/app:/workspace\n", ""
-        )
-        res = pi.validate_ivy_compose_yaml(broken, mode="unified")
-        self.assertFalse(res["ok"])
-        self.assertTrue(any("PYTHONPATH" in err for err in res["errors"]))
+        base = pi.render_ivy_compose_yaml(docker_root="/opt/docker")
 
-        broken_mounts = pi.render_ivy_compose_yaml(docker_root="/opt/docker").replace(
-            "      - /opt/docker/discord-agy-agent/workspace/tools:/app/tools:ro\n", ""
+        for snippet, expected_err in (
+            ("      - PYTHONPATH=/opt/zero/workspace:/app:/workspace\n", "PYTHONPATH"),
+            ("      - UNIFIED_SHARED_BRIDGE=1\n", "UNIFIED_SHARED_BRIDGE"),
+            ("      - DB_HOST=baseball_db\n", "DB_HOST"),
+            ("      - AGY_MODEL=gemini-4-neon-high\n", "AGY_MODEL"),
+            ("      - /opt/docker/discord-ivy-agent/agents.md:/workspace/agents.md:rw\n", "agents.md"),
+            ("      - /opt/docker/discord-agy-agent/bin:/opt/agy-bin:ro\n", "/opt/agy-bin:ro"),
+            ("      - /opt/docker/discord-agy-agent:/opt/zero:ro\n", "/opt/zero:ro"),
+            ("  baseball_default:\n    external: true\n", "baseball_default"),
+        ):
+            broken = base.replace(snippet, "")
+            res = pi.validate_ivy_compose_yaml(broken, mode="unified")
+            self.assertFalse(res["ok"], msg=f"Expected failure when removing {snippet!r}")
+            self.assertTrue(any(expected_err in err for err in res["errors"]), msg=res["errors"])
+
+        legacy_app = base.replace(
+            "/opt/docker/discord-agy-agent/bridge.py:/app/bridge.py:ro",
+            "/opt/docker/discord-agy-agent/app/bridge.py:/app/bridge.py:ro",
         )
-        res_mounts = pi.validate_ivy_compose_yaml(broken_mounts, mode="unified")
-        self.assertFalse(res_mounts["ok"])
-        self.assertTrue(any("/app/tools" in err for err in res_mounts["errors"]))
+        res_legacy = pi.validate_ivy_compose_yaml(legacy_app, mode="unified")
+        self.assertFalse(res_legacy["ok"])
+        self.assertTrue(any("discord-agy-agent/app/" in err for err in res_legacy["errors"]))
+
+        zero_ws_rw = base.replace(
+            "/opt/docker/discord-ivy-agent/workspace:/workspace:rw",
+            "/opt/docker/discord-agy-agent/workspace:/workspace:rw",
+        )
+        res_iso = pi.validate_ivy_compose_yaml(zero_ws_rw, mode="unified")
+        self.assertFalse(res_iso["ok"])
+        self.assertTrue(any("Isolation violation" in err for err in res_iso["errors"]))
+
+        rb_base = pi.render_ivy_rollback_compose_yaml(docker_root="/opt/docker")
+        rb_with_unified = rb_base.replace(
+            "      - AGENT_NAME=Ivy\n",
+            "      - AGENT_NAME=Ivy\n      - UNIFIED_SHARED_BRIDGE=1\n",
+        )
+        res_rb_unified = pi.validate_ivy_compose_yaml(rb_with_unified, mode="rollback")
+        self.assertFalse(res_rb_unified["ok"])
+        self.assertTrue(any("UNIFIED_SHARED_BRIDGE" in err for err in res_rb_unified["errors"]))
 
     def test_dry_run_default_and_rollback_perform_zero_ssh_calls(self):
         import tools.provision_ivy as pi
@@ -2497,10 +2575,15 @@ class TestProvisionIvy(unittest.TestCase):
             self.assertTrue(res_rb["ok"])
             self.assertTrue(res_rb["dry_run"])
             self.assertEqual(res_rb["action"], "rollback")
+            self.assertTrue(any("entrypoint.sh.pre-unification.bak" in step for step in res_rb["rollback_plan"]))
             rb_compose = res_rb["files"]["/opt/docker/discord-ivy-agent/docker-compose.yml"]
-            self.assertIn("/opt/docker/discord-ivy-agent/workspace/bridge.py:/app/bridge.py:ro", rb_compose)
-            self.assertNotIn(":/app/entrypoint.sh", rb_compose)
-            self.assertNotIn(":/opt/zero/workspace", rb_compose)
+            self.assertIn("/opt/docker/discord-ivy-agent/bridge.py:/app/bridge.py:rw", rb_compose)
+            self.assertIn("/opt/docker/discord-ivy-agent/entrypoint.sh:/app/entrypoint.sh:rw", rb_compose)
+            self.assertIn("/opt/docker/discord-agy-agent:/opt/zero:ro", rb_compose)
+            self.assertIn("/opt/docker/discord-agy-agent/bin:/opt/agy-bin:ro", rb_compose)
+            self.assertIn("DB_HOST=baseball_db", rb_compose)
+            self.assertIn("baseball_default:", rb_compose)
+            self.assertNotIn("UNIFIED_SHARED_BRIDGE=1", rb_compose)
             self.assertTrue(pi.validate_ivy_compose_yaml(rb_compose, mode="rollback")["ok"])
 
             # CLI default and --rollback (without --apply) also perform zero SSH calls
@@ -2510,27 +2593,93 @@ class TestProvisionIvy(unittest.TestCase):
         mock_ssh.assert_not_called()
 
     def test_explicit_apply_cutover_and_rollback_invoke_ssh(self):
+        import stat
+        import subprocess
         import tools.provision_ivy as pi
 
-        with patch.object(pi.nas_config, "HOST_2_IP", "198.51.100.84"), \
-             patch.object(pi.nas_config, "run_ssh", return_value=(0, "STAGED_OK", "")) as mock_ssh:
-            res_apply = pi.provision_ivy_on_host2(apply=True, docker_root="/opt/docker")
-            self.assertTrue(res_apply["ok"])
-            self.assertFalse(res_apply["dry_run"])
-            self.assertEqual(mock_ssh.call_count, 1)
-            self.assertEqual(mock_ssh.call_args[0][0], "198.51.100.84")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d_root = Path(tmpdir)
+            zero_ws_tools = d_root / "discord-agy-agent" / "workspace" / "tools"
+            zero_ws_tools.mkdir(parents=True)
+            (zero_ws_tools / "bridge.py").write_text("# synced-bridge-v2\n", encoding="utf-8")
+
+            # Broken symlink at zero_dir/bridge.py should be replaced cleanly
+            dst_bridge = d_root / "discord-agy-agent" / "bridge.py"
+            dst_bridge.symlink_to("/nonexistent/stale_bridge.py")
+
+            ivy_dir = d_root / "discord-ivy-agent"
+            ivy_dir.mkdir(parents=True)
+            orig_compose = (
+                "version: '3.8'\nservices:\n  ivy-baseball-agent:\n"
+                "    environment:\n      - DB_PASSWORD=real\\secret$123\n"
+            )
+            (ivy_dir / "docker-compose.yml").write_text(orig_compose, encoding="utf-8")
+            orig_entrypoint = (
+                "#!/bin/sh\n"
+                "if [ -f /workspace/bridge.py ] && [ -f /app/bridge.py ]; then\n"
+                "  cp /workspace/bridge.py /app/bridge.py\n"
+                "fi\n"
+            )
+            ep_path = ivy_dir / "entrypoint.sh"
+            ep_path.write_text(orig_entrypoint, encoding="utf-8")
+            os.chmod(ep_path, 0o755)
+
+            def _exec_local_ssh(_host, cmd, timeout=60):
+                proc = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+                return proc.returncode, proc.stdout, proc.stderr
+
+            with patch.object(pi.nas_config, "HOST_2_IP", "198.51.100.84"), \
+                 patch.object(pi.nas_config, "run_ssh", side_effect=_exec_local_ssh):
+                res_apply = pi.provision_ivy_on_host2(apply=True, docker_root=str(d_root))
+                self.assertTrue(res_apply["ok"], msg=res_apply)
+                self.assertFalse(res_apply["dry_run"])
+
+                # Backup created once, DB_PASSWORD preserved in both compose files
+                self.assertEqual((ivy_dir / "docker-compose.yml.pre-unification.bak").read_text(encoding="utf-8"), orig_compose)
+                staged_compose = (ivy_dir / "docker-compose.yml").read_text(encoding="utf-8")
+                staged_rb = (ivy_dir / "docker-compose.rollback.yml").read_text(encoding="utf-8")
+                self.assertIn("DB_PASSWORD=real\\secret$123", staged_compose)
+                self.assertIn("DB_PASSWORD=real\\secret$123", staged_rb)
+                self.assertTrue(pi.validate_ivy_compose_yaml(staged_compose, mode="unified")["ok"])
+
+                # zero_dir/bridge.py synced from workspace/tools/bridge.py
+                self.assertFalse(dst_bridge.is_symlink())
+                self.assertEqual(dst_bridge.read_text(encoding="utf-8"), "# synced-bridge-v2\n")
+
+                # entrypoint.sh backed up & patched with UNIFIED_SHARED_BRIDGE guard + preserved mode
+                self.assertEqual((ivy_dir / "entrypoint.sh.pre-unification.bak").read_text(encoding="utf-8"), orig_entrypoint)
+                patched_ep = ep_path.read_text(encoding="utf-8")
+                self.assertIn(
+                    'if [ -z "${UNIFIED_SHARED_BRIDGE:-}" ] && [ -f /workspace/bridge.py ] && [ -f /app/bridge.py ]; then',
+                    patched_ep,
+                )
+                self.assertEqual(stat.S_IMODE(ep_path.stat().st_mode), 0o755)
+
+                # Idempotent second --apply does not clobber backups or lose DB_PASSWORD
+                res_apply2 = pi.provision_ivy_on_host2(apply=True, docker_root=str(d_root))
+                self.assertTrue(res_apply2["ok"], msg=res_apply2)
+                self.assertIn("DB_PASSWORD=real\\secret$123", (ivy_dir / "docker-compose.yml").read_text(encoding="utf-8"))
+                self.assertEqual(ep_path.read_text(encoding="utf-8"), patched_ep)
+
+                # Rollback restores both docker-compose.yml and entrypoint.sh backups
+                res_rb_apply = pi.provision_ivy_on_host2(rollback=True, apply=True, docker_root=str(d_root))
+                self.assertTrue(res_rb_apply["ok"], msg=res_rb_apply)
+                self.assertIn("ROLLBACK_RESTORED_BACKUP", res_rb_apply["stdout"])
+                self.assertIn("ROLLBACK_RESTORED_ENTRYPOINT", res_rb_apply["stdout"])
+                self.assertEqual((ivy_dir / "docker-compose.yml").read_text(encoding="utf-8"), orig_compose)
+                self.assertEqual(ep_path.read_text(encoding="utf-8"), orig_entrypoint)
 
         with patch.object(pi.nas_config, "HOST_2_IP", "198.51.100.84"), \
              patch.object(pi.nas_config, "run_ssh", return_value=(0, "ROLLBACK_RESTORED_BACKUP", "")) as mock_ssh_rb:
-            res_rb_apply = pi.provision_ivy_on_host2(
+            res_rb_start = pi.provision_ivy_on_host2(
                 rollback=True,
                 apply=True,
                 start_container=True,
                 docker_root="/opt/docker",
             )
-            self.assertTrue(res_rb_apply["ok"])
-            self.assertFalse(res_rb_apply["dry_run"])
-            self.assertEqual(res_rb_apply["action"], "rollback")
+            self.assertTrue(res_rb_start["ok"])
+            self.assertFalse(res_rb_start["dry_run"])
+            self.assertEqual(res_rb_start["action"], "rollback")
             self.assertEqual(mock_ssh_rb.call_count, 1)
             self.assertIn("docker compose -f /opt/docker/discord-ivy-agent/docker-compose.yml up -d", mock_ssh_rb.call_args[0][1])
 

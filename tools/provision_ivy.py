@@ -6,9 +6,10 @@ provision_ivy.py — Host 2 Cutover & Rollback Provisioner for Ivy (`discord-ivy
 Modeled on `tools/provision_vulcan.py` with strict dry-run-by-default semantics:
 - Default invocation (`--dry-run`, or without `--apply`) renders and validates
   the unified Host 2 `docker-compose.yml` for `discord-ivy-agent` (mounting
-  Zero's shared `/app/bridge.py`, `/app/entrypoint.sh`, `/opt/zero/workspace`,
-  and `/app/tools` with `PYTHONPATH` configured) while preserving Ivy's
-  isolated `/workspace` baseball repo, `/baseball` mount, and data volume.
+  Zero's shared `bridge.py` at `/app/bridge.py:ro`, `/opt/zero:ro`, and
+  `/opt/agy-bin:ro` with `UNIFIED_SHARED_BRIDGE=1` and `PYTHONPATH` configured)
+  while preserving Ivy's isolated `/workspace`, USB scratch, `agents.md` mounts,
+  `entrypoint.sh`, `/baseball` mount, `baseball_default` network, and DB env vars.
 - `--rollback` (without `--apply`) renders and validates the standalone
   rollback `docker-compose.yml` and procedure without executing SSH.
 - Only explicit `--apply` performs remote Host 2 staging, cutover, or rollback
@@ -59,34 +60,85 @@ def _resolve_baseball_dir(d_root: str, baseball_dir: str | None = None) -> str:
     return str(raw).rstrip("/")
 
 
-def render_ivy_compose_yaml(
+def _resolve_scratch_dir(scratch_dir: str | None = None) -> str:
+    """Resolve host scratch directory mount cleanly from parameter, env, or default USB path."""
+    raw = scratch_dir or os.getenv("IVY_SCRATCH_DIR", "").strip() or "/volumeUSB1/usbshare/scratch/ivy"
+    return str(raw).rstrip("/")
+
+
+def _render_compose_yaml(
+    *,
+    unified: bool,
     docker_root: str | None = None,
     baseball_dir: str | None = None,
     mount_git_credentials: bool = True,
     image: str = IMAGE_NAME,
+    scratch_dir: str | None = None,
+    db_password_expr: str = "${DB_PASSWORD:-mypassword}",
 ) -> str:
-    """Render the unified Host 2 docker-compose.yml for `discord-ivy-agent`."""
+    """Render unified or standalone rollback docker-compose.yml for `discord-ivy-agent`."""
     d_root = _resolve_docker_root(docker_root)
     zero_dir = f"{d_root}/discord-agy-agent"
     ivy_dir = f"{d_root}/{CONTAINER_NAME}"
     bb_host_dir = _resolve_baseball_dir(d_root, baseball_dir=baseball_dir)
+    scratch_host_dir = _resolve_scratch_dir(scratch_dir=scratch_dir)
 
+    bridge_mount = (
+        f"      - {zero_dir}/bridge.py:/app/bridge.py:ro"
+        if unified
+        else f"      - {ivy_dir}/bridge.py:/app/bridge.py:rw"
+    )
     volume_lines = [
-        f"      - {ivy_dir}/workspace:/workspace",
-        f"      - {bb_host_dir}:/baseball",
-        f"      - {ivy_dir}/data:/workspace/data",
-        f"      - {ivy_dir}/gemini:/root/.gemini",
-        f"      - {ivy_dir}/secrets:/secrets",
-        f"      - {zero_dir}/app/bridge.py:/app/bridge.py:ro",
-        f"      - {zero_dir}/app/entrypoint.sh:/app/entrypoint.sh:ro",
-        f"      - {zero_dir}/workspace:/opt/zero/workspace:ro",
-        f"      - {zero_dir}/workspace/tools:/app/tools:ro",
+        f"      - {ivy_dir}/workspace:/workspace:rw",
+        f"      - {scratch_host_dir}:/workspace/scratch:rw",
+        f"      - {ivy_dir}/agents.md:/workspace/agents.md:rw",
+        f"      - {ivy_dir}/agents.md:/workspace/AGY.md:rw",
+        f"      - {ivy_dir}/agents.md:/workspace/GEMINI.md:rw",
+        f"      - {ivy_dir}/gemini:/root/.gemini:rw",
+        bridge_mount,
+        f"      - {ivy_dir}/entrypoint.sh:/app/entrypoint.sh:rw",
+        f"      - {bb_host_dir}:/baseball:rw",
+        "      - /var/run/docker.sock:/var/run/docker.sock:rw",
+        f"      - {zero_dir}:/opt/zero:ro",
+        f"      - {zero_dir}/bin:/opt/agy-bin:ro",
     ]
     if mount_git_credentials:
         volume_lines.append(
-            f"      - {ivy_dir}/secrets/id_ed25519:/root/.ssh/id_ed25519:ro"
+            f"      - {zero_dir}/secrets/id_ed25519:/root/.ssh/id_ed25519:ro"
         )
     volumes_block = "\n".join(volume_lines)
+
+    env_lines = [
+        "      - PYTHONUNBUFFERED=1",
+        "      - OMP_NUM_THREADS=2",
+        "      - OPENBLAS_NUM_THREADS=2",
+        "      - MKL_NUM_THREADS=2",
+        "      - AGY_PRINT_TIMEOUT=60m",
+        "      - AGY_MODEL=gemini-4-neon-high",
+        "      - DB_HOST=baseball_db",
+        "      - DB_PORT=5432",
+        "      - DB_USER=myuser",
+        f"      - DB_PASSWORD={db_password_expr}",
+        "      - DB_NAME=baseball_data",
+        "      - BASEBALL_DIR=/baseball",
+        "      - AGENT_ROLE=ivy",
+        "      - AGENT_NAME=Ivy",
+    ]
+    if unified:
+        env_lines.append("      - UNIFIED_SHARED_BRIDGE=1")
+    env_lines.extend([
+        f"      - DISCORD_CHANNEL_ID={BASEBALL_CHANNEL_ID}",
+        f"      - DISCORD_IVY_USER_ID={IVY_USER_ID}",
+        "      - AGY_EXTRA_DIRS=/baseball",
+    ])
+    if unified:
+        env_lines.append("      - DISABLE_ZERO_SIDECARS=1")
+    env_lines.extend([
+        "      - GIT_TERMINAL_PROMPT=0",
+        f"      - PYTHONPATH={'/opt/zero/workspace:/app:/workspace' if unified else '/workspace'}",
+        "      - TZ=America/Los_Angeles",
+    ])
+    env_block = "\n".join(env_lines)
 
     return f"""version: "3.8"
 
@@ -95,24 +147,48 @@ services:
     image: {image}
     container_name: {CONTAINER_NAME}
     restart: unless-stopped
-    mem_limit: 4000m
+    mem_limit: 3584m
     cpu_shares: 512
+    working_dir: /workspace
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
-      - AGENT_ROLE=ivy
-      - AGENT_NAME=Ivy
-      - DISCORD_CHANNEL_ID={BASEBALL_CHANNEL_ID}
-      - DISCORD_IVY_USER_ID={IVY_USER_ID}
-      - AGY_EXTRA_DIRS=/baseball
-      - AGY_PRINT_TIMEOUT=60m
-      - DISABLE_ZERO_SIDECARS=1
-      - GIT_TERMINAL_PROMPT=0
-      - PYTHONPATH=/opt/zero/workspace:/app:/workspace
-      - TZ=America/Los_Angeles
+{env_block}
     env_file:
-      - {ivy_dir}/.env
+      - .env
     volumes:
 {volumes_block}
+    networks:
+      - baseball_default
+      - default
+
+networks:
+  baseball_default:
+    external: true
 """
+
+
+def render_ivy_compose_yaml(
+    docker_root: str | None = None,
+    baseball_dir: str | None = None,
+    mount_git_credentials: bool = True,
+    image: str = IMAGE_NAME,
+    scratch_dir: str | None = None,
+    db_password_expr: str = "${DB_PASSWORD:-mypassword}",
+) -> str:
+    """Render the unified Host 2 docker-compose.yml for `discord-ivy-agent`."""
+    return _render_compose_yaml(
+        unified=True,
+        docker_root=docker_root,
+        baseball_dir=baseball_dir,
+        mount_git_credentials=mount_git_credentials,
+        image=image,
+        scratch_dir=scratch_dir,
+        db_password_expr=db_password_expr,
+    )
 
 
 def render_ivy_rollback_compose_yaml(
@@ -120,50 +196,19 @@ def render_ivy_rollback_compose_yaml(
     baseball_dir: str | None = None,
     mount_git_credentials: bool = True,
     image: str = IMAGE_NAME,
+    scratch_dir: str | None = None,
+    db_password_expr: str = "${DB_PASSWORD:-mypassword}",
 ) -> str:
     """Render the standalone rollback docker-compose.yml reverting to Ivy's standalone bridge.py."""
-    d_root = _resolve_docker_root(docker_root)
-    ivy_dir = f"{d_root}/{CONTAINER_NAME}"
-    bb_host_dir = _resolve_baseball_dir(d_root, baseball_dir=baseball_dir)
-
-    volume_lines = [
-        f"      - {ivy_dir}/workspace:/workspace",
-        f"      - {bb_host_dir}:/baseball",
-        f"      - {ivy_dir}/data:/workspace/data",
-        f"      - {ivy_dir}/gemini:/root/.gemini",
-        f"      - {ivy_dir}/secrets:/secrets",
-        f"      - {ivy_dir}/workspace/bridge.py:/app/bridge.py:ro",
-    ]
-    if mount_git_credentials:
-        volume_lines.append(
-            f"      - {ivy_dir}/secrets/id_ed25519:/root/.ssh/id_ed25519:ro"
-        )
-    volumes_block = "\n".join(volume_lines)
-
-    return f"""version: "3.8"
-
-services:
-  {SERVICE_NAME}:
-    image: {image}
-    container_name: {CONTAINER_NAME}
-    restart: unless-stopped
-    mem_limit: 4000m
-    cpu_shares: 512
-    environment:
-      - AGENT_ROLE=ivy
-      - AGENT_NAME=Ivy
-      - DISCORD_CHANNEL_ID={BASEBALL_CHANNEL_ID}
-      - DISCORD_IVY_USER_ID={IVY_USER_ID}
-      - AGY_EXTRA_DIRS=/baseball
-      - AGY_PRINT_TIMEOUT=60m
-      - GIT_TERMINAL_PROMPT=0
-      - PYTHONPATH=/workspace
-      - TZ=America/Los_Angeles
-    env_file:
-      - {ivy_dir}/.env
-    volumes:
-{volumes_block}
-"""
+    return _render_compose_yaml(
+        unified=False,
+        docker_root=docker_root,
+        baseball_dir=baseball_dir,
+        mount_git_credentials=mount_git_credentials,
+        image=image,
+        scratch_dir=scratch_dir,
+        db_password_expr=db_password_expr,
+    )
 
 
 def validate_ivy_compose_yaml(compose_yaml: str, *, mode: str = "unified") -> dict:
@@ -178,7 +223,7 @@ def validate_ivy_compose_yaml(compose_yaml: str, *, mode: str = "unified") -> di
         errors.append("Hardcoded RFC 1918 private IP address detected in compose YAML")
 
     # Isolation checks: Ivy must never mount Zero's /workspace or /workspace/data
-    if "discord-agy-agent/workspace:/workspace\n" in compose_yaml:
+    if re.search(r"discord-agy-agent/workspace:/workspace(?::|\s|$)", compose_yaml):
         errors.append("Isolation violation: mounts Zero's workspace at /workspace")
     if "discord-agy-agent/data:/workspace/data" in compose_yaml:
         errors.append("Isolation violation: mounts Zero's data volume at /workspace/data")
@@ -186,9 +231,26 @@ def validate_ivy_compose_yaml(compose_yaml: str, *, mode: str = "unified") -> di
         errors.append("Missing isolated Ivy /workspace mount")
     if ":/baseball" not in compose_yaml:
         errors.append("Missing /baseball mount")
-    if f"{CONTAINER_NAME}/data:/workspace/data" not in compose_yaml:
-        errors.append("Missing isolated Ivy /workspace/data mount")
 
+    # Live Host 2 network, mount, and env invariants
+    if not re.search(r"(?m)^\s*-\s+baseball_default\b", compose_yaml) or not re.search(
+        r"(?m)^networks:\s*\n\s+baseball_default:\s*\n\s+external:\s*true\b",
+        compose_yaml,
+    ):
+        errors.append("Missing external baseball_default network configuration")
+    if f"{CONTAINER_NAME}/agents.md:/workspace/agents.md" not in compose_yaml:
+        errors.append("Missing Ivy agents.md mount at /workspace/agents.md")
+    if ":/opt/agy-bin:ro" not in compose_yaml:
+        errors.append("Missing /opt/agy-bin:ro mount")
+    if ":/opt/zero:ro" not in compose_yaml:
+        errors.append("Missing /opt/zero:ro mount")
+    if ":/app/entrypoint.sh" not in compose_yaml:
+        errors.append("Missing /app/entrypoint.sh mount")
+
+    if "DB_HOST=baseball_db" not in compose_yaml:
+        errors.append("Missing DB_HOST=baseball_db")
+    if "AGY_MODEL=" not in compose_yaml:
+        errors.append("Missing AGY_MODEL= configuration")
     if f"DISCORD_CHANNEL_ID={BASEBALL_CHANNEL_ID}" not in compose_yaml:
         errors.append(f"Missing DISCORD_CHANNEL_ID={BASEBALL_CHANNEL_ID}")
     if "AGY_EXTRA_DIRS=/baseball" not in compose_yaml:
@@ -199,17 +261,12 @@ def validate_ivy_compose_yaml(compose_yaml: str, *, mode: str = "unified") -> di
         errors.append("Missing AGENT_ROLE=ivy")
 
     if mode == "unified":
-        if ":/app/bridge.py" not in compose_yaml:
-            errors.append("Missing shared /app/bridge.py mount")
-        if ":/app/entrypoint.sh" not in compose_yaml:
-            errors.append("Missing shared /app/entrypoint.sh mount")
-        has_shared_modules = (
-            ":/opt/zero/workspace" in compose_yaml and ":/app/tools" in compose_yaml
-        )
-        if not has_shared_modules:
-            errors.append(
-                "Missing Zero shared bridge module mounts (/opt/zero/workspace and /app/tools)"
-            )
+        if "discord-agy-agent/app/" in compose_yaml:
+            errors.append("Legacy mount violation: references nonexistent discord-agy-agent/app/ path")
+        if "discord-agy-agent/bridge.py:/app/bridge.py:ro" not in compose_yaml:
+            errors.append("Missing shared Zero /app/bridge.py:ro mount")
+        if "UNIFIED_SHARED_BRIDGE=1" not in compose_yaml:
+            errors.append("Missing UNIFIED_SHARED_BRIDGE=1 environment configuration")
         pypath_match = re.search(r"PYTHONPATH=([^\s\n]+)", compose_yaml)
         if not pypath_match:
             errors.append("Missing PYTHONPATH environment configuration for shared bridge modules")
@@ -221,12 +278,12 @@ def validate_ivy_compose_yaml(compose_yaml: str, *, mode: str = "unified") -> di
                     f"PYTHONPATH ({pypath_val}) must include both /opt/zero/workspace and /app"
                 )
     elif mode == "rollback":
-        if ":/app/entrypoint.sh" in compose_yaml:
-            errors.append("Rollback compose must not mount Zero's /app/entrypoint.sh")
-        if ":/opt/zero/workspace" in compose_yaml or ":/app/tools" in compose_yaml:
-            errors.append("Rollback compose must not mount Zero's shared workspace/tools")
-        if f"{CONTAINER_NAME}/workspace/bridge.py:/app/bridge.py" not in compose_yaml:
-            errors.append("Rollback compose must mount Ivy's standalone /workspace/bridge.py")
+        if f"{CONTAINER_NAME}/bridge.py:/app/bridge.py:rw" not in compose_yaml:
+            errors.append("Rollback compose must mount Ivy's standalone bridge.py at /app/bridge.py:rw")
+        if re.search(r"UNIFIED_SHARED_BRIDGE\s*=", compose_yaml):
+            errors.append("Rollback compose must not enable UNIFIED_SHARED_BRIDGE=1")
+    else:
+        errors.append(f"Unsupported validation mode: {mode}")
 
     return {
         "ok": len(errors) == 0,
@@ -240,6 +297,8 @@ def build_remote_staging_payload(
     baseball_dir: str | None = None,
     discord_bot_token: str | None = None,
     mount_git_credentials: bool = True,
+    scratch_dir: str | None = None,
+    db_password_expr: str = "${DB_PASSWORD:-mypassword}",
 ) -> dict[str, str]:
     """Build staged configuration files inside `$NAS_HOST_2_DOCKER_ROOT/discord-ivy-agent/`."""
     d_root = _resolve_docker_root(docker_root)
@@ -248,20 +307,27 @@ def build_remote_staging_payload(
         docker_root=d_root,
         baseball_dir=baseball_dir,
         mount_git_credentials=mount_git_credentials,
+        scratch_dir=scratch_dir,
+        db_password_expr=db_password_expr,
     )
     rollback_yml = render_ivy_rollback_compose_yaml(
         docker_root=d_root,
         baseball_dir=baseball_dir,
         mount_git_credentials=mount_git_credentials,
+        scratch_dir=scratch_dir,
+        db_password_expr=db_password_expr,
     )
 
     env_lines = [
         "AGENT_ROLE=ivy",
         "AGENT_NAME=Ivy",
+        "UNIFIED_SHARED_BRIDGE=1",
         f"DISCORD_CHANNEL_ID={BASEBALL_CHANNEL_ID}",
         f"DISCORD_IVY_USER_ID={IVY_USER_ID}",
         "AGY_EXTRA_DIRS=/baseball",
         "AGY_PRINT_TIMEOUT=60m",
+        "AGY_MODEL=gemini-4-neon-high",
+        "BASEBALL_DIR=/baseball",
         "DISABLE_ZERO_SIDECARS=1",
         "GIT_TERMINAL_PROMPT=0",
         "PYTHONPATH=/opt/zero/workspace:/app:/workspace",
@@ -305,6 +371,10 @@ def _build_rollback_plan(ivy_dir: str) -> list[str]:
             "cp -f docker-compose.yml.pre-unification.bak docker-compose.yml; "
             "else cp -f docker-compose.rollback.yml docker-compose.yml; fi"
         ),
+        (
+            "if [ -f entrypoint.sh.pre-unification.bak ]; then "
+            "cp -f entrypoint.sh.pre-unification.bak entrypoint.sh; fi"
+        ),
         f"sudo /usr/local/bin/docker compose -f {shlex.quote(ivy_dir)}/docker-compose.yml up -d --force-recreate",
     ]
 
@@ -318,6 +388,8 @@ def provision_ivy_on_host2(
     docker_root: str | None = None,
     baseball_dir: str | None = None,
     mount_git_credentials: bool = True,
+    scratch_dir: str | None = None,
+    db_password_expr: str = "${DB_PASSWORD:-mypassword}",
 ) -> dict:
     """Render, validate, and optionally apply Host 2 cutover or rollback for `discord-ivy-agent`.
 
@@ -332,6 +404,8 @@ def provision_ivy_on_host2(
             docker_root=d_root,
             baseball_dir=baseball_dir,
             mount_git_credentials=mount_git_credentials,
+            scratch_dir=scratch_dir,
+            db_password_expr=db_password_expr,
         )
         validation = validate_ivy_compose_yaml(rollback_yml, mode="rollback")
         rollback_plan = _build_rollback_plan(ivy_dir)
@@ -363,7 +437,7 @@ def provision_ivy_on_host2(
 
         encoded = base64.b64encode(rollback_yml.encode("utf-8")).decode("ascii")
         remote_py = (
-            "import base64, pathlib, shutil\n"
+            "import base64, pathlib, re, shutil\n"
             f"ivy_dir = pathlib.Path({ivy_dir!r})\n"
             "ivy_dir.mkdir(parents=True, exist_ok=True)\n"
             "bak = ivy_dir / 'docker-compose.yml.pre-unification.bak'\n"
@@ -372,10 +446,26 @@ def provision_ivy_on_host2(
             "    shutil.copy2(bak, compose_p)\n"
             "    print('ROLLBACK_RESTORED_BACKUP')\n"
             "else:\n"
-            f"    compose_p.write_text(base64.b64decode({encoded!r}).decode('utf-8'), encoding='utf-8')\n"
+            "    preserved_db_pw = None\n"
+            "    if compose_p.exists():\n"
+            "        txt = compose_p.read_text(encoding='utf-8')\n"
+            "        m = re.search(r'(?m)^\\s*-\\s*DB_PASSWORD=([^\\r\\n]+)', txt) or re.search(r'(?m)^\\s*DB_PASSWORD:\\s*([^\\r\\n]+)', txt)\n"
+            "        if m:\n"
+            "            val = m.group(1).strip()\n"
+            "            if val and not val.startswith('${'):\n"
+            "                preserved_db_pw = val\n"
+            f"    rb_txt = base64.b64decode({encoded!r}).decode('utf-8')\n"
+            "    if preserved_db_pw is not None:\n"
+            "        rb_txt = re.sub(r'(?m)^(\\s*-\\s*DB_PASSWORD=)[^\\r\\n]*', lambda m, pw=preserved_db_pw: m.group(1) + pw, rb_txt)\n"
+            "    compose_p.write_text(rb_txt, encoding='utf-8')\n"
             "    print('ROLLBACK_WROTE_STANDALONE')\n"
+            "ep_bak = ivy_dir / 'entrypoint.sh.pre-unification.bak'\n"
+            "ep_p = ivy_dir / 'entrypoint.sh'\n"
+            "if ep_bak.exists():\n"
+            "    shutil.copy2(ep_bak, ep_p)\n"
+            "    print('ROLLBACK_RESTORED_ENTRYPOINT')\n"
         )
-        remote_cmd = f"python3 -c {json.dumps(remote_py)}"
+        remote_cmd = f"python3 -c {shlex.quote(remote_py)}"
         if start_container:
             remote_cmd += (
                 f" && cd {shlex.quote(ivy_dir)} && "
@@ -407,6 +497,8 @@ def provision_ivy_on_host2(
         baseball_dir=baseball_dir,
         discord_bot_token=token,
         mount_git_credentials=mount_git_credentials,
+        scratch_dir=scratch_dir,
+        db_password_expr=db_password_expr,
     )
     compose_yml = files[f"{ivy_dir}/docker-compose.yml"]
     validation = validate_ivy_compose_yaml(compose_yml, mode="unified")
@@ -443,7 +535,7 @@ def provision_ivy_on_host2(
     payload_b64 = base64.b64encode(json.dumps(encoded_files).encode("utf-8")).decode("ascii")
 
     remote_py = (
-        "import base64, json, pathlib, shutil\n"
+        "import base64, json, os, pathlib, re, shutil, stat\n"
         f"zero_dir = pathlib.Path({d_root!r}) / 'discord-agy-agent'\n"
         f"ivy_dir = pathlib.Path({ivy_dir!r})\n"
         "ivy_dir.mkdir(parents=True, exist_ok=True)\n"
@@ -451,30 +543,58 @@ def provision_ivy_on_host2(
         "bak_p = ivy_dir / 'docker-compose.yml.pre-unification.bak'\n"
         "if compose_p.exists() and not bak_p.exists():\n"
         "    shutil.copy2(compose_p, bak_p)\n"
+        "preserved_db_pw = None\n"
+        "for src_p in (compose_p, bak_p):\n"
+        "    if src_p.exists():\n"
+        "        txt = src_p.read_text(encoding='utf-8')\n"
+        "        m = re.search(r'(?m)^\\s*-\\s*DB_PASSWORD=([^\\r\\n]+)', txt) or re.search(r'(?m)^\\s*DB_PASSWORD:\\s*([^\\r\\n]+)', txt)\n"
+        "        if m:\n"
+        "            val = m.group(1).strip()\n"
+        "            if val and not val.startswith('${'):\n"
+        "                preserved_db_pw = val\n"
+        "                break\n"
         f"data = json.loads(base64.b64decode({payload_b64!r}).decode('utf-8'))\n"
         "for fpath, b64_txt in data.items():\n"
         "    p = pathlib.Path(fpath)\n"
         "    p.parent.mkdir(parents=True, exist_ok=True)\n"
-        "    p.write_text(base64.b64decode(b64_txt).decode('utf-8'), encoding='utf-8')\n"
-        "ws_tools = zero_dir / 'workspace' / 'tools'\n"
-        "app_dir = zero_dir / 'app'\n"
-        "if ws_tools.exists() and app_dir.exists():\n"
-        "    for src in sorted(ws_tools.glob('bridge*.py')):\n"
-        "        dst = app_dir / src.name\n"
-        "        try:\n"
-        "            if dst.is_symlink() and not dst.exists():\n"
-        "                dst.unlink()\n"
-        "            if not dst.is_symlink():\n"
-        "                shutil.copy2(src, dst)\n"
-        "        except Exception:\n"
-        "            pass\n"
+        "    content = base64.b64decode(b64_txt).decode('utf-8')\n"
+        "    if preserved_db_pw is not None and p.name in ('docker-compose.yml', 'docker-compose.rollback.yml'):\n"
+        "        content = re.sub(\n"
+        "            r'(?m)^(\\s*-\\s*DB_PASSWORD=)[^\\r\\n]*',\n"
+        "            lambda m, pw=preserved_db_pw: m.group(1) + pw,\n"
+        "            content,\n"
+        "        )\n"
+        "    p.write_text(content, encoding='utf-8')\n"
+        "ws_bridge = zero_dir / 'workspace' / 'tools' / 'bridge.py'\n"
+        "dst_bridge = zero_dir / 'bridge.py'\n"
+        "if ws_bridge.exists():\n"
+        "    try:\n"
+        "        if dst_bridge.is_symlink() and not dst_bridge.exists():\n"
+        "            dst_bridge.unlink()\n"
+        "        if not dst_bridge.is_symlink():\n"
+        "            shutil.copy2(ws_bridge, dst_bridge)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "ep_p = ivy_dir / 'entrypoint.sh'\n"
+        "ep_bak = ivy_dir / 'entrypoint.sh.pre-unification.bak'\n"
+        "if ep_p.exists():\n"
+        "    if not ep_bak.exists():\n"
+        "        shutil.copy2(ep_p, ep_bak)\n"
+        "    ep_txt = ep_p.read_text(encoding='utf-8')\n"
+        "    if 'UNIFIED_SHARED_BRIDGE' not in ep_txt:\n"
+        "        old_cond = 'if [ -f /workspace/bridge.py ] && [ -f /app/bridge.py ]; then'\n"
+        '        new_cond = \'if [ -z "${UNIFIED_SHARED_BRIDGE:-}" ] && [ -f /workspace/bridge.py ] && [ -f /app/bridge.py ]; then\'\n'
+        "        if old_cond in ep_txt:\n"
+        "            ep_mode = stat.S_IMODE(ep_p.stat().st_mode)\n"
+        "            ep_p.write_text(ep_txt.replace(old_cond, new_cond, 1), encoding='utf-8')\n"
+        "            os.chmod(ep_p, ep_mode)\n"
         "env_p = ivy_dir / '.env'\n"
         "def_p = ivy_dir / '.env.defaults'\n"
         "if not env_p.exists() and def_p.exists():\n"
         "    env_p.write_text(def_p.read_text(encoding='utf-8'), encoding='utf-8')\n"
         "print('STAGED_OK')\n"
     )
-    remote_cmd = f"python3 -c {json.dumps(remote_py)}"
+    remote_cmd = f"python3 -c {shlex.quote(remote_py)}"
     if start_container:
         remote_cmd += (
             f" && cd {shlex.quote(ivy_dir)} && "
@@ -536,6 +656,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Override Host 2 baseball directory mount path.",
     )
+    parser.add_argument(
+        "--scratch-dir",
+        default=None,
+        help="Override Host 2 Ivy scratch directory mount path.",
+    )
     args = parser.parse_args(argv)
 
     dry_run = True if args.dry_run else (not args.apply)
@@ -546,6 +671,7 @@ def main(argv: list[str] | None = None) -> int:
         start_container=args.start,
         docker_root=args.docker_root,
         baseball_dir=args.baseball_dir,
+        scratch_dir=args.scratch_dir,
     )
     print(json.dumps(result, indent=2))
     return 0 if result.get("ok") else 1
