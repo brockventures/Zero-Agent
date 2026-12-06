@@ -1849,3 +1849,216 @@ def test_post_or_update_build_widget_renders_spec_author_avatar(isolated_env, mo
     header = posted_payloads[0]["components"][0]["components"][0]
     assert header["type"] == 9
     assert header["accessory"]["media"]["url"] == "https://cdn.discordapp.com/avatars/test/ivy.png?size=128"
+
+
+def test_brief_proposal_expires_at_event_start_timestamp(isolated_env, monkeypatch):
+    """brief_proposal cards cap expires_at at event start and expire once event start passes."""
+    from datetime import datetime, timezone
+
+    db_path = isolated_env["db_path"]
+    base_now = 1800000000.0
+    monkeypatch.setattr(forge_mod.time, "time", lambda: base_now)
+
+    # 1. ISO-8601 with timezone, 2 hours from now (< 72h TTL) -> capped at event start
+    start_iso = datetime.fromtimestamp(base_now + 7200.0, tz=timezone.utc).isoformat()
+    res_iso = forge_mod.stage_decision(
+        category="brief",
+        title="Dentist Appointment",
+        summary="Schedule dentist appointment.",
+        handler_type="brief_proposal",
+        payload={"proposal_id": "prop-1", "action": "calendar.create", "args": {"summary": "Dentist", "start": start_iso}},
+        db_path=db_path,
+    )
+    assert abs(res_iso["expires_at"] - (base_now + 7200.0)) < 1.0
+
+    # 2. Numeric Unix epoch 10 days from now (> 72h TTL) -> capped by 72h TTL
+    res_far = forge_mod.stage_decision(
+        category="brief",
+        title="Far Future Event",
+        summary="Schedule next month.",
+        handler_type="brief_proposal",
+        payload={"proposal_id": "prop-2", "action": "calendar.create", "args": {"summary": "Next Month", "start": base_now + 864000.0}},
+        db_path=db_path,
+    )
+    assert abs(res_far["expires_at"] - (base_now + forge_mod.DEFAULT_DECISION_TTL_SECONDS)) < 1.0
+
+    # 3. Legacy row with 72h expires_at in DB whose naive PT event start has already passed -> expired by expire_stale_decisions & execute_decision
+    past_naive_pt = datetime.fromtimestamp(base_now - 600.0, tz=forge_mod.PT_TZ).strftime("%Y-%m-%dT%H:%M:%S")
+    with forge_mod.get_db_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO forge_decisions (
+                id, category, title, summary, handler_type, payload_json, channel_id, is_private, status, expires_at, created_at
+            ) VALUES (?, 'brief', 'Past Brief Event', 'Stale event.', 'brief_proposal', ?, ?, 1, 'pending', ?, ?)
+            """,
+            (
+                "dec-brief-past-1",
+                json.dumps({"proposal_id": "prop-past-1", "action": "calendar.create", "args": {"start": past_naive_pt}}),
+                forge_mod.ZERO_CHAT_CHANNEL_ID,
+                base_now + 200000.0,
+                base_now - 3600.0,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_decisions (
+                id, category, title, summary, handler_type, payload_json, channel_id, is_private, status, expires_at, created_at
+            ) VALUES (?, 'brief', 'Past Brief Event 2', 'Stale event 2.', 'brief_proposal', ?, ?, 1, 'pending', ?, ?)
+            """,
+            (
+                "dec-brief-past-2",
+                json.dumps({"proposal_id": "prop-past-2", "action": "calendar.create", "args": {"start": past_naive_pt}}),
+                forge_mod.ZERO_CHAT_CHANNEL_ID,
+                base_now + 200000.0,
+                base_now - 3600.0,
+            ),
+        )
+
+    exec_res = forge_mod.execute_decision("dec-brief-past-2", db_path=db_path)
+    assert exec_res["ok"] is False
+    assert "expired" in exec_res["error"].lower()
+
+    expired = forge_mod.expire_stale_decisions(db_path=db_path)
+    assert "dec-brief-past-1" in expired
+    assert res_iso["decision_id"] not in expired
+
+
+def test_decision_card_omits_edit_for_non_editable_handlers(isolated_env, monkeypatch):
+    """_post_decision_card_rest and expire_stale_decisions omit Edit for bridge_reload and forge_enqueue."""
+    db_path = isolated_env["db_path"]
+    monkeypatch.setattr(forge_mod, "_get_discord_token", lambda **kw: "fake-token")
+    monkeypatch.setattr(forge_mod, "_is_live_discord_blocked", lambda *a, **kw: False)
+
+    posted: list[dict] = []
+    patched: list[dict] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def __init__(self, msg_id: int):
+            self._msg_id = msg_id
+
+        def json(self):
+            return {"id": str(self._msg_id)}
+
+    def fake_post(url, **kwargs):
+        posted.append(kwargs["json"])
+        return _FakeResp(1000 + len(posted))
+
+    def fake_patch(url, **kwargs):
+        patched.append(kwargs["json"])
+        return _FakeResp(9999)
+
+    monkeypatch.setattr(forge_mod.requests, "post", fake_post)
+    monkeypatch.setattr(forge_mod.requests, "patch", fake_patch)
+
+    reload_res = forge_mod.stage_decision(
+        category="ops",
+        title="Reload Zero",
+        summary="Reload bridge.",
+        handler_type="bridge_reload",
+        payload={"target_agent": "zero"},
+        ttl_seconds=-10.0,
+        db_path=db_path,
+        post_to_discord=True,
+    )
+    enqueue_res = forge_mod.stage_decision(
+        category="forge",
+        title="Enqueue Build",
+        summary="Queue FORGE build.",
+        handler_type="forge_enqueue",
+        payload={"plan": {"title": "Test", "objective": "Obj", "repo": "/workspace", "tier": 2, "chunks": []}},
+        ttl_seconds=-10.0,
+        db_path=db_path,
+        post_to_discord=True,
+    )
+    shell_res = forge_mod.stage_decision(
+        category="ops",
+        title="Run Diagnostics",
+        summary="Run echo ok.",
+        handler_type="shell",
+        payload={"command": "echo ok"},
+        ttl_seconds=-10.0,
+        db_path=db_path,
+        post_to_discord=True,
+    )
+
+    assert len(posted) == 3
+    reload_labels = [c["label"] for c in posted[0]["components"][0]["components"]]
+    enqueue_labels = [c["label"] for c in posted[1]["components"][0]["components"]]
+    shell_labels = [c["label"] for c in posted[2]["components"][0]["components"]]
+    assert reload_labels == ["Approve", "Dismiss"]
+    assert enqueue_labels == ["Approve", "Dismiss"]
+    assert shell_labels == ["Approve", "Edit", "Dismiss"]
+
+    expired = forge_mod.expire_stale_decisions(db_path=db_path)
+    assert set(expired) >= {reload_res["decision_id"], enqueue_res["decision_id"], shell_res["decision_id"]}
+    assert len(patched) >= 3
+    for payload_json in patched:
+        row_comps = payload_json["components"][0]["components"]
+        assert all(c["disabled"] is True for c in row_comps)
+        labels = [c["label"] for c in row_comps]
+        if any(c["custom_id"].endswith(reload_res["decision_id"]) or c["custom_id"].endswith(enqueue_res["decision_id"]) for c in row_comps):
+            assert labels == ["Approve", "Dismiss"]
+        elif any(c["custom_id"].endswith(shell_res["decision_id"]) for c in row_comps):
+            assert labels == ["Approve", "Edit", "Dismiss"]
+
+
+def test_merge_verified_ref_into_default_branch_auto_rebases_on_concurrent_advance_and_aborts_on_conflict(tmp_path):
+    """_merge_verified_ref_into_default_branch recovers cleanly when main advances concurrently and aborts on real conflicts."""
+    import subprocess
+
+    def _git(cwd, *args):
+        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=True)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Forge Test")
+    _git(repo, "config", "user.email", "forge-test@example.com")
+    (repo / "base.txt").write_text("line1\nline2\n", encoding="utf-8")
+    (repo / "other.txt").write_text("init\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial commit")
+
+    # Worker branch creates non-conflicting commit on worker.txt
+    _git(repo, "checkout", "-b", "worker-ok")
+    (repo / "worker.txt").write_text("worker feature\n", encoding="utf-8")
+    _git(repo, "add", "worker.txt")
+    _git(repo, "commit", "-m", "worker feature")
+    worker_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    # Main advances concurrently on other.txt, and repo HEAD is on a separate branch 'side-branch'
+    # so naive cherry-pick would fail with "while repo HEAD is on side-branch"
+    _git(repo, "checkout", "main")
+    (repo / "other.txt").write_text("concurrent main advance\n", encoding="utf-8")
+    _git(repo, "add", "other.txt")
+    _git(repo, "commit", "-m", "concurrent advance on main")
+    _git(repo, "checkout", "-b", "side-branch")
+
+    res_ok = forge_mod._merge_verified_ref_into_default_branch(repo, "main", worker_sha, base_ref_label="worker-ok")
+    assert res_ok["ok"] is True
+    assert res_ok["sync_err"] == ""
+    _git(repo, "checkout", "main")
+    assert (repo / "worker.txt").read_text(encoding="utf-8") == "worker feature\n"
+    assert (repo / "other.txt").read_text(encoding="utf-8") == "concurrent main advance\n"
+
+    # Genuine content conflict on base.txt must abort cleanly without leaving CHERRY_PICK_HEAD or corrupting main
+    _git(repo, "checkout", "-b", "worker-conflict", "main")
+    (repo / "base.txt").write_text("worker conflicting edit\nline2\n", encoding="utf-8")
+    _git(repo, "add", "base.txt")
+    _git(repo, "commit", "-m", "conflicting worker change")
+    conflict_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    _git(repo, "checkout", "main")
+    (repo / "base.txt").write_text("main conflicting edit\nline2\n", encoding="utf-8")
+    _git(repo, "add", "base.txt")
+    _git(repo, "commit", "-m", "conflicting main change")
+    main_before_sha = _git(repo, "rev-parse", "main").stdout.strip()
+
+    res_conflict = forge_mod._merge_verified_ref_into_default_branch(repo, "main", conflict_sha, base_ref_label="worker-conflict")
+    assert res_conflict["ok"] is False
+    assert "conflicted" in res_conflict["sync_err"].lower()
+    assert not (repo / ".git" / "CHERRY_PICK_HEAD").exists()
+    assert _git(repo, "rev-parse", "main").stdout.strip() == main_before_sha
+    assert _git(repo, "status", "--porcelain").stdout.strip() == ""

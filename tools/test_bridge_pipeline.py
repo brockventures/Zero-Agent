@@ -1509,6 +1509,102 @@ class TestHomeUnseenDeltaIntegration(unittest.IsolatedAsyncioTestCase):
         # Must advance to sent message ID (3002), never treat channel_target.id (home_cid) as a msg_id
         self.assertEqual(ch.get_channel_watermark(home_cid), 3002)
 
+    async def test_deliver_home_suppresses_reload_choices_when_pending_reload_decision_card_exists(self):
+        """Verify pending bridge_reload Decision Card for active agent suppresses reload choice buttons while leaving other agents unaffected."""
+        import json
+        import shutil
+        import sqlite3
+        import tempfile
+        import tools.bridge_pipeline as bp
+
+        tmp_dir = Path(tempfile.mkdtemp())
+        db_path = tmp_dir / "forge.db"
+        try:
+            with sqlite3.connect(str(db_path)) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE forge_decisions (
+                        id TEXT PRIMARY KEY,
+                        handler_type TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        channel_id INTEGER NOT NULL,
+                        status TEXT NOT NULL,
+                        expires_at REAL NOT NULL
+                    )
+                    """
+                )
+                # First: card belonging to another agent ('ivy') must NOT suppress Zero's reload choices
+                conn.execute(
+                    "INSERT INTO forge_decisions (id, handler_type, payload_json, channel_id, status, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    ("dec-ivy", "bridge_reload", json.dumps({"target_agent": "ivy"}), 1548196929308065893, "pending", time.time() + 3600),
+                )
+
+            status_msg = AsyncMock()
+            reply_target = AsyncMock()
+            mock_view_cls = MagicMock()
+            mock_btn_fn = MagicMock()
+
+            with patch.object(bp, "DATA_DIR", tmp_dir), \
+                 patch("tools.bridge_pipeline.get_active_agent_role", return_value="zero"):
+                await deliver_turn_output(
+                    output_text="Ivy card active. [CHOICES: Reload Bridge In-Place]",
+                    status_msg=status_msg,
+                    reply_target=reply_target,
+                    mode="home",
+                    channel_id=1542081375287640084,
+                    conv_id="conv-reload-other",
+                    turn_start_time=time.time(),
+                    button_choice_fn=mock_btn_fn,
+                    quick_choice_view_cls=mock_view_cls,
+                )
+            mock_view_cls.assert_called_once_with(["Reload Bridge In-Place"], mock_btn_fn)
+
+            # Now insert pending bridge_reload card for 'zero' -> must suppress reload choices & strip tag
+            with sqlite3.connect(str(db_path)) as conn:
+                conn.execute(
+                    "INSERT INTO forge_decisions (id, handler_type, payload_json, channel_id, status, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    ("dec-zero", "bridge_reload", json.dumps({"target_agent": "zero"}), 1542081375287640084, "pending", time.time() + 3600),
+                )
+
+            status_msg2 = AsyncMock()
+            mock_view_cls2 = MagicMock()
+            with patch.object(bp, "DATA_DIR", tmp_dir), \
+                 patch("tools.bridge_pipeline.get_active_agent_role", return_value="zero"):
+                await deliver_turn_output(
+                    output_text="Zero card active. [CHOICES: Reload Bridge In-Place | reload now]",
+                    status_msg=status_msg2,
+                    reply_target=reply_target,
+                    mode="home",
+                    channel_id=1542081375287640084,
+                    conv_id="conv-reload-self",
+                    turn_start_time=time.time(),
+                    button_choice_fn=mock_btn_fn,
+                    quick_choice_view_cls=mock_view_cls2,
+                )
+            call_kwargs2 = status_msg2.edit.call_args[1]
+            self.assertIn("Zero card active.", call_kwargs2["content"])
+            self.assertNotIn("[CHOICES:", call_kwargs2["content"])
+            self.assertIsNone(call_kwargs2.get("view"))
+            mock_view_cls2.assert_not_called()
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_resumed_external_prompt_references_90s_tier1_limit(self):
+        """Verify resumed external prompt uses <90s Tier 1 inline window rather than stale <45s."""
+        with patch("tools.channel_history.format_channel_context", return_value=""), \
+             patch("tools.bridge_pipeline.get_channel_session_id", return_value="conv-ext-90s"), \
+             patch("tools.bridge_state.get_reset_session_keys", return_value=set()), \
+             patch("tools.bridge_stream.get_latest_transcript_step_index", return_value=2):
+            prompt = prepare_turn_prompt(
+                prompt="Check status",
+                mode="external",
+                channel_id=1534452820995080192,
+                sess_key="1534452820995080192",
+                author_name="Mike",
+            )
+        self.assertIn("(<90s)", prompt)
+        self.assertNotIn("(<45s)", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

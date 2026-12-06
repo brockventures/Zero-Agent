@@ -49,7 +49,109 @@ class TestBridgeCommands(unittest.IsolatedAsyncioTestCase):
         # Max 5 buttons
         self.assertEqual(len(view.children), 5)
         self.assertEqual(view.children[0].label, "Option A")
-        self.assertEqual(view.children[0].custom_id, "choice:Option A")
+        self.assertEqual(view.children[0].custom_id, "choice:0:Option A")
+
+        # Options sharing identical 75-char prefix must produce distinct custom_ids
+        shared_prefix = "Continue Sprint: Execute Long Phase With Identical Opening Prefix Segment "
+        colliding = [shared_prefix + "Alpha", shared_prefix + "Beta"]
+        view_colliding = QuickChoiceView(colliding)
+        self.assertEqual(len(view_colliding.children), 2)
+        self.assertNotEqual(view_colliding.children[0].custom_id, view_colliding.children[1].custom_id)
+        self.assertTrue(view_colliding.children[0].custom_id.startswith("choice:0:"))
+        self.assertTrue(view_colliding.children[1].custom_id.startswith("choice:1:"))
+
+    def test_parse_choice_custom_id_supports_indexed_legacy_and_time_strings(self):
+        from tools.bridge_commands import parse_choice_custom_id
+
+        self.assertEqual(parse_choice_custom_id("choice:0:Option A"), "Option A")
+        self.assertEqual(parse_choice_custom_id("0:Option A"), "Option A")
+        self.assertEqual(parse_choice_custom_id("choice:Option A"), "Option A")
+        self.assertEqual(parse_choice_custom_id("Option A"), "Option A")
+        self.assertEqual(parse_choice_custom_id("choice:0:2:30 PM"), "2:30 PM")
+        self.assertEqual(parse_choice_custom_id("choice:2:30 PM"), "2:30 PM")
+
+    async def test_handle_button_choice_ignores_expired_destructive_or_restart_buttons(self):
+        from datetime import datetime, timedelta, timezone
+
+        old_ts = datetime.now(timezone.utc) - timedelta(hours=73)
+        recent_ts = datetime.now(timezone.utc) - timedelta(hours=2)
+
+        # 1. Expired restart/reload choice (>72h) is ignored with ephemeral notice
+        turn_queue = asyncio.Queue()
+        expired_reload = MagicMock()
+        expired_reload.id = 99887770
+        expired_reload.user.id = OWNER_USER_ID
+        expired_reload.data = {"custom_id": "choice:0:Reload Bridge In-Place"}
+        expired_reload.channel_id = TARGET_CHANNEL_ID
+        expired_reload.channel.id = TARGET_CHANNEL_ID
+        expired_reload.channel.send = AsyncMock()
+        expired_reload.message.created_at = old_ts
+        expired_reload.message.components = []
+        expired_reload.response = MagicMock()
+        expired_reload.response.is_done = MagicMock(return_value=True)
+        expired_reload.followup = MagicMock()
+        expired_reload.followup.send = AsyncMock()
+        reload_mock = AsyncMock()
+
+        await handle_button_choice("0:Reload Bridge In-Place", expired_reload, turn_queue, reload_fn=reload_mock)
+        reload_mock.assert_not_awaited()
+        expired_reload.channel.send.assert_not_awaited()
+        expired_reload.followup.send.assert_awaited_once()
+        self.assertTrue(expired_reload.followup.send.call_args[1].get("ephemeral"))
+        self.assertIn("72 hours", expired_reload.followup.send.call_args[0][0])
+
+        # 2. Naive UTC timestamp older than 72h with destructive label is also caught safely
+        expired_delete = MagicMock()
+        expired_delete.id = 99887771
+        expired_delete.user.id = OWNER_USER_ID
+        expired_delete.data = {"custom_id": "choice:1:Delete stale files"}
+        expired_delete.channel_id = TARGET_CHANNEL_ID
+        expired_delete.channel.id = TARGET_CHANNEL_ID
+        expired_delete.channel.send = AsyncMock()
+        expired_delete.message.created_at = old_ts.replace(tzinfo=None)
+        expired_delete.message.components = []
+        expired_delete.response = MagicMock()
+        expired_delete.response.is_done = MagicMock(return_value=False)
+        expired_delete.response.send_message = AsyncMock()
+
+        await handle_button_choice("1:Delete stale files", expired_delete, turn_queue)
+        self.assertTrue(turn_queue.empty())
+        expired_delete.response.send_message.assert_awaited_once()
+        self.assertTrue(expired_delete.response.send_message.call_args[1].get("ephemeral"))
+
+        # 3. Non-destructive choice older than 72h still dispatches normally
+        old_normal = MagicMock()
+        old_normal.id = 99887772
+        old_normal.user.id = OWNER_USER_ID
+        old_normal.data = {"custom_id": "choice:0:Continue Analysis"}
+        old_normal.channel_id = TARGET_CHANNEL_ID
+        old_normal.channel.id = TARGET_CHANNEL_ID
+        old_normal.channel.category_id = None
+        old_normal.channel.parent_id = None
+        old_normal.channel.parent = None
+        old_normal.channel.typing = AsyncMock()
+        old_normal.channel.send = AsyncMock()
+        old_normal.message.created_at = old_ts
+        old_normal.message.components = []
+
+        await handle_button_choice("0:Continue Analysis", old_normal, turn_queue)
+        self.assertFalse(turn_queue.empty())
+        queued = await turn_queue.get()
+        self.assertEqual(queued["prompt"], "Continue Analysis")
+
+        # 4. Recent (<72h) reload choice still executes reload normally
+        recent_reload = MagicMock()
+        recent_reload.id = 99887773
+        recent_reload.user.id = OWNER_USER_ID
+        recent_reload.data = {"custom_id": "choice:0:Reload Bridge In-Place"}
+        recent_reload.channel_id = TARGET_CHANNEL_ID
+        recent_reload.channel.id = TARGET_CHANNEL_ID
+        recent_reload.channel.send = AsyncMock()
+        recent_reload.message.created_at = recent_ts
+        recent_reload.message.components = []
+
+        await handle_button_choice("0:Reload Bridge In-Place", recent_reload, turn_queue, reload_fn=reload_mock)
+        reload_mock.assert_awaited_once()
 
     async def test_handle_button_choice_normal(self):
         turn_queue = asyncio.Queue()
@@ -371,15 +473,20 @@ class TestBridgeCommands(unittest.IsolatedAsyncioTestCase):
             msg.reply.assert_awaited_once_with("🛑 Agora trading halted.")
 
     async def test_execute_container_restart_dispatches_with_resolved_nas(self):
+        import os
         from tools.bridge_commands import execute_container_restart
 
         mock_channel = MagicMock()
         mock_channel.send = AsyncMock()
 
-        with patch("tools.nas_docker_mcp._resolve_nas_config", return_value=("mock-host-1", "mock-host-2", "2222")), \
+        with patch.dict(os.environ, {}, clear=False), \
+             patch("tools.bridge_commands.is_vulcan_agent", return_value=False), \
+             patch("tools.bridge_commands.is_ivy_agent", return_value=False), \
+             patch("tools.nas_docker_mcp._resolve_nas_config", return_value=("mock-host-1", "mock-host-2", "2222")), \
              patch("tools.bridge_git_sync.sync_git_on_reload", return_value={"synced": True, "clean": True, "sha": "mocksha", "files": [], "message": "Clean", "error": None}), \
              patch("subprocess.run") as mock_run, \
              patch("tools.bridge_commands.record_restart_intent") as mock_record:
+            os.environ.pop("AGENT_NAME", None)
             await execute_container_restart(mock_channel, initiator="Ryan", reason="Unit test restart")
 
             mock_record.assert_called_once_with("Unit test restart", initiator="Ryan")
@@ -762,6 +869,7 @@ class TestBridgeCommands(unittest.IsolatedAsyncioTestCase):
             with patch.object(bc, "DATA_DIR", tmp_dir), \
                  patch.object(bs, "DATA_DIR", tmp_dir), \
                  patch.object(bridge_mod, "DATA_DIR", tmp_dir), \
+                 patch("tools.forge._get_current_agent_key", return_value="zero"), \
                  patch("discord.ui.View.from_message", return_value=fake_view), \
                  patch("tools.forge.execute_decision", side_effect=fake_execute_decision), \
                  patch("tools.bridge._execute_reload", new_callable=AsyncMock) as mock_exec_reload:

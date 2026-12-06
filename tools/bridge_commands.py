@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -501,6 +502,96 @@ ON_DEMAND_TRIGGERS: dict[str, str] = {
 }
 
 
+CHOICE_BUTTON_EXPIRY_SECONDS = 72 * 3600
+
+
+def parse_choice_custom_id(raw_value: str) -> str:
+    """Extract choice label from 'choice:<idx>:<label>', '<idx>:<label>', or legacy 'choice:<label>'."""
+    text = str(raw_value or "").strip().removeprefix("choice:")
+    m = re.match(r"^([0-9]+):(.+)$", text)
+    if m:
+        idx_str, rest = m.group(1), m.group(2)
+        if not (
+            int(idx_str) > 9
+            or re.match(r"^[0-5]\d(?:\s*(?:am|pm)\b|$)", rest.strip(), re.IGNORECASE)
+        ):
+            return rest.strip()
+    return text
+
+
+def _resolve_choice_text(choice_text: str, interaction: discord.Interaction) -> str:
+    """Resolve the full choice label from message components when available, falling back to custom_id parsing."""
+    parsed = parse_choice_custom_id(choice_text)
+    data = getattr(interaction, "data", None)
+    cid = data.get("custom_id", "") if isinstance(data, dict) else ""
+    msg = getattr(interaction, "message", None)
+    components = getattr(msg, "components", None)
+    if cid and isinstance(components, (list, tuple)):
+        for row in components:
+            children = getattr(row, "children", None)
+            if not isinstance(children, (list, tuple)):
+                continue
+            for item in children:
+                if getattr(item, "custom_id", None) == cid:
+                    lbl = getattr(item, "label", None)
+                    if isinstance(lbl, str) and lbl.strip():
+                        return lbl.strip()
+    return parsed
+
+
+def is_destructive_or_restart_choice(choice_text: str) -> bool:
+    """Return True for restart, reload, session-reset, or destructive action choice labels."""
+    lower = (choice_text or "").strip().lower()
+    if not lower:
+        return False
+    if is_container_restart_intent(choice_text) or is_reload_intent(choice_text):
+        return True
+    if any(k in lower for k in ("reset session", "restart session", "fresh session", "new session")):
+        return True
+    return any(
+        kw in lower
+        for kw in ("delete", "wipe", "purge", "drop", "destroy", "force push", "kill ", "terminate", "revert")
+    )
+
+
+def is_choice_interaction_expired(
+    interaction: discord.Interaction,
+    max_age_seconds: float = CHOICE_BUTTON_EXPIRY_SECONDS,
+    now: Optional[datetime] = None,
+) -> bool:
+    """Return True if the interaction's source message was created more than max_age_seconds ago (UTC-safe)."""
+    msg = getattr(interaction, "message", None)
+    created_at = getattr(msg, "created_at", None)
+    if not isinstance(created_at, datetime):
+        return False
+    created_utc = (
+        created_at.replace(tzinfo=UTC)
+        if created_at.tzinfo is None
+        else created_at.astimezone(UTC)
+    )
+    now_dt = now if isinstance(now, datetime) else datetime.now(UTC)
+    now_utc = (
+        now_dt.replace(tzinfo=UTC)
+        if now_dt.tzinfo is None
+        else now_dt.astimezone(UTC)
+    )
+    return (now_utc - created_utc).total_seconds() > float(max_age_seconds)
+
+
+async def _send_ephemeral_notice(interaction: discord.Interaction, message: str, context: str = "button") -> None:
+    """Send an ephemeral notice via response.send_message or followup.send safely."""
+    try:
+        is_done = interaction.response.is_done()
+        if asyncio.iscoroutine(is_done):
+            is_done = await is_done
+        if is_done is True:
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+    except Exception as err:
+        print(f"[BridgeCommands] Warning sending ephemeral {context} notice: {err}")
+
+
 class ChoiceButton(discord.ui.Button):
     def __init__(self, label: str, custom_id: str):
         super().__init__(label=label, style=discord.ButtonStyle.primary, custom_id=custom_id)
@@ -513,11 +604,11 @@ class ChoiceButton(discord.ui.Button):
 class QuickChoiceView(discord.ui.View):
     def __init__(self, options: list[str], callback_fn=None, timeout: Optional[float] = None):
         super().__init__(timeout=timeout)
-        for opt in options[:5]:
+        for idx, opt in enumerate(options[:5]):
             clean_label = opt.strip()
             if clean_label:
                 btn_label = (clean_label[:77] + "...") if len(clean_label) > 80 else clean_label
-                self.add_item(ChoiceButton(label=btn_label, custom_id=f"choice:{btn_label}"))
+                self.add_item(ChoiceButton(label=btn_label, custom_id=f"choice:{idx}:{btn_label[:70]}"))
 
 
 def _agent_display_name() -> str:
@@ -785,22 +876,21 @@ async def handle_button_choice(
     """Handle interactive choice button click from user."""
     user = getattr(interaction, "user", None)
     if getattr(user, "id", None) != OWNER_USER_ID:
-        try:
-            is_done = interaction.response.is_done()
-            if asyncio.iscoroutine(is_done):
-                is_done = await is_done
-            if is_done is True:
-                await interaction.followup.send(
-                    "🔒 Unauthorized: interactive choice buttons are restricted to the bot owner.",
-                    ephemeral=True,
-                )
-            else:
-                await interaction.response.send_message(
-                    "🔒 Unauthorized: interactive choice buttons are restricted to the bot owner.",
-                    ephemeral=True,
-                )
-        except Exception as auth_err:
-            print(f"[BridgeCommands] Warning sending unauthorized button reply: {auth_err}")
+        await _send_ephemeral_notice(
+            interaction,
+            "🔒 Unauthorized: interactive choice buttons are restricted to the bot owner.",
+            context="unauthorized button",
+        )
+        return
+
+    choice_text = _resolve_choice_text(choice_text, interaction)
+
+    if is_destructive_or_restart_choice(choice_text) and is_choice_interaction_expired(interaction):
+        await _send_ephemeral_notice(
+            interaction,
+            "⏱️ This restart/destructive choice button is older than 72 hours and has expired. Please run the command or request a fresh action.",
+            context="expired choice button",
+        )
         return
 
     global PROCESSED_INTERACTIONS

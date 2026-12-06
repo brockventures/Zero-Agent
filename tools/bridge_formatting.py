@@ -1326,7 +1326,12 @@ def strip_unquoted_choices(text: str) -> str:
     return restore_code_spans(cleaned, spans, prefix="\x00CHOICES_SPAN_")
 
 
-def parse_interactive_choices(text: str, quick_choice_view_cls=None, button_choice_fn=None) -> tuple[str, any]:
+def parse_interactive_choices(
+    text: str,
+    quick_choice_view_cls=None,
+    button_choice_fn=None,
+    suppress_reload: bool = False,
+) -> tuple[str, any]:
     """Parse [CHOICES: opt1 | opt2] tag from text (ignoring code spans) and return (cleaned_text, choice_view)."""
     if not text:
         return text, None
@@ -1347,10 +1352,20 @@ def parse_interactive_choices(text: str, quick_choice_view_cls=None, button_choi
             parsed_choices = choices
             valid_match = m
 
-    if valid_match and parsed_choices and quick_choice_view_cls:
-        clean_text = strip_unquoted_choices(text)
-        view = quick_choice_view_cls(parsed_choices, callback_fn=button_choice_fn)
-        return clean_text, view
+    if valid_match and parsed_choices:
+        if suppress_reload:
+            try:
+                from tools.bridge_state import is_reload_intent
+            except ImportError:
+                from bridge_state import is_reload_intent
+            parsed_choices = [c for c in parsed_choices if not is_reload_intent(c)]
+
+        if quick_choice_view_cls:
+            clean_text = strip_unquoted_choices(text)
+            if not parsed_choices:
+                return clean_text, None
+            view = quick_choice_view_cls(parsed_choices, button_choice_fn)
+            return clean_text, view
     return text, None
 
 

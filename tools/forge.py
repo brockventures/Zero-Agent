@@ -11147,6 +11147,244 @@ def _propagate_build_branches(
     return propagated
 
 
+def _rebase_ref_onto_target_in_temp_worktree(
+    repo_dir: Path | str,
+    candidate_ref: str,
+    target_branch: str,
+) -> tuple[bool, str, str]:
+    """Rebase `candidate_ref` onto `target_branch` inside an isolated temporary worktree."""
+    rp = Path(repo_dir).resolve()
+    tmp_parent = Path(tempfile.mkdtemp(prefix="forge-merge-rebase-"))
+    tmp_wt = tmp_parent / "wt"
+    try:
+        wt_add = subprocess.run(
+            ["git", "worktree", "add", "--detach", str(tmp_wt), candidate_ref],
+            cwd=str(rp),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if wt_add.returncode != 0:
+            err = f"{wt_add.stdout}\n{wt_add.stderr}".strip()
+            return False, candidate_ref, err
+        rb_proc = subprocess.run(
+            ["git", "rebase", target_branch],
+            cwd=str(tmp_wt),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if rb_proc.returncode != 0:
+            try:
+                subprocess.run(["git", "rebase", "--abort"], cwd=str(tmp_wt), capture_output=True, timeout=10)
+            except Exception:
+                pass
+            err = f"{rb_proc.stdout}\n{rb_proc.stderr}".strip()
+            return False, candidate_ref, err
+        sha_proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(tmp_wt),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if sha_proc.returncode == 0 and sha_proc.stdout.strip():
+            return True, sha_proc.stdout.strip(), ""
+        return False, candidate_ref, "git rev-parse HEAD failed after rebase"
+    except Exception as exc:
+        try:
+            subprocess.run(["git", "rebase", "--abort"], cwd=str(tmp_wt), capture_output=True, timeout=10)
+        except Exception:
+            pass
+        return False, candidate_ref, str(exc)
+    finally:
+        _unlock_and_remove_chunk_worktree(rp, tmp_wt)
+        shutil.rmtree(tmp_parent, ignore_errors=True)
+
+
+def _merge_verified_ref_into_default_branch(
+    repo_dir: Path | str,
+    default_branch: str,
+    candidate_ref: str,
+    base_ref_label: str = "",
+    max_attempts: int = 2,
+    error_prefix: str = "",
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> dict[str, Any]:
+    """Merge or cherry-pick a verified commit ref into `default_branch` with bounded rebase retry on concurrent advance."""
+    rp = Path(repo_dir).resolve()
+    cur_candidate = str(candidate_ref).strip()
+    label = base_ref_label or cur_candidate
+    attempts = max(1, int(max_attempts))
+    sync_err = ""
+    ro_merge_err = ""
+    final_ref = cur_candidate
+
+    for attempt_idx in range(attempts):
+        subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(rp), capture_output=True, timeout=10)
+        _prepare_clean_repo_and_sync_base(rp, default_branch, before_merge=True)
+        sync_err = ""
+        ro_merge_err = ""
+
+        try:
+            already_in_main = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", cur_candidate, default_branch],
+                cwd=str(rp),
+                capture_output=True,
+                timeout=10,
+            )
+            if already_in_main.returncode == 0:
+                head_main = subprocess.run(
+                    ["git", "rev-parse", default_branch],
+                    cwd=str(rp),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                resolved_main = head_main.stdout.strip() if head_main.returncode == 0 and head_main.stdout.strip() else cur_candidate
+                return {"ok": True, "final_ref": resolved_main, "sync_err": "", "ro_merge_err": ""}
+
+            cur_b = subprocess.run(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                cwd=str(rp),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout.strip()
+            anc_main = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", default_branch, cur_candidate],
+                cwd=str(rp),
+                capture_output=True,
+                timeout=10,
+            )
+
+            if anc_main.returncode == 0:
+                if cur_b == default_branch:
+                    ff_proc = subprocess.run(
+                        ["git", "merge", "--ff-only", cur_candidate],
+                        cwd=str(rp),
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    if ff_proc.returncode == 0:
+                        return {"ok": True, "final_ref": cur_candidate, "sync_err": "", "ro_merge_err": ""}
+                    ff_err = f"{ff_proc.stdout}\n{ff_proc.stderr}".strip()
+                    if _is_readonly_fs_git_error(ff_err):
+                        ro_merge_err = f"{error_prefix}git merge --ff-only {cur_candidate} failed:\n{ff_err[-1400:]}"
+                        break
+                    cp_proc = subprocess.run(
+                        ["git", "cherry-pick", f"{default_branch}..{cur_candidate}"],
+                        cwd=str(rp),
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    if cp_proc.returncode == 0:
+                        new_head = subprocess.run(
+                            ["git", "rev-parse", "HEAD"],
+                            cwd=str(rp),
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                        if new_head.returncode == 0 and new_head.stdout.strip():
+                            final_ref = new_head.stdout.strip()
+                        return {"ok": True, "final_ref": final_ref, "sync_err": "", "ro_merge_err": ""}
+                    subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(rp), capture_output=True, timeout=10)
+                    cp_err = f"{cp_proc.stdout}\n{cp_proc.stderr}".strip()
+                    if _is_readonly_fs_git_error(cp_err):
+                        ro_merge_err = f"{error_prefix}git cherry-pick {default_branch}..{label} failed:\n{cp_err[-1400:]}"
+                        break
+                    sync_err = (
+                        f"{error_prefix}Git cherry-pick {default_branch}..{label} conflicted; "
+                        f"aborted cleanly without overwriting {default_branch}:\n{cp_err[-1400:]}"
+                    )
+                else:
+                    ff_fetch = subprocess.run(
+                        ["git", "fetch", ".", f"{cur_candidate}:refs/heads/{default_branch}"],
+                        cwd=str(rp),
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    if ff_fetch.returncode == 0:
+                        return {"ok": True, "final_ref": cur_candidate, "sync_err": "", "ro_merge_err": ""}
+                    ff_err = f"{ff_fetch.stdout}\n{ff_fetch.stderr}".strip()
+                    if _is_readonly_fs_git_error(ff_err):
+                        ro_merge_err = f"{error_prefix}git fetch fast-forward update of {default_branch} failed:\n{ff_err[-1400:]}"
+                        break
+                    sync_err = (
+                        f"{error_prefix}Git fast-forward update of {default_branch} failed; "
+                        f"aborted cleanly without overwriting {default_branch}:\n{ff_err[-1400:]}"
+                    )
+            else:
+                if cur_b == default_branch:
+                    cp_proc = subprocess.run(
+                        ["git", "cherry-pick", f"{default_branch}..{cur_candidate}"],
+                        cwd=str(rp),
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    if cp_proc.returncode == 0:
+                        new_head = subprocess.run(
+                            ["git", "rev-parse", "HEAD"],
+                            cwd=str(rp),
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                        if new_head.returncode == 0 and new_head.stdout.strip():
+                            final_ref = new_head.stdout.strip()
+                        return {"ok": True, "final_ref": final_ref, "sync_err": "", "ro_merge_err": ""}
+                    subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(rp), capture_output=True, timeout=10)
+                    cp_err = f"{cp_proc.stdout}\n{cp_proc.stderr}".strip()
+                    if _is_readonly_fs_git_error(cp_err):
+                        ro_merge_err = (
+                            f"{error_prefix}git cherry-pick {default_branch}..{label} onto diverged "
+                            f"{default_branch} failed:\n{cp_err[-1400:]}"
+                        )
+                        break
+                    sync_err = (
+                        f"{error_prefix}Git cherry-pick {default_branch}..{label} onto diverged {default_branch} conflicted; "
+                        f"aborted cleanly without overwriting {default_branch}:\n{cp_err[-1400:]}"
+                    )
+                else:
+                    sync_err = (
+                        f"{error_prefix}Cannot non-destructively cherry-pick diverged {label} into {default_branch} "
+                        f"while repo HEAD is on {cur_b}; aborted cleanly."
+                    )
+        except Exception as exc:
+            subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(rp), capture_output=True, timeout=10)
+            exc_err = f"{error_prefix}git merge/cherry-pick {label} failed/timed out: {exc}"
+            if _is_readonly_fs_git_error(exc_err):
+                ro_merge_err = exc_err
+                break
+            sync_err = exc_err
+
+        if attempt_idx + 1 < attempts:
+            if log_fn:
+                log_fn(
+                    f"Merge-back onto {default_branch} hit concurrent advance or divergence; "
+                    f"re-syncing {default_branch} and rebasing {label} before retry ({attempt_idx + 2}/{attempts})."
+                )
+            _prepare_clean_repo_and_sync_base(rp, default_branch, before_merge=True)
+            rb_ok, rebased_sha, rb_err = _rebase_ref_onto_target_in_temp_worktree(rp, cur_candidate, default_branch)
+            if not rb_ok:
+                if _is_readonly_fs_git_error(rb_err):
+                    ro_merge_err = f"{error_prefix}git rebase onto {default_branch} failed:\n{rb_err[-1400:]}"
+                elif rb_err:
+                    sync_err = (
+                        f"{error_prefix}Git cherry-pick/rebase {default_branch}..{label} conflicted; "
+                        f"aborted cleanly without overwriting {default_branch}:\n{rb_err[-1400:]}"
+                    )
+                break
+            cur_candidate = rebased_sha
+
+    return {"ok": False, "final_ref": final_ref, "sync_err": sync_err, "ro_merge_err": ro_merge_err}
+
+
 def _promote_and_push_other_build_repos(
     other_repo_dirs: list[Path],
     base_ref: str,
@@ -11174,106 +11412,17 @@ def _promote_and_push_other_build_repos(
                 continue
             ref_sha = verify_ref.stdout.strip()
             other_default = _get_repo_default_branch(rp)
-            _prepare_clean_repo_and_sync_base(rp, other_default, before_merge=True)
-
-            final_ref = ref_sha
-            sync_err = ""
-            try:
-                cur_b = subprocess.run(
-                    ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                    cwd=str(rp),
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                ).stdout.strip()
-                anc_main = subprocess.run(
-                    ["git", "merge-base", "--is-ancestor", other_default, ref_sha],
-                    cwd=str(rp),
-                    capture_output=True,
-                    timeout=10,
-                )
-                if anc_main.returncode == 0:
-                    if cur_b == other_default:
-                        ff_proc = subprocess.run(
-                            ["git", "merge", "--ff-only", ref_sha],
-                            cwd=str(rp),
-                            capture_output=True,
-                            text=True,
-                            timeout=20,
-                        )
-                        if ff_proc.returncode != 0:
-                            cp_proc = subprocess.run(
-                                ["git", "cherry-pick", f"{other_default}..{ref_sha}"],
-                                cwd=str(rp),
-                                capture_output=True,
-                                text=True,
-                                timeout=30,
-                            )
-                            if cp_proc.returncode != 0:
-                                subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(rp), capture_output=True, timeout=10)
-                                cp_err = f"{cp_proc.stdout}\n{cp_proc.stderr}".strip()
-                                sync_err = (
-                                    f"Multi-repo promote ({rp}): git cherry-pick {other_default}..{base_ref} conflicted:\n"
-                                    f"{cp_err[-1400:]}"
-                                )
-                            else:
-                                new_head = subprocess.run(
-                                    ["git", "rev-parse", "HEAD"],
-                                    cwd=str(rp),
-                                    capture_output=True,
-                                    text=True,
-                                    timeout=10,
-                                )
-                                if new_head.returncode == 0 and new_head.stdout.strip():
-                                    final_ref = new_head.stdout.strip()
-                    else:
-                        ff_fetch = subprocess.run(
-                            ["git", "fetch", ".", f"{ref_sha}:refs/heads/{other_default}"],
-                            cwd=str(rp),
-                            capture_output=True,
-                            text=True,
-                            timeout=20,
-                        )
-                        if ff_fetch.returncode != 0:
-                            ff_err = f"{ff_fetch.stdout}\n{ff_fetch.stderr}".strip()
-                            sync_err = (
-                                f"Multi-repo promote ({rp}): fast-forward update of {other_default} failed:\n"
-                                f"{ff_err[-1400:]}"
-                            )
-                else:
-                    if cur_b == other_default:
-                        cp_proc = subprocess.run(
-                            ["git", "cherry-pick", f"{other_default}..{ref_sha}"],
-                            cwd=str(rp),
-                            capture_output=True,
-                            text=True,
-                            timeout=30,
-                        )
-                        if cp_proc.returncode != 0:
-                            subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(rp), capture_output=True, timeout=10)
-                            cp_err = f"{cp_proc.stdout}\n{cp_proc.stderr}".strip()
-                            sync_err = (
-                                f"Multi-repo promote ({rp}): git cherry-pick {other_default}..{base_ref} onto diverged {other_default} conflicted:\n"
-                                f"{cp_err[-1400:]}"
-                            )
-                        else:
-                            new_head = subprocess.run(
-                                ["git", "rev-parse", "HEAD"],
-                                cwd=str(rp),
-                                capture_output=True,
-                                text=True,
-                                timeout=10,
-                            )
-                            if new_head.returncode == 0 and new_head.stdout.strip():
-                                final_ref = new_head.stdout.strip()
-                    else:
-                        sync_err = (
-                            f"Multi-repo promote ({rp}): cannot cherry-pick diverged {base_ref} into {other_default} "
-                            f"while repo HEAD is on {cur_b}."
-                        )
-            except Exception as e:
-                subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(rp), capture_output=True, timeout=10)
-                sync_err = f"Multi-repo promote ({rp}) failed/timed out: {e}"
+            merge_res = _merge_verified_ref_into_default_branch(
+                rp,
+                other_default,
+                ref_sha,
+                base_ref_label=base_ref,
+                max_attempts=2,
+                error_prefix=f"Multi-repo promote ({rp}): ",
+                log_fn=log_fn,
+            )
+            final_ref = merge_res["final_ref"]
+            sync_err = merge_res["ro_merge_err"] or merge_res["sync_err"]
 
             if sync_err:
                 if log_fn:
@@ -12634,119 +12783,19 @@ class ForgeSupervisor:
                                 )
 
                             if not ro_merge_err:
-                                try:
-                                    cur_b = subprocess.run(
-                                        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                                        cwd=str(repo_dir),
-                                        capture_output=True,
-                                        text=True,
-                                        timeout=10,
-                                    ).stdout.strip()
-                                    anc_main = subprocess.run(
-                                        ["git", "merge-base", "--is-ancestor", default_branch, wt_head_ref],
-                                        cwd=str(repo_dir),
-                                        capture_output=True,
-                                        timeout=10,
-                                    )
-                                    if anc_main.returncode == 0:
-                                        if cur_b == default_branch:
-                                            ff_proc = subprocess.run(
-                                                ["git", "merge", "--ff-only", wt_head_ref],
-                                                cwd=str(repo_dir),
-                                                capture_output=True,
-                                                text=True,
-                                                timeout=20,
-                                            )
-                                            if ff_proc.returncode != 0:
-                                                ff_err = f"{ff_proc.stdout}\n{ff_proc.stderr}".strip()
-                                                if _is_readonly_fs_git_error(ff_err):
-                                                    ro_merge_err = f"git merge --ff-only {wt_head_ref} failed:\n{ff_err[-1400:]}"
-                                                else:
-                                                    cp_proc = subprocess.run(
-                                                        ["git", "cherry-pick", f"{default_branch}..{wt_head_ref}"],
-                                                        cwd=str(repo_dir),
-                                                        capture_output=True,
-                                                        text=True,
-                                                        timeout=30,
-                                                    )
-                                                    if cp_proc.returncode != 0:
-                                                        subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(repo_dir), capture_output=True, timeout=10)
-                                                        cp_err = f"{cp_proc.stdout}\n{cp_proc.stderr}".strip()
-                                                        if _is_readonly_fs_git_error(cp_err):
-                                                            ro_merge_err = f"git cherry-pick {default_branch}..{wt_head_ref} failed:\n{cp_err[-1400:]}"
-                                                        else:
-                                                            sync_err = (
-                                                                f"Git cherry-pick {default_branch}..{wt_head_ref} conflicted; "
-                                                                f"aborted cleanly without overwriting {default_branch}:\n{cp_err[-1400:]}"
-                                                            )
-                                                    else:
-                                                        new_head = subprocess.run(
-                                                            ["git", "rev-parse", "HEAD"],
-                                                            cwd=str(repo_dir),
-                                                            capture_output=True,
-                                                            text=True,
-                                                            timeout=10,
-                                                        )
-                                                        if new_head.returncode == 0 and new_head.stdout.strip():
-                                                            final_base_ref = new_head.stdout.strip()
-                                        else:
-                                            ff_fetch = subprocess.run(
-                                                ["git", "fetch", ".", f"{wt_head_ref}:refs/heads/{default_branch}"],
-                                                cwd=str(repo_dir),
-                                                capture_output=True,
-                                                text=True,
-                                                timeout=20,
-                                            )
-                                            if ff_fetch.returncode != 0:
-                                                ff_err = f"{ff_fetch.stdout}\n{ff_fetch.stderr}".strip()
-                                                if _is_readonly_fs_git_error(ff_err):
-                                                    ro_merge_err = f"git fetch fast-forward update of {default_branch} failed:\n{ff_err[-1400:]}"
-                                                else:
-                                                    sync_err = (
-                                                        f"Git fast-forward update of {default_branch} failed; "
-                                                        f"aborted cleanly without overwriting {default_branch}:\n{ff_err[-1400:]}"
-                                                    )
-                                    else:
-                                        if cur_b == default_branch:
-                                            cp_proc = subprocess.run(
-                                                ["git", "cherry-pick", f"{default_branch}..{wt_head_ref}"],
-                                                cwd=str(repo_dir),
-                                                capture_output=True,
-                                                text=True,
-                                                timeout=30,
-                                            )
-                                            if cp_proc.returncode != 0:
-                                                subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(repo_dir), capture_output=True, timeout=10)
-                                                cp_err = f"{cp_proc.stdout}\n{cp_proc.stderr}".strip()
-                                                if _is_readonly_fs_git_error(cp_err):
-                                                    ro_merge_err = f"git cherry-pick {default_branch}..{wt_head_ref} onto diverged {default_branch} failed:\n{cp_err[-1400:]}"
-                                                else:
-                                                    sync_err = (
-                                                        f"Git cherry-pick {default_branch}..{wt_head_ref} onto diverged {default_branch} conflicted; "
-                                                        f"aborted cleanly without overwriting {default_branch}:\n{cp_err[-1400:]}"
-                                                    )
-                                            else:
-                                                new_head = subprocess.run(
-                                                    ["git", "rev-parse", "HEAD"],
-                                                    cwd=str(repo_dir),
-                                                    capture_output=True,
-                                                    text=True,
-                                                    timeout=10,
-                                                )
-                                                if new_head.returncode == 0 and new_head.stdout.strip():
-                                                    final_base_ref = new_head.stdout.strip()
-                                        else:
-                                            sync_err = (
-                                                f"Cannot non-destructively cherry-pick diverged {base_ref} into {default_branch} "
-                                                f"while repo HEAD is on {cur_b}; aborted cleanly."
-                                            )
-                                except Exception as e:
-                                    subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(repo_dir), capture_output=True, timeout=10)
-                                    exc_err = f"git merge/cherry-pick {base_ref} failed/timed out: {e}"
-                                    if _is_readonly_fs_git_error(exc_err):
-                                        ro_merge_err = exc_err
-                                    else:
-                                        sync_err = exc_err
+                                merge_res = _merge_verified_ref_into_default_branch(
+                                    repo_dir,
+                                    default_branch,
+                                    wt_head_ref,
+                                    base_ref_label=base_ref,
+                                    max_attempts=2,
+                                    log_fn=lambda msg: _log_build(f"[Attempt {attempt}/{max_attempts}] {msg}"),
+                                )
+                                if merge_res["ok"]:
+                                    final_base_ref = merge_res["final_ref"]
+                                else:
+                                    ro_merge_err = merge_res["ro_merge_err"]
+                                    sync_err = merge_res["sync_err"]
 
                             if ro_merge_err:
                                 subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(repo_dir), capture_output=True, timeout=10)
@@ -14398,6 +14447,92 @@ def _resolve_decision_channel(channel_id: int) -> tuple[int, Optional[int]]:
 
 
 DEFAULT_DECISION_TTL_SECONDS = 259200.0  # 72 hours
+_NON_EDITABLE_DECISION_HANDLERS = frozenset({"bridge_reload", "forge_enqueue"})
+
+
+def _parse_brief_event_timestamp(raw_val: Any) -> Optional[float]:
+    """Parse an ISO-8601 string, YYYY-MM-DD date, or numeric epoch into a UTC Unix timestamp."""
+    if isinstance(raw_val, bool) or raw_val is None:
+        return None
+    if isinstance(raw_val, (int, float)):
+        return float(raw_val)
+    if not isinstance(raw_val, str):
+        return None
+    text = raw_val.strip()
+    if not text:
+        return None
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", text):
+        try:
+            return float(text)
+        except ValueError:
+            return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        try:
+            return datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=PT_TZ).timestamp()
+        except ValueError:
+            return None
+    iso_candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        dt = datetime.fromisoformat(iso_candidate)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=PT_TZ)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _extract_brief_proposal_event_start_ts(payload: Any) -> Optional[float]:
+    """Return the parsed event start Unix timestamp for a brief_proposal payload, if present."""
+    payload_dict: dict[str, Any] = {}
+    if isinstance(payload, str) and payload.strip():
+        try:
+            parsed = json.loads(payload)
+            if isinstance(parsed, dict):
+                payload_dict = parsed
+        except Exception:
+            return None
+    elif isinstance(payload, dict):
+        payload_dict = payload
+    else:
+        return None
+
+    args = payload_dict.get("args") if isinstance(payload_dict.get("args"), dict) else {}
+    for cand in (
+        args.get("start"),
+        args.get("start_time"),
+        args.get("event_start"),
+        payload_dict.get("event_start"),
+        payload_dict.get("start_time"),
+        payload_dict.get("start"),
+    ):
+        ts = _parse_brief_event_timestamp(cand)
+        if ts is not None:
+            return ts
+    return None
+
+
+def _build_decision_card_components(
+    decision_id: str,
+    handler_type: str = "",
+    *,
+    disabled: bool = False,
+) -> list[dict[str, Any]]:
+    """Build Discord action-row button components for a Decision Card, omitting Edit on non-editable handlers."""
+    handler_norm = str(handler_type or "").strip().lower()
+    buttons: list[dict[str, Any]] = [
+        {"type": 2, "style": 3, "label": "Approve", "custom_id": f"forge_approve:{decision_id}"},
+    ]
+    if handler_norm not in _NON_EDITABLE_DECISION_HANDLERS:
+        buttons.append(
+            {"type": 2, "style": 2, "label": "Edit", "custom_id": f"forge_edit:{decision_id}"}
+        )
+    buttons.append(
+        {"type": 2, "style": 4, "label": "Dismiss", "custom_id": f"forge_dismiss:{decision_id}"}
+    )
+    if disabled:
+        for btn in buttons:
+            btn["disabled"] = True
+    return [{"type": 1, "components": buttons}]
 
 
 def stage_decision(
@@ -14442,6 +14577,11 @@ def stage_decision(
         raise ValueError(val_err)
     summary = _ensure_decision_action_clarity(summary, handler_norm, payload, card_title=title)
     now = time.time()
+    expires_at = now + float(ttl_seconds)
+    if handler_norm == "brief_proposal":
+        event_start_ts = _extract_brief_proposal_event_start_ts(payload)
+        if event_start_ts is not None:
+            expires_at = min(expires_at, event_start_ts)
     slug = re.sub(r"[^a-z0-9]+", "", category.lower())[:8] or "act"
     decision_id = f"dec-{secrets.token_hex(6)}-{slug}"
 
@@ -14474,7 +14614,7 @@ def stage_decision(
                 clean_wake,
                 int(channel_id),
                 priv_flag,
-                now + float(ttl_seconds),
+                expires_at,
                 now,
             ),
         )
@@ -14499,7 +14639,7 @@ def stage_decision(
             else None
         ),
         "discord_message_id": msg_id,
-        "expires_at": now + float(ttl_seconds),
+        "expires_at": expires_at,
     }
 
 
@@ -14729,16 +14869,7 @@ def _post_decision_card_rest(
     if not embed_desc:
         raise ValueError(f"Decision Card {decision_id} rendered an empty embed description.")
 
-    components = [
-        {
-            "type": 1,
-            "components": [
-                {"type": 2, "style": 3, "label": "Approve", "custom_id": f"forge_approve:{decision_id}"},
-                {"type": 2, "style": 2, "label": "Edit", "custom_id": f"forge_edit:{decision_id}"},
-                {"type": 2, "style": 4, "label": "Dismiss", "custom_id": f"forge_dismiss:{decision_id}"},
-            ],
-        }
-    ]
+    components = _build_decision_card_components(decision_id, handler_type)
     headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json"}
     url = f"https://discord.com/api/v10/channels/{row['channel_id']}/messages"
     try:
@@ -14979,7 +15110,12 @@ def execute_approval_card(
                     "formatted_card": format_decision_card_text(fresh),
                     "formatted_embed": render_decision_card_embed(fresh),
                 }
-            if time.time() > float(row["expires_at"]):
+            effective_expires_at = float(row["expires_at"])
+            if (row["handler_type"] or "").strip().lower() == "brief_proposal":
+                ev_ts = _extract_brief_proposal_event_start_ts(row["payload_json"])
+                if ev_ts is not None:
+                    effective_expires_at = min(effective_expires_at, ev_ts)
+            if time.time() > effective_expires_at:
                 conn.execute(
                     "UPDATE forge_decisions SET status = 'expired', resolved_at = ? WHERE id = ? AND status = 'pending'",
                     (time.time(), decision_id),
@@ -15626,10 +15762,17 @@ def expire_stale_decisions(
     expired_rows = []
     with get_db_connection(db_path) as conn:
         rows = conn.execute(
-            "SELECT * FROM forge_decisions WHERE status = 'pending' AND expires_at < ?",
+            "SELECT * FROM forge_decisions WHERE status = 'pending' AND (expires_at < ? OR handler_type = 'brief_proposal')",
             (now,),
         ).fetchall()
         for r in rows:
+            is_expired = float(r["expires_at"]) < now
+            if not is_expired and (r["handler_type"] or "").strip().lower() == "brief_proposal":
+                ev_ts = _extract_brief_proposal_event_start_ts(r["payload_json"])
+                if ev_ts is not None and ev_ts <= now:
+                    is_expired = True
+            if not is_expired:
+                continue
             cur = conn.execute(
                 "UPDATE forge_decisions SET status = 'expired', resolved_at = ? WHERE id = ? AND status = 'pending'",
                 (now, r["id"]),
@@ -15662,16 +15805,9 @@ def expire_stale_decisions(
                 headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json"}
                 decision_id = r["id"]
                 embed_data = render_decision_card_embed(r)
-                components = [
-                    {
-                        "type": 1,
-                        "components": [
-                            {"type": 2, "style": 3, "label": "Approve", "custom_id": f"forge_approve:{decision_id}", "disabled": True},
-                            {"type": 2, "style": 2, "label": "Edit", "custom_id": f"forge_edit:{decision_id}", "disabled": True},
-                            {"type": 2, "style": 4, "label": "Dismiss", "custom_id": f"forge_dismiss:{decision_id}", "disabled": True},
-                        ],
-                    }
-                ]
+                components = _build_decision_card_components(
+                    decision_id, str(r.get("handler_type") or ""), disabled=True
+                )
                 url = f"https://discord.com/api/v10/channels/{ch_id}/messages/{msg_id}"
                 if _is_live_discord_blocked(requests.patch):
                     continue

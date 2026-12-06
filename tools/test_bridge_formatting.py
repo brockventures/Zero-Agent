@@ -1520,6 +1520,32 @@ class TestBridgeTurnHoldRace(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out, "All services are healthy and verified.")
         self.assertIsNotNone(coord.result_received_at)
 
+    def test_parse_interactive_choices_suppress_reload_strips_tag_and_filters(self):
+        """Verify suppress_reload=True filters reload options and strips [CHOICES:] even when all choices are suppressed."""
+        from tools.bridge_formatting import parse_interactive_choices
+
+        mixed = "Build completed.\n\n[CHOICES: Reload Bridge In-Place | View Logs]"
+        clean_mixed, view_mixed = parse_interactive_choices(
+            mixed,
+            quick_choice_view_cls=lambda choices, callback_fn: (choices, callback_fn),
+            button_choice_fn="cb",
+            suppress_reload=True,
+        )
+        self.assertEqual(clean_mixed, "Build completed.")
+        self.assertEqual(view_mixed, (["View Logs"], "cb"))
+
+        reload_only = "Reload armed.\n\n[CHOICES: Reload Bridge In-Place | reload now]"
+        called = []
+        clean_only, view_only = parse_interactive_choices(
+            reload_only,
+            quick_choice_view_cls=lambda choices, callback_fn: called.append(choices) or choices,
+            button_choice_fn="cb",
+            suppress_reload=True,
+        )
+        self.assertEqual(clean_only, "Reload armed.")
+        self.assertIsNone(view_only)
+        self.assertEqual(called, [])
+
 
 if __name__ == "__main__":
     unittest.main()

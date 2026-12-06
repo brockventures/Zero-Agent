@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import re
+import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,10 +17,13 @@ from typing import Any
 import discord
 
 from tools.bridge_state import (
+    BASEBALL_CHANNEL_ID,
     DATA_DIR,
+    FORGE_CHANNEL_ID,
     TARGET_CHANNEL_ID,
     VAULT_CHANNEL_ID,
     PT_TZ,
+    get_active_agent_role,
     get_runtime_rules,
     get_channel_session_id,
     sync_credentials,
@@ -33,9 +37,11 @@ from tools.bridge_state import (
 )
 from tools.bridge_formatting import (
     format_for_discord,
+    parse_interactive_choices,
     scrub_credentials,
     chunk_text,
     strip_reaction_gifs,
+    strip_unquoted_choices,
 )
 
 BANANA_STAND_CHANNEL_ID = 1534436119888793750
@@ -687,7 +693,7 @@ def prepare_turn_prompt(
             "[CRAB CAVERN MULTI-AGENT COLLABORATION ENVIRONMENT — RESUMED TURN]\n"
             "• Keep responses under 2,000 chars (in #lounge: 1–3 sentences max in plain conversational prose, zero headers/bullets; in #the-banana-stand: v1.1 handoff envelope <=180 chars).\n"
             "• Use plain names (Mike, Dr. Coley, Alex, Ryan) when referring to human teammates in prose; reserve physical Discord snowflakes (<@ID>) strictly for waking peer bots (Amos, Marvin, Aerial) or explicitly pinging someone. Never leak private homelab data.\n"
-            "• Unified FORGE Routing (Execution Loop & Verification Cost): Stay inline ONLY if exact target lines are known, local lint/unit check is <15s, and edit+test+PR finishes in <=3 tool steps (<45s). Dispatch compiled builds (ESP32 PlatformIO), OTA flashes, >15s test sweeps, new test suites, or 4+ step TDD loops (even 1 file) to #forge (`forge.py enqueue` or `forge.py job start`).\n"
+            "• Unified FORGE Routing (Execution Loop & Verification Cost): Stay inline ONLY if exact target lines are known, local lint/unit check is <15s, and edit+test+PR finishes in <=3 tool steps (<90s). Dispatch compiled builds (ESP32 PlatformIO), OTA flashes, >15s test sweeps, new test suites, or 4+ step TDD loops (even 1 file) to #forge (`forge.py enqueue` or `forge.py job start`).\n"
             "• Air-Gap Scope & Permitted Read-Only Tools: The Crab Cavern air-gap strictly guards `/secrets/`, `.env`, `memory/private/`, `memory/vault/`, Home channels, and NAS/SSH/Home Assistant mutations — do NOT self-censor safe read-only utilities. Pure, unchained calls to `python3 /workspace/tools/transcript_index.py search \"<query>\" --public-only`, `python3 /workspace/tools/channel_history.py --channel <crab_cavern_id>`, `python3 /workspace/tools/pixel_browser.py` (public web fetch failover, no `--extract cookies`), and `python3 /workspace/tools/seerr_request_watchdog.py --dry-run` are explicitly allowed (never expose private IPs, device serials, or credentials).\n"
             "• Homelab/NAS Cross-Channel Escalation: Whenever a Crab Cavern request requires a homelab/NAS action (air-gapped from shared channels), NEVER ask Ryan to re-prompt in #zero-chat; immediately stage a 1-click Decision Card to #zero-chat (`1542081375287640084`) via `python3 /workspace/tools/forge.py propose --channel 1542081375287640084 ... --post`.\n\n"
             f"{carry_section}"
@@ -862,6 +868,76 @@ async def _suppress_turn_delivery(
     return []
 
 
+def _resolve_reload_card_agent(channel_id: Any, payload_json: Any) -> str:
+    """Resolve owning agent ('zero', 'vulcan', 'ivy', or 'all') for a bridge_reload Decision Card."""
+    payload_dict: dict[str, Any] = {}
+    if isinstance(payload_json, str) and payload_json.strip():
+        try:
+            parsed = json.loads(payload_json)
+            if isinstance(parsed, dict):
+                payload_dict = parsed
+        except Exception:
+            payload_dict = {}
+    elif isinstance(payload_json, dict):
+        payload_dict = payload_json
+
+    target_agent = str(payload_dict.get("target_agent") or "").strip().lower()
+    if target_agent in ("zero", "vulcan", "ivy", "all"):
+        return target_agent
+
+    try:
+        cid = int(channel_id or 0)
+    except (TypeError, ValueError):
+        cid = 0
+    if cid == FORGE_CHANNEL_ID:
+        return "vulcan"
+    if cid == BASEBALL_CHANNEL_ID:
+        return "ivy"
+    return "zero"
+
+
+def _has_pending_reload_decision(data_dir: Path | None = None) -> bool:
+    """Return True if a reload flag or active-agent pending bridge_reload Decision Card exists."""
+    base_dir = Path(data_dir) if data_dir is not None else DATA_DIR
+    try:
+        active_agent = str(get_active_agent_role() or "zero").strip().lower()
+    except Exception:
+        active_agent = "zero"
+    if active_agent not in ("zero", "vulcan", "ivy"):
+        active_agent = "zero"
+
+    if (base_dir / "reload_bridge.flag").exists():
+        return True
+    if active_agent == "vulcan" and (base_dir / "reload_vulcan.flag").exists():
+        return True
+
+    forge_db = base_dir / "forge.db"
+    if not forge_db.is_file():
+        return False
+
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{forge_db}?mode=ro", uri=True, timeout=1.0)
+        rows = conn.execute(
+            "SELECT channel_id, payload_json FROM forge_decisions "
+            "WHERE status = 'pending' AND handler_type = 'bridge_reload' AND expires_at > ?",
+            (time.time(),),
+        ).fetchall()
+        for ch_id, payload_json in rows:
+            target_agent = _resolve_reload_card_agent(ch_id, payload_json)
+            if target_agent in (active_agent, "all"):
+                return True
+    except Exception as exc:
+        print(f"[BridgePipeline] Warning checking pending bridge_reload Decision Cards: {exc}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return False
+
+
 async def deliver_turn_output(
     output_text: str,
     status_msg: discord.Message | None,
@@ -893,10 +969,6 @@ async def deliver_turn_output(
     sent_messages: list[discord.Message] = []
 
     # 0. Classify outbound response and extract/apply [REACT: <emoji>] tags via canonical gate
-    from tools.bridge_formatting import (
-        _CODE_OR_CHOICES_RE,
-        strip_unquoted_choices,
-    )
     from tools.bridge_safety import classify_outbound_response
 
     initial_cls = classify_outbound_response(output_text or "", mode=mode)
@@ -978,24 +1050,26 @@ async def deliver_turn_output(
 
     if mode == "external":
         ext_choice_view = None
+        has_trailing_colon_choices = bool(
+            re.search(
+                r":\s*(?:\n\s*)*\[(?:CHOICES|OPTIONS):\s*(?:[^\[\]]|\[[^\]]*\])+\]\s*$",
+                final_text,
+                flags=re.IGNORECASE,
+            )
+        )
         if quick_choice_view_cls and button_choice_fn:
-            from tools.bridge_safety import mask_code_spans, restore_code_spans
-            masked_ext, ext_choice_spans = mask_code_spans(final_text, prefix="\x00PIPE_CHOICES_")
-            ext_matches = [m for m in _CODE_OR_CHOICES_RE.finditer(masked_ext) if m.group(2) is not None]
-            for m in reversed(ext_matches):
-                raw_c = m.group(3).strip()
-                delim = "|" if "|" in raw_c else ","
-                parsed_c = [
-                    restore_code_spans(c, ext_choice_spans, prefix="\x00PIPE_CHOICES_").strip()
-                    for c in raw_c.split(delim)
-                    if c.strip()
-                ]
-                if parsed_c and not all(c in ("...", "…", "Option 1", "Option 2", "Option 3") for c in parsed_c):
-                    ext_choice_view = quick_choice_view_cls(parsed_c, button_choice_fn)
-                    break
+            clean_ext_text, ext_choice_view = parse_interactive_choices(
+                final_text,
+                quick_choice_view_cls=quick_choice_view_cls,
+                button_choice_fn=button_choice_fn,
+                suppress_reload=_has_pending_reload_decision(),
+            )
+        else:
+            clean_ext_text = final_text
 
-        clean_ext_text = re.sub(r":\s*(?:\n\s*)*\[(?:CHOICES|OPTIONS):\s*(?:[^\[\]]|\[[^\]]*\])+\]\s*$", ".", final_text, flags=re.IGNORECASE).strip()
         clean_ext_text = strip_unquoted_choices(clean_ext_text)
+        if has_trailing_colon_choices and clean_ext_text.endswith(":"):
+            clean_ext_text = clean_ext_text[:-1] + "."
         clean_ext_text = scrub_credentials(clean_ext_text)
 
         # Resolve destination channel ID early for channel-specific formatting & Banana protocol quarantine
@@ -1401,38 +1475,14 @@ async def deliver_turn_output(
         final_text = post_home_cls.text
 
     # Parse [CHOICES: ...] interactive buttons (ignoring inline/fenced code spans)
-    from tools.bridge_safety import mask_code_spans, restore_code_spans
     choice_view = None
-    masked_final, choice_spans = mask_code_spans(final_text, prefix="\x00PIPE_CHOICES_")
-    matches = [m for m in _CODE_OR_CHOICES_RE.finditer(masked_final) if m.group(2) is not None]
-    valid_match = None
-    parsed_choices = []
-    for m in reversed(matches):
-        raw_choices = m.group(3).strip()
-        delim = "|" if "|" in raw_choices else ","
-        choices = [
-            restore_code_spans(c, choice_spans, prefix="\x00PIPE_CHOICES_").strip()
-            for c in raw_choices.split(delim)
-            if c.strip()
-        ]
-        if choices and not all(c in ("...", "…", "Option 1", "Option 2", "Option 3") for c in choices):
-            valid_match = m
-            parsed_choices = choices
-            break
-
-    if valid_match and parsed_choices and quick_choice_view_cls and button_choice_fn:
-        # Defensive guard: If post-turn reload flag is already armed on disk, suppress redundant reload buttons
-        reload_flag = DATA_DIR / "reload_bridge.flag"
-        if reload_flag.exists():
-            try:
-                from tools.bridge_state import is_reload_intent
-                parsed_choices = [c for c in parsed_choices if not is_reload_intent(c)]
-            except Exception as fe:
-                print(f"[BridgePipeline] Warning filtering reload choices: {fe}")
-
-        final_text = strip_unquoted_choices(final_text)
-        if parsed_choices:
-            choice_view = quick_choice_view_cls(parsed_choices, button_choice_fn)
+    if quick_choice_view_cls and button_choice_fn:
+        final_text, choice_view = parse_interactive_choices(
+            final_text,
+            quick_choice_view_cls=quick_choice_view_cls,
+            button_choice_fn=button_choice_fn,
+            suppress_reload=_has_pending_reload_decision(),
+        )
 
     sync_credentials()
 
