@@ -4876,6 +4876,37 @@ def _format_channel_mention(channel_val: Any) -> str:
     return f"#{raw}" if raw else f"<#{ZERO_CHAT_CHANNEL_ID}>"
 
 
+def _extract_concise_error_line(raw_error: str) -> str:
+    """Extract the most informative error line from raw error output, skipping trailing git hint: lines."""
+    raw = str(raw_error or "").strip()
+    if not raw:
+        return ""
+    candidates: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if re.fullmatch(r"[-=_*~]{2,}", stripped):
+            continue
+        if re.match(r"^(?:remote:\s*)?hint:", stripped, re.IGNORECASE):
+            continue
+        candidates.append(stripped)
+    if not candidates:
+        return ""
+
+    priority_patterns = (
+        re.compile(r"!\s*\[rejected\]", re.IGNORECASE),
+        re.compile(r"\bAssertionError\b|Exception:|\bFAILED\b"),
+        re.compile(r"\bfatal:", re.IGNORECASE),
+        re.compile(r"\berror:", re.IGNORECASE),
+    )
+    for pat in priority_patterns:
+        for cand in reversed(candidates):
+            if pat.search(cand):
+                return cand
+    return candidates[-1]
+
+
 def render_build_widget_embed(build_id: str, db_path: Path | str = FORGE_DB_PATH) -> dict:
     """Render a compact native Discord Embed dict for a FORGE build in #forge."""
     with get_db_connection(db_path) as conn:
@@ -4977,8 +5008,9 @@ def render_build_widget_embed(build_id: str, db_path: Path | str = FORGE_DB_PATH
             elif live_st:
                 chunk_lines.append(f"  ↳ ⚡ {elapsed_prefix}{live_st[:130]}")
         elif c_status == "failed" and c["last_error"]:
-            err_snip = c["last_error"].strip().splitlines()[-1][:110]
-            chunk_lines.append(f"  ⚠️ `{err_snip}`")
+            err_snip = _extract_concise_error_line(c["last_error"])[:110]
+            if err_snip:
+                chunk_lines.append(f"  ⚠️ `{err_snip}`")
 
     desc = header_line + ("\n\n" + "\n".join(chunk_lines) if chunk_lines else "")
     footer_suffix = " · Auto-clears in 1h" if b_status in ("completed", "failed", "cancelled") else ""
@@ -5207,7 +5239,7 @@ def render_build_widget_v2_payload(
         )
         footer_text = f"-# Finished <t:{finish_epoch}:t> · Duration {_format_duration(build_dur_s)} · Auto-clears in 1h"
     else:
-        footer_text = f"-# Started <t:{start_epoch}:R>"
+        footer_text = f"-# Started <t:{start_epoch}:t>"
 
     def _assemble_payload(title_max: int, chunk_max: int, live_max: int, err_max: int) -> dict:
         safe_title = _v2_truncate_text(build["title"] or f"Build {build_id}", title_max)
@@ -5256,8 +5288,10 @@ def render_build_widget_v2_payload(
                 elif c_status == "failed":
                     step_line = f"❌ **{idx_num}. {c_title}** · *{c_dur_str}*"
                     if c["last_error"]:
-                        err_snip = _v2_truncate_text(c["last_error"].strip().splitlines()[-1], err_max)
-                        step_line += f"\n-# ⚠️ `{err_snip}`"
+                        err_line = _extract_concise_error_line(c["last_error"])
+                        if err_line:
+                            err_snip = _v2_truncate_text(err_line, err_max)
+                            step_line += f"\n-# ⚠️ `{err_snip}`"
                 else:
                     step_line = f"○ {idx_num}. {c_title}"
 
@@ -5591,7 +5625,7 @@ def render_job_widget_v2_payload(
         )
         footer_text = f"-# Finished <t:{finish_epoch}:t> · Duration {dur_str} · Auto-clears in 1h"
     else:
-        footer_text = f"-# Started <t:{start_epoch}:R>"
+        footer_text = f"-# Started <t:{start_epoch}:t>"
 
     command = str(meta.get("command") or "").strip()
 
@@ -5938,7 +5972,7 @@ _CHECKLIST_HEADER_STATUS_RE = re.compile(
     re.MULTILINE,
 )
 _CHECKLIST_FOOTER_RE = re.compile(
-    r"^-#\s+(?:Finished\s+<t:\d+:t>\s+·\s+Duration\b|Started\s+<t:\d+:R>)",
+    r"^-#\s+(?:Finished\s+<t:\d+:t>\s+·\s+Duration\b|Started\s+<t:\d+:[Rt]>)",
     re.MULTILINE,
 )
 _CHECKLIST_TERMINAL_STATES: frozenset[str] = frozenset(
@@ -10079,6 +10113,270 @@ def _build_git_push_args_and_env(
     return cmd, env
 
 
+def _is_non_fast_forward_push_error(err_text: str) -> bool:
+    """Return True when git push error output represents a retryable non-fast-forward rejection."""
+    lower = str(err_text or "").lower()
+    if not lower:
+        return False
+    non_retryable_markers = (
+        "authentication failed",
+        "permission denied",
+        "could not read from remote",
+        "403",
+        "401",
+        "pre-receive hook declined",
+        "hook declined",
+        "protected branch",
+        "[remote rejected]",
+    )
+    if any(marker in lower for marker in non_retryable_markers):
+        return False
+    return (
+        "non-fast-forward" in lower
+        or "fetch first" in lower
+        or "[rejected]" in lower
+    )
+
+
+def _push_with_rebase_retry(
+    repo_dir: Path | str,
+    branch: str,
+    remote: str = "origin",
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> Optional[str]:
+    """Push `branch` to `remote`, fetching and rebasing onto `<remote>/<branch>` once on non-fast-forward rejection.
+
+    Returns None on success, or an error string preserving the `git push <remote> <branch> failed` prefix.
+    """
+    rp = Path(repo_dir).resolve()
+    branch_name = str(branch or "").strip()
+    if not branch_name:
+        return f"git push {remote} {branch} failed: empty branch name"
+
+    def _emit(msg: str) -> None:
+        if log_fn is not None:
+            try:
+                log_fn(msg)
+            except Exception:
+                pass
+
+    push_cmd, push_env = _build_git_push_args_and_env(rp, remote=remote, branch=branch_name)
+    try:
+        push_proc = subprocess.run(
+            push_cmd,
+            cwd=str(rp),
+            env=push_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except Exception as pe:
+        err_msg = f"git push {remote} {branch_name} failed/timed out: {pe}"
+        _emit(err_msg)
+        return err_msg
+
+    if push_proc.returncode == 0:
+        return None
+
+    p_err = f"{push_proc.stdout}\n{push_proc.stderr}".strip()
+    if not _is_non_fast_forward_push_error(p_err):
+        err_msg = f"git push {remote} {branch_name} failed (exit {push_proc.returncode}):\n{p_err[-1400:]}"
+        _emit(err_msg)
+        return err_msg
+
+    _emit(
+        f"git push {remote} {branch_name} rejected (non-fast-forward); "
+        f"fetching {remote}/{branch_name} and auto-rebasing before retry."
+    )
+
+    try:
+        push_idx = push_cmd.index("push")
+    except ValueError:
+        push_idx = 1
+    git_cfg_args = push_cmd[1:push_idx]
+    target_remote = push_cmd[push_idx + 1] if len(push_cmd) > push_idx + 1 else remote
+
+    fetch_cmd = [
+        "git",
+        *git_cfg_args,
+        "fetch",
+        target_remote,
+        f"+refs/heads/{branch_name}:refs/remotes/{remote}/{branch_name}",
+    ]
+    try:
+        fetch_proc = subprocess.run(
+            fetch_cmd,
+            cwd=str(rp),
+            env=push_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except Exception as fe:
+        err_msg = (
+            f"git push {remote} {branch_name} failed (exit {push_proc.returncode}, non-fast-forward rejected); "
+            f"git fetch {remote} {branch_name} failed/timed out: {fe}"
+        )
+        _emit(err_msg)
+        return err_msg
+
+    if fetch_proc.returncode != 0:
+        f_err = f"{fetch_proc.stdout}\n{fetch_proc.stderr}".strip()
+        err_msg = (
+            f"git push {remote} {branch_name} failed (exit {push_proc.returncode}, non-fast-forward rejected); "
+            f"git fetch {remote} {branch_name} failed (exit {fetch_proc.returncode}):\n{f_err[-1000:]}"
+        )
+        _emit(err_msg)
+        return err_msg
+
+    remote_tracking_ref = f"refs/remotes/{remote}/{branch_name}"
+    cur_branch = ""
+    is_clean = False
+    try:
+        cur_proc = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(rp),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if cur_proc.returncode == 0:
+            cur_branch = cur_proc.stdout.strip()
+        st_proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(rp),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        is_clean = (st_proc.returncode == 0) and not st_proc.stdout.strip()
+    except Exception:
+        cur_branch = ""
+        is_clean = False
+
+    retry_branch_arg = branch_name
+
+    def _run_rebase_in_dir(work_dir: Path) -> Optional[str]:
+        try:
+            rb_proc = subprocess.run(
+                ["git", "rebase", remote_tracking_ref],
+                cwd=str(work_dir),
+                env=push_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except Exception as rbe:
+            try:
+                subprocess.run(["git", "rebase", "--abort"], cwd=str(work_dir), capture_output=True, timeout=10)
+            except Exception:
+                pass
+            return (
+                f"git push {remote} {branch_name} failed (exit {push_proc.returncode}, non-fast-forward rejected); "
+                f"auto-rebase onto {remote}/{branch_name} failed/timed out: {rbe}"
+            )
+        if rb_proc.returncode != 0:
+            rb_err = f"{rb_proc.stdout}\n{rb_proc.stderr}".strip()
+            try:
+                subprocess.run(["git", "rebase", "--abort"], cwd=str(work_dir), capture_output=True, timeout=10)
+            except Exception:
+                pass
+            return (
+                f"git push {remote} {branch_name} failed (exit {push_proc.returncode}, non-fast-forward rejected); "
+                f"auto-rebase onto {remote}/{branch_name} failed:\n{rb_err[-1200:]}"
+            )
+        return None
+
+    if cur_branch == branch_name and is_clean:
+        rb_fail = _run_rebase_in_dir(rp)
+        if rb_fail:
+            _emit(rb_fail)
+            return rb_fail
+    else:
+        tmp_parent = Path(tempfile.mkdtemp(prefix="forge-push-rebase-"))
+        tmp_wt = tmp_parent / "wt"
+        try:
+            wt_add = subprocess.run(
+                ["git", "worktree", "add", "--detach", str(tmp_wt), f"refs/heads/{branch_name}"],
+                cwd=str(rp),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if wt_add.returncode != 0:
+                wt_err = f"{wt_add.stdout}\n{wt_add.stderr}".strip()
+                err_msg = (
+                    f"git push {remote} {branch_name} failed (exit {push_proc.returncode}, non-fast-forward rejected); "
+                    f"failed creating temp rebase worktree for {branch_name}:\n{wt_err[-1000:]}"
+                )
+                _emit(err_msg)
+                return err_msg
+
+            rb_fail = _run_rebase_in_dir(tmp_wt)
+            if rb_fail:
+                _emit(rb_fail)
+                return rb_fail
+
+            sha_proc = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(tmp_wt),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            rebased_sha = sha_proc.stdout.strip() if sha_proc.returncode == 0 else ""
+            if not rebased_sha:
+                err_msg = (
+                    f"git push {remote} {branch_name} failed (exit {push_proc.returncode}, non-fast-forward rejected); "
+                    f"failed resolving rebased HEAD SHA for {branch_name}."
+                )
+                _emit(err_msg)
+                return err_msg
+
+            updated_local_branch = False
+            if cur_branch != branch_name:
+                br_upd = subprocess.run(
+                    ["git", "branch", "-f", branch_name, rebased_sha],
+                    cwd=str(rp),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                updated_local_branch = (br_upd.returncode == 0)
+            if not updated_local_branch:
+                retry_branch_arg = f"{rebased_sha}:refs/heads/{branch_name}"
+        finally:
+            _unlock_and_remove_chunk_worktree(rp, tmp_wt)
+            shutil.rmtree(tmp_parent, ignore_errors=True)
+
+    retry_cmd, retry_env = _build_git_push_args_and_env(rp, remote=remote, branch=retry_branch_arg)
+    try:
+        retry_proc = subprocess.run(
+            retry_cmd,
+            cwd=str(rp),
+            env=retry_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except Exception as rpe:
+        err_msg = f"git push {remote} {branch_name} failed/timed out after auto-rebase: {rpe}"
+        _emit(err_msg)
+        return err_msg
+
+    if retry_proc.returncode != 0:
+        r_err = f"{retry_proc.stdout}\n{retry_proc.stderr}".strip()
+        err_msg = (
+            f"git push {remote} {branch_name} failed (exit {retry_proc.returncode}) after auto-rebase:\n"
+            f"{r_err[-1400:]}"
+        )
+        _emit(err_msg)
+        return err_msg
+
+    _emit(f"git push {remote} {branch_name} succeeded after auto-rebase onto {remote}/{branch_name}.")
+    return None
+
+
 def _preflight_check_remote_push_auth(
     repo_dir: Path | str,
     remote: str = "origin",
@@ -11899,48 +12197,27 @@ class ForgeSupervisor:
                         ).returncode == 0
 
                         if ch_target_branch and has_origin:
-                            try:
-                                push_cmd, push_env = _build_git_push_args_and_env(repo_dir, remote="origin", branch=ch_target_branch)
-                                push_proc = subprocess.run(
-                                    push_cmd,
-                                    cwd=str(repo_dir),
-                                    env=push_env,
-                                    capture_output=True,
-                                    text=True,
-                                    timeout=60,
-                                )
-                                if push_proc.returncode != 0:
-                                    p_err = f"{push_proc.stdout}\n{push_proc.stderr}".strip()
-                                    push_failed_err = (
-                                        f"git push origin {ch_target_branch} failed (exit {push_proc.returncode}):\n"
-                                        f"{p_err[-1400:]}"
-                                    )
-                                    _log_build(f"[Attempt {attempt}/{max_attempts}] {push_failed_err}")
-                            except Exception as pe:
-                                push_failed_err = f"git push origin {ch_target_branch} failed/timed out: {pe}"
-                                _log_build(f"[Attempt {attempt}/{max_attempts}] {push_failed_err}")
+                            push_failed_err = _push_with_rebase_retry(
+                                repo_dir,
+                                branch=ch_target_branch,
+                                remote="origin",
+                                log_fn=lambda m: _log_build(f"[Attempt {attempt}/{max_attempts}] {m}"),
+                            )
 
                         if not push_failed_err and other_unmerged == 0 and not has_stacked_branches and has_origin:
-                            try:
-                                push_cmd, push_env = _build_git_push_args_and_env(repo_dir, remote="origin", branch=default_branch)
-                                push_proc = subprocess.run(
-                                    push_cmd,
+                            push_failed_err = _push_with_rebase_retry(
+                                repo_dir,
+                                branch=default_branch,
+                                remote="origin",
+                                log_fn=lambda m: _log_build(f"[Attempt {attempt}/{max_attempts}] {m}"),
+                            )
+                            if not push_failed_err:
+                                subprocess.run(
+                                    ["git", "branch", "-f", base_ref, default_branch],
                                     cwd=str(repo_dir),
-                                    env=push_env,
                                     capture_output=True,
-                                    text=True,
-                                    timeout=60,
+                                    timeout=10,
                                 )
-                                if push_proc.returncode != 0:
-                                    p_err = f"{push_proc.stdout}\n{push_proc.stderr}".strip()
-                                    push_failed_err = (
-                                        f"git push origin {default_branch} failed (exit {push_proc.returncode}):\n"
-                                        f"{p_err[-1400:]}"
-                                    )
-                                    _log_build(f"[Attempt {attempt}/{max_attempts}] {push_failed_err}")
-                            except Exception as pe:
-                                push_failed_err = f"git push origin {default_branch} failed/timed out: {pe}"
-                                _log_build(f"[Attempt {attempt}/{max_attempts}] {push_failed_err}")
 
                         _unlock_and_remove_chunk_worktree(repo_dir, wt_dir)
 

@@ -5866,16 +5866,16 @@ def test_execute_chunk_fails_cleanly_on_push_rejection(tmp_path, monkeypatch):
     }
     forge_mod.enqueue_build(plan, db_path=db_path, post_widget=False)
 
-    # Also simulate push failing by pushing a non-conflicting commit to bare_remote AFTER local_repo fetched before merge
+    # Also simulate push failing by pushing a conflicting commit to bare_remote AFTER local_repo fetched before merge
     orig_run = subprocess.run
     pushed_peer = [False]
 
     def _spy_run(cmd, *args, **kwargs):
         if isinstance(cmd, list) and len(cmd) >= 3 and cmd[0] == "git" and cmd[1] == "push" and not pushed_peer[0]:
             pushed_peer[0] = True
-            (peer_repo / "peer_only.txt").write_text("remote ahead\n", encoding="utf-8")
+            (peer_repo / "app.py").write_text("X = 999\n", encoding="utf-8")
             orig_run(["git", "add", "."], cwd=str(peer_repo), check=True, capture_output=True)
-            orig_run(["git", "commit", "-m", "remote advance"], cwd=str(peer_repo), check=True, capture_output=True)
+            orig_run(["git", "commit", "-m", "remote conflicting advance"], cwd=str(peer_repo), check=True, capture_output=True)
             orig_run(["git", "push", "origin", "main"], cwd=str(peer_repo), check=True, capture_output=True)
         return orig_run(cmd, *args, **kwargs)
 
@@ -5913,7 +5913,109 @@ def test_execute_chunk_fails_cleanly_on_push_rejection(tmp_path, monkeypatch):
     assert c0_after["status"] == "failed"
     assert "git push origin main failed" in c0_after["last_error"]
     assert "rejected" in c0_after["last_error"].lower() or "non-fast-forward" in c0_after["last_error"].lower()
+    assert "auto-rebase" in c0_after["last_error"].lower()
+    assert not (local_repo / ".git" / "rebase-merge").exists()
+    assert not (local_repo / ".git" / "rebase-apply").exists()
     assert b_after["status"] == "failed"
+
+
+def test_execute_chunk_auto_rebases_non_fast_forward_push(tmp_path, monkeypatch):
+    """Verify non-conflicting non-fast-forward push rejection auto-rebases onto origin/main and succeeds."""
+    bare_remote = tmp_path / "bare.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_remote)], check=True, capture_output=True)
+
+    local_repo = tmp_path / "local"
+    subprocess.run(["git", "clone", str(bare_remote), str(local_repo)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(local_repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(local_repo), check=True, capture_output=True)
+    (local_repo / "README.md").write_text("# Initial\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(local_repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "Initial"], cwd=str(local_repo), check=True, capture_output=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=str(local_repo), check=True, capture_output=True)
+
+    peer_repo = tmp_path / "peer"
+    subprocess.run(["git", "clone", str(bare_remote), str(peer_repo)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Peer"], cwd=str(peer_repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "peer@example.com"], cwd=str(peer_repo), check=True, capture_output=True)
+
+    db_path = tmp_path / "forge.db"
+    forge_mod.init_forge_db(db_path)
+    monkeypatch.setattr(forge_mod, "FORGE_DB_PATH", db_path)
+    monkeypatch.setattr(forge_mod, "FORGE_LOGS_DIR", tmp_path / "logs")
+    monkeypatch.setattr(forge_mod, "post_or_update_build_widget", lambda *a, **kw: None)
+    monkeypatch.setattr(forge_mod, "sync_forge_channel_header", lambda *a, **kw: None)
+    monkeypatch.setattr(forge_mod, "dispatch_build_completion_to_origin", lambda *a, **kw: None)
+    monkeypatch.setattr(forge_mod, "dispatch_build_failure_to_origin", lambda *a, **kw: None)
+
+    plan = {
+        "id": "fg-push-autorebase",
+        "title": "Push Auto-Rebase",
+        "repo": str(local_repo),
+        "origin_channel_id": forge_mod.ZERO_OPS_CHANNEL_ID,
+        "context_fact_sheet": ["Test auto-rebase on non-fast-forward push rejection"],
+        "chunks": [
+            {
+                "title": "Edit app.py",
+                "target_files": ["app.py"],
+                "instructions": "Create app.py with constant X = 1 and verify auto-rebase push.",
+                "verification_cmd": "true",
+            }
+        ],
+    }
+    forge_mod.enqueue_build(plan, db_path=db_path, post_widget=False)
+
+    orig_run = subprocess.run
+    pushed_peer = [False]
+
+    def _spy_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and len(cmd) >= 3 and cmd[0] == "git" and cmd[1] == "push" and not pushed_peer[0]:
+            pushed_peer[0] = True
+            (peer_repo / "peer_only.txt").write_text("remote ahead\n", encoding="utf-8")
+            orig_run(["git", "add", "."], cwd=str(peer_repo), check=True, capture_output=True)
+            orig_run(["git", "commit", "-m", "remote advance"], cwd=str(peer_repo), check=True, capture_output=True)
+            orig_run(["git", "push", "origin", "main"], cwd=str(peer_repo), check=True, capture_output=True)
+        return orig_run(cmd, *args, **kwargs)
+
+    class WorkerPopen:
+        def __init__(self, cmd, cwd=None, **kwargs):
+            (Path(cwd) / "app.py").write_text("X = 1\n", encoding="utf-8")
+            self.stdout = iter([])
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(subprocess, "run", _spy_run)
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda cmd, *a, **kw: WorkerPopen(cmd, *a, **kw)
+        if isinstance(cmd, list) and any("/usr/local/bin/agy" in str(x) for x in cmd)
+        else real_popen(cmd, *a, **kw),
+    )
+
+    sup = forge_mod.ForgeSupervisor(db_path=db_path)
+    with forge_mod.get_db_connection(db_path) as conn:
+        c0 = conn.execute("SELECT * FROM forge_chunks WHERE id = 'fg-push-autorebase-c0'").fetchone()
+
+    ok = sup.execute_chunk_in_worktree("fg-push-autorebase", c0)
+    assert ok is True
+
+    with forge_mod.get_db_connection(db_path) as conn:
+        c0_after = conn.execute("SELECT status, last_error FROM forge_chunks WHERE id = 'fg-push-autorebase-c0'").fetchone()
+        b_after = conn.execute("SELECT status FROM forge_builds WHERE id = 'fg-push-autorebase'").fetchone()
+    assert c0_after["status"] == "merged"
+    assert c0_after["last_error"] == ""
+    assert b_after["status"] == "completed"
+
+    # Verify both peer_only.txt and app.py landed on bare_remote main
+    verify_clone = tmp_path / "verify_clone"
+    orig_run(["git", "clone", str(bare_remote), str(verify_clone)], check=True, capture_output=True)
+    assert (verify_clone / "peer_only.txt").read_text(encoding="utf-8") == "remote ahead\n"
+    assert (verify_clone / "app.py").read_text(encoding="utf-8") == "X = 1\n"
 
 
 def test_prepare_clean_repo_never_resets_dirty_workspace(tmp_path, monkeypatch):
@@ -9487,6 +9589,249 @@ def test_sweep_stale_forge_channel_embeds_checklist_cards(tmp_path, monkeypatch)
     )
     assert set(swept) == {"checklist-5000000001", "checklist-5000000002", "checklist-5000000005"}
     assert set(deleted_ids) == {"5000000001", "5000000002", "5000000005"}
+
+
+def test_extract_concise_error_line_skips_hints_and_renders_in_widgets(tmp_path):
+    """Verify _extract_concise_error_line skips hint/separator lines, prioritizes real errors, and drives widget error snippets."""
+    assert forge_mod._extract_concise_error_line("") == ""
+    assert forge_mod._extract_concise_error_line("   \n\n  ") == ""
+    assert forge_mod._extract_concise_error_line("---\n===\nhint: only hints here\n") == ""
+
+    git_push_err = (
+        "git push origin main failed (exit 1):\n"
+        "To /tmp/bare.git\n"
+        " ! [rejected]        main -> main (non-fast-forward)\n"
+        "error: failed to push some refs to '/tmp/bare.git'\n"
+        "hint: Updates were rejected because the tip of your current branch is behind\n"
+        "HINT: See the 'Note about fast-forwards' in 'git push --help' for details.\n"
+        "---\n"
+    )
+    assert forge_mod._extract_concise_error_line(git_push_err) == "! [rejected]        main -> main (non-fast-forward)"
+
+    assert (
+        forge_mod._extract_concise_error_line("fatal: repository not found\nerror: exit 1\nhint: check url")
+        == "fatal: repository not found"
+    )
+    assert (
+        forge_mod._extract_concise_error_line("FAILED tools/test_forge.py::test_x\nerror: test run failed")
+        == "FAILED tools/test_forge.py::test_x"
+    )
+    assert (
+        forge_mod._extract_concise_error_line("AssertionError: 1 != 2\n===\nhint: retry")
+        == "AssertionError: 1 != 2"
+    )
+    assert (
+        forge_mod._extract_concise_error_line("CustomException: boom\nsome trailing note")
+        == "CustomException: boom"
+    )
+    assert (
+        forge_mod._extract_concise_error_line("plain failure detail\nhint: ignore me\n")
+        == "plain failure detail"
+    )
+
+    db_p = tmp_path / "forge_err_widget.db"
+    forge_mod.init_forge_db(db_p)
+    now = 1700000100.0
+    build_id = "fg-err-widget-1"
+    with forge_mod.get_db_connection(db_p) as conn:
+        conn.execute(
+            """
+            INSERT INTO forge_builds (id, title, objective, repo, tier, origin_channel_id, status, created_at, updated_at)
+            VALUES (?, 'Error Snippet Build', 'obj', '/workspace', 2, 12345, 'failed', ?, ?)
+            """,
+            (build_id, now - 30.0, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_chunks (
+                build_id, chunk_index, title, status, target_files_json, instructions, started_at, completed_at, last_error
+            ) VALUES (?, 0, 'Push Chunk', 'failed', '["tools/forge.py"]', 'Do work', ?, ?, ?)
+            """,
+            (build_id, now - 20.0, now, git_push_err),
+        )
+
+    embed = forge_mod.render_build_widget_embed(build_id, db_path=db_p)
+    assert "! [rejected]" in embed["description"]
+    assert "Note about fast-forwards" not in embed["description"]
+    assert "hint:" not in embed["description"].lower()
+
+    v2_payload = forge_mod.render_build_widget_v2_payload(build_id, db_path=db_p, now=now)
+    v2_texts = "\n".join(forge_mod._extract_v2_text_displays(v2_payload["components"]))
+    assert "! [rejected]" in v2_texts
+    assert "Note about fast-forwards" not in v2_texts
+    assert "hint:" not in v2_texts.lower()
+
+
+def test_widget_v2_active_footers_use_static_clock_timestamps(tmp_path):
+    """Verify active build and job V2 widget footers emit static <t:...:t> timestamps instead of relative :R>."""
+    db_p = tmp_path / "forge_v2_footer.db"
+    forge_mod.init_forge_db(db_p)
+    start_epoch = 1700000000
+    now = float(start_epoch + 45)
+    build_id = "fg-v2-footer-1"
+    job_id = "dt-v2-footer-1"
+
+    with forge_mod.get_db_connection(db_p) as conn:
+        conn.execute(
+            """
+            INSERT INTO forge_builds (id, title, objective, repo, tier, origin_channel_id, status, created_at, updated_at)
+            VALUES (?, 'Active Footer Build', 'obj', '/workspace', 2, 12345, 'running', ?, ?)
+            """,
+            (build_id, float(start_epoch), now),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_chunks (build_id, chunk_index, title, status, target_files_json, instructions, started_at)
+            VALUES (?, 0, 'Chunk 1', 'running', '["tools/forge.py"]', 'Do work', ?)
+            """,
+            (build_id, float(start_epoch + 5)),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_jobs (id, name, command, channel, cwd, timeout, status, start_time, end_time)
+            VALUES (?, 'Active Footer Job', 'pytest tools/test_forge.py', 'zero-chat', '/workspace', 60, 'running', ?, NULL)
+            """,
+            (job_id, float(start_epoch)),
+        )
+
+    build_payload = forge_mod.render_build_widget_v2_payload(build_id, db_path=db_p, now=now)
+    build_footer = build_payload["components"][0]["components"][-1]["content"]
+    assert build_footer == f"-# Started <t:{start_epoch}:t>"
+
+    job_payload = forge_mod.render_job_widget_v2_payload(job_id, db_path=db_p, now=now)
+    job_footer = job_payload["components"][0]["components"][-1]["content"]
+    assert job_footer == f"-# Started <t:{start_epoch}:t>"
+
+    # Checklist stale-card detector still recognizes static :t> active footers
+    assert forge_mod.is_stale_forge_checklist_card(
+        {
+            "id": "6000000001",
+            "timestamp": "2023-11-14T22:13:20+00:00",
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": [
+                {
+                    "type": 17,
+                    "components": [
+                        {"type": 10, "content": "## Active Card\n-# In Progress"},
+                        {"type": 10, "content": f"-# Started <t:{start_epoch}:t>"},
+                    ],
+                }
+            ],
+        },
+        cutoff=now - 3600.0,
+        now=now + 8000.0,
+    )
+
+    # Terminal cards continue using Finished <t:...:t>
+    with forge_mod.get_db_connection(db_p) as conn:
+        conn.execute(
+            "UPDATE forge_builds SET status = 'completed', updated_at = ? WHERE id = ?",
+            (now, build_id),
+        )
+        conn.execute(
+            "UPDATE forge_chunks SET status = 'merged', completed_at = ? WHERE build_id = ?",
+            (now, build_id),
+        )
+        conn.execute(
+            "UPDATE forge_jobs SET status = 'completed', end_time = ? WHERE id = ?",
+            (now, job_id),
+        )
+
+    done_build_footer = forge_mod.render_build_widget_v2_payload(build_id, db_path=db_p, now=now)["components"][0]["components"][-1]["content"]
+    assert done_build_footer.startswith(f"-# Finished <t:{int(now)}:t>")
+    done_job_footer = forge_mod.render_job_widget_v2_payload(job_id, db_path=db_p, now=now)["components"][0]["components"][-1]["content"]
+    assert done_job_footer.startswith(f"-# Finished <t:{int(now)}:t>")
+
+
+def test_push_with_rebase_retry_paths_and_guards(tmp_path, monkeypatch):
+    """Verify _push_with_rebase_retry handles clean rebase, isolated branch/dirty repo, conflicts, and non-retryable errors."""
+    bare_remote = tmp_path / "bare.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_remote)], check=True, capture_output=True)
+
+    local_repo = tmp_path / "local"
+    subprocess.run(["git", "clone", str(bare_remote), str(local_repo)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Local User"], cwd=str(local_repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "local@example.com"], cwd=str(local_repo), check=True, capture_output=True)
+    (local_repo / "README.md").write_text("# Base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(local_repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "Base"], cwd=str(local_repo), check=True, capture_output=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=str(local_repo), check=True, capture_output=True)
+
+    peer_repo = tmp_path / "peer"
+    subprocess.run(["git", "clone", str(bare_remote), str(peer_repo)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Peer User"], cwd=str(peer_repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "peer@example.com"], cwd=str(peer_repo), check=True, capture_output=True)
+
+    # 1. Clean direct rebase on main after non-conflicting remote advance
+    (peer_repo / "peer_1.txt").write_text("peer 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(peer_repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "Peer 1"], cwd=str(peer_repo), check=True, capture_output=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=str(peer_repo), check=True, capture_output=True)
+
+    (local_repo / "local_1.txt").write_text("local 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(local_repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "Local 1"], cwd=str(local_repo), check=True, capture_output=True)
+
+    logs: list[str] = []
+    err1 = forge_mod._push_with_rebase_retry(local_repo, "main", remote="origin", log_fn=logs.append)
+    assert err1 is None
+    assert any("auto-rebasing" in m.lower() for m in logs)
+    assert any("succeeded after auto-rebase" in m.lower() for m in logs)
+
+    # 2. Isolated temp-worktree rebase when pushing ch_target_branch while local_repo is dirty on main
+    subprocess.run(["git", "checkout", "-b", "feat/stacked"], cwd=str(local_repo), check=True, capture_output=True)
+    (local_repo / "feat_base.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(local_repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "Feat base"], cwd=str(local_repo), check=True, capture_output=True)
+    subprocess.run(["git", "push", "origin", "feat/stacked"], cwd=str(local_repo), check=True, capture_output=True)
+
+    # Peer advances feat/stacked remotely
+    subprocess.run(["git", "fetch", "origin", "feat/stacked"], cwd=str(peer_repo), check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-b", "feat/stacked", "origin/feat/stacked"], cwd=str(peer_repo), check=True, capture_output=True)
+    (peer_repo / "peer_feat.txt").write_text("peer feat\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(peer_repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "Peer feat"], cwd=str(peer_repo), check=True, capture_output=True)
+    subprocess.run(["git", "push", "origin", "feat/stacked"], cwd=str(peer_repo), check=True, capture_output=True)
+
+    # Local makes a commit on feat/stacked, then switches back to main with dirty unstaged edits
+    (local_repo / "local_feat.txt").write_text("local feat\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(local_repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "Local feat"], cwd=str(local_repo), check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "main"], cwd=str(local_repo), check=True, capture_output=True)
+    (local_repo / "README.md").write_text("# Unstaged Dirty Edit\n", encoding="utf-8")
+
+    err2 = forge_mod._push_with_rebase_retry(local_repo, "feat/stacked", remote="origin")
+    assert err2 is None
+    # Verify local_repo stayed on main with dirty edit untouched
+    head_branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(local_repo), check=True, capture_output=True, text=True).stdout.strip()
+    assert head_branch == "main"
+    assert (local_repo / "README.md").read_text(encoding="utf-8") == "# Unstaged Dirty Edit\n"
+
+    verify_feat = tmp_path / "verify_feat"
+    subprocess.run(["git", "clone", "-b", "feat/stacked", str(bare_remote), str(verify_feat)], check=True, capture_output=True)
+    assert (verify_feat / "peer_feat.txt").read_text(encoding="utf-8") == "peer feat\n"
+    assert (verify_feat / "local_feat.txt").read_text(encoding="utf-8") == "local feat\n"
+
+    # 3. Non-retryable 403/auth error does NOT trigger fetch or rebase
+    seen_cmds: list[list[str]] = []
+
+    def _fake_auth_fail(cmd, *args, **kwargs):
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout="",
+            stderr="remote: Permission to repo.git denied.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_auth_fail)
+    err3 = forge_mod._push_with_rebase_retry(local_repo, "main", remote="origin")
+    assert err3 is not None
+    assert err3.startswith("git push origin main failed (exit 1):")
+    assert not any("fetch" in c for c in seen_cmds)
+    assert not any("rebase" in c for c in seen_cmds)
 
 
 if __name__ == "__main__":
