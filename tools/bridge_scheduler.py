@@ -69,6 +69,10 @@ ZERO_OPS_CHANNEL_ID = 1544953279664889888
 SHOPPING_CHANNEL_ID = 1544955538033348618
 HOME_ASSISTANT_CHANNEL_ID = 1544953275877556334
 BANANA_STAND_CHANNEL_ID = 1534436119888793750
+from tools.bridge_commands import (
+    get_pending_reload_request,
+    mark_reload_request_applied,
+)
 from tools.bridge_formatting import (
     chunk_text,
     parse_interactive_choices,
@@ -2872,6 +2876,40 @@ class BridgeScheduler:
         except Exception:
             pass
 
+    async def _maybe_dispatch_ledger_reload(self, role: str, pending_req: dict | None) -> bool:
+        """Dispatch an idle-gated auto-reload from the monotonic ledger, or defer if busy."""
+        if not pending_req:
+            return False
+        busy = self.is_busy_fn() if self.is_busy_fn else []
+        if busy:
+            print(
+                f"[Bridge] Auto-reload request {pending_req['request_id']} for {role} "
+                f"deferred; bridge is busy ({busy})."
+            )
+            return False
+        if not self.reload_fn:
+            return False
+        req_id = pending_req["request_id"]
+        req_reason = pending_req.get("reason") or f"{role.capitalize()} auto-reload ledger trigger"
+        mark_reload_request_applied(
+            role,
+            req_id,
+            auto=True,
+            data_dir=DATA_DIR,
+        )
+        print(
+            f"[Bridge] Auto-reload request {req_id} for {role} "
+            f"(bridge idle). Executing in-place reload..."
+        )
+        await self.reload_fn(
+            None,
+            initiator="auto-reload",
+            force=True,
+            reason=req_reason,
+            announce=False,
+        )
+        return True
+
     async def _loop(self):
         global _last_bot_status_mtime
         while self._running:
@@ -2926,6 +2964,7 @@ class BridgeScheduler:
                     await self.flush_outbox_queue(channel_filter=FORGE_CHANNEL_ID)
 
                     vulcan_reload_flag = DATA_DIR / "reload_vulcan.flag"
+                    pending_vulcan = get_pending_reload_request("vulcan", data_dir=DATA_DIR)
                     if vulcan_reload_flag.exists():
                         busy = self.is_busy_fn() if self.is_busy_fn else []
                         if not busy:
@@ -2934,6 +2973,16 @@ class BridgeScheduler:
                                     vulcan_reload_flag.unlink()
                             except Exception:
                                 pass
+                            if pending_vulcan and pending_vulcan.get("request_id"):
+                                try:
+                                    mark_reload_request_applied(
+                                        "vulcan",
+                                        pending_vulcan["request_id"],
+                                        auto=False,
+                                        data_dir=DATA_DIR,
+                                    )
+                                except Exception:
+                                    pass
                             if self.reload_fn:
                                 await self.reload_fn(
                                     None,
@@ -2941,6 +2990,8 @@ class BridgeScheduler:
                                     force=True,
                                     reason="Vulcan reload_vulcan.flag trigger",
                                 )
+                    elif pending_vulcan:
+                        await self._maybe_dispatch_ledger_reload("vulcan", pending_vulcan)
 
                     await asyncio.sleep(15)
                     continue
@@ -3044,8 +3095,10 @@ class BridgeScheduler:
                         exclude_channels={FORGE_CHANNEL_ID} if is_vulcan_delegated() else None
                     )
 
-                # Zero-downtime bridge reload trigger
+                # Zero-downtime bridge reload trigger (legacy flag + monotonic ledger for Zero & Ivy)
+                active_role = "ivy" if in_ivy else "zero"
                 reload_flag = DATA_DIR / "reload_bridge.flag"
+                pending_req = get_pending_reload_request(active_role, data_dir=DATA_DIR)
                 if reload_flag.exists():
                     flag_age = 0
                     try:
@@ -3059,11 +3112,23 @@ class BridgeScheduler:
                             reload_flag.unlink()
                         except Exception:
                             pass
+                        if pending_req and pending_req.get("request_id"):
+                            try:
+                                mark_reload_request_applied(
+                                    active_role,
+                                    pending_req["request_id"],
+                                    auto=False,
+                                    data_dir=DATA_DIR,
+                                )
+                            except Exception:
+                                pass
                         print(f"[Bridge] Reload flag detected (age={flag_age:.1f}s, bridge idle). Executing in-place reload...")
                         if self.reload_fn:
                             await self.reload_fn(None, initiator="scheduler", force=True, reason="Scheduler reload flag trigger")
                     else:
                         print(f"[Bridge] Reload flag detected (age={flag_age:.1f}s), but bridge is busy ({busy}). Deferring reload until idle...")
+                elif pending_req:
+                    await self._maybe_dispatch_ledger_reload(active_role, pending_req)
             except Exception as e:
                 print(f"[BridgeScheduler] Error in loop: {e}")
 
