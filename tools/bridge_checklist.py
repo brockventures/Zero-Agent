@@ -205,6 +205,83 @@ _DISCORD_OP_ERRORS = (
 )
 
 
+_MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_STEP_CALL_SYNTAX_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_.]*\([^()]*\)")
+_STEP_EMPTY_PARENS_RE = re.compile(r"\([^A-Za-z0-9]*\)")
+_STEP_EMPTY_BRACKETS_RE = re.compile(r"\[[^A-Za-z0-9]*\]")
+_STEP_WINDOWS_PATH_RE = re.compile(r"\b[A-Za-z]:\\(?:[A-Za-z0-9_.-]+\\)*[A-Za-z0-9_.-]+")
+_STEP_ABS_OR_HOME_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/])(?:~|\.{1,2})?(?:/[A-Za-z0-9_.@-]+)+/?"
+)
+_STEP_REL_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/.-])(?:"
+    r"\.[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.@-]+)+"
+    r"|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.@-]+){2,}"
+    r"|[A-Za-z0-9_.-]*[_.][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_.@-]+)+"
+    r"|[A-Za-z0-9_.-]+/(?:[A-Za-z0-9_.@-]*[_.][A-Za-z0-9_.@-]*)"
+    r")/?(?![A-Za-z0-9_.-])"
+)
+_STEP_FILE_EXT_RE = re.compile(
+    r"(?:(?<=[A-Za-z0-9_*-])|(?<=^)|(?<=[\s(\"'`]))"
+    r"\.(?:py|pyi|pyc|js|jsx|ts|tsx|mjs|cjs|json|jsonl|yaml|yml|toml|ini|cfg|conf|md|mdx|txt|log|csv|tsv|sql|db|sqlite|sqlite3|sh|bash|zsh|ps1|bat|cmd|css|scss|less|html|htm|xml|svg|png|jpg|jpeg|gif|webp|pdf|lock|env|go|rs|java|kt|c|cpp|h|hpp|rb|php)"
+    r"\b",
+    re.IGNORECASE,
+)
+_STEP_TRAILING_PREPOSITION_RE = re.compile(
+    r"\s+\b(?:in|on|at|to|from|for|of|with|via|and|or)\b$",
+    re.IGNORECASE,
+)
+
+
+def sanitize_step_title(title: str | None) -> str:
+    """Strip file paths, file extensions, and parenthesized call syntax from a checklist step title."""
+    if not isinstance(title, str):
+        return "Active step"
+    raw = " ".join(title.split())
+    if not raw:
+        return "Active step"
+
+    cleaned = _MARKDOWN_LINK_RE.sub(r"\1", raw).replace("`", "")
+    for _ in range(4):
+        updated = _STEP_CALL_SYNTAX_RE.sub("", cleaned)
+        if updated == cleaned:
+            break
+        cleaned = updated
+
+    cleaned = _STEP_WINDOWS_PATH_RE.sub("", cleaned)
+    cleaned = _STEP_ABS_OR_HOME_PATH_RE.sub("", cleaned)
+    cleaned = _STEP_REL_PATH_RE.sub("", cleaned)
+    cleaned = _STEP_FILE_EXT_RE.sub("", cleaned)
+    cleaned = re.sub(r"(?<![A-Za-z0-9])\*+(?=\s|$)", "", cleaned)
+
+    for _ in range(3):
+        updated = _STEP_EMPTY_PARENS_RE.sub("", _STEP_EMPTY_BRACKETS_RE.sub("", cleaned))
+        if updated == cleaned:
+            break
+        cleaned = updated
+
+    cleaned = " ".join(cleaned.split())
+    cleaned = re.sub(r"\s+([,;:])", r"\1", cleaned)
+    cleaned = re.sub(r"[,;:]\s*([,;:])", r"\1", cleaned)
+    cleaned = re.sub(r"^[\s,:;\-–—/|\\()\[\]*]+|[\s,:;\-–—/|\\(\[*]+$", "", cleaned).strip()
+    while cleaned.endswith(")") and cleaned.count(")") > cleaned.count("("):
+        cleaned = cleaned[:-1].rstrip()
+    while cleaned.startswith("(") and cleaned.count("(") > cleaned.count(")"):
+        cleaned = cleaned[1:].lstrip()
+
+    if cleaned != raw:
+        for _ in range(2):
+            trimmed = _STEP_TRAILING_PREPOSITION_RE.sub("", cleaned).strip()
+            trimmed = re.sub(r"[\s,:;\-–—/|\\(\[*]+$", "", trimmed).strip()
+            if trimmed == cleaned:
+                break
+            cleaned = trimmed
+
+    if not re.search(r"[A-Za-z0-9]", cleaned):
+        return "Active step"
+    return cleaned
+
+
 def _truncate_text(text: str, max_len: int) -> str:
     """Collapse internal newlines and truncate cleanly with an ellipsis."""
     cleaned = " ".join(str(text or "").split())
@@ -475,7 +552,7 @@ def _extract_steps_from_container(container: dict[str, Any]) -> list[dict[str, A
                 continue
             validated.append(
                 {
-                    "title": raw_title.strip(),
+                    "title": sanitize_step_title(raw_title),
                     "status": _normalize_status(item.get("status")),
                 }
             )
@@ -556,7 +633,7 @@ def _format_step_line(
     fallback_now: float,
     pause_spinners: bool = False,
 ) -> str:
-    title = _truncate_text(step.title, step_title_max)
+    title = _truncate_text(sanitize_step_title(step.title), step_title_max)
     status = step.status
 
     if status == "done":

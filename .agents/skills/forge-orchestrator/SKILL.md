@@ -16,10 +16,10 @@ description: >-
 
 Gated strictly on **Execution Loop & Verification Cost** (never raw file count) across both Home operations channels and Crab Cavern channels (`#gotchi`, `#gotchi-chat`, `#side-project`, `#debug-huddle`, `#the-banana-stand`):
 
-- **Tier 1 (Inline Fast-Path — `<= 3 Tool Steps` & `< 45s` Total):** Stay inline ONLY when exact target lines are already known, verification is a fast local lint/unit check (`< 15s`), and the entire edit + test + commit/PR finishes in **2–3 tool calls** (`< 45s`).
-- **Tier 2 (Single-Chunk FORGE Build — `1 Atomic PR`, Even 1 File):** Any single-PR feature, bugfix, or firmware change that requires a compiled toolchain (ESP32 PlatformIO C++ builds), hardware/OTA flash, Docker build, CAD render, `> 15s` test/benchmark sweep, writing a new test suite, or iterating across edit-test-fix loops (`4+ tool steps` or `> 45s`).
+- **Tier 1 (Inline Fast-Path — `<= 3 Tool Steps`, `<= 3 Files` & `< 90s` Total):** Stay inline ONLY when exact target lines are already known, verification is a fast local lint/unit check (`< 15s`), and the entire edit + test + commit/PR finishes in **2–3 tool calls** (`< 90s`).
+- **Tier 2 (Single-Chunk FORGE Build — `1 Atomic PR`, Even 1 File):** Any single-PR feature, bugfix, or firmware change that requires a compiled toolchain (ESP32 PlatformIO C++ builds), hardware/OTA flash, Docker build, CAD render, `> 15s` test/benchmark sweep, writing a new test suite, or iterating across edit-test-fix loops (`4+ tool steps`, `> 3 files`, or `> 90s`).
 - **Tier 3 (Multi-Chunk FORGE Pipeline — `N Ordered PRs`):** Cross-module architectures, multi-subsystem features, or contract changes decomposed into ordered TDD chunks (`1 chunk = 1 PR`).
-- **Ad-Hoc Background Shell Jobs (`> 45s`):** Long-running non-PR scripts, wireless OTA flash sweeps, migrations, or benchmarks run via `python3 /workspace/tools/forge.py job start --command "..."` (with `tools/detached_runner.py` retained as a backwards-compatible delegation shim).
+- **Ad-Hoc Background Shell Jobs (`> 90s`):** Long-running non-PR scripts, wireless OTA flash sweeps, migrations, or benchmarks run via `python3 /workspace/tools/forge.py job start --command "..."` (with `tools/detached_runner.py` retained as a backwards-compatible delegation shim).
 
 ---
 
@@ -103,7 +103,7 @@ python3 /workspace/tools/forge.py job cancel <task_id>
 ## 4. Staging Inline Decision Cards (`Approve | Edit | Dismiss`) & Two-Stage FORGE Gate
 
 ### Two-Stage Analysis -> Approve -> FORGE Build Pattern (`forge_enqueue`)
-When a task requires data analysis, calibration, or investigation before modifying multi-file production code (or >2 files / >90s build work):
+When a task requires data analysis, calibration, or investigation before modifying multi-file production code (or >3 files / >90s build work):
 1. **Stage 1 (Interactive Turn = Analysis & Proposal Only):** Complete the investigation/math inline, write the validated `ForgePlan` JSON to `/workspace/data/forge_plans/<slug>.json`, and stage an inline Decision Card with `--handler "forge_enqueue"` and `--post` so Ryan gets real `Approve | Edit | Dismiss` buttons.
 2. **Stage 2 (1-Click Enqueue to `#forge`):** Clicking **Approve** deterministically invokes `enqueue_build()` on that saved `ForgePlan` in <1s with zero LLM tokens, launching isolated `#forge` worktree workers cleanly.
 3. **Build Retry Auto-Start Exemption:** Scoped retry plans (`is_retry: true` or referencing `retry_of_build_id`) bypass the Decision Card approval gate and auto-start immediately, eliminating redundant approval cycles during automated recovery.

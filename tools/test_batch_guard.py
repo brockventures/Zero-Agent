@@ -3281,7 +3281,7 @@ def test_combined_cross_module_turn_type_exit_gate_matrix(tmp_path, monkeypatch)
             "agy_ppid": inv_anchor,
             "interactive_diag_steps": 12,
             "turn_start_time": base_now,
-            "last_time": base_now + 10.0,
+            "last_time": base_now + 50.0,
         }
         inv_sf = str(tmp_path / f"bg_inv_{tt}.json")
         batch_guard.save_state(inv_state, inv_sf, session_id=str(inv_anchor))
@@ -3291,7 +3291,7 @@ def test_combined_cross_module_turn_type_exit_gate_matrix(tmp_path, monkeypatch)
             dict(inv_state),
             state_file=inv_sf,
             cwd="/workspace",
-            now=base_now + 10.0,
+            now=base_now + 50.0,
             in_flight_file=str(in_flight),
             agy_pid=inv_pid,
             turn_type=tt,
@@ -3306,7 +3306,7 @@ def test_combined_cross_module_turn_type_exit_gate_matrix(tmp_path, monkeypatch)
             state_file=inv_sf,
             cwd="/workspace",
             in_flight_file=str(in_flight),
-            now=base_now + 10.0,
+            now=base_now + 50.0,
             agy_pid=inv_pid,
             turn_type=tt,
         )
@@ -4062,4 +4062,110 @@ def test_forge_main_clears_offload_lock_on_argparse_and_stage_decision_errors(tm
     monkeypatch.setattr(sys, "argv", ["forge.py", "job", "start", "--command", "echo hi"])
     forge.main()
     assert len(clear_calls) == 5
+
+
+def test_tier1_three_file_wording_in_batch_guard():
+    import batch_guard
+
+    doc = batch_guard._check_inline_production_edit_gate.__doc__ or ""
+    assert ">3 production files" in doc
+    assert ">2 production files" not in doc
+
+    ok, reason = batch_guard.check_inline_production_shell_mutation(
+        'python3 -c \'open("/workspace/tools/bridge.py", "w").write("x")\'',
+        cwd="/workspace",
+        state={},
+        state_file="/tmp/unused_bg_state.json",
+    )
+    assert ok is False
+    assert "<= 3 files" in reason
+    assert "<=2 files" not in reason
+
+
+def test_interactive_investigation_gate_readonly_grace_and_research_subagent(tmp_path):
+    from unittest.mock import patch
+
+    with patch.dict(os.environ, {"FORGE_WORKER_ACTIVE": "", "AGENT_ROLE": "", "SUBAGENT_TYPE": "", "AGY_SUBAGENT_TYPE": ""}):
+        in_flight = tmp_path / "in_flight.json"
+        in_flight.write_text(json.dumps({"channel_id": 1542081375287640084, "prompt": "lookup symbols"}))
+        state_file = str(tmp_path / "bg_ro.json")
+        t0 = 1_800_600_000.0
+
+        # 1. Pure batched read-only calls under 45s (e.g., 0.2s parallel grep_search + read_file) are exempt
+        for i in range(15):
+            tool = "read_file" if i < 5 else "grep_search"
+            t_args = {"Path": f"/workspace/tools/f{i}.py"} if tool == "read_file" else {"SearchPath": "/workspace/tools", "Query": f"sym_{i}"}
+            ok, reason = check_tool_use(
+                tool,
+                t_args,
+                state_file=state_file,
+                in_flight_file=str(in_flight),
+                now=t0 + 0.2 + i * 0.01,
+            )
+            assert ok is True, f"Pure read-only lookup {i+1} under 45s should be allowed, got: {reason}"
+
+        # 2. Once elapsed >= 45s, runaway read-only loop is gated immediately
+        ok_late, reason_late = check_tool_use(
+            "grep_search",
+            {"SearchPath": "/workspace/tools", "Query": "sym_late"},
+            state_file=state_file,
+            in_flight_file=str(in_flight),
+            now=t0 + 46.0,
+        )
+        assert ok_late is False
+        assert "Interactive Investigation Gate Triggered" in reason_late
+
+        # 3. Non-readonly run_command past step 12 is NOT exempt even under 45s
+        state_file_cmd = str(tmp_path / "bg_cmd.json")
+        for i in range(12):
+            assert check_tool_use(
+                "grep_search",
+                {"SearchPath": "/workspace/tools", "Query": f"q{i}"},
+                state_file=state_file_cmd,
+                in_flight_file=str(in_flight),
+                now=t0 + 1.0 + i * 0.05,
+            )[0] is True
+        ok_cmd, reason_cmd = check_tool_use(
+            "run_command",
+            {"CommandLine": "cat /workspace/data/log.txt"},
+            state_file=state_file_cmd,
+            in_flight_file=str(in_flight),
+            now=t0 + 5.0,
+        )
+        assert ok_cmd is False
+        assert "Interactive Investigation Gate Triggered" in reason_cmd
+
+    # 4. Read-only research subagent turns remain exempt for pure read-only tools even past 45s
+    with patch.dict(os.environ, {"FORGE_WORKER_ACTIVE": "", "AGENT_ROLE": "research"}):
+        in_flight_res = tmp_path / "in_flight_res.json"
+        in_flight_res.write_text(json.dumps({"channel_id": 1542081375287640084, "prompt": "research codebase"}))
+        state_file_res = str(tmp_path / "bg_res.json")
+        for i in range(15):
+            ok_r, r_r = check_tool_use(
+                "grep_search",
+                {"SearchPath": "/workspace/tools", "Query": f"research_{i}"},
+                state_file=state_file_res,
+                in_flight_file=str(in_flight_res),
+                now=t0 + 60.0 + i,
+            )
+            assert ok_r is True, f"Research subagent read-only step {i+1} should be exempt, got: {r_r}"
+
+        # Write-mixed research turn loses the exemption
+        assert check_tool_use(
+            "write_file",
+            {"Path": "/workspace/scratch/res_note.txt", "Content": "hi"},
+            state_file=state_file_res,
+            in_flight_file=str(in_flight_res),
+            now=t0 + 80.0,
+        )[0] is True
+        ok_mixed, reason_mixed = check_tool_use(
+            "grep_search",
+            {"SearchPath": "/workspace/tools", "Query": "after_write"},
+            state_file=state_file_res,
+            in_flight_file=str(in_flight_res),
+            now=t0 + 81.0,
+        )
+        assert ok_mixed is False
+        assert "Interactive Investigation Gate Triggered" in reason_mixed
+
 

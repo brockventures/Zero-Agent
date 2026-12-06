@@ -39,6 +39,7 @@ from tools.bridge_checklist import (
     format_step_duration,
     is_internal_silent_envelope,
     sanitize_checklist_title,
+    sanitize_step_title,
 )
 
 
@@ -1537,6 +1538,146 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         target.reply.assert_awaited_once()
         self.assertIsInstance(target.reply.call_args.kwargs["view"], discord.ui.LayoutView)
         card_msg.edit.assert_not_called()
+
+
+class TestChecklistStepSanitizationAndForgeSuppression(unittest.IsolatedAsyncioTestCase):
+    def test_sanitize_step_title_strips_paths_extensions_and_calls(self):
+        cases = [
+            ("Read /workspace/tools/bridge_checklist.py", "Read"),
+            ("Update tools/batch_guard.py and config/runtime_rules.json", "Update"),
+            ("Inspect batch_guard.py", "Inspect batch_guard"),
+            ("Verify runtime_rules.json", "Verify runtime_rules"),
+            ("Call extract_update_steps_payload(event)", "Call"),
+            ("Update checklist (build_checklist_layout_view(tracker))", "Update checklist"),
+            ("Fix bug in .agents/hooks/batch_guard.py:", "Fix bug"),
+            ("Check *.py syntax", "Check syntax"),
+            ("tools/bridge_checklist.py", "Active step"),
+            ("sanitize_step_title(foo())", "Active step"),
+            ("Check logs (recent) for read/write Tier 2/3 errors", "Check logs (recent) for read/write Tier 2/3 errors"),
+        ]
+        for raw, expected in cases:
+            self.assertEqual(sanitize_step_title(raw), expected, f"Failed for {raw!r}")
+
+    def test_extract_and_layout_view_sanitize_step_titles(self):
+        ev = {
+            "type": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "update_steps",
+                "tool_info": {
+                    "parameters": {
+                        "steps": [
+                            {"title": "Read /workspace/tools/bridge_checklist.py", "status": "done"},
+                            {"title": "Run check_interactive_investigation_gate(name, args)", "status": "in_progress"},
+                            {"title": "config/runtime_rules.json", "status": "pending"},
+                        ]
+                    }
+                },
+            },
+        }
+        extracted = extract_update_steps_payload(ev)
+        self.assertEqual(
+            extracted,
+            [
+                {"title": "Read", "status": "done"},
+                {"title": "Run", "status": "in_progress"},
+                {"title": "Active step", "status": "pending"},
+            ],
+        )
+
+        # Direct tracker steps (bypassing extract_update_steps_payload) are still sanitized when rendered
+        tracker = ChecklistTracker(turn_start_time=1000.0)
+        tracker.apply_steps(
+            [
+                {"title": "Inspect batch_guard.py", "status": "done"},
+                {"title": "Audit tools/bridge_engine.py (sync_checklist_card())", "status": "in_progress"},
+            ],
+            now=1005.0,
+        )
+        view = build_checklist_layout_view(tracker, "Plain English Card", now=1010.0)
+        rendered = "\n".join(_extract_view_texts(view))
+        self.assertNotIn(".py", rendered)
+        self.assertNotIn("tools/", rendered)
+        self.assertNotIn("sync_checklist_card()", rendered)
+        self.assertIn("Inspect batch_guard", rendered)
+        self.assertIn("Audit", rendered)
+
+    async def test_forge_channel_suppresses_checklist_in_init_and_reload(self):
+        from tools.bridge_engine import TurnCoordinator
+        from tools.bridge_pipeline import TurnTimer
+        from tools.bridge_stream import AgyStreamParser
+
+        reply_target = MagicMock()
+        reply_target.reply = AsyncMock()
+        with patch(
+            "tools.bridge_engine.get_runtime_rules",
+            return_value={"live_checklist_card_enabled": True, "forge_channel_id": 1562899941595160657},
+        ):
+            coord = TurnCoordinator(
+                channel_id=1562899941595160657,
+                prompt="Run build chunk",
+                mode="home",
+                reply_target=reply_target,
+                status_msg=None,
+                conv_id="conv-forge-suppressed",
+            )
+        self.assertFalse(coord.checklist_controller.enabled)
+
+        # Hot-reloading rules with live_checklist_card_enabled=True must NOT re-enable in #forge
+        lines = [
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "tool",
+                        "tool_name": "update_steps",
+                        "tool_info": {"parameters": {"steps": [{"title": "Build step", "status": "in_progress"}]}},
+                    },
+                }
+            ).encode("utf-8") + b"\n",
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {"conversation_id": "conv-forge-suppressed", "status": "SUCCESS", "response": "Done."},
+                }
+            ).encode("utf-8") + b"\n",
+            b"",
+        ]
+        line_iter = iter(lines)
+        reader = AsyncMock()
+        reader.readline = AsyncMock(side_effect=lambda: next(line_iter))
+        proc = MagicMock(pid=None, returncode=0)
+        parser = AgyStreamParser(conv_id="conv-forge-suppressed")
+        timer = TurnTimer(channel_id=1562899941595160657, channel_name="forge")
+
+        with (
+            patch("tools.bridge_engine.set_channel_session_id"),
+            patch("tools.bridge_engine.update_beacon"),
+            patch("tools.bridge_engine.check_transcript_turn_status", return_value={"has_active_tool": False}),
+            patch("tools.task_settle.get_turn_pending_tasks", return_value=[]),
+        ):
+            await coord.execute_stream_loop(
+                proc=proc,
+                stdout_reader=reader,
+                stream_parser=parser,
+                timer=timer,
+                rules={
+                    "live_checklist_card_enabled": True,
+                    "forge_channel_id": 1562899941595160657,
+                    "live_status_ticker_enabled": False,
+                    "auto_thread_escalation_enabled": False,
+                },
+                worker_name="forge",
+            )
+
+        self.assertFalse(coord.checklist_controller.enabled)
+        reply_target.reply.assert_not_called()
+
+    def test_runtime_rules_explicitly_enables_live_checklist_card(self):
+        rules_path = Path(worktree_root) / "config" / "runtime_rules.json"
+        data = json.loads(rules_path.read_text(encoding="utf-8"))
+        self.assertIn("live_checklist_card_enabled", data)
+        self.assertIs(data["live_checklist_card_enabled"], True)
 
 
 if __name__ == "__main__":

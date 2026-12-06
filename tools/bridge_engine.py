@@ -341,6 +341,21 @@ class TurnCoordinator:
     disable_checklist: bool = False
     initial_checklist_message: Any = None
 
+    def _is_forge_channel(self, rules: Optional[dict] = None) -> bool:
+        """Return True if this coordinator targets #forge (where build cards track progress)."""
+        active_rules = rules if isinstance(rules, dict) else (get_runtime_rules() or {})
+        raw_forge_id = active_rules.get("forge_channel_id")
+        if raw_forge_id is None:
+            raw_forge_id = 1562899941595160657
+        try:
+            forge_cid = int(raw_forge_id)
+        except (TypeError, ValueError):
+            forge_cid = 1562899941595160657
+        try:
+            return int(self.channel_id) == forge_cid
+        except (TypeError, ValueError):
+            return False
+
     def __post_init__(self):
         now = self.turn_start_time if self.turn_start_time > 0 else time.time()
         if self.turn_start_time <= 0:
@@ -368,14 +383,17 @@ class TurnCoordinator:
         self._last_loop_check_ts: float = 0.0
         self._persisted_checklist_key: Optional[tuple[Any, str]] = None
         rules = get_runtime_rules() or {}
-        if self.mode == "home":
+        is_forge_suppressed = self._is_forge_channel(rules)
+        if is_forge_suppressed:
+            checklist_enabled = False
+        elif self.mode == "home":
             checklist_enabled = bool(rules.get("live_checklist_card_enabled", True))
         else:
             checklist_enabled = bool(rules.get("live_checklist_card_external_enabled", False))
 
         adopted_msg = self.initial_checklist_message
         adopted_steps = None
-        if adopted_msg is None and not self.disable_checklist:
+        if adopted_msg is None and not self.disable_checklist and not is_forge_suppressed:
             stashed = channel_steered_checklist_cards.pop(int(self.channel_id), None)
             if isinstance(stashed, dict):
                 stashed_ts = float(stashed.get("ts") or 0.0)
@@ -385,7 +403,7 @@ class TurnCoordinator:
 
         self.checklist_controller: ChecklistCardController = ChecklistCardController(
             prompt=self.prompt,
-            enabled=(checklist_enabled and not self.disable_checklist),
+            enabled=(checklist_enabled and not self.disable_checklist and not is_forge_suppressed),
             turn_start_time=self.turn_start_time,
             message=adopted_msg,
             inherited_steps=adopted_steps,
@@ -1015,8 +1033,12 @@ class TurnCoordinator:
         """Execute stream reading loop for a persistent worker daemon."""
         if rules is None:
             rules = get_runtime_rules()
+            if self.checklist_controller is not None and (
+                self.disable_checklist or self._is_forge_channel(rules)
+            ):
+                self.checklist_controller.set_enabled(False)
         elif self.checklist_controller is not None:
-            if self.disable_checklist:
+            if self.disable_checklist or self._is_forge_channel(rules):
                 self.checklist_controller.set_enabled(False)
             elif self.mode == "home" and "live_checklist_card_enabled" in rules:
                 self.checklist_controller.set_enabled(bool(rules["live_checklist_card_enabled"]))

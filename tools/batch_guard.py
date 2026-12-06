@@ -177,6 +177,7 @@ TURN_STATE_EXPIRY_SECONDS = 900.0
 INTERACTIVE_DIAG_MAX_STEPS_AFTER_30S = 10
 INTERACTIVE_DIAG_MAX_STEPS_HARD_LIMIT = 12
 INTERACTIVE_DIAG_TIME_WINDOW_SECONDS = 120.0
+INTERACTIVE_DIAG_READONLY_GRACE_SECONDS = 45.0
 CRAB_CAVERN_CHANNEL_IDS = {
     1534436119888793750,  # #the-banana-stand
     1534452820995080192,  # #lounge
@@ -243,6 +244,7 @@ def _default_state(now: float = 0.0) -> dict:
         "offload_dispatched": False,
         "offload_kind": "",
         "interactive_diag_steps": 0,
+        "had_write_in_turn": False,
         "web_tainted": False,
         "web_taint_source": "",
     }
@@ -1653,6 +1655,31 @@ def is_exempt_from_investigation_gate(name: str, args: dict, cwd: str = "/worksp
     return False
 
 
+def _is_readonly_research_subagent_turn(
+    in_flight_file: str | None = None,
+    agy_pid: int | None = None,
+    state: dict | None = None,
+) -> bool:
+    """Return True if the active turn is an explicit read-only research subagent turn."""
+    role_env = os.environ.get("AGENT_ROLE", "").strip().lower()
+    subagent_env = (
+        os.environ.get("SUBAGENT_TYPE", "").strip().lower()
+        or os.environ.get("AGY_SUBAGENT_TYPE", "").strip().lower()
+    )
+    if role_env in ("research", "researcher", "research-subagent") or subagent_env == "research":
+        return True
+    if isinstance(state, dict) and state.get("is_research_subagent"):
+        return True
+    entry = _get_in_flight_turn_entry(in_flight_file=in_flight_file, agy_pid=agy_pid)
+    if isinstance(entry, dict) and entry:
+        if entry.get("is_research_subagent"):
+            return True
+        ent_role = str(entry.get("subagent_type") or entry.get("agent_role") or "").strip().lower()
+        if ent_role in ("research", "researcher", "research-subagent"):
+            return True
+    return False
+
+
 def check_interactive_investigation_gate(
     name: str,
     args: dict,
@@ -1669,6 +1696,8 @@ def check_interactive_investigation_gate(
     Open-ended investigations (>10 diagnostic steps after 120s or >12 total diagnostic steps)
     must wrap up initial verified findings, hand heavy probes to forge.py job start, and
     perform an explicit contradiction check against the first reply when woken on completion.
+    Pure read-only diagnostic calls (view_file/read_file/grep_search/find_by_name) in non-write-mixed
+    turns under 45s or in read-only research subagent turns are exempt.
     """
     if in_flight_file is None:
         in_flight_file = IN_FLIGHT_TURN_FILE
@@ -1715,6 +1744,16 @@ def check_interactive_investigation_gate(
 
     turn_start = float(state.get("turn_start_time", now) or now)
     elapsed = max(0.0, now - turn_start)
+
+    pure_readonly_tools = ("view_file", "read_file", "grep_search", "find_by_name")
+    is_write_mixed = bool(state.get("had_write_in_turn")) or bool(state.get("inline_prod_files"))
+    if name in pure_readonly_tools and not is_write_mixed:
+        if _is_readonly_research_subagent_turn(
+            in_flight_file=in_flight_file, agy_pid=agy_pid, state=state
+        ):
+            return True, ""
+        if elapsed < INTERACTIVE_DIAG_READONLY_GRACE_SECONDS:
+            return True, ""
 
     if (
         current_steps > INTERACTIVE_DIAG_MAX_STEPS_AFTER_30S
@@ -3208,7 +3247,7 @@ def _check_inline_production_edit_gate(
     state_file: str,
     now: float = 0.0,
 ) -> tuple[bool, str]:
-    """Enforce FORGE Tier 2/3 Gate: block interactive turns outside FORGE worktrees from mutating >2 production files inline or mutating after >90s calibration."""
+    """Enforce FORGE Tier 2/3 Gate: block interactive turns outside FORGE worktrees from mutating >3 production files inline or mutating after >90s calibration."""
     if os.environ.get("FORGE_APPROVED_CARD_EXECUTION") == "1":
         return True, ""
     if is_forge_worktree_or_exempt_path(target_file, cwd=cwd):
@@ -3284,7 +3323,7 @@ def check_inline_production_shell_mutation(
             continue
         return False, (
             f"FORGE Shell Mutation Bypass Blocked: Direct shell/python mutation of production source file '{prod_path}' "
-            "via 'run_command' is prohibited. Use 'edit_file' for Tier 1 (<90s, <=2 files) edits, or enqueue a ForgePlan via "
+            "via 'run_command' is prohibited. Use 'edit_file' for Tier 1 (<90s, <= 3 files) edits, or enqueue a ForgePlan via "
             "'python3 /workspace/tools/forge.py enqueue scratch/forge_plan.json' for Tier 2/3 builds."
         )
     return True, ""
@@ -4181,6 +4220,7 @@ def check_tool_use(
         preserved_offload_kind = str(state.get("offload_kind", ""))
         preserved_start = float(state.get("turn_start_time", now) or now)
         preserved_diag_steps = int(state.get("interactive_diag_steps", 0))
+        preserved_had_write = bool(state.get("had_write_in_turn", False))
         preserved_web_tainted = bool(state.get("web_tainted", False))
         preserved_web_taint_source = str(state.get("web_taint_source", ""))
         state = _default_state(now)
@@ -4194,6 +4234,7 @@ def check_tool_use(
         state["offload_dispatched"] = preserved_offload
         state["offload_kind"] = preserved_offload_kind
         state["interactive_diag_steps"] = preserved_diag_steps
+        state["had_write_in_turn"] = preserved_had_write
         state["web_tainted"] = preserved_web_tainted
         state["web_taint_source"] = preserved_web_taint_source
         # Keep original turn_start_time if the turn has already started mutating files, running commands, or running scratch sweeps
@@ -4203,6 +4244,7 @@ def check_tool_use(
             or preserved_turn_cmds > 0
             or preserved_offload
             or preserved_diag_steps > 0
+            or preserved_had_write
             or preserved_web_tainted
         ):
             state["turn_start_time"] = preserved_start
@@ -4663,6 +4705,7 @@ def check_tool_use(
 
         state["last_edited_file"] = target_file
         state["same_file_edit_count"] = 0
+        state["had_write_in_turn"] = True
 
         _finalize_and_save_state(state, state_file, name, args)
         return True, ""
@@ -4714,6 +4757,7 @@ def check_tool_use(
             if not ok_tier:
                 return False, tier_reason
 
+        state["had_write_in_turn"] = True
         _finalize_and_save_state(state, state_file, name, args)
         return True, ""
 
