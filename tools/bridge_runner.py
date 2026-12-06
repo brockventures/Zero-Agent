@@ -153,7 +153,7 @@ async def execute_agy_turn(
     )
 
     # Thread Escalation State (Home Turf Root Channel Only) - preserved across retry attempts
-    from tools.bridge_daemons import daemon_manager
+    from tools.bridge_daemons import daemon_manager, is_conversation_not_found_error
     if daemon_manager.is_dedicated_channel(channel_id) and not model_override:
         worker = daemon_manager.get_worker(channel_id)
         if worker:
@@ -211,13 +211,14 @@ async def execute_agy_turn(
 
     max_retries = 2
     forced_retry_model: str | None = None
+    force_fresh_conv: bool = False
     for attempt in range(max_retries + 1):
         sync_credentials()
         master_fd, slave_fd = pty.openpty()
         cmd = ["agy", "--add-dir=/workspace"]
 
         is_ephemeral_override = bool(model_override and daemon_manager.is_dedicated_channel(channel_id))
-        conv_id = None if is_ephemeral_override else get_channel_session_id(channel_id, mode)
+        conv_id = None if (is_ephemeral_override or force_fresh_conv) else get_channel_session_id(channel_id, mode)
         sess_key = "home" if (mode == "home" and int(channel_id) == TARGET_CHANNEL_ID) else str(channel_id)
 
         timer.mark_compaction_start()
@@ -650,12 +651,27 @@ async def execute_agy_turn(
             "the stream was interrupted" in full_raw.lower()
             or "transient upstream api error" in full_raw.lower()
         )
+        is_missing_conv_err = is_conversation_not_found_error(full_raw) and (
+            (not has_substantive)
+            or (not init_received)
+            or (proc is not None and getattr(proc, "returncode", None) not in (0, None))
+        )
         if (
             is_transient_auth
             or is_transient_model_err
             or is_retryable_stall
             or is_transient_stream_drop
+            or is_missing_conv_err
         ) and attempt < max_retries:
+            if is_missing_conv_err:
+                if not is_ephemeral_override:
+                    clear_channel_session_id(channel_id, mode)
+                force_fresh_conv = True
+                conv_id = None
+                print(
+                    f"[BridgeRunner] 🧹 Missing/expired conversation ID detected on attempt {attempt+1}/{max_retries} "
+                    f"for channel {channel_id}; cleared session and retrying fresh without --conversation."
+                )
             if is_transient_model_err and attempt >= 1 and active_model:
                 avail_now = await asyncio.to_thread(list_available_models, True)
                 fb_cand = get_fallback_model(avail_now, exclude=active_model) if avail_now else None
@@ -663,15 +679,19 @@ async def execute_agy_turn(
                     forced_retry_model = fb_cand
                     print(f"[BridgeRunner] ⚠️ CLI rejected {active_model} on retry; falling back to {fb_cand} for final attempt.")
             reason_label = (
-                "Upstream stream interruption"
-                if is_transient_stream_drop
+                "Expired session, starting fresh"
+                if is_missing_conv_err
                 else (
-                    "Step inactivity / API stall"
-                    if is_retryable_stall
-                    else ("Transient CLI model registry hiccup" if is_transient_model_err else "Transient Google auth/API handshake hiccup")
+                    "Upstream stream interruption"
+                    if is_transient_stream_drop
+                    else (
+                        "Step inactivity / API stall"
+                        if is_retryable_stall
+                        else ("Transient CLI model registry hiccup" if is_transient_model_err else "Transient Google auth/API handshake hiccup")
+                    )
                 )
             )
-            backoff_s = (attempt + 1) * 2.0
+            backoff_s = 0.2 if is_missing_conv_err else (attempt + 1) * 2.0
             print(f"[BridgeRunner] 🔄 {reason_label} on attempt {attempt+1}/{max_retries}. Retrying in {backoff_s:.1f}s...")
             if coord is not None:
                 try:

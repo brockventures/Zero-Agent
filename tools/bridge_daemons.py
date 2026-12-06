@@ -79,6 +79,20 @@ _INTERIM_LAUNCH_RE = re.compile(
     re.IGNORECASE,
 )
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_CONVERSATION_NOT_FOUND_RE = re.compile(
+    r"""\bconversation\s+(?:(["'`])([^"'`\s]+)\1|([A-Za-z0-9][A-Za-z0-9._:-]*))\s+not\s+found\b""",
+    re.IGNORECASE,
+)
+
+
+def is_conversation_not_found_error(text: str | None) -> bool:
+    """Return True if AGY output/stderr reports a missing conversation ID."""
+    if not text:
+        return False
+    cleaned = _ANSI_ESCAPE_RE.sub("", text) if "\x1b" in text else text
+    return bool(_CONVERSATION_NOT_FOUND_RE.search(cleaned))
+
 
 def _is_interim_waiting_chatter(text: str | None) -> bool:
     """Return True if text is empty, placeholder, or short interim waiting/launch narration."""
@@ -195,6 +209,8 @@ class PersistentChannelWorker:
         self.pending_eng_carryforward: str | None = None
         self._last_session_turns: int = 0
         self._post_turn_compaction_task: asyncio.Task | None = None
+        self._last_crashed_conv_id: str | None = None
+        self._conv_crash_count: int = 0
 
     async def _drain_stderr(self):
         """Continuously drain stderr so pipe buffer never deadlocks the Go process,
@@ -245,78 +261,110 @@ class PersistentChannelWorker:
             self.fallback_info = format_fallback_notice(me.model, fallback, reason="was rejected by the CLI")
             await self._start_inner()
 
-    async def _start_inner(self):
+    async def _start_inner(self, _retried_missing_conv: bool = False):
         """Boot the persistent agy CLI instance in stream-json mode and register init."""
         async with self.start_lock:
             if self.is_ready and self.proc is not None and self.proc.returncode is None:
                 return
 
-            self.is_ready = False
-            if not self.conv_id:
-                self.conv_id = get_channel_session_id(self.channel_id, self.mode)
-            cmd = [
-                "agy",
-                "--add-dir=/workspace",
-                "--input-format=stream-json",
-                "--output-format=stream-json",
-                "--dangerously-skip-permissions",
-                f"--print-timeout={PRINT_TIMEOUT}",
-                "--print=",
-            ]
-            if self.conv_id:
-                cmd.append(f"--conversation={self.conv_id}")
-
-            from tools.bridge_models import get_channel_model_override
-            active_model = getattr(self, "_forced_model", None) or get_channel_model_override(self.channel_id, self.name) or get_active_model()
-            if active_model:
-                cmd.append(f"--model={active_model}")
-
-            print(f"[BridgeDaemon] Spawning persistent worker for #{self.name} (conv={self.conv_id or 'new'})...")
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd="/workspace",
-                env={**os.environ, "DISCORD_CHANNEL_ID": str(self.channel_id)},
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=16 * 1024 * 1024,
-            )
-            self.started_at = time.time()
-
-            try:
-                init_line = await asyncio.wait_for(proc.stdout.readline(), timeout=35.0)
-                if not init_line:
-                    raise RuntimeError(f"Worker for #{self.name} exited before emitting init")
-                init_data = json.loads(init_line.decode("utf-8").strip())
-                cid = init_data.get("conversation_id")
-                if cid:
-                    self.conv_id = cid
-                    set_channel_session_id(self.channel_id, self.mode, cid)
-                self.proc = proc
-                self.is_ready = True
-                print(f"[BridgeDaemon] 🟢 Warm worker ready for #{self.name} (PID: {self.proc.pid}, Conv: {self.conv_id})")
-                try:
-                    record_daemon_pids([w.proc.pid for w in daemon_manager.workers.values() if w.proc and w.proc.pid])
-                except Exception:
-                    pass
-            except Exception as e:
-                print(f"[BridgeDaemon] ❌ Failed to initialize worker for #{self.name}: {e}")
-                stderr_text = ""
-                try:
-                    if proc.stderr:
-                        stderr_text = (await asyncio.wait_for(proc.stderr.read(4096), timeout=2.0)).decode("utf-8", errors="replace")
-                except Exception:
-                    pass
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                self.proc = None
+            force_fresh_conv = bool(_retried_missing_conv)
+            for attempt in range(2):
                 self.is_ready = False
-                from tools.bridge_models import ModelSelectionError, is_model_error
-                if active_model and not getattr(self, "_forced_model", None) and is_model_error(f"{stderr_text}\n{e}"):
-                    raise ModelSelectionError(active_model, stderr_text.strip()[:300]) from e
-                raise
+                if force_fresh_conv:
+                    self.conv_id = None
+                elif not self.conv_id:
+                    self.conv_id = get_channel_session_id(self.channel_id, self.mode)
+                attempted_conv_id = self.conv_id
+
+                cmd = [
+                    "agy",
+                    "--add-dir=/workspace",
+                    "--input-format=stream-json",
+                    "--output-format=stream-json",
+                    "--dangerously-skip-permissions",
+                    f"--print-timeout={PRINT_TIMEOUT}",
+                    "--print=",
+                ]
+                if self.conv_id:
+                    cmd.append(f"--conversation={self.conv_id}")
+
+                from tools.bridge_models import get_channel_model_override
+                active_model = getattr(self, "_forced_model", None) or get_channel_model_override(self.channel_id, self.name) or get_active_model()
+                if active_model:
+                    cmd.append(f"--model={active_model}")
+
+                print(f"[BridgeDaemon] Spawning persistent worker for #{self.name} (conv={self.conv_id or 'new'})...")
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    cwd="/workspace",
+                    env={**os.environ, "DISCORD_CHANNEL_ID": str(self.channel_id)},
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    limit=16 * 1024 * 1024,
+                )
+                self.started_at = time.time()
+
+                init_line_text = ""
+                try:
+                    init_line = await asyncio.wait_for(proc.stdout.readline(), timeout=35.0)
+                    if not init_line:
+                        raise RuntimeError(f"Worker for #{self.name} exited before emitting init")
+                    init_line_text = init_line.decode("utf-8", errors="replace").strip()
+                    init_data = json.loads(init_line_text)
+                    if init_data.get("event") == "error" or init_data.get("type") == "error":
+                        raise RuntimeError(f"Worker for #{self.name} emitted error during init: {init_line_text}")
+                    cid = init_data.get("conversation_id")
+                    if cid:
+                        self.conv_id = cid
+                        set_channel_session_id(self.channel_id, self.mode, cid)
+                    self.proc = proc
+                    self.is_ready = True
+                    self.recent_stderr.clear()
+                    print(f"[BridgeDaemon] 🟢 Warm worker ready for #{self.name} (PID: {self.proc.pid}, Conv: {self.conv_id})")
+                    try:
+                        record_daemon_pids([w.proc.pid for w in daemon_manager.workers.values() if w.proc and w.proc.pid])
+                    except Exception:
+                        pass
+                    break
+                except Exception as e:
+                    print(f"[BridgeDaemon] ❌ Failed to initialize worker for #{self.name}: {e}")
+                    stderr_text = ""
+                    try:
+                        if proc.stderr:
+                            stderr_text = (await asyncio.wait_for(proc.stderr.read(4096), timeout=2.0)).decode("utf-8", errors="replace")
+                    except Exception:
+                        pass
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    self.proc = None
+                    self.is_ready = False
+
+                    combined_err = f"{stderr_text}\n{init_line_text}\n{e}"
+                    if (
+                        not force_fresh_conv
+                        and attempt == 0
+                        and attempted_conv_id
+                        and is_conversation_not_found_error(combined_err)
+                    ):
+                        print(
+                            f"[BridgeDaemon] 🧹 Missing/expired conversation ID '{attempted_conv_id}' for #{self.name}; "
+                            "clearing session and retrying fresh without --conversation."
+                        )
+                        self.conv_id = None
+                        self._conv_crash_count = 0
+                        self._last_crashed_conv_id = None
+                        self.recent_stderr.clear()
+                        clear_channel_session_id(self.channel_id, self.mode)
+                        force_fresh_conv = True
+                        continue
+
+                    from tools.bridge_models import ModelSelectionError, is_model_error
+                    if active_model and not getattr(self, "_forced_model", None) and is_model_error(combined_err):
+                        raise ModelSelectionError(active_model, stderr_text.strip()[:300]) from e
+                    raise
 
             self.stderr_task = asyncio.create_task(self._drain_stderr())
 
@@ -849,7 +897,19 @@ class PersistentChannelWorker:
             except Exception:
                 pass
             timer.finish(f"FAILED: {te}")
-            print(f"[BridgeDaemon] ⚠️ Turn execution failed in #{self.name}: {te}. Recycling worker to purge pipe state...")
+            stderr_snapshot = "\n".join(self.recent_stderr)
+            if is_conversation_not_found_error(f"{stderr_snapshot}\n{te}"):
+                print(
+                    f"[BridgeDaemon] 🧹 Turn execution failed in #{self.name} with missing conversation ID "
+                    f"({self.conv_id}); clearing session and recycling fresh..."
+                )
+                self.conv_id = None
+                self._conv_crash_count = 0
+                self._last_crashed_conv_id = None
+                self.recent_stderr.clear()
+                clear_channel_session_id(self.channel_id, self.mode)
+            else:
+                print(f"[BridgeDaemon] ⚠️ Turn execution failed in #{self.name}: {te}. Recycling worker to purge pipe state...")
             try:
                 await self.recycle()
             except Exception as rec_err:
@@ -901,6 +961,8 @@ class PersistentChannelWorker:
         if not is_settle_reinvocation:
             self.turn_count += 1
         self.last_turn_at = time.time()
+        self._conv_crash_count = 0
+        self._last_crashed_conv_id = None
         if coord.conv_id:
             self.conv_id = coord.conv_id
 
@@ -1116,12 +1178,61 @@ class PersistentDaemonManager:
             if not is_dead:
                 continue
             print(f"[BridgeDaemon] 🔄 Always-warm worker #{w.name} exited unexpectedly; re-warming...")
+            stderr_blob = "\n".join(getattr(w, "recent_stderr", ()) or ())
+            if getattr(w, "last_agy_error", None):
+                stderr_blob = f"{stderr_blob}\n{w.last_agy_error}"
+            missing_conv_detected = is_conversation_not_found_error(stderr_blob)
+            if not missing_conv_detected and w.conv_id:
+                if getattr(w, "_last_crashed_conv_id", None) == w.conv_id:
+                    w._conv_crash_count = getattr(w, "_conv_crash_count", 0) + 1
+                else:
+                    w._last_crashed_conv_id = w.conv_id
+                    w._conv_crash_count = 1
+                if w._conv_crash_count >= 2:
+                    missing_conv_detected = True
+                    print(
+                        f"[BridgeDaemon] 🧹 Always-warm worker #{w.name} crashed {w._conv_crash_count}x "
+                        f"on conv={w.conv_id}; purging dead conversation ID before re-warming fresh."
+                    )
+            elif missing_conv_detected:
+                print(
+                    f"[BridgeDaemon] 🧹 Always-warm worker #{w.name} reported missing conversation ID "
+                    f"(conv={w.conv_id}); purging session before re-warming fresh."
+                )
+
+            if missing_conv_detected:
+                w.conv_id = None
+                w._conv_crash_count = 0
+                w._last_crashed_conv_id = None
+                clear_channel_session_id(w.channel_id, w.mode)
+
+            if hasattr(w, "recent_stderr"):
+                w.recent_stderr.clear()
+            w.last_agy_error = None
             try:
                 if w.proc is not None and getattr(w.proc, "returncode", None) is None:
                     await w.shutdown()
                 await w.start()
                 rewarmed.append(w.name)
             except Exception as err:
+                err_text = f"{err}\n" + "\n".join(getattr(w, "recent_stderr", ()) or ())
+                if is_conversation_not_found_error(err_text):
+                    print(
+                        f"[BridgeDaemon] 🧹 Re-warm for #{w.name} hit missing conversation error; "
+                        "clearing session and retrying fresh..."
+                    )
+                    w.conv_id = None
+                    w._conv_crash_count = 0
+                    w._last_crashed_conv_id = None
+                    if hasattr(w, "recent_stderr"):
+                        w.recent_stderr.clear()
+                    clear_channel_session_id(w.channel_id, w.mode)
+                    try:
+                        await w.start()
+                        rewarmed.append(w.name)
+                        continue
+                    except Exception as retry_err:
+                        err = retry_err
                 print(f"[BridgeDaemon] ⚠️ Failed to re-warm always-warm worker #{w.name}: {err}")
         return rewarmed
 

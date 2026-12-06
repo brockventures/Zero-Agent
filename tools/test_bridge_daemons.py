@@ -55,6 +55,7 @@ class TestBridgeDaemons(unittest.IsolatedAsyncioTestCase):
         self.orig_data_dir = bs.DATA_DIR
         self.orig_sessions_file = bs.SESSIONS_FILE
         self.orig_session_meta_file = bs.SESSION_METADATA_FILE
+        self.orig_reset_session_keys_file = bs.RESET_SESSION_KEYS_FILE
         self.orig_runtime_rules = bs.RUNTIME_RULES_FILE
         self.orig_testing = os.environ.get("TESTING")
         os.environ["TESTING"] = "1"
@@ -62,6 +63,7 @@ class TestBridgeDaemons(unittest.IsolatedAsyncioTestCase):
         bs.DATA_DIR = self.temp_path
         bs.SESSIONS_FILE = self.temp_path / "sessions.json"
         bs.SESSION_METADATA_FILE = self.temp_path / "session_metadata.json"
+        bs.RESET_SESSION_KEYS_FILE = self.temp_path / "reset_session_keys.json"
         self._ambient_patcher = patch("tools.bridge_pipeline.get_ambient_memory_context", return_value="")
         self._ambient_patcher.start()
 
@@ -70,6 +72,7 @@ class TestBridgeDaemons(unittest.IsolatedAsyncioTestCase):
         bs.DATA_DIR = self.orig_data_dir
         bs.SESSIONS_FILE = self.orig_sessions_file
         bs.SESSION_METADATA_FILE = self.orig_session_meta_file
+        bs.RESET_SESSION_KEYS_FILE = self.orig_reset_session_keys_file
         if self.orig_testing is None:
             os.environ.pop("TESTING", None)
         else:
@@ -545,6 +548,7 @@ class TestBridgeDaemons(unittest.IsolatedAsyncioTestCase):
 
     async def test_12_warm_classifier_daemon_lifecycle(self):
         """Verify WarmClassifierDaemon initialization, start, shutdown, and recycle."""
+        from tools.bridge_models import get_tier_model
         from tools.classifier import WarmClassifierDaemon
 
         daemon = WarmClassifierDaemon(work_dir=str(self.temp_path / "clf"), max_turns=5)
@@ -568,7 +572,7 @@ class TestBridgeDaemons(unittest.IsolatedAsyncioTestCase):
                     "agy",
                     "--input-format=stream-json",
                     "--output-format=stream-json",
-                    "--model=gemini-3.8-flash-low",
+                    f"--model={get_tier_model('fast')}",
                     "--disable-slash-commands",
                     "--print-timeout=4h",
                     "--print=",
@@ -1378,6 +1382,316 @@ class TestBridgeDaemons(unittest.IsolatedAsyncioTestCase):
             mock_rewarm.assert_awaited()
             loop_task.cancel()
             await loop_task
+
+    def test_25_is_conversation_not_found_error(self):
+        """Verify positive and negative matches for is_conversation_not_found_error."""
+        positives = [
+            'Error: conversation "conv-dead-123" not found',
+            "Error: conversation '95412b87-0123-4567-89ab-cdef01234567' not found",
+            "conversation `conv_abc.1` not found",
+            "conversation conv-unquoted-42 not found",
+            'CONVERSATION "UPPER-ID" NOT FOUND',
+            '\x1b[31mError:\x1b[0m conversation "conv-ansi-9" not found',
+        ]
+        for msg in positives:
+            with self.subTest(positive=msg):
+                self.assertTrue(bd.is_conversation_not_found_error(msg))
+
+        negatives = [
+            None,
+            "",
+            "normal output",
+            "Error: file not found",
+            'Error: model "gemini-foo" not found',
+            "conversation started successfully",
+            'Error: conversation "" not found',
+            "conversation not found",
+        ]
+        for msg in negatives:
+            with self.subTest(negative=msg):
+                self.assertFalse(bd.is_conversation_not_found_error(msg))
+
+    async def test_26_start_inner_auto_clears_missing_conv_and_boots_fresh(self):
+        """Verify _start_inner clears a missing conv_id (from stderr or stdout), avoids re-querying stubbed session ID, and boots fresh."""
+        worker = bd.PersistentChannelWorker(
+            channel_id=bs.TARGET_CHANNEL_ID,
+            name="forge",
+            mode="home",
+            sess_key="home",
+        )
+        worker.conv_id = "conv-dead-boot-1"
+        worker.recent_stderr.append("stale stderr error line")
+        worker._conv_crash_count = 1
+        worker._last_crashed_conv_id = "conv-dead-boot-1"
+
+        fail_proc = MagicMock()
+        fail_proc.pid = 61001
+        fail_proc.returncode = 1
+        fail_proc.stdout = AsyncMock()
+        fail_proc.stdout.readline = AsyncMock(return_value=b"")
+        fail_proc.stderr = AsyncMock()
+        fail_proc.stderr.read = AsyncMock(return_value=b'Error: conversation "conv-dead-boot-1" not found\n')
+
+        ok_proc = MagicMock()
+        ok_proc.pid = 61002
+        ok_proc.returncode = None
+        ok_proc.stdout = AsyncMock()
+        ok_proc.stdout.readline = AsyncMock(
+            return_value=b'{"event":"init","conversation_id":"conv-fresh-boot-2","init":{}}\n'
+        )
+        ok_proc.stderr = AsyncMock()
+        ok_proc.stderr.readline = AsyncMock(return_value=b"")
+
+        # Even if get_channel_session_id still returns the dead ID, retry must force conv_id=None
+        with patch("asyncio.create_subprocess_exec", side_effect=[fail_proc, ok_proc]) as mock_exec, \
+             patch("tools.bridge_daemons.get_channel_session_id", return_value="conv-dead-boot-1"), \
+             patch("tools.bridge_daemons.clear_channel_session_id") as mock_clear, \
+             patch("tools.bridge_daemons.set_channel_session_id") as mock_set:
+            await worker._start_inner()
+
+        self.assertEqual(mock_exec.call_count, 2)
+        first_cmd = mock_exec.call_args_list[0][0]
+        second_cmd = mock_exec.call_args_list[1][0]
+        self.assertIn("--conversation=conv-dead-boot-1", first_cmd)
+        self.assertFalse(any(arg.startswith("--conversation=") for arg in second_cmd))
+        mock_clear.assert_called_once_with(bs.TARGET_CHANNEL_ID, "home")
+        mock_set.assert_called_once_with(bs.TARGET_CHANNEL_ID, "home", "conv-fresh-boot-2")
+        self.assertTrue(worker.is_ready)
+        self.assertEqual(worker.conv_id, "conv-fresh-boot-2")
+        self.assertEqual(worker._conv_crash_count, 0)
+        self.assertIsNone(worker._last_crashed_conv_id)
+        self.assertEqual(len(worker.recent_stderr), 0)
+        await worker.shutdown()
+
+        # Also verify stdout-emitted missing-conversation error recovers without deadlock
+        worker2 = bd.PersistentChannelWorker(
+            channel_id=bs.TARGET_CHANNEL_ID,
+            name="forge",
+            mode="home",
+            sess_key="home",
+        )
+        worker2.conv_id = "conv-dead-stdout-1"
+        stdout_fail_proc = MagicMock()
+        stdout_fail_proc.pid = 61003
+        stdout_fail_proc.returncode = 1
+        stdout_fail_proc.stdout = AsyncMock()
+        stdout_fail_proc.stdout.readline = AsyncMock(
+            return_value=b'Error: conversation "conv-dead-stdout-1" not found\n'
+        )
+        stdout_fail_proc.stderr = AsyncMock()
+        stdout_fail_proc.stderr.read = AsyncMock(return_value=b"")
+
+        ok_proc2 = MagicMock()
+        ok_proc2.pid = 61004
+        ok_proc2.returncode = None
+        ok_proc2.stdout = AsyncMock()
+        ok_proc2.stdout.readline = AsyncMock(
+            return_value=b'{"event":"init","conversation_id":"conv-fresh-stdout-2","init":{}}\n'
+        )
+        ok_proc2.stderr = AsyncMock()
+        ok_proc2.stderr.readline = AsyncMock(return_value=b"")
+
+        with patch("asyncio.create_subprocess_exec", side_effect=[stdout_fail_proc, ok_proc2]) as mock_exec2, \
+             patch("tools.bridge_daemons.clear_channel_session_id") as mock_clear2, \
+             patch("tools.bridge_daemons.set_channel_session_id"):
+            await worker2._start_inner()
+
+        self.assertEqual(mock_exec2.call_count, 2)
+        self.assertFalse(any(arg.startswith("--conversation=") for arg in mock_exec2.call_args_list[1][0]))
+        mock_clear2.assert_called_once_with(bs.TARGET_CHANNEL_ID, "home")
+        self.assertEqual(worker2.conv_id, "conv-fresh-stdout-2")
+        await worker2.shutdown()
+
+    async def test_27_rewarm_purges_missing_and_crash_looping_conv_id(self):
+        """Verify rewarm_dead_always_warm_workers clears missing-conv errors and crash-looping conv_ids, and turns reset crash count."""
+        mgr = bd.PersistentDaemonManager()
+
+        # Case A: recent_stderr reports missing conversation -> immediate purge before start()
+        w_missing = bd.PersistentChannelWorker(
+            channel_id=bs.TARGET_CHANNEL_ID,
+            name="forge",
+            mode="home",
+            sess_key="home",
+            always_warm=True,
+        )
+        w_missing.is_ready = False
+        w_missing.proc = MagicMock(returncode=1)
+        w_missing.conv_id = "conv-missing-reaper"
+        w_missing.recent_stderr.append('Error: conversation "conv-missing-reaper" not found')
+
+        async def fake_start_missing():
+            self.assertIsNone(w_missing.conv_id)
+            w_missing.conv_id = "conv-reaper-fresh"
+            w_missing.is_ready = True
+            w_missing.proc = MagicMock(returncode=None)
+
+        w_missing.start = AsyncMock(side_effect=fake_start_missing)
+        mgr.workers = {w_missing.channel_id: w_missing}
+
+        with patch("tools.bridge_daemons.is_persistent_daemons_enabled", return_value=True), \
+             patch("tools.bridge_daemons.clear_channel_session_id") as mock_clear:
+            rewarmed = await mgr.rewarm_dead_always_warm_workers()
+
+        self.assertEqual(rewarmed, ["forge"])
+        mock_clear.assert_called_once_with(bs.TARGET_CHANNEL_ID, "home")
+        self.assertEqual(w_missing.conv_id, "conv-reaper-fresh")
+        self.assertEqual(len(w_missing.recent_stderr), 0)
+
+        # Case B: consecutive crashes on same conv_id without stderr error -> purge on 2nd crash
+        w_loop = bd.PersistentChannelWorker(
+            channel_id=bd.ZERO_OPS_CHANNEL_ID,
+            name="zero-ops",
+            mode="home",
+            sess_key=str(bd.ZERO_OPS_CHANNEL_ID),
+            always_warm=True,
+        )
+        w_loop.conv_id = "conv-crash-loop"
+        w_loop.is_ready = False
+        w_loop.proc = MagicMock(returncode=1)
+        seen_conv_on_start = []
+
+        async def fake_start_loop():
+            seen_conv_on_start.append(w_loop.conv_id)
+            if w_loop.conv_id is None:
+                w_loop.conv_id = "conv-loop-recovered"
+            w_loop.is_ready = True
+            w_loop.proc = MagicMock(returncode=None)
+
+        w_loop.start = AsyncMock(side_effect=fake_start_loop)
+        mgr.workers = {w_loop.channel_id: w_loop}
+
+        with patch("tools.bridge_daemons.is_persistent_daemons_enabled", return_value=True), \
+             patch("tools.bridge_daemons.clear_channel_session_id") as mock_clear_loop:
+            # 1st crash: increments crash count to 1, preserves conv_id for one retry
+            await mgr.rewarm_dead_always_warm_workers()
+            self.assertEqual(w_loop._conv_crash_count, 1)
+            self.assertEqual(seen_conv_on_start, ["conv-crash-loop"])
+            mock_clear_loop.assert_not_called()
+
+            # Simulate worker dying again on the same conv_id
+            w_loop.is_ready = False
+            w_loop.proc = MagicMock(returncode=1)
+            await mgr.rewarm_dead_always_warm_workers()
+
+        self.assertEqual(seen_conv_on_start, ["conv-crash-loop", None])
+        mock_clear_loop.assert_called_once_with(bd.ZERO_OPS_CHANNEL_ID, "home")
+        self.assertEqual(w_loop.conv_id, "conv-loop-recovered")
+        self.assertEqual(w_loop._conv_crash_count, 0)
+        self.assertIsNone(w_loop._last_crashed_conv_id)
+
+        # Case C: successful turn resets _conv_crash_count and _last_crashed_conv_id
+        w_loop._conv_crash_count = 1
+        w_loop._last_crashed_conv_id = "conv-loop-recovered"
+        w_loop.proc = MagicMock()
+        w_loop.proc.pid = 62001
+        w_loop.proc.returncode = None
+        w_loop.proc.stdin = MagicMock()
+        w_loop.proc.stdin.write = MagicMock()
+        w_loop.proc.stdin.drain = AsyncMock()
+        w_loop.proc.stdout = AsyncMock()
+        w_loop.is_ready = True
+
+        mock_target = MagicMock()
+        mock_target.channel = MagicMock()
+        mock_target.channel.id = bd.ZERO_OPS_CHANNEL_ID
+        with patch("tools.bridge_daemons.check_compaction_needed", return_value=(False, None)), \
+             patch("tools.bridge_daemons.TurnCoordinator.execute_stream_loop", new_callable=AsyncMock, return_value="Healthy reply"), \
+             patch("tools.bridge_daemons.deliver_turn_output", new_callable=AsyncMock):
+            await w_loop.execute_turn("Ping", None, mock_target, [])
+            if w_loop._post_turn_compaction_task:
+                await w_loop._post_turn_compaction_task
+
+        self.assertEqual(w_loop._conv_crash_count, 0)
+        self.assertIsNone(w_loop._last_crashed_conv_id)
+
+    async def test_28_bridge_runner_recovers_missing_conv_and_retries_fresh(self):
+        """Verify execute_agy_turn clears a dead session ID and retries without --conversation on missing-conv errors."""
+        import contextlib
+
+        import tools.bridge_runner as br
+
+        proc_fail = MagicMock()
+        proc_fail.pid = 63001
+        proc_fail.returncode = 1
+        proc_fail.wait = AsyncMock(return_value=1)
+
+        proc_ok = MagicMock()
+        proc_ok.pid = 63002
+        proc_ok.returncode = 0
+        proc_ok.wait = AsyncMock(return_value=0)
+
+        mock_reply = MagicMock()
+        mock_reply.reference = None
+        mock_reply.channel = MagicMock()
+        mock_reply.channel.name = "zero-ops"
+        mock_status = AsyncMock()
+        mock_status.id = 88811
+
+        # Attempt 0 emits plain-text missing-conv error without init; Attempt 1 emits init + result
+        attempt_chunks = [
+            iter([b'Error: conversation "conv-dead-runner" not found\n', b""]),
+            iter([
+                b'{"event":"init","conversation_id":"conv-fresh-runner","init":{}}\n',
+                b'{"event":"result","result":{"conversation_id":"conv-fresh-runner","status":"SUCCESS","response":"Recovered cleanly"}}\n',
+                b"",
+            ]),
+        ]
+        chunk_idx = {"i": 0}
+        spawned_cmds = []
+
+        async def fake_exec(*cmd, **kwargs):
+            spawned_cmds.append(list(cmd))
+            idx = chunk_idx["i"]
+            chunk_idx["i"] += 1
+            return proc_fail if idx == 0 else proc_ok
+
+        def fake_read(fd, n):
+            idx = max(0, chunk_idx["i"] - 1)
+            return next(attempt_chunks[idx], b"")
+
+        # Even if get_channel_session_id keeps returning the dead ID, force_fresh_conv must omit --conversation
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch("tools.bridge_daemons.daemon_manager.is_dedicated_channel", return_value=False))
+            stack.enter_context(patch("tools.bridge_runner.sync_credentials"))
+            stack.enter_context(patch("tools.bridge_runner.get_runtime_rules", return_value={"live_status_ticker_enabled": False}))
+            stack.enter_context(patch("tools.bridge_runner.get_channel_session_id", return_value="conv-dead-runner"))
+            mock_clear = stack.enter_context(patch("tools.bridge_runner.clear_channel_session_id"))
+            stack.enter_context(patch("tools.bridge_runner.set_channel_session_id"))
+            stack.enter_context(patch("tools.bridge_runner.increment_session_turn", return_value=1))
+            stack.enter_context(patch("tools.bridge_runner.check_compaction_needed", return_value=(False, None)))
+            stack.enter_context(patch("tools.bridge_runner.prepare_turn_prompt", return_value="hello"))
+            stack.enter_context(patch("tools.bridge_runner.get_active_model", return_value=None))
+            stack.enter_context(patch("tools.bridge_runner.update_beacon"))
+            stack.enter_context(patch("tools.bridge_runner.register_active_presence", return_value="Working..."))
+            stack.enter_context(patch("tools.bridge_runner.record_in_flight"))
+            stack.enter_context(patch("tools.bridge_runner.pty.openpty", return_value=(201, 202)))
+            stack.enter_context(patch("tools.bridge_runner.os.close"))
+            stack.enter_context(patch("tools.bridge_runner.os.read", side_effect=fake_read))
+            stack.enter_context(patch("tools.bridge_runner.select.select", side_effect=lambda r, w, x, t=None: (r, [], [])))
+            stack.enter_context(patch("tools.bridge_runner.asyncio.create_subprocess_exec", side_effect=fake_exec))
+            stack.enter_context(patch("tools.bridge_runner.kill_process_tree"))
+            stack.enter_context(patch("tools.bridge_runner.asyncio.sleep", new=AsyncMock()))
+            mock_deliver = stack.enter_context(patch("tools.bridge_runner.deliver_turn_output", new_callable=AsyncMock))
+            stack.enter_context(patch("tools.bridge_runner.TurnCoordinator.evaluate_completion_cutoffs", return_value=(False, "")))
+            stack.enter_context(patch("tools.bridge_runner.TurnCoordinator.probe_process_wedge", return_value=False))
+            stack.enter_context(patch("tools.bridge_runner.TurnCoordinator.check_watchdog_timeout", return_value=(False, "")))
+            stack.enter_context(patch("tools.bridge_runner.TurnCoordinator.teardown"))
+
+            await br.execute_agy_turn(
+                prompt="Hello",
+                status_msg=mock_status,
+                reply_target=mock_reply,
+                attachments=[],
+                mode="home",
+                channel_id=1544953279664889888,
+            )
+
+        self.assertEqual(len(spawned_cmds), 2)
+        self.assertIn("--conversation=conv-dead-runner", spawned_cmds[0])
+        self.assertFalse(any(arg.startswith("--conversation=") for arg in spawned_cmds[1]))
+        mock_clear.assert_called_once_with(1544953279664889888, "home")
+        mock_deliver.assert_awaited_once()
+        self.assertEqual(mock_deliver.call_args.kwargs["output_text"], "Recovered cleanly")
 
 
 if __name__ == "__main__":
