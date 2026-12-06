@@ -5912,6 +5912,74 @@ def sweep_ephemeral_lifecycle_messages(
     return deleted_ids
 
 
+def _extract_v2_text_displays(components: Any) -> list[str]:
+    """Recursively collect TextDisplay (`type == 10`) content strings from Components V2 payloads."""
+    texts: list[str] = []
+    if not isinstance(components, list):
+        return texts
+    for item in components:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == 10:
+            content = item.get("content")
+            if isinstance(content, str) and content.strip():
+                texts.append(content)
+        nested = item.get("components")
+        if isinstance(nested, list):
+            texts.extend(_extract_v2_text_displays(nested))
+        accessory = item.get("accessory")
+        if isinstance(accessory, dict):
+            texts.extend(_extract_v2_text_displays([accessory]))
+    return texts
+
+
+_CHECKLIST_HEADER_STATUS_RE = re.compile(
+    r"^-#\s+(Completed|Partially Completed|Failed|Timed Out|Continued in Thread|In Progress)\b",
+    re.MULTILINE,
+)
+_CHECKLIST_FOOTER_RE = re.compile(
+    r"^-#\s+(?:Finished\s+<t:\d+:t>\s+·\s+Duration\b|Started\s+<t:\d+:R>)",
+    re.MULTILINE,
+)
+_CHECKLIST_TERMINAL_STATES: frozenset[str] = frozenset(
+    {"Completed", "Partially Completed", "Failed", "Timed Out", "Continued in Thread"}
+)
+
+
+def is_stale_forge_checklist_card(msg: dict, cutoff: float, now: float) -> bool:
+    """Return True if `msg` is a Components V2 checklist card in #forge eligible for cleanup."""
+    if not isinstance(msg, dict) or msg.get("pinned") or msg.get("embeds"):
+        return False
+    author = msg.get("author")
+    if not isinstance(author, dict) or author.get("bot") is not True:
+        return False
+    components = msg.get("components") or []
+    if not isinstance(components, list) or not any(
+        isinstance(c, dict) and c.get("type") == 17 for c in components
+    ):
+        return False
+
+    text_blocks = _extract_v2_text_displays(components)
+    if not text_blocks:
+        return False
+    joined = "\n".join(text_blocks)
+    if not re.search(r"^##\s+\S", joined, re.MULTILINE):
+        return False
+    status_match = _CHECKLIST_HEADER_STATUS_RE.search(joined)
+    if not status_match or not _CHECKLIST_FOOTER_RE.search(joined):
+        return False
+
+    ts_str = msg.get("edited_timestamp") or msg.get("timestamp")
+    msg_ts = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00")).timestamp() if ts_str else 0.0
+    if msg_ts <= 0:
+        return False
+
+    state_label = status_match.group(1)
+    if state_label in _CHECKLIST_TERMINAL_STATES:
+        return msg_ts <= cutoff
+    return (now - msg_ts) >= 7200.0
+
+
 def _sweep_stale_forge_channel_embeds(
     cutoff: float,
     forge_channel_id: int,
@@ -5919,7 +5987,7 @@ def _sweep_stale_forge_channel_embeds(
     db_paths: list[Path],
 ) -> list[str]:
     """Channel-level sweep: delete terminal (`completed`, `failed`, `cancelled`, `timed_out`, `unknown_exit`) #forge embed cards older than `cutoff`,
-    immediately delete `cancelled` cards, and immediately delete duplicate or orphaned `STARTING` cards.
+    immediately delete `cancelled` cards, immediately delete duplicate or orphaned `STARTING` cards, and delete stale Components V2 checklist cards.
     """
     swept_ids: list[str] = []
     if _is_live_discord_blocked(requests.get):
@@ -5956,6 +6024,13 @@ def _sweep_stale_forge_channel_embeds(
                     del_resp = requests.delete(del_url, headers=headers, timeout=10)
                     if del_resp.status_code in (200, 204, 404):
                         swept_ids.append(f"lifecycle-{msg_id_raw}")
+                continue
+            if is_stale_forge_checklist_card(msg, cutoff=cutoff, now=now):
+                if not _is_live_discord_blocked(requests.delete):
+                    del_url = f"https://discord.com/api/v10/channels/{forge_channel_id}/messages/{msg_id_raw}"
+                    del_resp = requests.delete(del_url, headers=headers, timeout=10)
+                    if del_resp.status_code in (200, 204, 404):
+                        swept_ids.append(f"checklist-{msg_id_raw}")
                 continue
             embeds = msg.get("embeds") or []
             if not embeds:

@@ -9354,5 +9354,140 @@ def test_brief_proposal_approval_receipt_and_modal_titles_omit_ids(tmp_path, mon
         assert dec_id[:12] not in title
 
 
+def test_sweep_stale_forge_channel_embeds_checklist_cards(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import tools.forge as forge
+
+    db_p = tmp_path / "forge.db"
+    forge.init_forge_db(db_p)
+    now = time.time()
+    expired_iso = datetime.fromtimestamp(now - 3700.0, tz=timezone.utc).isoformat()
+    fresh_iso = datetime.fromtimestamp(now - 600.0, tz=timezone.utc).isoformat()
+    orphan_iso = datetime.fromtimestamp(now - 7300.0, tz=timezone.utc).isoformat()
+
+    def _v2_checklist(header_line: str, status_line: str, footer_line: str, *, with_section: bool = False):
+        header_comp = (
+            {
+                "type": 9,
+                "components": [{"type": 10, "content": f"{header_line}\n{status_line}"}],
+                "accessory": {"type": 11, "media": {"url": "https://example.com/a.png"}},
+            }
+            if with_section
+            else {"type": 10, "content": f"{header_line}\n{status_line}"}
+        )
+        return [
+            {
+                "type": 17,
+                "accent_color": 0x73DACA,
+                "components": [
+                    header_comp,
+                    {"type": 14},
+                    {"type": 10, "content": "✅ Run checks · *2s*"},
+                    {"type": 14},
+                    {"type": 10, "content": footer_line},
+                ],
+            }
+        ]
+
+    fake_messages = [
+        # 1. Completed checklist card older than 1h -> swept
+        {
+            "id": "5000000001",
+            "timestamp": expired_iso,
+            "content": "",
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": _v2_checklist("## Fix Widget", "-# Completed · 2 of 2 completed", "-# Finished <t:1700000000:t> · Duration 12s", with_section=True),
+        },
+        # 2. Failed checklist card older than 1h -> swept
+        {
+            "id": "5000000002",
+            "timestamp": expired_iso,
+            "content": "",
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": _v2_checklist("## Build Probe", "-# Failed · 1 of 2 completed", "-# Finished <t:1700000000:t> · Duration 45s"),
+        },
+        # 3. Fresh completed checklist card (< 1h) -> kept
+        {
+            "id": "5000000003",
+            "timestamp": fresh_iso,
+            "content": "",
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": _v2_checklist("## Recent Build", "-# Completed · 3 of 3 completed", "-# Finished <t:1700000000:t> · Duration 8s"),
+        },
+        # 4. Active In Progress checklist card (< 2h) -> kept
+        {
+            "id": "5000000004",
+            "timestamp": expired_iso,
+            "content": "",
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": _v2_checklist("## Long Running Task", "-# In Progress · 1 of 3 completed", "-# Started <t:1700000000:R>"),
+        },
+        # 5. Orphaned In Progress checklist card (> 2h) -> swept
+        {
+            "id": "5000000005",
+            "timestamp": orphan_iso,
+            "content": "",
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": _v2_checklist("## Stuck Task", "-# In Progress · 0 of 2 completed", "-# Started <t:1700000000:R>"),
+        },
+        # 6. Pinned completed checklist card -> kept
+        {
+            "id": "5000000006",
+            "timestamp": expired_iso,
+            "content": "",
+            "author": {"bot": True},
+            "pinned": True,
+            "embeds": [],
+            "components": _v2_checklist("## Pinned Task", "-# Completed", "-# Finished <t:1700000000:t> · Duration 2s"),
+        },
+        # 7. Non-checklist V2 container -> kept
+        {
+            "id": "5000000007",
+            "timestamp": expired_iso,
+            "content": "",
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": [{"type": 17, "components": [{"type": 10, "content": "## Some Other Card\nJust info"}]}],
+        },
+    ]
+
+    deleted_ids: list[str] = []
+
+    class FakeResp:
+        def __init__(self, status_code, data=None):
+            self.status_code = status_code
+            self._data = data
+
+        def json(self):
+            return self._data
+
+    monkeypatch.setattr(forge.requests, "get", lambda url, **kw: FakeResp(200, fake_messages))
+    monkeypatch.setattr(
+        forge.requests,
+        "delete",
+        lambda url, **kw: (deleted_ids.append(url.rsplit("/", 1)[-1]), FakeResp(204))[1],
+    )
+
+    swept = forge._sweep_stale_forge_channel_embeds(
+        cutoff=now - 3600.0,
+        forge_channel_id=forge.FORGE_CHANNEL_ID,
+        token="fake-token",
+        db_paths=[db_p],
+    )
+    assert set(swept) == {"checklist-5000000001", "checklist-5000000002", "checklist-5000000005"}
+    assert set(deleted_ids) == {"5000000001", "5000000002", "5000000005"}
+
+
 if __name__ == "__main__":
     unittest.main()
