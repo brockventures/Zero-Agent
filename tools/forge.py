@@ -5056,13 +5056,21 @@ def render_build_widget_v2_payload(
             build_dur_s = max(0.0, float(build["updated_at"]) - float(build["created_at"]))
         else:
             build_dur_s = max(0.0, ts - float(start_epoch))
-        footer_text = f"-# Started <t:{start_epoch}:R> · Duration {_format_duration(build_dur_s)} · Auto-clears in 1h"
+        finish_epoch = (
+            int(max(chunk_ends))
+            if chunk_ends
+            else (int(float(build["updated_at"])) if build["updated_at"] is not None else int(ts))
+        )
+        footer_text = f"-# Finished <t:{finish_epoch}:t> · Duration {_format_duration(build_dur_s)} · Auto-clears in 1h"
     else:
         footer_text = f"-# Started <t:{start_epoch}:R>"
 
     def _assemble_payload(title_max: int, chunk_max: int, live_max: int, err_max: int) -> dict:
         safe_title = _v2_truncate_text(build["title"] or f"Build {build_id}", title_max)
-        header_text = f"## {safe_title}\n-# {state_label} · {merged_count} of {total} chunks · `{repo_name}` · {origin_ref}"
+        if total > 1:
+            header_text = f"## {safe_title}\n-# {state_label} · {merged_count} of {total} chunks · `{repo_name}` · {origin_ref}"
+        else:
+            header_text = f"## {safe_title}\n-# {state_label} · `{repo_name}` · {origin_ref}"
         children: list[dict] = [
             _v2_header_component(header_text, avatar_url),
             _v2_separator(),
@@ -5428,7 +5436,16 @@ def render_job_widget_v2_payload(
 
     is_terminal = status in TERMINAL_JOB_STATUSES
     if is_terminal:
-        footer_text = f"-# Started <t:{start_epoch}:R> · Duration {dur_str} · Auto-clears in 1h"
+        finish_epoch = (
+            int(float(meta["end_time"]))
+            if meta.get("end_time")
+            else (
+                int(float(meta["start_time"]) + max(0.0, float(dur_val)))
+                if (meta.get("start_time") and dur_val is not None)
+                else int(ts)
+            )
+        )
+        footer_text = f"-# Finished <t:{finish_epoch}:t> · Duration {dur_str} · Auto-clears in 1h"
     else:
         footer_text = f"-# Started <t:{start_epoch}:R>"
 

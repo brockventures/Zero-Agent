@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import threading
 import time
@@ -398,7 +399,10 @@ def test_render_build_widget_v2_payload_states_avatar_dividers_and_done_means_do
     assert partial_container["accent_color"] == forge_mod.FORGE_V2_COLOR_WARNING
     assert partial_container["components"][0]["type"] == 10  # no avatar_url -> TextDisplay
     assert "Partially Completed · 1 of 3 chunks" in partial_container["components"][0]["content"]
-    assert "Auto-clears in 1h" in partial_container["components"][-1]["content"]
+    partial_footer = partial_container["components"][-1]["content"]
+    assert partial_footer.startswith(f"-# Finished <t:{int(now - 50.0)}:t> · Duration ")
+    assert partial_footer.endswith(" · Auto-clears in 1h")
+    assert ":R>" not in partial_footer
 
     # All chunks merged -> Completed (0x73DACA)
     with forge_mod.get_db_connection(db_path) as conn:
@@ -410,7 +414,9 @@ def test_render_build_widget_v2_payload_states_avatar_dividers_and_done_means_do
     done_container = done_payload["components"][0]
     assert done_container["accent_color"] == forge_mod.FORGE_V2_COLOR_COMPLETED
     assert "Completed · 3 of 3 chunks" in done_container["components"][0]["content"]
-    assert "Duration 1m 0s · Auto-clears in 1h" in done_container["components"][-1]["content"]
+    done_footer = done_container["components"][-1]["content"]
+    assert done_footer == f"-# Finished <t:{int(now)}:t> · Duration 1m 0s · Auto-clears in 1h"
+    assert ":R>" not in done_footer
 
 
 def test_render_build_widget_v2_payload_caps_components_and_summarizes_over_8_chunks(tmp_path: Path) -> None:
@@ -494,7 +500,8 @@ def test_render_job_widget_v2_payload_lifecycle_and_log_filtering(tmp_path: Path
     assert c_done["accent_color"] == forge_mod.FORGE_V2_COLOR_COMPLETED
     done_texts = [c["content"] for c in c_done["components"] if c["type"] == 10]
     assert any("✅ `pytest tools/test_forge_widget_race.py -q` · *25s*" in t for t in done_texts)
-    assert "Duration 25s · Auto-clears in 1h" in done_texts[-1]
+    assert done_texts[-1] == f"-# Finished <t:{int(now)}:t> · Duration 25s · Auto-clears in 1h"
+    assert ":R>" not in done_texts[-1]
     assert forge_mod._count_v2_components(done_payload["components"]) <= 40
 
 
@@ -644,3 +651,155 @@ def test_resolve_vulcan_avatar_url_caches_and_respects_test_guard(tmp_path: Path
     assert first == "https://cdn.discordapp.com/avatars/777/a_vulcanhash.gif?size=128"
     assert second == first
     assert len(get_calls) == 1
+
+
+def test_render_build_widget_v2_single_chunk_hides_count_and_terminal_finish_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "forge_v2_single_chunk.db"
+    forge_mod.init_forge_db(db_path)
+    now = 1_760_002_000.0
+
+    # 1-chunk running build omits '0 of 1 chunks' and keeps Started :R> footer
+    single_id = "fg-v2-single-1"
+    _insert_test_build(db_path, single_id, status="running", created_at=now - 45.0, updated_at=now - 5.0)
+    _insert_test_chunk(db_path, single_id, 0, "Only Chunk", status="running", started_at=now - 40.0)
+
+    running_payload = forge_mod.render_build_widget_v2_payload(single_id, db_path=db_path, now=now)
+    running_header = _extract_v2_header_text(running_payload)
+    assert "0 of 1 chunks" not in running_header
+    assert "chunks" not in running_header
+    assert "·  ·" not in running_header
+    assert running_header == f"## Build {single_id}\n-# Running · `Zero-Agent` · <#{forge_mod.ZERO_OPS_CHANNEL_ID}>"
+    assert running_payload["components"][0]["components"][-1]["content"] == f"-# Started <t:{int(now - 45.0)}:R>"
+
+    # 1-chunk completed build omits '1 of 1 chunks' and renders static <t:...:t> finish timestamp
+    with forge_mod.get_db_connection(db_path) as conn:
+        conn.execute("UPDATE forge_builds SET status = 'completed', updated_at = ? WHERE id = ?", (now - 2.0, single_id))
+        conn.execute(
+            "UPDATE forge_chunks SET status = 'merged', started_at = ?, completed_at = ? WHERE build_id = ?",
+            (now - 40.0, now - 10.0, single_id),
+        )
+    completed_payload = forge_mod.render_build_widget_v2_payload(single_id, db_path=db_path, now=now)
+    completed_header = _extract_v2_header_text(completed_payload)
+    assert "1 of 1 chunks" not in completed_header
+    assert "chunks" not in completed_header
+    assert completed_header == f"## Build {single_id}\n-# Completed · `Zero-Agent` · <#{forge_mod.ZERO_OPS_CHANNEL_ID}>"
+    completed_footer = completed_payload["components"][0]["components"][-1]["content"]
+    assert completed_footer == f"-# Finished <t:{int(now - 10.0)}:t> · Duration 30s · Auto-clears in 1h"
+    assert ":R>" not in completed_footer
+
+    # Empty chunk_ends with updated_at -> uses updated_at for finish_epoch (e.g. cancelled build)
+    cancelled_id = "fg-v2-cancelled-1"
+    _insert_test_build(db_path, cancelled_id, status="cancelled", created_at=now - 120.0, updated_at=now - 20.0)
+    _insert_test_chunk(db_path, cancelled_id, 0, "Pending Chunk", status="pending")
+    cancelled_payload = forge_mod.render_build_widget_v2_payload(cancelled_id, db_path=db_path, now=now)
+    cancelled_footer = cancelled_payload["components"][0]["components"][-1]["content"]
+    assert cancelled_footer == f"-# Finished <t:{int(now - 20.0)}:t> · Duration 1m 40s · Auto-clears in 1h"
+    assert ":R>" not in cancelled_footer
+
+    # Empty chunk_ends and updated_at is None -> falls back to now (ts)
+    failed_id = "fg-v2-failed-ts"
+    fake_build = {
+        "id": failed_id,
+        "title": f"Build {failed_id}",
+        "repo": "/workspace",
+        "origin_channel_id": forge_mod.ZERO_OPS_CHANNEL_ID,
+        "origin_thread_id": None,
+        "status": "failed",
+        "created_at": now - 55.0,
+        "updated_at": None,
+    }
+
+    class _FakeCursor:
+        def __init__(self, row: dict | None, rows: list[dict]) -> None:
+            self._row = row
+            self._rows = rows
+
+        def fetchone(self) -> dict | None:
+            return self._row
+
+        def fetchall(self) -> list[dict]:
+            return self._rows
+
+    class _FakeConn:
+        def execute(self, sql: str, params: tuple[object, ...] = ()) -> _FakeCursor:
+            if "FROM forge_builds" in sql:
+                return _FakeCursor(fake_build, [])
+            return _FakeCursor(None, [])
+
+    monkeypatch.setattr(forge_mod, "get_db_connection", lambda *_a, **_kw: contextlib.nullcontext(_FakeConn()))
+    failed_payload = forge_mod.render_build_widget_v2_payload(failed_id, db_path=db_path, now=now)
+    failed_header = _extract_v2_header_text(failed_payload)
+    assert failed_header == f"## Build {failed_id}\n-# Failed · `Zero-Agent` · <#{forge_mod.ZERO_OPS_CHANNEL_ID}>"
+    failed_footer = failed_payload["components"][0]["components"][-1]["content"]
+    assert failed_footer == f"-# Finished <t:{int(now)}:t> · Duration 55s · Auto-clears in 1h"
+    assert ":R>" not in failed_footer
+
+
+def test_render_job_widget_v2_terminal_finish_epoch_fallbacks_and_active_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "forge_v2_job_finish.db"
+    forge_mod.init_forge_db(db_path)
+    monkeypatch.setattr(forge_mod, "TASKS_DIR", tmp_path / "tasks")
+    now = 1_760_003_000.0
+
+    # Active starting job preserves Started <t:...:R>
+    starting_id = "dt-starting-1"
+    forge_mod._write_job_meta(
+        starting_id,
+        {
+            "task_id": starting_id,
+            "name": "Boot Job",
+            "command": "echo boot",
+            "channel": "zero-ops",
+            "cwd": "/workspace",
+            "status": "starting",
+            "start_time": now - 5.0,
+        },
+        db_path=db_path,
+    )
+    starting_payload = forge_mod.render_job_widget_v2_payload(starting_id, db_path=db_path, now=now)
+    assert starting_payload["components"][0]["components"][-1]["content"] == f"-# Started <t:{int(now - 5.0)}:R>"
+
+    # Terminal failed job without end_time falls back to start_time + max(0.0, duration_seconds)
+    no_end_id = "dt-failed-no-end"
+    forge_mod._write_job_meta(
+        no_end_id,
+        {
+            "task_id": no_end_id,
+            "name": "Failed Job",
+            "command": "false",
+            "channel": "zero-ops",
+            "cwd": "/workspace",
+            "status": "failed",
+            "start_time": now - 100.0,
+            "duration_seconds": 35.0,
+        },
+        db_path=db_path,
+    )
+    no_end_payload = forge_mod.render_job_widget_v2_payload(no_end_id, db_path=db_path, now=now)
+    no_end_footer = no_end_payload["components"][0]["components"][-1]["content"]
+    assert no_end_footer == f"-# Finished <t:{int(now - 65.0)}:t> · Duration 35s · Auto-clears in 1h"
+    assert ":R>" not in no_end_footer
+
+    # Terminal cancelled job without end_time or duration_seconds falls back to ts
+    fallback_ts_id = "dt-cancelled-ts"
+    forge_mod._write_job_meta(
+        fallback_ts_id,
+        {
+            "task_id": fallback_ts_id,
+            "name": "Cancelled Job",
+            "command": "sleep 10",
+            "channel": "zero-ops",
+            "cwd": "/workspace",
+            "status": "cancelled",
+            "start_time": now - 12.0,
+        },
+        db_path=db_path,
+    )
+    fallback_payload = forge_mod.render_job_widget_v2_payload(fallback_ts_id, db_path=db_path, now=now)
+    fallback_footer = fallback_payload["components"][0]["components"][-1]["content"]
+    assert fallback_footer == f"-# Finished <t:{int(now)}:t> · Duration 12s · Auto-clears in 1h"
+    assert ":R>" not in fallback_footer
