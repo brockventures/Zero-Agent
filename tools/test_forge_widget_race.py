@@ -158,6 +158,19 @@ def test_post_failure_or_exception_releases_claim_for_retry(tmp_path: Path, monk
     assert _get_message_id(db_path, build_id) == 888000222
 
 
+def _extract_v2_header_text(payload: dict) -> str:
+    assert payload.get("flags") == forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG
+    assert "content" not in payload
+    assert "embeds" not in payload
+    container = payload["components"][0]
+    assert container["type"] == 17
+    header = container["components"][0]
+    if header["type"] == 9:
+        return header["components"][0]["content"]
+    assert header["type"] == 10
+    return header["content"]
+
+
 def test_stale_claim_reclaimed_and_fresh_claim_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / "forge_stale.db"
     forge_mod.init_forge_db(db_path)
@@ -186,7 +199,7 @@ def test_stale_claim_reclaimed_and_fresh_claim_skipped(tmp_path: Path, monkeypat
     patch_calls: list[int] = []
 
     def fake_post(payload: dict, **kwargs: object) -> int:
-        post_calls.append(payload["embeds"][0]["title"])
+        post_calls.append(_extract_v2_header_text(payload))
         return 999000333
 
     def fake_patch(msg_id: int, **kwargs: object) -> tuple[bool, int]:
@@ -229,7 +242,7 @@ def test_heal_db_and_backfill_widgets_respects_grace_window(tmp_path: Path, monk
     posted_titles: list[str] = []
 
     def fake_post(payload: dict, **kwargs: object) -> int:
-        posted_titles.append(payload["embeds"][0]["title"])
+        posted_titles.append(_extract_v2_header_text(payload))
         return 444000555
 
     monkeypatch.setattr(forge_mod, "_post_forge_channel_message", fake_post)
@@ -280,3 +293,354 @@ def test_patch_failure_handling_and_prune_ignores_sentinel(tmp_path: Path, monke
     pruned = forge_mod.prune_completed_build_widgets(ttl_seconds=3600.0, db_path=db_path, delete_remote=False)
     assert b_sentinel not in pruned
     assert _get_message_id(db_path, b_sentinel) == forge_mod._WIDGET_CLAIM_SENTINEL
+
+
+def _insert_test_chunk(
+    db_path: Path,
+    build_id: str,
+    chunk_index: int,
+    title: str,
+    *,
+    status: str = "pending",
+    started_at: float | None = None,
+    completed_at: float | None = None,
+    pr_number: int | None = None,
+    diff_stat: str = "",
+    live_status: str = "",
+    last_error: str = "",
+    verification_cmd: str = "pytest tools/test_forge.py",
+) -> None:
+    with forge_mod.get_db_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO forge_chunks (
+                build_id, chunk_index, title, status, target_files_json, instructions,
+                verification_cmd, started_at, completed_at, pr_number, diff_stat, live_status, last_error
+            ) VALUES (?, ?, ?, ?, '["tools/forge.py"]', 'Do work', ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                build_id,
+                chunk_index,
+                title,
+                status,
+                verification_cmd,
+                started_at,
+                completed_at,
+                pr_number,
+                diff_stat,
+                live_status,
+                last_error,
+            ),
+        )
+
+
+def test_render_build_widget_v2_payload_states_avatar_dividers_and_done_means_done(tmp_path: Path) -> None:
+    db_path = tmp_path / "forge_v2_build.db"
+    forge_mod.init_forge_db(db_path)
+    now = 1_760_000_200.0
+    build_id = "fg-v2-build-1"
+    _insert_test_build(db_path, build_id, status="running", created_at=now - 90.0, updated_at=now)
+    _insert_test_chunk(
+        db_path,
+        build_id,
+        0,
+        "First Chunk",
+        status="merged",
+        started_at=now - 80.0,
+        completed_at=now - 50.0,
+        pr_number=42,
+        diff_stat="1 file changed, 10 insertions(+), 2 deletions(-)",
+    )
+    _insert_test_chunk(
+        db_path,
+        build_id,
+        1,
+        "Second Chunk",
+        status="running",
+        started_at=now - 30.0,
+        live_status="Editing forge.py",
+    )
+    _insert_test_chunk(db_path, build_id, 2, "Third Chunk", status="pending")
+
+    avatar = "https://cdn.discordapp.com/avatars/123/abc.png?size=128"
+    payload = forge_mod.render_build_widget_v2_payload(build_id, db_path=db_path, avatar_url=avatar, now=now)
+
+    assert payload["flags"] == forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG
+    assert "content" not in payload
+    assert "embeds" not in payload
+    container = payload["components"][0]
+    assert container["type"] == 17
+    assert container["accent_color"] == forge_mod.FORGE_V2_COLOR_RUNNING
+
+    children = container["components"]
+    header = children[0]
+    assert header["type"] == 9
+    assert header["accessory"] == {"type": 11, "media": {"url": avatar}}
+    header_text = header["components"][0]["content"]
+    assert f"## Build {build_id}" in header_text
+    assert "Running · 1 of 3 chunks · `Zero-Agent`" in header_text
+
+    # Inter-step separators present between 3 visible chunks + top + bottom = 4 separators total
+    separators = [c for c in children if c["type"] == 14]
+    assert len(separators) == 4
+
+    texts = [c["content"] for c in children if c["type"] == 10]
+    assert any("✅ 1. First Chunk · *30s* · PR #42 · `+10/-2`" in t for t in texts)
+    assert any("🔄 **2. Second Chunk**" in t and f"<t:{int(now - 30.0)}:R>" in t and "Editing forge.py" in t for t in texts)
+    assert any("○ 3. Third Chunk" in t for t in texts)
+    assert texts[-1] == f"-# Started <t:{int(now - 90.0)}:R>"
+
+    # Done-means-done guard: build marked completed while chunk 3 is still pending -> Partially Completed (0xE0AF68)
+    with forge_mod.get_db_connection(db_path) as conn:
+        conn.execute("UPDATE forge_builds SET status = 'completed', updated_at = ? WHERE id = ?", (now, build_id))
+    partial_payload = forge_mod.render_build_widget_v2_payload(build_id, db_path=db_path, now=now)
+    partial_container = partial_payload["components"][0]
+    assert partial_container["accent_color"] == forge_mod.FORGE_V2_COLOR_WARNING
+    assert partial_container["components"][0]["type"] == 10  # no avatar_url -> TextDisplay
+    assert "Partially Completed · 1 of 3 chunks" in partial_container["components"][0]["content"]
+    assert "Auto-clears in 1h" in partial_container["components"][-1]["content"]
+
+    # All chunks merged -> Completed (0x73DACA)
+    with forge_mod.get_db_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE forge_chunks SET status = 'merged', started_at = ?, completed_at = ? WHERE build_id = ?",
+            (now - 60.0, now, build_id),
+        )
+    done_payload = forge_mod.render_build_widget_v2_payload(build_id, db_path=db_path, now=now)
+    done_container = done_payload["components"][0]
+    assert done_container["accent_color"] == forge_mod.FORGE_V2_COLOR_COMPLETED
+    assert "Completed · 3 of 3 chunks" in done_container["components"][0]["content"]
+    assert "Duration 1m 0s · Auto-clears in 1h" in done_container["components"][-1]["content"]
+
+
+def test_render_build_widget_v2_payload_caps_components_and_summarizes_over_8_chunks(tmp_path: Path) -> None:
+    db_path = tmp_path / "forge_v2_cap.db"
+    forge_mod.init_forge_db(db_path)
+    now = 1_760_000_500.0
+    build_id = "fg-v2-large"
+    _insert_test_build(db_path, build_id, status="running", created_at=now - 500.0, updated_at=now)
+    for idx in range(12):
+        c_status = "merged" if idx < 7 else ("running" if idx == 7 else "pending")
+        _insert_test_chunk(
+            db_path,
+            build_id,
+            idx,
+            f"Chunk {idx + 1} " + ("X" * 160),
+            status=c_status,
+            started_at=now - 100.0 if c_status != "pending" else None,
+            completed_at=now - 50.0 if c_status == "merged" else None,
+            live_status="Long live activity " + ("Y" * 200) if c_status == "running" else "",
+        )
+
+    payload = forge_mod.render_build_widget_v2_payload(build_id, db_path=db_path, avatar_url="https://example.com/a.png", now=now)
+    assert forge_mod._count_v2_components(payload["components"]) <= 40
+    assert forge_mod._total_v2_text_chars(payload["components"]) <= 3800
+    texts = [c["content"] for c in payload["components"][0]["components"] if c["type"] == 10]
+    assert any("earlier chunk" in t and "merged" in t for t in texts)
+
+
+def test_render_job_widget_v2_payload_lifecycle_and_log_filtering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "forge_v2_job.db"
+    forge_mod.init_forge_db(db_path)
+    tasks_dir = tmp_path / "tasks"
+    monkeypatch.setattr(forge_mod, "TASKS_DIR", tasks_dir)
+
+    now = 1_760_001_000.0
+    task_id = "dt-v2-job-1"
+    t_dir = tasks_dir / task_id
+    t_dir.mkdir(parents=True, exist_ok=True)
+    log_file = t_dir / "run.log"
+    log_file.write_text(
+        "--- [Detached Runner] Started ---\n"
+        "--- Command: pytest tools/test_forge_widget_race.py ---\n"
+        "[Detached Runner] Booting\n"
+        "Running suite...\n"
+        "2 passed in 0.5s\n",
+        encoding="utf-8",
+    )
+    meta = {
+        "task_id": task_id,
+        "name": "Detached Verification Sweep",
+        "command": "pytest tools/test_forge_widget_race.py -q",
+        "channel": "zero-ops",
+        "cwd": "/workspace",
+        "status": "running",
+        "start_time": now - 25.0,
+        "log_file": str(log_file),
+    }
+    forge_mod._write_job_meta(task_id, meta, db_path=db_path)
+
+    active_payload = forge_mod.render_job_widget_v2_payload(
+        task_id,
+        db_path=db_path,
+        avatar_url="https://cdn.discordapp.com/avatars/1/2.png",
+        now=now,
+    )
+    assert active_payload["flags"] == forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG
+    c_active = active_payload["components"][0]
+    assert c_active["accent_color"] == forge_mod.FORGE_V2_COLOR_RUNNING
+    assert c_active["components"][0]["type"] == 9
+    active_texts = [c["content"] for c in c_active["components"] if c["type"] == 10]
+    assert any("🔄 **`pytest tools/test_forge_widget_race.py -q`**" in t and f"<t:{int(now - 25.0)}:R>" in t for t in active_texts)
+    assert any("2 passed in 0.5s" in t and "--- [Detached Runner]" not in t for t in active_texts)
+    assert active_texts[-1] == f"-# Started <t:{int(now - 25.0)}:R>"
+
+    meta["status"] = "completed"
+    meta["end_time"] = now
+    meta["duration_seconds"] = 25.0
+    forge_mod._write_job_meta(task_id, meta, db_path=db_path)
+    done_payload = forge_mod.render_job_widget_v2_payload(task_id, db_path=db_path, now=now)
+    c_done = done_payload["components"][0]
+    assert c_done["accent_color"] == forge_mod.FORGE_V2_COLOR_COMPLETED
+    done_texts = [c["content"] for c in c_done["components"] if c["type"] == 10]
+    assert any("✅ `pytest tools/test_forge_widget_race.py -q` · *25s*" in t for t in done_texts)
+    assert "Duration 25s · Auto-clears in 1h" in done_texts[-1]
+    assert forge_mod._count_v2_components(done_payload["components"]) <= 40
+
+
+def test_webhook_with_components_query_and_v2_payload_sanitization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "forge_wh.db"
+    forge_mod.init_forge_db(db_path)
+    monkeypatch.setattr(
+        forge_mod,
+        "_get_vulcan_webhook",
+        lambda db_path=None, forge_channel_id=None: {"id": "555", "token": "sec-tok", "name": "Vulcan"},
+    )
+
+    seen_posts: list[tuple[str, dict]] = []
+    seen_patches: list[tuple[str, dict]] = []
+
+    class _Resp:
+        def __init__(self, status_code: int, body: dict | None = None) -> None:
+            self.status_code = status_code
+            self._body = body or {}
+
+        def json(self) -> dict:
+            return self._body
+
+    def fake_post(url: str, json: dict | None = None, timeout: int = 10, **kwargs: object) -> _Resp:
+        seen_posts.append((url, dict(json or {})))
+        return _Resp(200, {"id": "9001"})
+
+    def fake_patch(url: str, json: dict | None = None, timeout: int = 10, **kwargs: object) -> _Resp:
+        seen_patches.append((url, dict(json or {})))
+        if url.endswith("/messages/400?with_components=true"):
+            return _Resp(400)
+        return _Resp(200, {})
+
+    monkeypatch.setattr(forge_mod.requests, "post", fake_post)
+    monkeypatch.setattr(forge_mod.requests, "patch", fake_patch)
+
+    v2_payload = {
+        "flags": forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG,
+        "content": "",
+        "embeds": [],
+        "components": [{"type": 17, "accent_color": 0x7AA2F7, "components": [{"type": 10, "content": "hi"}]}],
+    }
+    msg_id = forge_mod._post_forge_channel_message(v2_payload, forge_mod.FORGE_CHANNEL_ID, token="bot-tok", db_path=db_path)
+    assert msg_id == 9001
+    post_url, post_json = seen_posts[0]
+    assert post_url == "https://discord.com/api/v10/webhooks/555/sec-tok?wait=true&with_components=true"
+    assert "content" not in post_json
+    assert "embeds" not in post_json
+    assert post_json["flags"] == forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG
+
+    ok_patch, code = forge_mod._patch_forge_channel_message(9001, v2_payload, forge_mod.FORGE_CHANNEL_ID, token="bot-tok", db_path=db_path)
+    assert (ok_patch, code) == (True, 200)
+    patch_url, patch_json = seen_patches[0]
+    assert patch_url == "https://discord.com/api/v10/webhooks/555/sec-tok/messages/9001?with_components=true"
+    assert "content" not in patch_json
+    assert "embeds" not in patch_json
+
+    # HTTP 400 from webhook must surface directly (not masked by bot token 403)
+    ok_400, code_400 = forge_mod._patch_forge_channel_message(400, v2_payload, forge_mod.FORGE_CHANNEL_ID, token="bot-tok", db_path=db_path)
+    assert (ok_400, code_400) == (False, 400)
+    assert len(seen_patches) == 2
+
+
+def test_build_and_job_widgets_fallback_to_legacy_embed_on_http_400(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "forge_400_fallback.db"
+    forge_mod.init_forge_db(db_path)
+    tasks_dir = tmp_path / "tasks"
+    monkeypatch.setattr(forge_mod, "TASKS_DIR", tasks_dir)
+    monkeypatch.setattr(forge_mod, "_get_discord_token", lambda for_forge_channel=True: "mock-token")
+    monkeypatch.setattr(forge_mod, "_get_vulcan_webhook", lambda db_path=None, forge_channel_id=None: None)
+    monkeypatch.setattr(forge_mod, "_resolve_vulcan_avatar_url", lambda *a, **kw: None)
+
+    build_id = "fg-legacy-400"
+    _insert_test_build(db_path, build_id, status="running", forge_message_id=123456)
+    _insert_test_chunk(db_path, build_id, 0, "Chunk 1", status="running")
+
+    task_id = "dt-legacy-400"
+    forge_mod._write_job_meta(
+        task_id,
+        {
+            "task_id": task_id,
+            "name": "Legacy Job",
+            "command": "echo hi",
+            "channel": "zero-ops",
+            "cwd": "/workspace",
+            "status": "running",
+            "start_time": time.time() - 5.0,
+            "forge_message_id": 654321,
+        },
+        db_path=db_path,
+    )
+
+    patch_attempts: list[tuple[int, dict]] = []
+    post_attempts: list[dict] = []
+
+    def fake_patch(msg_id: int, payload: dict, **kwargs: object) -> tuple[bool, int]:
+        patch_attempts.append((msg_id, payload))
+        if int(payload.get("flags") or 0) & forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG:
+            return False, 400
+        return True, 200
+
+    def fake_post(payload: dict, **kwargs: object) -> int:
+        post_attempts.append(payload)
+        return 999999
+
+    monkeypatch.setattr(forge_mod, "_patch_forge_channel_message", fake_patch)
+    monkeypatch.setattr(forge_mod, "_post_forge_channel_message", fake_post)
+
+    assert forge_mod.post_or_update_build_widget(build_id, db_path=db_path) == 123456
+    assert forge_mod.post_or_update_job_widget(task_id, db_path=db_path) == 654321
+    assert len(post_attempts) == 0
+    assert len(patch_attempts) == 4
+    assert patch_attempts[0][1]["flags"] == forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG
+    assert "embeds" in patch_attempts[1][1]
+    assert patch_attempts[2][1]["flags"] == forge_mod.DISCORD_IS_COMPONENTS_V2_FLAG
+    assert "embeds" in patch_attempts[3][1]
+
+
+def test_resolve_vulcan_avatar_url_caches_and_respects_test_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "forge_avatar.db"
+    forge_mod.init_forge_db(db_path)
+    monkeypatch.setattr(forge_mod, "_VULCAN_AVATAR_URL_CACHE", {})
+    monkeypatch.setattr(
+        forge_mod,
+        "_get_vulcan_webhook",
+        lambda db_path=None, forge_channel_id=None: {"id": "777", "token": "wh-tok", "name": "Vulcan"},
+    )
+
+    # Unmocked requests.get under pytest -> immediately blocked, returns None
+    assert forge_mod._resolve_vulcan_avatar_url("bot-tok", db_path=db_path) is None
+
+    get_calls: list[str] = []
+
+    class _AvatarResp:
+        status_code = 200
+
+        def json(self) -> dict:
+            return {"id": "777", "avatar": "a_vulcanhash"}
+
+    def fake_get(url: str, **kwargs: object) -> _AvatarResp:
+        get_calls.append(url)
+        return _AvatarResp()
+
+    monkeypatch.setattr(forge_mod.requests, "get", fake_get)
+    first = forge_mod._resolve_vulcan_avatar_url("bot-tok", db_path=db_path)
+    second = forge_mod._resolve_vulcan_avatar_url("bot-tok", db_path=db_path)
+    assert first == "https://cdn.discordapp.com/avatars/777/a_vulcanhash.gif?size=128"
+    assert second == first
+    assert len(get_calls) == 1

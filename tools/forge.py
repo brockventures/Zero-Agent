@@ -811,20 +811,111 @@ def _get_vulcan_webhook(
     return None
 
 
+DISCORD_IS_COMPONENTS_V2_FLAG = 1 << 15  # 32768
+FORGE_V2_COLOR_RUNNING = 0x7AA2F7
+FORGE_V2_COLOR_COMPLETED = 0x73DACA
+FORGE_V2_COLOR_WARNING = 0xE0AF68
+FORGE_V2_COLOR_FAILED = 0xF7768E
+FORGE_V2_COLOR_CANCELLED = 0x9AA5CE
+FORGE_V2_MAX_COMPONENTS = 40
+FORGE_V2_MAX_CONTENT_CHARS = 3800
+FORGE_V2_MAX_VISIBLE_CHUNKS = 8
+
+_VULCAN_AVATAR_URL_CACHE: dict[tuple[str, str, int], Optional[str]] = {}
+
+
+def _resolve_vulcan_avatar_url(
+    token: Optional[str],
+    db_path: Path | str = FORGE_DB_PATH,
+    forge_channel_id: int = FORGE_CHANNEL_ID,
+) -> Optional[str]:
+    """Resolve and cache Vulcan's webhook or bot CDN avatar URL for Components V2 card thumbnails."""
+    wh = _get_vulcan_webhook(db_path=db_path, forge_channel_id=forge_channel_id)
+    if not token and not wh:
+        return None
+    if _is_live_discord_blocked(requests.get):
+        return None
+
+    wh_id = str(wh.get("id") or "") if isinstance(wh, dict) else ""
+    tok_key = (token or "")[:16]
+    cache_key = (wh_id, tok_key, int(forge_channel_id))
+    if cache_key in _VULCAN_AVATAR_URL_CACHE:
+        return _VULCAN_AVATAR_URL_CACHE[cache_key]
+
+    saw_ok_without_avatar = False
+    if isinstance(wh, dict) and wh.get("id") and wh.get("token"):
+        try:
+            resp = requests.get(
+                f"https://discord.com/api/v10/webhooks/{wh['id']}/{wh['token']}",
+                timeout=10,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                av = data.get("avatar") if isinstance(data, dict) else None
+                wid = (data.get("id") if isinstance(data, dict) else None) or wh["id"]
+                if wid and av:
+                    ext = "gif" if str(av).startswith("a_") else "png"
+                    url = f"https://cdn.discordapp.com/avatars/{wid}/{av}.{ext}?size=128"
+                    _VULCAN_AVATAR_URL_CACHE[cache_key] = url
+                    return url
+                saw_ok_without_avatar = True
+        except Exception:
+            pass
+
+    if token:
+        try:
+            resp = requests.get(
+                "https://discord.com/api/v10/users/@me",
+                headers={"Authorization": f"Bot {token}"},
+                timeout=10,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                uid = data.get("id") if isinstance(data, dict) else None
+                av = data.get("avatar") if isinstance(data, dict) else None
+                if uid and av:
+                    ext = "gif" if str(av).startswith("a_") else "png"
+                    url = f"https://cdn.discordapp.com/avatars/{uid}/{av}.{ext}?size=128"
+                    _VULCAN_AVATAR_URL_CACHE[cache_key] = url
+                    return url
+                saw_ok_without_avatar = True
+        except Exception:
+            pass
+
+    if saw_ok_without_avatar:
+        _VULCAN_AVATAR_URL_CACHE[cache_key] = None
+    return None
+
+
+def _sanitize_forge_payload(payload: dict) -> tuple[dict, bool]:
+    """Return `(send_payload, is_v2)` stripping empty `content`/`embeds` keys on Components V2 payloads."""
+    is_v2 = bool(int(payload.get("flags") or 0) & DISCORD_IS_COMPONENTS_V2_FLAG)
+    send_payload = dict(payload)
+    if is_v2:
+        if not send_payload.get("content"):
+            send_payload.pop("content", None)
+        if not send_payload.get("embeds"):
+            send_payload.pop("embeds", None)
+    return send_payload, is_v2
+
+
 def _post_forge_channel_message(
     payload: dict,
     forge_channel_id: int,
     token: Optional[str],
     db_path: Path | str = FORGE_DB_PATH,
 ) -> Optional[int]:
-    """Post a message/embed to #forge using Vulcan's webhook profile (with bot token fallback)."""
+    """Post a message/embed/V2 card to #forge using Vulcan's webhook profile (with bot token fallback)."""
+    send_payload, is_v2 = _sanitize_forge_payload(payload)
     wh = _get_vulcan_webhook(db_path=db_path, forge_channel_id=forge_channel_id)
     if wh:
         if _is_live_discord_blocked(requests.post):
             return None
         try:
             wh_url = f"https://discord.com/api/v10/webhooks/{wh['id']}/{wh['token']}?wait=true"
-            wh_payload = {"username": wh.get("name", "Vulcan"), **payload}
+            if is_v2:
+                wh_url += "&with_components=true"
+            wh_payload = {"username": wh.get("name", "Vulcan"), **send_payload}
             resp = requests.post(wh_url, json=wh_payload, timeout=10)
             if resp.status_code < 300:
                 return int(resp.json()["id"])
@@ -835,7 +926,7 @@ def _post_forge_channel_message(
         return None
     headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json"}
     url = f"https://discord.com/api/v10/channels/{forge_channel_id}/messages"
-    resp = requests.post(url, headers=headers, json=payload, timeout=10)
+    resp = requests.post(url, headers=headers, json=send_payload, timeout=10)
     if resp.status_code < 300:
         return int(resp.json()["id"])
     return None
@@ -849,15 +940,20 @@ def _patch_forge_channel_message(
     db_path: Path | str = FORGE_DB_PATH,
 ) -> tuple[bool, int]:
     """Patch an existing #forge message using Vulcan's webhook (falling back to bot token for legacy messages)."""
+    send_payload, is_v2 = _sanitize_forge_payload(payload)
     wh = _get_vulcan_webhook(db_path=db_path, forge_channel_id=forge_channel_id)
     if wh:
         if _is_live_discord_blocked(requests.patch):
             return False, 0
         try:
             wh_url = f"https://discord.com/api/v10/webhooks/{wh['id']}/{wh['token']}/messages/{msg_id}"
-            resp = requests.patch(wh_url, json=payload, timeout=10)
+            if is_v2:
+                wh_url += "?with_components=true"
+            resp = requests.patch(wh_url, json=send_payload, timeout=10)
             if resp.status_code < 300:
                 return True, resp.status_code
+            if resp.status_code == 400:
+                return False, 400
             if resp.status_code == 404 and not token:
                 return False, 404
         except Exception:
@@ -867,7 +963,7 @@ def _patch_forge_channel_message(
         return False, 0
     headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json"}
     url = f"https://discord.com/api/v10/channels/{forge_channel_id}/messages/{msg_id}"
-    resp = requests.patch(url, headers=headers, json=payload, timeout=10)
+    resp = requests.patch(url, headers=headers, json=send_payload, timeout=10)
     return (resp.status_code < 300), resp.status_code
 
 
@@ -4780,13 +4876,268 @@ def render_build_widget_text(build_id: str, db_path: Path | str = FORGE_DB_PATH)
     )
 
 
+def _v2_truncate_text(text: Any, max_len: int) -> str:
+    """Collapse internal whitespace and truncate cleanly with an ellipsis."""
+    cleaned = " ".join(str(text or "").split())
+    if max_len <= 0:
+        return ""
+    if len(cleaned) <= max_len:
+        return cleaned
+    if max_len == 1:
+        return "…"
+    return cleaned[: max_len - 1].rstrip() + "…"
+
+
+def _v2_normalize_http_url(url: Any) -> Optional[str]:
+    """Return a stripped http(s) URL string if valid, otherwise None."""
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip()
+    if cleaned.startswith(("https://", "http://")):
+        return cleaned
+    return None
+
+
+def _v2_separator() -> dict:
+    """Return a Components V2 small divider Separator component."""
+    return {"type": 14, "divider": True, "spacing": 1}
+
+
+def _v2_text(content: str) -> dict:
+    """Return a Components V2 TextDisplay component."""
+    return {"type": 10, "content": content}
+
+
+def _v2_header_component(header_text: str, avatar_url: Optional[str]) -> dict:
+    """Return a Components V2 Section with Thumbnail when `avatar_url` is valid, else a TextDisplay."""
+    valid_avatar_url = _v2_normalize_http_url(avatar_url)
+    if valid_avatar_url is not None:
+        return {
+            "type": 9,
+            "components": [_v2_text(header_text)],
+            "accessory": {"type": 11, "media": {"url": valid_avatar_url}},
+        }
+    return _v2_text(header_text)
+
+
+def _count_v2_components(items: list[dict]) -> int:
+    """Recursively count total Components V2 items including nested Section children and accessories."""
+    total = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        total += 1
+        nested = item.get("components")
+        if isinstance(nested, list):
+            total += _count_v2_components(nested)
+        accessory = item.get("accessory")
+        if isinstance(accessory, dict):
+            total += _count_v2_components([accessory])
+    return total
+
+
+def _total_v2_text_chars(items: list[dict]) -> int:
+    """Recursively sum all text characters across Components V2 TextDisplay components."""
+    total = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        content = item.get("content")
+        if isinstance(content, str):
+            total += len(content)
+        nested = item.get("components")
+        if isinstance(nested, list):
+            total += _total_v2_text_chars(nested)
+        accessory = item.get("accessory")
+        if isinstance(accessory, dict):
+            total += _total_v2_text_chars([accessory])
+    return total
+
+
+def _wrap_v2_container(children: list[dict], accent_color: int) -> dict:
+    """Wrap `children` in a Components V2 Container payload capped at <= 40 total components."""
+    trimmed = list(children)
+    container = {"type": 17, "accent_color": int(accent_color), "components": trimmed}
+    if _count_v2_components([container]) > FORGE_V2_MAX_COMPONENTS and len(trimmed) > 4:
+        # Preserve header (index 0), top separator (index 1), bottom separator (-2), footer (-1)
+        head = trimmed[:2]
+        tail = trimmed[-2:]
+        body = [c for c in trimmed[2:-2] if c.get("type") != 14]
+        trimmed = head + body + tail
+        container["components"] = trimmed
+        while _count_v2_components([container]) > FORGE_V2_MAX_COMPONENTS and len(body) > 1:
+            body.pop()
+            container["components"] = head + body + tail
+    return {"flags": DISCORD_IS_COMPONENTS_V2_FLAG, "components": [container]}
+
+
+def render_build_widget_v2_payload(
+    build_id: str,
+    db_path: Path | str = FORGE_DB_PATH,
+    *,
+    avatar_url: Optional[str] = None,
+    now: Optional[float] = None,
+) -> dict:
+    """Render a Discord Components V2 Container checklist card payload for a FORGE build in #forge."""
+    ts = float(now) if now is not None else time.time()
+    with get_db_connection(db_path) as conn:
+        build = conn.execute("SELECT * FROM forge_builds WHERE id = ?", (build_id,)).fetchone()
+        if not build:
+            return _wrap_v2_container(
+                [
+                    _v2_header_component(f"## ⚠️ Build {build_id} not found", avatar_url),
+                    _v2_separator(),
+                    _v2_text("-# No build record found in FORGE database."),
+                ],
+                FORGE_V2_COLOR_FAILED,
+            )
+        chunks = conn.execute(
+            "SELECT * FROM forge_chunks WHERE build_id = ? ORDER BY chunk_index ASC",
+            (build_id,),
+        ).fetchall()
+
+    b_status = str(build["status"] or "").strip().lower()
+    total = len(chunks)
+    merged_count = sum(1 for c in chunks if str(c["status"] or "").strip().lower() == "merged")
+
+    if b_status == "completed":
+        if total > 0 and merged_count == total:
+            state_label, accent_color = "Completed", FORGE_V2_COLOR_COMPLETED
+        else:
+            state_label, accent_color = "Partially Completed", FORGE_V2_COLOR_WARNING
+    else:
+        build_state_map = {
+            "queued": ("Queued", FORGE_V2_COLOR_WARNING),
+            "running": ("Running", FORGE_V2_COLOR_RUNNING),
+            "awaiting_approval": ("Awaiting Approval", FORGE_V2_COLOR_WARNING),
+            "failed": ("Failed", FORGE_V2_COLOR_FAILED),
+            "cancelled": ("Cancelled", FORGE_V2_COLOR_CANCELLED),
+        }
+        state_label, accent_color = build_state_map.get(
+            b_status,
+            (b_status.replace("_", " ").title() or "Running", FORGE_V2_COLOR_RUNNING),
+        )
+
+    origin_ref = f"<#{build['origin_thread_id'] or build['origin_channel_id']}>"
+    repo_name = Path(build["repo"]).name or "Zero-Agent"
+    if repo_name == "workspace":
+        is_ivy_origin = (
+            int(build["origin_channel_id"]) == BASEBALL_CHANNEL_ID
+            or os.getenv("DISCORD_CHANNEL_ID", "").strip() == str(BASEBALL_CHANNEL_ID)
+        )
+        repo_name = "Ivy-Agent" if is_ivy_origin else "Zero-Agent"
+
+    # Cap visible chunks to 8, summarizing earlier merged chunks when >8
+    hidden_merged_count = 0
+    tail_overflow = 0
+    if total <= FORGE_V2_MAX_VISIBLE_CHUNKS:
+        visible_chunks = list(chunks)
+    else:
+        merged_indices = [i for i, c in enumerate(chunks) if str(c["status"] or "").strip().lower() == "merged"]
+        non_merged_indices = [i for i, c in enumerate(chunks) if str(c["status"] or "").strip().lower() != "merged"]
+        if len(non_merged_indices) >= FORGE_V2_MAX_VISIBLE_CHUNKS:
+            hidden_merged_count = len(merged_indices)
+            visible_chunks = [chunks[i] for i in non_merged_indices[:FORGE_V2_MAX_VISIBLE_CHUNKS]]
+            tail_overflow = len(non_merged_indices) - FORGE_V2_MAX_VISIBLE_CHUNKS
+        else:
+            keep_merged_n = min(len(merged_indices), FORGE_V2_MAX_VISIBLE_CHUNKS - len(non_merged_indices))
+            kept_merged = merged_indices[-keep_merged_n:] if keep_merged_n > 0 else []
+            hidden_merged_count = len(merged_indices) - len(kept_merged)
+            keep_set = set(non_merged_indices) | set(kept_merged)
+            visible_chunks = [c for i, c in enumerate(chunks) if i in keep_set]
+
+    start_epoch = int(float(build["created_at"]) if build["created_at"] is not None else ts)
+    if b_status in TERMINAL_BUILD_STATUSES:
+        chunk_starts = [float(c["started_at"]) for c in chunks if c["started_at"] is not None]
+        chunk_ends = [float(c["completed_at"]) for c in chunks if c["completed_at"] is not None]
+        if chunk_starts and chunk_ends and max(chunk_ends) >= min(chunk_starts):
+            build_dur_s = max(0.0, max(chunk_ends) - min(chunk_starts))
+        elif build["created_at"] is not None and build["updated_at"] is not None:
+            build_dur_s = max(0.0, float(build["updated_at"]) - float(build["created_at"]))
+        else:
+            build_dur_s = max(0.0, ts - float(start_epoch))
+        footer_text = f"-# Started <t:{start_epoch}:R> · Duration {_format_duration(build_dur_s)} · Auto-clears in 1h"
+    else:
+        footer_text = f"-# Started <t:{start_epoch}:R>"
+
+    def _assemble_payload(title_max: int, chunk_max: int, live_max: int, err_max: int) -> dict:
+        safe_title = _v2_truncate_text(build["title"] or f"Build {build_id}", title_max)
+        header_text = f"## {safe_title}\n-# {state_label} · {merged_count} of {total} chunks · `{repo_name}` · {origin_ref}"
+        children: list[dict] = [
+            _v2_header_component(header_text, avatar_url),
+            _v2_separator(),
+        ]
+
+        if not visible_chunks:
+            children.append(_v2_text("-# Waiting for chunks..."))
+        else:
+            if hidden_merged_count > 0:
+                chunk_word = "chunk" if hidden_merged_count == 1 else "chunks"
+                children.append(_v2_text(f"-# ✅ +{hidden_merged_count} earlier {chunk_word} merged"))
+
+            include_dividers = 1 < len(visible_chunks) <= FORGE_V2_MAX_VISIBLE_CHUNKS
+            for idx, c in enumerate(visible_chunks):
+                c_status = str(c["status"] or "").strip().lower()
+                idx_num = int(c["chunk_index"]) + 1
+                c_title = _v2_truncate_text(c["title"] or f"Chunk {idx_num}", chunk_max)
+
+                if c["started_at"] is not None and c["completed_at"] is not None:
+                    c_dur_str = _format_duration(max(0.0, float(c["completed_at"]) - float(c["started_at"])))
+                else:
+                    c_dur_str = "0s"
+
+                if c_status in ("merged", "completed"):
+                    pr_suffix = f" · PR #{c['pr_number']}" if c["pr_number"] else ""
+                    compact_diff = _compact_diff_stat(c["diff_stat"])
+                    diff_suffix = f" · `{compact_diff}`" if compact_diff else ""
+                    step_line = f"✅ {idx_num}. {c_title} · *{c_dur_str}*{pr_suffix}{diff_suffix}"
+                elif c_status in ("running", "verifying"):
+                    started_epoch = int(float(c["started_at"]) if c["started_at"] is not None else ts)
+                    verb = "verifying" if c_status == "verifying" else "started"
+                    step_line = f"🔄 **{idx_num}. {c_title}**\n-# {verb} <t:{started_epoch}:R>"
+                    live_st = (c["live_status"] if "live_status" in c.keys() and c["live_status"] else "").strip()
+                    if c_status == "verifying" and not live_st.startswith("Running Maker-Checker"):
+                        v_cmd_short = _v2_truncate_text(c["verification_cmd"] or "auto-baseline", 50)
+                        step_line += f"\n-# 🧪 Running Maker-Checker gate (`{v_cmd_short}`)"
+                    elif live_st:
+                        step_line += f"\n-# ⚡ {_v2_truncate_text(live_st, live_max)}"
+                elif c_status == "failed":
+                    step_line = f"❌ **{idx_num}. {c_title}** · *{c_dur_str}*"
+                    if c["last_error"]:
+                        err_snip = _v2_truncate_text(c["last_error"].strip().splitlines()[-1], err_max)
+                        step_line += f"\n-# ⚠️ `{err_snip}`"
+                else:
+                    step_line = f"○ {idx_num}. {c_title}"
+
+                children.append(_v2_text(step_line))
+                if include_dividers and idx < len(visible_chunks) - 1:
+                    children.append(_v2_separator())
+
+            if tail_overflow > 0:
+                chunk_word = "chunk" if tail_overflow == 1 else "chunks"
+                children.append(_v2_text(f"-# … and {tail_overflow} more {chunk_word}"))
+
+        children.append(_v2_separator())
+        children.append(_v2_text(footer_text))
+        return _wrap_v2_container(children, accent_color)
+
+    for limits in (
+        (120, 140, 130, 110),
+        (90, 90, 90, 80),
+        (60, 55, 60, 55),
+    ):
+        payload = _assemble_payload(*limits)
+        if _total_v2_text_chars(payload["components"]) <= FORGE_V2_MAX_CONTENT_CHARS:
+            return payload
+    return _assemble_payload(40, 35, 40, 40)
+
+
 def post_or_update_build_widget(
     build_id: str,
     db_path: Path | str = FORGE_DB_PATH,
     forge_channel_id: int = FORGE_CHANNEL_ID,
 ) -> Optional[int]:
-    """Post or edit the single live Discord Embed card for `build_id` inside #forge via Vulcan's webhook or REST API v10."""
-    embed = render_build_widget_embed(build_id, db_path=db_path)
+    """Post or edit the live Components V2 checklist card (falling back to legacy embed on HTTP 400) for `build_id` inside #forge."""
     token = _get_discord_token(for_forge_channel=True)
     wh = _get_vulcan_webhook(db_path=db_path, forge_channel_id=forge_channel_id)
     if not token and not wh:
@@ -4798,16 +5149,31 @@ def post_or_update_build_widget(
             return None
         msg_id = row["forge_message_id"]
 
-    payload = {"content": "", "embeds": [embed]}
+    avatar_url = _resolve_vulcan_avatar_url(token, db_path=db_path, forge_channel_id=forge_channel_id)
+    payload = render_build_widget_v2_payload(build_id, db_path=db_path, avatar_url=avatar_url)
+
+    def _patch_with_legacy_fallback(target_msg_id: int) -> tuple[bool, int]:
+        ok_patch, status_code = _patch_forge_channel_message(
+            int(target_msg_id),
+            payload=payload,
+            forge_channel_id=forge_channel_id,
+            token=token,
+            db_path=db_path,
+        )
+        if ok_patch or status_code != 400:
+            return ok_patch, status_code
+        legacy_payload = {"content": "", "embeds": [render_build_widget_embed(build_id, db_path=db_path)]}
+        return _patch_forge_channel_message(
+            int(target_msg_id),
+            payload=legacy_payload,
+            forge_channel_id=forge_channel_id,
+            token=token,
+            db_path=db_path,
+        )
+
     try:
         if msg_id is not None and int(msg_id) > 0:
-            ok_patch, status_code = _patch_forge_channel_message(
-                int(msg_id),
-                payload=payload,
-                forge_channel_id=forge_channel_id,
-                token=token,
-                db_path=db_path,
-            )
+            ok_patch, status_code = _patch_with_legacy_fallback(int(msg_id))
             if ok_patch:
                 return int(msg_id)
             if status_code != 404:
@@ -4848,13 +5214,7 @@ def post_or_update_build_widget(
 
         if not claimed:
             if existing_id is not None and int(existing_id) > 0:
-                ok_patch, _ = _patch_forge_channel_message(
-                    int(existing_id),
-                    payload=payload,
-                    forge_channel_id=forge_channel_id,
-                    token=token,
-                    db_path=db_path,
-                )
+                ok_patch, _ = _patch_with_legacy_fallback(int(existing_id))
                 return int(existing_id) if ok_patch else None
             return None
 
@@ -4979,12 +5339,147 @@ def render_job_widget_embed(task_id: str, db_path: Path | str = FORGE_DB_PATH) -
     }
 
 
+def _extract_job_log_tail(log_file: Optional[str]) -> list[str]:
+    """Tail up to 4 non-banner lines from a detached job log file."""
+    tail_lines: list[str] = []
+    if log_file:
+        lp = Path(log_file)
+        if lp.exists():
+            try:
+                with open(lp, "r", encoding="utf-8", errors="replace") as lf:
+                    for line in lf:
+                        s = line.rstrip()
+                        if (
+                            s
+                            and not s.startswith("--- [Detached Runner]")
+                            and not s.startswith("[Detached Runner]")
+                            and not s.startswith("--- Command:")
+                            and not s.startswith("--- Target Channel:")
+                        ):
+                            tail_lines.append(s[:100] + ("..." if len(s) > 100 else ""))
+            except Exception:
+                pass
+    return tail_lines[-4:]
+
+
+def render_job_widget_v2_payload(
+    task_id: str,
+    db_path: Path | str = FORGE_DB_PATH,
+    *,
+    avatar_url: Optional[str] = None,
+    now: Optional[float] = None,
+) -> dict:
+    """Render a Discord Components V2 Container checklist card payload for a detached background job in #forge."""
+    ts = float(now) if now is not None else time.time()
+    meta = _read_job_meta(task_id, db_path=db_path)
+    if not meta:
+        return _wrap_v2_container(
+            [
+                _v2_header_component(f"## ⚠️ Job {task_id} not found", avatar_url),
+                _v2_separator(),
+                _v2_text("-# No detached job metadata found."),
+            ],
+            FORGE_V2_COLOR_FAILED,
+        )
+
+    status = str(meta.get("status") or "starting").strip().lower()
+    job_state_map = {
+        "starting": ("Starting", FORGE_V2_COLOR_WARNING),
+        "running": ("Running", FORGE_V2_COLOR_RUNNING),
+        "completed": ("Completed", FORGE_V2_COLOR_COMPLETED),
+        "failed": ("Failed", FORGE_V2_COLOR_FAILED),
+        "timed_out": ("Timed Out", FORGE_V2_COLOR_FAILED),
+        "cancelled": ("Cancelled", FORGE_V2_COLOR_CANCELLED),
+        "unknown_exit": ("Interrupted", FORGE_V2_COLOR_FAILED),
+    }
+    state_label, accent_color = job_state_map.get(
+        status,
+        (status.replace("_", " ").title() or "Running", FORGE_V2_COLOR_RUNNING),
+    )
+
+    origin_ref = _format_channel_mention(meta.get("channel", "zero-chat"))
+    cwd = meta.get("cwd", "/workspace")
+    repo_name = Path(cwd).name or "Zero-Agent"
+    if repo_name == "workspace":
+        raw_ch = str(meta.get("channel", "")).strip().lstrip("#")
+        is_ivy_origin = (
+            raw_ch in ("baseball", str(BASEBALL_CHANNEL_ID))
+            or os.getenv("DISCORD_CHANNEL_ID", "").strip() == str(BASEBALL_CHANNEL_ID)
+        )
+        repo_name = "Ivy-Agent" if is_ivy_origin else "Zero-Agent"
+
+    start_time = float(meta["start_time"]) if meta.get("start_time") else ts
+    start_epoch = int(start_time)
+
+    dur_val = meta.get("duration_seconds")
+    if dur_val is not None:
+        dur_str = _format_duration(max(0.0, float(dur_val)))
+    elif meta.get("end_time") and meta.get("start_time"):
+        dur_str = _format_duration(max(0.0, float(meta["end_time"]) - float(meta["start_time"])))
+    elif meta.get("start_time"):
+        dur_str = _format_duration(max(0.0, ts - float(meta["start_time"])))
+    else:
+        dur_str = "0s"
+
+    tail_lines = _extract_job_log_tail(meta.get("log_file"))
+    recent_out = "\n".join(tail_lines)
+    if len(recent_out) > 280:
+        recent_out = recent_out[:277] + "..."
+
+    is_terminal = status in TERMINAL_JOB_STATUSES
+    if is_terminal:
+        footer_text = f"-# Started <t:{start_epoch}:R> · Duration {dur_str} · Auto-clears in 1h"
+    else:
+        footer_text = f"-# Started <t:{start_epoch}:R>"
+
+    command = str(meta.get("command") or "").strip()
+
+    def _assemble_payload(title_max: int, cmd_max: int) -> dict:
+        safe_title = _v2_truncate_text(meta.get("name") or "Background Task", title_max)
+        header_text = f"## {safe_title}\n-# {state_label} · `{repo_name}` · {origin_ref}"
+
+        cmd_snippet = _v2_truncate_text(command, cmd_max) if command else ""
+        step_label = f"`{cmd_snippet}`" if cmd_snippet else safe_title
+
+        if status in ("starting", "running"):
+            verb = "starting" if status == "starting" else "started"
+            step_text = f"🔄 **{step_label}**\n-# {verb} <t:{start_epoch}:R>"
+        elif status == "completed":
+            step_text = f"✅ {step_label} · *{dur_str}*"
+        elif status in ("failed", "timed_out", "unknown_exit"):
+            step_text = f"❌ **{step_label}** · *{dur_str}*"
+        else:
+            step_text = f"🛑 **{step_label}**"
+
+        children: list[dict] = [
+            _v2_header_component(header_text, avatar_url),
+            _v2_separator(),
+            _v2_text(step_text),
+        ]
+
+        if recent_out:
+            children.append(_v2_separator())
+            children.append(_v2_text("**Recent Output:**\n```text\n" + recent_out + "\n```"))
+        elif status in ("starting", "running"):
+            children.append(_v2_text("-# Initializing process output..."))
+
+        children.append(_v2_separator())
+        children.append(_v2_text(footer_text))
+        return _wrap_v2_container(children, accent_color)
+
+    for title_max, cmd_max in ((120, 180), (90, 120), (60, 70)):
+        payload = _assemble_payload(title_max, cmd_max)
+        if _total_v2_text_chars(payload["components"]) <= FORGE_V2_MAX_CONTENT_CHARS:
+            return payload
+    return _assemble_payload(40, 40)
+
+
 def post_or_update_job_widget(
     task_id: str,
     db_path: Path | str = FORGE_DB_PATH,
     forge_channel_id: int = FORGE_CHANNEL_ID,
 ) -> Optional[int]:
-    """Post or edit the single live Discord Embed card for `task_id` inside #forge via REST API v10.
+    """Post or edit the live Components V2 checklist card (falling back to legacy embed on HTTP 400) for `task_id` inside #forge via REST API v10.
 
     Serializes concurrent caller updates (e.g. `start_job` parent vs `_run_job_worker_locked` child)
     under an exclusive per-task `widget.lock` so a job never double-posts an orphaned `STARTING` card.
@@ -5003,7 +5498,6 @@ def post_or_update_job_widget(
             if not meta:
                 return None
 
-            embed = render_job_widget_embed(task_id, db_path=db_path)
             token = _get_discord_token(for_forge_channel=True)
             wh = _get_vulcan_webhook(db_path=db_path, forge_channel_id=forge_channel_id)
             if not token and not wh:
@@ -5019,7 +5513,9 @@ def post_or_update_job_widget(
                 except Exception:
                     pass
 
-            payload = {"content": "", "embeds": [embed]}
+            avatar_url = _resolve_vulcan_avatar_url(token, db_path=db_path, forge_channel_id=forge_channel_id)
+            payload = render_job_widget_v2_payload(task_id, db_path=db_path, avatar_url=avatar_url)
+
             if msg_id:
                 ok_patch, patch_code = _patch_forge_channel_message(
                     int(msg_id),
@@ -5028,6 +5524,15 @@ def post_or_update_job_widget(
                     token=token,
                     db_path=db_path,
                 )
+                if not ok_patch and patch_code == 400:
+                    legacy_payload = {"content": "", "embeds": [render_job_widget_embed(task_id, db_path=db_path)]}
+                    ok_patch, patch_code = _patch_forge_channel_message(
+                        int(msg_id),
+                        payload=legacy_payload,
+                        forge_channel_id=forge_channel_id,
+                        token=token,
+                        db_path=db_path,
+                    )
                 if ok_patch:
                     return int(msg_id)
                 if patch_code != 404:
