@@ -563,6 +563,8 @@ def _get_discord_token(
     When `for_channel_id == BASEBALL_CHANNEL_ID` (or running inside Ivy without a specific
     non-baseball target), resolves strictly to Ivy's bot token and never falls back to
     Zero's primary `DISCORD_BOT_TOKEN`.
+    When `AGENT_ROLE=vulcan` targets a non-`#forge`, non-`#baseball` channel, resolves
+    strictly from Zero token sources and never falls back to Vulcan's own bot token.
     """
     is_forge_target = bool(for_forge_channel or (for_channel_id is not None and int(for_channel_id) == FORGE_CHANNEL_ID))
     in_ivy = is_ivy_container()
@@ -570,8 +572,9 @@ def _get_discord_token(
         (for_channel_id is not None and int(for_channel_id) == BASEBALL_CHANNEL_ID)
         or (not is_forge_target and for_channel_id is None and in_ivy)
     )
+    is_vulcan_role = os.getenv("AGENT_ROLE", "").strip().lower() == "vulcan"
     vulcan_active = (
-        os.getenv("AGENT_ROLE", "").strip().lower() == "vulcan"
+        is_vulcan_role
         or os.getenv("VULCAN_DELEGATED", "").strip().lower() in {"1", "true", "yes"}
     )
     if is_forge_target:
@@ -630,8 +633,14 @@ def _get_discord_token(
         if val:
             return val
         return None
-    # For cross-channel cards/notifications outside #forge and #baseball when running inside Vulcan, prefer Zero's primary DISCORD_BOT_TOKEN
+    # For cross-channel cards/notifications outside #forge and #baseball, check Zero's token sources first.
     if not is_forge_target:
+        zero_keys = ("ZERO_DISCORD_TOKEN", "ZERO_BOT_TOKEN")
+        for env_key in zero_keys:
+            val = os.getenv(env_key, "").strip()
+            if val:
+                return val
+        sec_datas: list[dict] = []
         for sec_p in (
             Path("/secrets/env.json"),
             Path("/opt/zero/secrets/env.json"),
@@ -640,7 +649,26 @@ def _get_discord_token(
             if sec_p.exists():
                 try:
                     sec_data = json.loads(sec_p.read_text(encoding="utf-8"))
-                    val = str(sec_data.get("DISCORD_BOT_TOKEN") or "").strip()
+                    if isinstance(sec_data, dict):
+                        sec_datas.append(sec_data)
+                except Exception:
+                    pass
+        for sec_data in sec_datas:
+            for env_key in zero_keys:
+                val = str(sec_data.get(env_key) or "").strip()
+                if val:
+                    return val
+        for sec_data in sec_datas:
+            val = str(sec_data.get("DISCORD_BOT_TOKEN") or "").strip()
+            if val:
+                return val
+        for tok_p in (
+            Path("/secrets/discord_token"),
+            Path("/opt/zero/secrets/discord_token"),
+        ):
+            if tok_p.exists():
+                try:
+                    val = tok_p.read_text(encoding="utf-8").strip()
                     if val:
                         return val
                 except Exception:
@@ -652,6 +680,8 @@ def _get_discord_token(
             val = _parse_env_file_token(zero_env, "DISCORD_BOT_TOKEN")
             if val:
                 return val
+        if is_vulcan_role:
+            return None
     try:
         from tools.deliver_image import get_discord_token
         return get_discord_token()
@@ -14417,6 +14447,102 @@ _DOCKER_COMPOSE_ALLOWED_ACTIONS: dict[str, list[str]] = {
 _DOCKER_COMPOSE_SERVICE_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 STALE_EXECUTING_DECISION_TIMEOUT_SECONDS = 900.0
 _SHELL_RECEIPT_NOISE_RE = re.compile(r"^(?:\[[^\]]+\]\s*)?(?:Warning|WARNING|DEBUG|INFO):")
+_SHELL_RECEIPT_STRUCTURAL_LINES = frozenset({"{", "}", "[", "]", "},", "],"})
+
+
+def _is_meaningful_receipt_line(line: str) -> bool:
+    """Return True when a stripped shell line carries signal rather than noise or JSON punctuation."""
+    return line not in _SHELL_RECEIPT_STRUCTURAL_LINES and not _SHELL_RECEIPT_NOISE_RE.match(line)
+
+
+def _extract_last_line_from_text(text: str | None, *, require_meaningful: bool = True) -> str | None:
+    """Return the last non-structural (and optionally non-noise) line from shell output text."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return None
+    non_struct = [ln for ln in lines if ln not in _SHELL_RECEIPT_STRUCTURAL_LINES]
+    if not non_struct:
+        return None
+    meaningful = [ln for ln in non_struct if not _SHELL_RECEIPT_NOISE_RE.match(ln)]
+    if meaningful:
+        return meaningful[-1]
+    return None if require_meaningful else non_struct[-1]
+
+
+def _extract_json_receipt_summary(text: str | None, *, is_error: bool) -> str | None:
+    """Extract a concise human-readable summary from full or trailing JSON object shell output."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+
+    obj: dict[str, Any] | None = None
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            obj = parsed
+    except Exception:
+        decoder = json.JSONDecoder()
+        pos = 0
+        while True:
+            idx = raw.find("{", pos)
+            if idx == -1:
+                break
+            try:
+                decoded, end_idx = decoder.raw_decode(raw, idx)
+            except json.JSONDecodeError:
+                pos = idx + 1
+                continue
+            if isinstance(decoded, dict) and not raw[end_idx:].strip():
+                obj = decoded
+                break
+            pos = max(end_idx, idx + 1)
+
+    if not isinstance(obj, dict):
+        return None
+
+    if is_error:
+        for key in ("error", "message", "detail", "reason"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                return " ".join(val.split())
+
+        nested_stderr = obj.get("stderr")
+        if isinstance(nested_stderr, str) and nested_stderr.strip():
+            line = _extract_last_line_from_text(nested_stderr, require_meaningful=True)
+            if line:
+                return line
+
+        validation = obj.get("validation")
+        if isinstance(validation, dict):
+            val_errors = validation.get("errors")
+            if isinstance(val_errors, list):
+                parts = [str(item).strip() for item in val_errors if str(item).strip()]
+                if parts:
+                    return "; ".join(parts)
+
+        nested_stdout = obj.get("stdout")
+        if isinstance(nested_stdout, str) and nested_stdout.strip():
+            line = _extract_last_line_from_text(nested_stdout, require_meaningful=True)
+            if line:
+                return line
+
+        for fallback_text in (nested_stderr, nested_stdout):
+            if isinstance(fallback_text, str) and fallback_text.strip():
+                line = _extract_last_line_from_text(fallback_text, require_meaningful=False)
+                if line:
+                    return line
+        return None
+
+    for key in ("message", "summary", "receipt", "status"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return " ".join(val.split())
+
+    action = obj.get("action")
+    ok_val = obj.get("ok")
+    if isinstance(action, str) and action.strip() and isinstance(ok_val, bool):
+        return f"{action.strip()} ({'ok' if ok_val else 'failed'})"
+    return None
 
 
 def _format_shell_decision_receipt(
@@ -14433,31 +14559,44 @@ def _format_shell_decision_receipt(
                 return custom_receipt.strip()
 
         out_text = stdout if (stdout or "").strip() else (stderr or "")
-        lines = [ln.strip() for ln in out_text.splitlines() if ln.strip()]
-        if not lines:
-            return "Completed successfully."
-
-        meaningful = [ln for ln in lines if not _SHELL_RECEIPT_NOISE_RE.match(ln)]
-        receipt_line = meaningful[-1] if meaningful else lines[-1]
+        json_summary = _extract_json_receipt_summary(out_text, is_error=False)
+        if json_summary:
+            receipt_line = json_summary
+        else:
+            lines = [ln.strip() for ln in out_text.splitlines() if ln.strip()]
+            non_struct = [ln for ln in lines if ln not in _SHELL_RECEIPT_STRUCTURAL_LINES]
+            if not non_struct:
+                return "Completed successfully."
+            meaningful = [ln for ln in non_struct if _is_meaningful_receipt_line(ln)]
+            receipt_line = meaningful[-1] if meaningful else non_struct[-1]
         if len(receipt_line) > 240:
             receipt_line = receipt_line[:237].rstrip() + "..."
         return receipt_line
 
-    stderr_lines = [ln.strip() for ln in (stderr or "").splitlines() if ln.strip()]
-    stdout_lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
-    stderr_meaningful = [ln for ln in stderr_lines if not _SHELL_RECEIPT_NOISE_RE.match(ln)]
-    stdout_meaningful = [ln for ln in stdout_lines if not _SHELL_RECEIPT_NOISE_RE.match(ln)]
-
-    if stderr_meaningful:
-        err_line = stderr_meaningful[-1]
-    elif stdout_meaningful:
-        err_line = stdout_meaningful[-1]
-    elif stderr_lines:
-        err_line = stderr_lines[-1]
-    elif stdout_lines:
-        err_line = stdout_lines[-1]
+    err_summary = (
+        _extract_json_receipt_summary(stderr, is_error=True)
+        or _extract_json_receipt_summary(stdout, is_error=True)
+    )
+    if err_summary:
+        err_line = err_summary
     else:
-        return f"Failed (exit {returncode})."
+        stderr_lines = [ln.strip() for ln in (stderr or "").splitlines() if ln.strip()]
+        stdout_lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+        stderr_non_struct = [ln for ln in stderr_lines if ln not in _SHELL_RECEIPT_STRUCTURAL_LINES]
+        stdout_non_struct = [ln for ln in stdout_lines if ln not in _SHELL_RECEIPT_STRUCTURAL_LINES]
+        stderr_meaningful = [ln for ln in stderr_non_struct if _is_meaningful_receipt_line(ln)]
+        stdout_meaningful = [ln for ln in stdout_non_struct if _is_meaningful_receipt_line(ln)]
+
+        if stderr_meaningful:
+            err_line = stderr_meaningful[-1]
+        elif stdout_meaningful:
+            err_line = stdout_meaningful[-1]
+        elif stderr_non_struct:
+            err_line = stderr_non_struct[-1]
+        elif stdout_non_struct:
+            err_line = stdout_non_struct[-1]
+        else:
+            return f"Failed (exit {returncode})."
 
     return f"Failed (exit {returncode}): {err_line[:220]}"
 
@@ -14993,6 +15132,7 @@ def clear_pending_reload_decisions_for_agent(
 
     if update_discord and cleared_rows and not _is_live_discord_blocked(requests.patch):
         for r in cleared_rows:
+            dec_id = r.get("id")
             msg_id = r.get("message_id")
             ch_id = r.get("channel_id")
             if not msg_id or not ch_id:
@@ -15006,19 +15146,28 @@ def clear_pending_reload_decisions_for_agent(
                 for_channel_id=cid_int,
             )
             if not token:
+                print(
+                    f"[FORGE] Warning: missing Discord token to edit auto-cleared reload card {dec_id} in channel {cid_int}"
+                )
                 continue
             headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json"}
             embed_data = render_decision_card_embed(r)
             url = f"https://discord.com/api/v10/channels/{cid_int}/messages/{msg_id}"
             try:
-                requests.patch(
+                resp = requests.patch(
                     url,
                     headers=headers,
                     json={"content": "", "embeds": [embed_data], "components": []},
                     timeout=5,
                 )
-            except Exception:
-                pass
+                if isinstance(getattr(resp, "status_code", None), int) and resp.status_code >= 400:
+                    print(
+                        f"[FORGE] Warning: failed to edit auto-cleared reload card {dec_id} in channel {cid_int} (HTTP {resp.status_code})"
+                    )
+            except Exception as exc:
+                print(
+                    f"[FORGE] Warning: exception editing auto-cleared reload card {dec_id} in channel {cid_int}: {exc}"
+                )
 
     if cleared_ids:
         try:

@@ -1050,3 +1050,269 @@ def test_bridge_on_button_interaction_non_self_reload_guard(monkeypatch):
     )
     assert clear_vv.call_count == 2
     reload_vv.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# 9. JSON shell Decision Card receipts, Vulcan Zero-channel tokens & warning logs
+# ---------------------------------------------------------------------------
+
+
+def test_shell_decision_card_json_error_receipts():
+    """_format_shell_decision_receipt extracts real failure details from JSON stdout/stderr instead of '}'."""
+    # Nested stderr inside pretty-printed JSON on stdout (e.g. provision_ivy.py PermissionError)
+    nested_err_json = json.dumps(
+        {
+            "ok": False,
+            "action": "cutover",
+            "returncode": 1,
+            "stdout": "",
+            "stderr": (
+                "Traceback (most recent call last):\n"
+                "  File \"<string>\", line 1, in <module>\n"
+                "PermissionError: [Errno 13] Permission denied: '/srv/docker-nvme/discord-ivy-agent/docker-compose.yml'"
+            ),
+            "validation": {"ok": True, "errors": []},
+        },
+        indent=2,
+    )
+    res_nested = forge_mod._format_shell_decision_receipt(1, nested_err_json, "")
+    assert res_nested.startswith("Failed (exit 1): PermissionError: [Errno 13] Permission denied:")
+    assert not res_nested.endswith("}")
+
+    # Priority: top-level error/message/detail/reason > nested stderr > validation.errors > nested stdout
+    top_err_json = json.dumps(
+        {
+            "ok": False,
+            "error": "Host 2 preflight failed",
+            "stderr": "ignored nested stderr",
+            "validation": {"errors": ["ignored validation error"]},
+            "stdout": "ignored nested stdout",
+        },
+        indent=2,
+    )
+    assert forge_mod._format_shell_decision_receipt(2, top_err_json, "") == "Failed (exit 2): Host 2 preflight failed"
+
+    val_err_json = json.dumps(
+        {
+            "ok": False,
+            "validation": {"ok": False, "errors": ["Missing UNIFIED_SHARED_BRIDGE=1", "Missing /baseball mount"]},
+            "stdout": "ignored nested stdout",
+        },
+        indent=2,
+    )
+    assert (
+        forge_mod._format_shell_decision_receipt(1, val_err_json, "")
+        == "Failed (exit 1): Missing UNIFIED_SHARED_BRIDGE=1; Missing /baseball mount"
+    )
+
+    nested_stdout_json = json.dumps(
+        {
+            "ok": False,
+            "stderr": "[ChannelHistory] Warning: transient cache miss",
+            "stdout": "Step 1\nPREFLIGHT_ABORTED: directory read-only\n",
+        },
+        indent=2,
+    )
+    assert (
+        forge_mod._format_shell_decision_receipt(1, nested_stdout_json, "")
+        == "Failed (exit 1): PREFLIGHT_ABORTED: directory read-only"
+    )
+
+    # Trailing multi-line JSON preceded by noisy log lines (including stray '{')
+    trailing_json = "INFO: payload {template}\n" + json.dumps({"ok": False, "reason": "Disk quota exceeded"}, indent=2)
+    assert forge_mod._format_shell_decision_receipt(1, trailing_json, "") == "Failed (exit 1): Disk quota exceeded"
+
+    # Plain-text fallback skips bare structural punctuation lines ('{', '}', '[', ']', '},', '],')
+    malformed_plain = '{\n  "detail_raw": "unclosed\n}\n],\n'
+    assert forge_mod._format_shell_decision_receipt(1, malformed_plain, "") == 'Failed (exit 1): "detail_raw": "unclosed'
+    assert forge_mod._format_shell_decision_receipt(1, "{\n  }\n[\n]\n", "") == "Failed (exit 1)."
+
+
+def test_shell_decision_card_json_success_receipts():
+    """_format_shell_decision_receipt extracts summary fields or action+ok from JSON stdout on exit 0."""
+    # message/summary/receipt/status priority
+    msg_json = json.dumps({"ok": True, "message": "Cutover staged and restarted cleanly", "status": "ok"}, indent=2)
+    assert forge_mod._format_shell_decision_receipt(0, msg_json, "") == "Cutover staged and restarted cleanly"
+
+    # action + ok fallback (e.g. provision_ivy.py success output)
+    action_json = json.dumps({"ok": True, "action": "cutover", "returncode": 0}, indent=2)
+    assert forge_mod._format_shell_decision_receipt(0, action_json, "") == "cutover (ok)"
+
+    # custom success_receipt still wins over JSON output
+    assert (
+        forge_mod._format_shell_decision_receipt(
+            0,
+            action_json,
+            "",
+            payload={"success_receipt": "Cut over Ivy cleanly."},
+        )
+        == "Cut over Ivy cleanly."
+    )
+
+    # 240-char truncation still enforced on JSON summaries
+    long_json = json.dumps({"summary": "y" * 300}, indent=2)
+    truncated = forge_mod._format_shell_decision_receipt(0, long_json, "")
+    assert len(truncated) <= 240
+    assert truncated.endswith("...")
+
+    # Plain-text success skips structural lines
+    assert forge_mod._format_shell_decision_receipt(0, "{\n  }\n", "") == "Completed successfully."
+
+
+def test_get_discord_token_vulcan_cross_channel_resolves_zero_and_never_leaks_vulcan(tmp_path, monkeypatch):
+    """When AGENT_ROLE=vulcan targets #zero-ops, resolve Zero's token sources and never leak Vulcan's token."""
+    real_path_cls = Path
+
+    def _fake_path(path_map: dict[str, Path]):
+        def _mapper(arg, *args):
+            p = real_path_cls(arg, *args)
+            key = str(p)
+            if key in path_map:
+                return path_map[key]
+            if key.startswith(("/secrets/", "/opt/zero/", "/docker/", "/app/", "/workspace/.env")):
+                return path_map["__missing__"]
+            return p
+
+        return _mapper
+
+    missing = tmp_path / "missing"
+    vulcan_secrets = tmp_path / "vulcan_env.json"
+    vulcan_secrets.write_text(
+        json.dumps({"VULCAN_DISCORD_TOKEN": "vulcan-bot-tok", "FORGE_BOT_TOKEN": "forge-bot-tok"}),
+        encoding="utf-8",
+    )
+    app_env = tmp_path / "app.env"
+    app_env.write_text("DISCORD_BOT_TOKEN=vulcan-app-tok\n", encoding="utf-8")
+
+    path_map = {
+        "/secrets/env.json": vulcan_secrets,
+        "/app/.env": app_env,
+        "__missing__": missing,
+    }
+
+    monkeypatch.setattr(forge_mod, "is_ivy_container", lambda: False)
+    monkeypatch.setattr(forge_mod, "Path", _fake_path(path_map))
+    monkeypatch.setattr("tools.deliver_image.get_discord_token", lambda: "vulcan-deliver-tok")
+    monkeypatch.setenv("AGENT_ROLE", "vulcan")
+    monkeypatch.setenv("VULCAN_DISCORD_TOKEN", "vulcan-env-tok")
+    monkeypatch.setenv("FORGE_BOT_TOKEN", "forge-env-tok")
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "vulcan-fallback-env-tok")
+    monkeypatch.delenv("ZERO_DISCORD_TOKEN", raising=False)
+    monkeypatch.delenv("ZERO_BOT_TOKEN", raising=False)
+
+    # 1. No Zero token configured -> must return None (never Vulcan's token)
+    assert forge_mod._get_discord_token(for_channel_id=forge_mod.ZERO_OPS_CHANNEL_ID) is None
+    # Meanwhile #forge still resolves Vulcan's token
+    assert forge_mod._get_discord_token(for_forge_channel=True) == "vulcan-env-tok"
+
+    # 2. /opt/zero/.env resolves Zero's token
+    zero_dotenv = tmp_path / "zero.env"
+    zero_dotenv.write_text("DISCORD_BOT_TOKEN=zero-dotenv-tok\n", encoding="utf-8")
+    path_map["/opt/zero/.env"] = zero_dotenv
+    assert forge_mod._get_discord_token(for_channel_id=forge_mod.ZERO_OPS_CHANNEL_ID) == "zero-dotenv-tok"
+
+    # 3. Plain-text /opt/zero/secrets/discord_token beats .env and strips whitespace/newlines
+    zero_plain = tmp_path / "zero_discord_token"
+    zero_plain.write_text("  zero-plain-tok\n", encoding="utf-8")
+    path_map["/opt/zero/secrets/discord_token"] = zero_plain
+    assert forge_mod._get_discord_token(for_channel_id=forge_mod.ZERO_OPS_CHANNEL_ID) == "zero-plain-tok"
+
+    # 4. /opt/zero/secrets/env.json DISCORD_BOT_TOKEN beats plain-text token
+    zero_sec = tmp_path / "zero_sec.json"
+    zero_sec.write_text(json.dumps({"DISCORD_BOT_TOKEN": "zero-sec-discord-tok"}), encoding="utf-8")
+    path_map["/opt/zero/secrets/env.json"] = zero_sec
+    assert forge_mod._get_discord_token(for_channel_id=forge_mod.ZERO_OPS_CHANNEL_ID) == "zero-sec-discord-tok"
+
+    # 5. ZERO_DISCORD_TOKEN in /secrets/env.json beats DISCORD_BOT_TOKEN in env.json
+    vulcan_secrets.write_text(
+        json.dumps({"VULCAN_DISCORD_TOKEN": "vulcan-bot-tok", "ZERO_DISCORD_TOKEN": "zero-explicit-json-tok"}),
+        encoding="utf-8",
+    )
+    assert forge_mod._get_discord_token(for_channel_id=forge_mod.ZERO_OPS_CHANNEL_ID) == "zero-explicit-json-tok"
+
+    # 6. ZERO_BOT_TOKEN in env takes top precedence
+    monkeypatch.setenv("ZERO_BOT_TOKEN", "zero-explicit-env-tok")
+    assert forge_mod._get_discord_token(for_channel_id=forge_mod.ZERO_OPS_CHANNEL_ID) == "zero-explicit-env-tok"
+
+    # 7. Inside Zero with VULCAN_DELEGATED=1 (not AGENT_ROLE=vulcan), normal fallback still works
+    monkeypatch.delenv("AGENT_ROLE", raising=False)
+    monkeypatch.setenv("VULCAN_DELEGATED", "1")
+    monkeypatch.delenv("ZERO_BOT_TOKEN", raising=False)
+    path_map.clear()
+    path_map["__missing__"] = missing
+    assert forge_mod._get_discord_token(for_channel_id=forge_mod.ZERO_OPS_CHANNEL_ID) == "vulcan-deliver-tok"
+
+
+def test_clear_pending_reload_decisions_logs_http_and_missing_token_warnings(isolated_env, monkeypatch, capsys):
+    """clear_pending_reload_decisions_for_agent logs warnings on HTTP >= 400, missing token, and patch exceptions."""
+    db_path = isolated_env["db_path"]
+
+    c_http = forge_mod.stage_decision(
+        category="bridge_reload",
+        title="Reload Zero HTTP Error",
+        summary="Reload Zero 1.",
+        handler_type="bridge_reload",
+        payload={"build_id": "fg-http-err", "target_agent": "zero"},
+        channel_id=forge_mod.ZERO_OPS_CHANNEL_ID,
+        db_path=db_path,
+    )["decision_id"]
+    c_notok = forge_mod.stage_decision(
+        category="bridge_reload",
+        title="Reload Zero Missing Token",
+        summary="Reload Zero 2.",
+        handler_type="bridge_reload",
+        payload={"build_id": "fg-no-tok", "target_agent": "zero"},
+        channel_id=forge_mod.ZERO_CHAT_CHANNEL_ID,
+        db_path=db_path,
+    )["decision_id"]
+    c_exc = forge_mod.stage_decision(
+        category="bridge_reload",
+        title="Reload Zero Patch Exception",
+        summary="Reload Zero 3.",
+        handler_type="bridge_reload",
+        payload={"build_id": "fg-exc", "target_agent": "zero"},
+        channel_id=forge_mod.ZERO_OPS_CHANNEL_ID,
+        db_path=db_path,
+    )["decision_id"]
+
+    with forge_mod.get_db_connection(db_path) as conn:
+        conn.execute("UPDATE forge_decisions SET message_id = 700001 WHERE id = ?", (c_http,))
+        conn.execute("UPDATE forge_decisions SET message_id = 700002 WHERE id = ?", (c_notok,))
+        conn.execute("UPDATE forge_decisions SET message_id = 700003 WHERE id = ?", (c_exc,))
+
+    def _fake_token(for_forge_channel=False, for_channel_id=None):
+        if for_channel_id == forge_mod.ZERO_CHAT_CHANNEL_ID:
+            return None
+        return "zero-test-tok"
+
+    def _fake_patch(url, headers=None, json=None, timeout=None):
+        if url.endswith("/700003"):
+            raise RuntimeError("connection reset")
+        resp = MagicMock()
+        resp.status_code = 403
+        return resp
+
+    monkeypatch.setattr(forge_mod, "_get_discord_token", _fake_token)
+    monkeypatch.setattr(forge_mod.requests, "patch", _fake_patch)
+    monkeypatch.setattr(forge_mod, "sync_forge_channel_header", lambda **kw: False)
+
+    cleared = forge_mod.clear_pending_reload_decisions_for_agent(
+        agent_name="zero",
+        reason="Test warning logs",
+        db_path=db_path,
+    )
+    assert set(cleared) == {c_http, c_notok, c_exc}
+
+    out = capsys.readouterr().out
+    assert (
+        f"[FORGE] Warning: failed to edit auto-cleared reload card {c_http} "
+        f"in channel {forge_mod.ZERO_OPS_CHANNEL_ID} (HTTP 403)"
+    ) in out
+    assert (
+        f"[FORGE] Warning: missing Discord token to edit auto-cleared reload card {c_notok} "
+        f"in channel {forge_mod.ZERO_CHAT_CHANNEL_ID}"
+    ) in out
+    assert (
+        f"[FORGE] Warning: exception editing auto-cleared reload card {c_exc} "
+        f"in channel {forge_mod.ZERO_OPS_CHANNEL_ID}: connection reset"
+    ) in out
