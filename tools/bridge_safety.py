@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
 SILENCE_SENTINELS: frozenset[str] = frozenset({
     "[no_reply]",
@@ -46,6 +46,18 @@ _CODE_OR_REACT_RE = re.compile(
 
 _TRANSCRIPT_RECOVERY_BANNER_RE = re.compile(
     r"^\s*(⚠️\s*\*\(\s*Recovered from session transcript following process cutoff\s*\)\*)\s*",
+)
+
+_TASK_LOG_ITEM_PATTERN = (
+    r"(?:\[task-[a-zA-Z0-9_-]+\.log\]\([^\)\n]+\)"
+    r"|\[task-[a-zA-Z0-9_-]+\]\([^\)\n]*\.system_generated/tasks/[^\)\n]+\)"
+    r"|`?task-[a-zA-Z0-9_-]+\.log`?)"
+)
+_TASK_LOG_OUTPUT_RE = re.compile(
+    rf"(?im)^\s*Outputs?:[ \t]*(?:\r?\n[ \t]*)*(?:[ \t]*-\s*{_TASK_LOG_ITEM_PATTERN}[ \t]*(?:\r?\n|$))+"
+)
+_TASK_LOG_BULLET_RE = re.compile(
+    rf"(?im)^\s*-\s*{_TASK_LOG_ITEM_PATTERN}[ \t]*$"
 )
 
 
@@ -325,6 +337,12 @@ def strip_internal_cli_chatter(text: str) -> str:
     if not text:
         return ""
 
+    # Strip SDK task-log stub blocks ('Outputs: - [task-N.log](...)') single-line or multi-line
+    text = _TASK_LOG_OUTPUT_RE.sub("", text)
+    text = "\n".join(ln for ln in text.splitlines() if not _TASK_LOG_BULLET_RE.match(ln)).strip()
+    if not text:
+        return ""
+
     # 1. System / task XML envelope removals (anchored to line start so inline mentions are not eaten to EOF)
     text = re.sub(
         r"(?is)(?:Queries completed with no tool calls|Roundtrip complete)\.\s*Raising signal for pending messages\.\.\.[\s\S]*?Floated messages complete\.\s*Continuing execution\.?\s*",
@@ -526,7 +544,29 @@ def is_internal_cli_leak(text: str) -> bool:
     """Return True if text contains only internal CLI artifacts, task wait chatter, or empty sentinels."""
     if not text or not isinstance(text, str):
         return True
-    orig_lower = text.lower().strip()
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if _TASK_LOG_OUTPUT_RE.fullmatch(stripped):
+        return True
+    non_empty_lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if (
+        non_empty_lines
+        and any(_TASK_LOG_BULLET_RE.match(ln) for ln in non_empty_lines)
+        and all(
+            _TASK_LOG_BULLET_RE.match(ln) or re.match(r"^Outputs?:\s*$", ln, re.IGNORECASE)
+            for ln in non_empty_lines
+        )
+    ):
+        return True
+    # Catch single- or multi-line non-ASCII sampler glitches (e.g. "देणें", "देखी", "即是")
+    # with zero ASCII alphanumeric characters or emojis
+    if not any(c.isascii() and c.isalnum() for c in stripped) and all(
+        not (0x1F000 <= ord(c) <= 0x1FAFF or 0x2600 <= ord(c) <= 0x27BF)
+        for c in stripped
+    ):
+        return True
+    orig_lower = stripped.lower()
     if "waiting_for_tasks_output" in orig_lower:
         cleaned_wait = strip_internal_cli_chatter(text).strip()
         if not cleaned_wait or is_internal_cli_leak(cleaned_wait):
@@ -545,11 +585,13 @@ def is_internal_cli_leak(text: str) -> bool:
         if not is_substantive:
             return True
     # Asynchronous task / background execution wait leaks
-    if re.search(r"\ban async(?:hronous)?\s+(?:background\s+)?(?:command|task|job|process)\b", orig_lower):
-        if any(w in orig_lower for w in ("running", "wait", "silent", "tools", "completed", "finish")):
-            is_substantive = len(text.strip()) > 300 and ("\n\n" in text or "###" in text)
-            if not is_substantive:
-                return True
+    if re.search(
+        r"\ban async(?:hronous)?\s+(?:background\s+)?(?:command|task|job|process)\b",
+        orig_lower,
+    ) and any(w in orig_lower for w in ("running", "wait", "silent", "tools", "completed", "finish")):
+        is_substantive = len(text.strip()) > 300 and ("\n\n" in text or "###" in text)
+        if not is_substantive:
+            return True
     if (
         "continuing silent background execution" in orig_lower
         or "waitmsbeforeasync:" in orig_lower
@@ -563,8 +605,7 @@ def is_internal_cli_leak(text: str) -> bool:
             return True
 
     if (
-        orig_lower.startswith("an async task has completed")
-        or orig_lower.startswith("an asynchronous task has completed")
+        orig_lower.startswith(("an async task has completed", "an asynchronous task has completed"))
         or re.match(r"^an async(?:hronous)? task (?:[a-zA-Z0-9_\-\/]+ )?has completed", orig_lower)
     ):
         return True
@@ -666,7 +707,7 @@ def is_internal_cli_leak(text: str) -> bool:
     # Standalone pure CLI status, process completion, or task completion notices
     if re.match(r"^process\s+[^\n]+?\s+completed with exit code", lower):
         return True
-    if lower.startswith("an async task has completed") or lower.startswith("an asynchronous task has completed"):
+    if lower.startswith(("an async task has completed", "an asynchronous task has completed")):
         return True
 
     # Option B chatter on cleaned text (suppress only if not substantive)
@@ -706,9 +747,11 @@ def is_internal_cli_leak(text: str) -> bool:
         return True
     # Stray non-ASCII / CJK / Devanagari / punctuation empty-turn sampler tokens (e.g. "即是", "देणें", "...")
     # with zero ASCII alphanumeric characters and zero emojis across single or multi-line outputs
-    if not any(c.isascii() and c.isalnum() for c in cleaned):
-        if all(not (0x1F000 <= ord(c) <= 0x1FAFF or 0x2600 <= ord(c) <= 0x27BF) for c in cleaned):
-            return True
+    if not any(c.isascii() and c.isalnum() for c in cleaned) and all(
+        not (0x1F000 <= ord(c) <= 0x1FAFF or 0x2600 <= ord(c) <= 0x27BF)
+        for c in cleaned
+    ):
+        return True
     if len(words) <= 25:
         if "awaiting" in lower and any(k in lower for k in ("results", "execution", "task", "search", "grid", "eval")):
             return True
@@ -728,7 +771,7 @@ def is_internal_cli_leak(text: str) -> bool:
     return False
 
 
-_SCRUB_TARGETS: Optional[set[str]] = None
+_SCRUB_TARGETS: set[str] | None = None
 
 
 def _get_scrub_targets() -> set[str]:
@@ -756,7 +799,7 @@ def _get_scrub_targets() -> set[str]:
                 for v in d.values():
                     if isinstance(v, str) and len(v.strip()) >= 6 and not v.startswith("http"):
                         targets.add(v.strip())
-        except Exception:
+        except (OSError, ValueError, AttributeError, TypeError):
             pass
 
     if os.path.exists("/secrets/ha.json"):
@@ -766,7 +809,7 @@ def _get_scrub_targets() -> set[str]:
                 tok = d.get("token", "")
                 if tok and len(tok) >= 6:
                     targets.add(tok.strip())
-        except Exception:
+        except (OSError, ValueError, AttributeError, TypeError):
             pass
 
     if os.path.exists("/workspace/.env"):
@@ -779,7 +822,7 @@ def _get_scrub_targets() -> set[str]:
                         v_clean = v.strip().strip("'").strip('"')
                         if len(v_clean) >= 6:
                             targets.add(v_clean)
-        except Exception:
+        except (OSError, ValueError):
             pass
 
     for oauth_path in ["/secrets/google_oauth.json", "/secrets/youtube_oauth.json"]:
@@ -794,7 +837,7 @@ def _get_scrub_targets() -> set[str]:
                         v_clean = v.strip().strip('"').strip("'")
                         if len(v_clean) >= 12 and not v_clean.startswith("http"):
                             targets.add(v_clean)
-            except Exception:
+            except (OSError, ValueError):
                 pass
 
     _SCRUB_TARGETS = targets
@@ -838,7 +881,7 @@ def is_transient_auth_error(text: str) -> bool:
     ))
 
 
-def is_silence_sentinel(text: Optional[str]) -> bool:
+def is_silence_sentinel(text: str | None) -> bool:
     """Return True if text is a bare canonical silence sentinel (case-insensitive)."""
     if not text or not isinstance(text, str):
         return False
@@ -899,7 +942,7 @@ def _strip_chatter_preserving_recovery_banner(text: str) -> str:
 
 
 def classify_outbound_response(
-    text: Optional[str],
+    text: str | None,
     mode: str = "home",
 ) -> OutboundClassification:
     """Classify and clean an outbound response through the canonical silence, leak, and reaction gate.

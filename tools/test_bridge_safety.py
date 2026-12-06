@@ -244,9 +244,64 @@ class TestBridgeSafety(unittest.TestCase):
             strip_internal_cli_chatter("देणें\nदेणें\nHere is the verified projection update."),
             "Here is the verified projection update.",
         )
-        # Standalone emojis must NOT be treated as leaks
+        # Standalone emojis and [REACT: <emoji>] directives must NOT be treated as leaks
         self.assertFalse(is_internal_cli_leak("⚾"))
+        self.assertFalse(is_internal_cli_leak("👍"))
+        self.assertFalse(is_internal_cli_leak("[REACT: 👍]"))
         self.assertEqual(strip_internal_cli_chatter("⚾"), "⚾")
+        self.assertEqual(strip_internal_cli_chatter("👍"), "👍")
+
+    def test_single_token_non_ascii_sampler_glitches_rejected(self):
+        for glitch in ("देखी", "即是", "देणें", "  देखी  ", "अंतिम\n"):
+            self.assertTrue(is_internal_cli_leak(glitch), f"Expected leak for: {glitch!r}")
+            self.assertEqual(strip_internal_cli_chatter(glitch), "")
+
+    def test_sdk_task_log_stub_blocks_stripped_and_detected_as_leaks(self):
+        single_line_stub = (
+            "Outputs: - [task-123.log]"
+            "(file:///root/.gemini/antigravity-cli/brain/abc-123/.system_generated/tasks/task-123.log)"
+        )
+        self.assertTrue(is_internal_cli_leak(single_line_stub))
+        self.assertEqual(strip_internal_cli_chatter(single_line_stub), "")
+
+        multi_line_stub = (
+            "Outputs:\n"
+            "- [task-123.log](file:///root/.gemini/antigravity-cli/brain/abc-123/.system_generated/tasks/task-123.log)\n"
+            "- [task-124.log](file:///root/.gemini/antigravity-cli/brain/abc-123/.system_generated/tasks/task-124.log)"
+        )
+        self.assertTrue(is_internal_cli_leak(multi_line_stub))
+        self.assertEqual(strip_internal_cli_chatter(multi_line_stub), "")
+
+        backtick_stub = "Outputs: - `task-555.log`"
+        self.assertTrue(is_internal_cli_leak(backtick_stub))
+        self.assertEqual(strip_internal_cli_chatter(backtick_stub), "")
+
+        # Surrounding substantive prose must be preserved when task-log stubs are stripped
+        mixed_single = (
+            "Outputs: - [task-123.log]"
+            "(file:///root/.gemini/antigravity-cli/brain/abc-123/.system_generated/tasks/task-123.log)\n\n"
+            "All 12 unit tests passed cleanly."
+        )
+        self.assertFalse(is_internal_cli_leak(mixed_single))
+        self.assertEqual(strip_internal_cli_chatter(mixed_single), "All 12 unit tests passed cleanly.")
+
+        mixed_multi = (
+            "Build verification finished.\n\n"
+            "Outputs:\n"
+            "- [task-123.log](file:///root/.gemini/antigravity-cli/brain/abc-123/.system_generated/tasks/task-123.log)\n"
+            "- [task-124.log](file:///root/.gemini/antigravity-cli/brain/abc-123/.system_generated/tasks/task-124.log)\n\n"
+            "Deployment is ready for rollout."
+        )
+        self.assertFalse(is_internal_cli_leak(mixed_multi))
+        self.assertEqual(
+            strip_internal_cli_chatter(mixed_multi),
+            "Build verification finished.\n\nDeployment is ready for rollout.",
+        )
+
+        # Normal user prose with 'Outputs:' header and non-task bullets must NOT be stripped
+        normal_prose = "Outputs:\n- Revenue: $1.2M\n- Margin: 14%"
+        self.assertFalse(is_internal_cli_leak(normal_prose))
+        self.assertEqual(strip_internal_cli_chatter(normal_prose), normal_prose)
 
     def test_canonical_silence_sentinels_and_classify_outbound_response(self):
         # Canonical silence sentinels (case-insensitive) classify as 'silent' across modes

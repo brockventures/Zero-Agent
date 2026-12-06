@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# ruff: noqa: EXE001, I001, UP035, F401, S112, BLE001, UP045, SIM102, S110, SIM103, UP006, F841
+# ruff: noqa: EXE001, I001, UP035, F401, S112, BLE001, UP045, S110, SIM103, UP006, F841
 """
 task_settle.py — TaskSettle Protocol: Background Task State Supervisor.
 
@@ -115,6 +115,8 @@ def get_turn_pending_tasks(
     transcript_lines: Optional[list[str]] = None,
 ) -> list[str]:
     """Deterministically extract background tasks launched in current turn that have not completed."""
+    if not conv_id:
+        return []
     b_dir = Path(brain_dir)
     conv_path = b_dir / conv_id
 
@@ -156,28 +158,24 @@ def get_turn_pending_tasks(
             # Launch pattern: "Tool is running as a background task with task id: <tid>" (strictly anchored to line start)
             for m in re.finditer(r"(?m)^Tool is running as a background task with task id:\s*([^\s\n]+)", content):
                 full_tid = m.group(1).strip("\"'.,;:()`[]{}")
-                has_conv_prefix = False
                 if "/" in full_tid:
                     cid_prefix, clean_tid = full_tid.split("/", 1)
                     if cid_prefix != conv_id:
                         # Belongs to a different conversation (e.g. foreign transcript inspection)
                         continue
-                    has_conv_prefix = True
                 else:
                     clean_tid = full_tid
 
                 clean_tid = clean_tid.strip("\"'.,;:()`[]{}")
-                clean_tid = re.sub(r"[^a-zA-Z0-9_-]", "", clean_tid)
-                if not clean_tid:
+                if not re.match(r"^task-\d+$", clean_tid):
                     continue
 
-                # Strict disk validation: Unprefixed task IDs or non-standard task IDs
+                # Strict disk validation: all SDK task IDs (prefixed or unprefixed)
                 # must exist on disk under this conversation's task directory.
                 task_log = conv_path / ".system_generated" / "tasks" / f"{clean_tid}.log"
                 task_dir_entry = conv_path / ".system_generated" / "tasks" / clean_tid
-                if not has_conv_prefix or not clean_tid.startswith("task-"):
-                    if not task_log.exists() and not task_dir_entry.exists():
-                        continue
+                if not task_log.exists() and not task_dir_entry.exists():
+                    continue
 
                 if clean_tid not in launched_tasks:
                     launched_tasks.append(clean_tid)

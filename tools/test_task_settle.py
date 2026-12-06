@@ -66,6 +66,7 @@ class TestTaskSettle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pending, [])
 
     def test_get_turn_pending_tasks_finds_uncompleted_task(self):
+        (self.tasks_dir / "task-999.log").write_text("running\n", encoding="utf-8")
         tpath = self.logs_dir / "transcript.jsonl"
         lines = [
             json.dumps({"type": "USER_INPUT", "source": "USER", "content": "start build"}),
@@ -82,6 +83,7 @@ class TestTaskSettle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pending, ["task-999"])
 
     def test_get_turn_pending_tasks_cleared_by_disk_message(self):
+        (self.tasks_dir / "task-999.log").write_text("running\n", encoding="utf-8")
         tpath = self.logs_dir / "transcript.jsonl"
         lines = [
             json.dumps({"type": "USER_INPUT", "source": "USER", "content": "start build"}),
@@ -120,6 +122,7 @@ class TestTaskSettle(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_task_completed(self.conv_id, "task-555", brain_dir=self.test_dir))
 
     def test_cancellation_message_clears_pending_task(self):
+        (self.tasks_dir / "task-246.log").write_text("running\n", encoding="utf-8")
         tpath = self.logs_dir / "transcript.jsonl"
         lines = [
             json.dumps({"type": "USER_INPUT", "source": "USER", "content": "run long test"}),
@@ -180,6 +183,7 @@ class TestTaskSettle(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(elapsed, 0.2)
 
     async def test_evaluate_and_settle_turn_success(self):
+        (self.tasks_dir / "task-777.log").write_text("running\n", encoding="utf-8")
         tpath = self.logs_dir / "transcript.jsonl"
         lines = [
             json.dumps({"type": "USER_INPUT", "source": "USER", "content": "fetch map"}),
@@ -220,13 +224,14 @@ class TestTaskSettle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "Here is the final map review with high resolution tiles.")
 
     async def test_evaluate_and_settle_preserves_substantive_on_auth_leak(self):
+        (self.tasks_dir / "task-401.log").write_text("running\n", encoding="utf-8")
         tpath = self.logs_dir / "transcript.jsonl"
         lines = [
             json.dumps({"type": "USER_INPUT", "source": "USER", "content": "check status"}),
             json.dumps({
                 "type": "GENERIC",
                 "source": "MODEL",
-                "content": "Tool is running as a background task with task id: test-conv-1234/task-auth-1",
+                "content": "Tool is running as a background task with task id: test-conv-1234/task-401",
             }),
             json.dumps({"type": "PLANNER_RESPONSE", "content": "Host 1 is fully up. Coordinators connected."}),
         ]
@@ -236,8 +241,8 @@ class TestTaskSettle(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
             msg_file = self.msgs_dir / "msg-auth-1.json"
             msg_file.write_text(json.dumps({
-                "sender": "test-conv-1234/task-auth-1",
-                "content": 'Task id "task-auth-1" finished',
+                "sender": "test-conv-1234/task-401",
+                "content": 'Task id "task-401" finished',
             }), encoding="utf-8")
         asyncio.create_task(delayed_complete())
 
@@ -319,13 +324,14 @@ class TestTaskSettle(unittest.IsolatedAsyncioTestCase):
 
     async def test_evaluate_and_settle_merges_substantive_pre_settle_with_settle_update(self):
         """Verify that a substantive pre-settle answer is not clobbered by a trailing settlement status update."""
+        (self.tasks_dir / "task-501.log").write_text("running\n", encoding="utf-8")
         tpath = self.logs_dir / "transcript.jsonl"
         lines = [
             json.dumps({"type": "USER_INPUT", "source": "USER", "content": "Why 50 FV?"}),
             json.dumps({
                 "type": "GENERIC",
                 "source": "MODEL",
-                "content": "Tool is running as a background task with task id: test-conv-1234/task-merge-1",
+                "content": "Tool is running as a background task with task id: test-conv-1234/task-501",
             }),
             json.dumps({
                 "type": "PLANNER_RESPONSE",
@@ -338,8 +344,8 @@ class TestTaskSettle(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
             msg_file = self.msgs_dir / "msg-merge-1.json"
             msg_file.write_text(json.dumps({
-                "sender": "test-conv-1234/task-merge-1",
-                "content": 'Task id "task-merge-1" finished',
+                "sender": "test-conv-1234/task-501",
+                "content": 'Task id "task-501" finished',
             }), encoding="utf-8")
         asyncio.create_task(delayed_complete())
 
@@ -548,6 +554,10 @@ class TestTaskSettle(unittest.IsolatedAsyncioTestCase):
         """Verify tail read skips old turns on >300KB multi-turn transcripts and falls back for >300KB single turns."""
         from tools.task_settle import _read_transcript_tail_for_active_turn
 
+        (self.tasks_dir / "task-101.log").write_text("old\n", encoding="utf-8")
+        (self.tasks_dir / "task-202.log").write_text("new\n", encoding="utf-8")
+        (self.tasks_dir / "task-303.log").write_text("early\n", encoding="utf-8")
+
         tpath = self.logs_dir / "transcript.jsonl"
         filler = json.dumps({"type": "PLANNER_RESPONSE", "content": "p" * 4096}) + "\n"
 
@@ -557,7 +567,7 @@ class TestTaskSettle(unittest.IsolatedAsyncioTestCase):
             json.dumps({
                 "type": "GENERIC",
                 "source": "MODEL",
-                "content": f"Tool is running as a background task with task id: {self.conv_id}/task-old-1",
+                "content": f"Tool is running as a background task with task id: {self.conv_id}/task-101",
             }),
         ]) + "\n"
         turn2_tail = "\n".join([
@@ -565,7 +575,7 @@ class TestTaskSettle(unittest.IsolatedAsyncioTestCase):
             json.dumps({
                 "type": "GENERIC",
                 "source": "MODEL",
-                "content": f"Tool is running as a background task with task id: {self.conv_id}/task-new-2",
+                "content": f"Tool is running as a background task with task id: {self.conv_id}/task-202",
             }),
         ]) + "\n"
         tpath.write_text(turn1_header + (filler * 85) + turn2_tail, encoding="utf-8")
@@ -575,7 +585,7 @@ class TestTaskSettle(unittest.IsolatedAsyncioTestCase):
         tail_lines = _read_transcript_tail_for_active_turn(tpath, chunk_bytes=262144)
         self.assertLess(len(tail_lines), 10)
         pending_multi = get_turn_pending_tasks(self.conv_id, brain_dir=self.test_dir)
-        self.assertEqual(pending_multi, ["task-new-2"])
+        self.assertEqual(pending_multi, ["task-202"])
 
         # 2. Single-turn >300KB: turn boundary + task launch at byte 0 followed by >300KB with no later boundary
         single_turn_header = "\n".join([
@@ -583,7 +593,7 @@ class TestTaskSettle(unittest.IsolatedAsyncioTestCase):
             json.dumps({
                 "type": "GENERIC",
                 "source": "MODEL",
-                "content": f"Tool is running as a background task with task id: {self.conv_id}/task-early-single",
+                "content": f"Tool is running as a background task with task id: {self.conv_id}/task-303",
             }),
         ]) + "\n"
         tpath.write_text(single_turn_header + (filler * 85), encoding="utf-8")
@@ -591,7 +601,38 @@ class TestTaskSettle(unittest.IsolatedAsyncioTestCase):
 
         # Must fall back to full read because no USER_INPUT/CHECKPOINT exists in the last 262144 bytes
         pending_single = get_turn_pending_tasks(self.conv_id, brain_dir=self.test_dir)
-        self.assertEqual(pending_single, ["task-early-single"])
+        self.assertEqual(pending_single, ["task-303"])
+
+    def test_get_turn_pending_tasks_ignores_phantom_and_malformed_task_ids(self):
+        """Verify phantom conv-prefixed, unprefixed, foreign, and malformed task IDs are rejected."""
+        # Create a real task directory entry (without .log) for task-888 and a real log for task-999
+        # but leave task-777 (conv-prefixed phantom) and task-666 (unprefixed phantom) absent on disk.
+        # Also test task-74nTask / escaped \nTask from JSON dumps and foreign conv-id with matching local file.
+        (self.tasks_dir / "task-888").mkdir(parents=True, exist_ok=True)
+        (self.tasks_dir / "task-74nTask.log").write_text("bogus\n", encoding="utf-8")
+        (self.tasks_dir / "task-555.log").write_text("local\n", encoding="utf-8")
+
+        tpath = self.logs_dir / "transcript.jsonl"
+        lines = [
+            json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "inspect logs"}),
+            json.dumps({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "content": (
+                    f"Tool is running as a background task with task id: {self.conv_id}/task-777\n"
+                    "Tool is running as a background task with task id: task-666\n"
+                    f"Tool is running as a background task with task id: {self.conv_id}/task-74\\nTask\n"
+                    f"Tool is running as a background task with task id: {self.conv_id}/task-74nTask\n"
+                    f"Tool is running as a background task with task id: {self.conv_id}/task-auth-1\n"
+                    "Tool is running as a background task with task id: foreign-conv-9999/task-555\n"
+                    f"Tool is running as a background task with task id: {self.conv_id}/task-888"
+                ),
+            }),
+        ]
+        tpath.write_text("\n".join(lines), encoding="utf-8")
+
+        pending = get_turn_pending_tasks(self.conv_id, brain_dir=self.test_dir)
+        self.assertEqual(pending, ["task-888"])
 
 
 if __name__ == "__main__":
