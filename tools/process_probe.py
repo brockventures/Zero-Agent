@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: BLE001, C414, EXE001, I001, RUF059, S110, S112, UP006, UP035, UP045
 """Process Probe & Kernel Wait-State Diagnostic Tool for Zero.
 
 Forensically inspects Linux /proc filesystem for a target PID and its entire descendant tree.
@@ -50,6 +51,16 @@ LOCK_WAIT_CHANNELS = {
     "down_write",
     "mutex_lock",
 }
+
+_BLOCKING_FIFO_CMD_RE = re.compile(
+    r"\b(?:tail|cat|head|grep|egrep|fgrep|rg|less|more|sed|awk)\b[^\n;|]*?(?:/proc/\d+/fd/|/proc/self/fd/|/dev/fd/|/dev/stdin)",
+    re.IGNORECASE,
+)
+
+_BRIDGE_DAEMON_SCRIPT_RE = re.compile(
+    r"(?:^|[/\s])(?:bridge|bridge_daemons|ivy_daemon)\.py\b",
+    re.IGNORECASE,
+)
 
 
 def _collect_process_children(pid: int, visited: set[int]) -> List[int]:
@@ -486,6 +497,106 @@ def diagnose_process_tree(root_pid: int, output_buffer: str = "") -> Dict[str, A
         "culprit": culprit,
         "tree": tree_info,
     }
+
+
+def reap_wedged_child_subprocesses(
+    root_pid: Optional[int], silence_duration: float
+) -> List[str]:
+    """Inspect descendant leaf processes of root_pid and SIGKILL wedged leaves.
+
+    Targets leaf subprocesses wedged on:
+    1. Blocking FIFO / pipe reads on `/proc/<pid>/fd/*` or `/dev/stdin` (>= 12s silence, >= 10s age).
+    2. Interactive console STDIN prompts (`n_tty_read`, `read_chan`, `tty_read`) (>= 30s silence & age).
+
+    Never terminates root_pid, non-leaf ancestors, pid <= 1, the current process,
+    or bridge/agy daemon processes. Returns descriptions of reaped leaves.
+    """
+    if not root_pid or root_pid <= 0 or silence_duration < 12.0:
+        return []
+
+    my_pid = os.getpid()
+    reaped_notes: List[str] = []
+    try:
+        diag = diagnose_process_tree(root_pid)
+        if not diag or diag.get("exists") is False:
+            return []
+        tree = diag.get("tree") or []
+
+        # Snapshot non-leaf ancestors before issuing any SIGKILL so an ancestor
+        # reaping its killed child mid-loop cannot be misclassified as a leaf.
+        non_leaf_pids: set[int] = set()
+        for entry in tree:
+            if not isinstance(entry, dict) or entry.get("exists") is False:
+                continue
+            ep_pid = entry.get("pid")
+            if (
+                not isinstance(ep_pid, int)
+                or ep_pid <= 1
+                or ep_pid == root_pid
+                or ep_pid == my_pid
+            ):
+                continue
+            try:
+                if get_process_children(ep_pid):
+                    non_leaf_pids.add(ep_pid)
+            except (OSError, ProcessLookupError, PermissionError):
+                non_leaf_pids.add(ep_pid)
+
+        for p in reversed(tree):
+            if not isinstance(p, dict) or p.get("exists") is False:
+                continue
+            cpid = p.get("pid")
+            if (
+                not isinstance(cpid, int)
+                or cpid <= 1
+                or cpid == root_pid
+                or cpid == my_pid
+                or cpid in non_leaf_pids
+                or p.get("is_waiting_child")
+            ):
+                continue
+
+            cmdline = (p.get("cmdline") or "").strip()
+            name = (p.get("name") or "").strip()
+            if (
+                name == "agy"
+                or is_agy_command(cmdline)
+                or _BRIDGE_DAEMON_SCRIPT_RE.search(cmdline)
+            ):
+                continue
+
+            wchan = (p.get("wchan") or "").strip()
+            try:
+                proc_age = get_process_age(cpid)
+            except (OSError, ProcessLookupError, PermissionError):
+                proc_age = None
+            age = silence_duration if proc_age is None else proc_age
+
+            is_fifo_trap = bool(_BLOCKING_FIFO_CMD_RE.search(cmdline)) and age >= 10.0
+            is_stdin_wedge = (
+                bool(p.get("is_waiting_stdin"))
+                and age >= 30.0
+                and silence_duration >= 30.0
+            )
+
+            if is_fifo_trap or is_stdin_wedge:
+                kind = (
+                    "blocking /proc/fd pipe read"
+                    if is_fifo_trap
+                    else f"interactive STDIN wait ({wchan})"
+                )
+                note = f"PID {cpid} ({name or 'subproc'}: {cmdline[:80]}) [{kind}]"
+                print(f"[ProcessReaper] 🚨 Killing wedged child subprocess {note}...")
+                try:
+                    os.kill(cpid, signal.SIGKILL)
+                    reaped_notes.append(note)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+    except (OSError, ProcessLookupError, PermissionError):
+        return []
+    except Exception as e:
+        print(f"[ProcessReaper] Warning inspecting child process tree: {e}")
+    return reaped_notes
 
 
 def get_process_age(pid: int) -> float | None:

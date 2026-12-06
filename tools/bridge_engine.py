@@ -51,8 +51,24 @@ from tools.bridge_state import (
     update_beacon,
     update_in_flight_checklist_msg,
 )
-from tools.process_probe import diagnose_process_tree
+from tools.process_probe import diagnose_process_tree, reap_wedged_child_subprocesses
 from tools.bridge_steering import purge_channel_steers
+
+_STALE_WAIT_NARRATION_PHRASES: tuple[str, ...] = (
+    "waiting for",
+    "in the background",
+    "pausing tool calls",
+    "will wait for it",
+    "launched the",
+)
+
+
+def _is_stale_wait_narration(text: Optional[str]) -> bool:
+    """Return True for short (< 160 char) stale intermediate wait narration."""
+    if not text or not isinstance(text, str):
+        return False
+    low = text.strip().lower()
+    return len(low) < 160 and any(phrase in low for phrase in _STALE_WAIT_NARRATION_PHRASES)
 
 # Global active process map: channel_id -> subprocess.Popen
 channel_active_procs: dict[int, Any] = {}
@@ -302,6 +318,7 @@ class TurnCoordinator:
     baseline_step_index: int = -1
     last_activity_time: float = 0.0
     last_probe_time: float = 0.0
+    last_reap_probe_time: float = 0.0
     last_beacon_touch: float = 0.0
     last_status_edit: float = 0.0
     escalated_to_thread: bool = False
@@ -332,6 +349,8 @@ class TurnCoordinator:
             self.last_activity_time = now
         if self.last_probe_time <= 0:
             self.last_probe_time = now
+        if self.last_reap_probe_time <= 0:
+            self.last_reap_probe_time = now
         if self.last_beacon_touch <= 0:
             self.last_beacon_touch = now
         if self.last_status_edit <= 0:
@@ -625,10 +644,26 @@ class TurnCoordinator:
         return False
 
     def probe_process_wedge(self, proc_pid: Optional[int], output_snippet: str = "") -> bool:
-        """Probe process wait states for interactive stdin deadlocks after 45s of silence."""
+        """Reap wedged leaf subprocesses after 12s silence and probe tree for interactive stdin deadlocks after 45s."""
         now = time.time()
         if not proc_pid:
             return False
+
+        silence_duration = now - self.last_activity_time
+        if silence_duration >= 12.0 and (now - self.last_reap_probe_time) >= 10.0:
+            self.last_reap_probe_time = now
+            try:
+                reaped = reap_wedged_child_subprocesses(proc_pid, silence_duration)
+                if reaped:
+                    print(
+                        f"[BridgeEngine] 🧹 Reaped {len(reaped)} wedged leaf subprocess(es) for PID {proc_pid} "
+                        f"in channel {self.channel_id}: {'; '.join(reaped)}. Continuing turn..."
+                    )
+                    self.touch_activity()
+                    return False
+            except Exception as re_err:
+                print(f"[BridgeEngine] Warning reaping wedged child subprocesses: {re_err}")
+
         if (now - self.last_activity_time) >= 45.0 and (now - self.last_probe_time) >= 10.0:
             self.last_probe_time = now
             try:
@@ -714,16 +749,25 @@ class TurnCoordinator:
         self,
         agent_done_window: float = 15.0,
     ) -> tuple[bool, str]:
-        """Check if post-result or quiescent agent completion cutoffs have been satisfied.
+        """Check if post-result, quiescent agent, or fast transcript completion cutoffs have been satisfied.
 
         Returns: (is_cutoff_reached, trigger_label)
         """
-        if self.result_received_at is None and self.agent_response_done_at is None:
+        now = time.time()
+        silence_duration = now - self.last_activity_time
+        has_completion_ts = (
+            self.result_received_at is not None
+            or self.agent_response_done_at is not None
+        )
+        can_fast_transcript_check = bool(
+            self.conv_id and silence_duration >= 15.0
+        )
+
+        if not has_completion_ts and not can_fast_transcript_check:
             return False, ""
 
-        now = time.time()
-
         # If there are active background tasks pending in this turn, or transcript turn is not yet complete, hold execution open
+        t_status: dict[str, Any] = {}
         if self.conv_id:
             try:
                 from tools.task_settle import get_turn_pending_tasks
@@ -750,12 +794,24 @@ class TurnCoordinator:
         is_agent_done_cutoff = (
             self.agent_response_done_at is not None
             and (now - self.agent_response_done_at) >= agent_done_window
-            and (now - self.last_activity_time) >= agent_done_window
+            and silence_duration >= agent_done_window
         )
         if is_result_cutoff:
             return True, "Result event"
         if is_agent_done_cutoff:
             return True, f"Agent response DONE ({int(agent_done_window)}s quiescent)"
+
+        fast_content = str(t_status.get("content") or "").strip()
+        if (
+            can_fast_transcript_check
+            and t_status.get("is_complete")
+            and fast_content
+            and t_status.get("reason") != "no_reply"
+            and not is_silence_sentinel(fast_content)
+            and not is_internal_cli_leak(fast_content)
+        ):
+            return True, f"Fast transcript completion ({int(silence_duration)}s silence)"
+
         return False, ""
 
     def _active_phase_channel_id(self) -> int:
@@ -1253,7 +1309,10 @@ class TurnCoordinator:
         cls = classify_outbound_response(final_text, mode=self.mode)
         is_silence = is_silence_sentinel(final_text) or cls.kind == "silent"
         is_empty_or_placeholder = (
-            not final_text or final_text.startswith("*(") or len(final_text.strip()) == 0
+            not final_text
+            or final_text.startswith("*(")
+            or len(final_text.strip()) == 0
+            or (self.timed_out and _is_stale_wait_narration(final_text))
         )
         is_leak = cls.kind == "leak"
 
@@ -1294,7 +1353,11 @@ class TurnCoordinator:
                 str(cid) if cid else None,
                 min_step_index=self.baseline_step_index,
             )
-            if harvested and not is_internal_cli_leak(harvested):
+            if (
+                harvested
+                and not is_internal_cli_leak(harvested)
+                and not _is_stale_wait_narration(harvested)
+            ):
                 print(
                     f"[BridgeEngine] 🌾 Harvested response from on-disk transcript for session {cid} "
                     f"({len(harvested)} chars)."
@@ -1329,11 +1392,17 @@ class TurnCoordinator:
         if should_emit_beacon:
             proc_pid = getattr(proc, "pid", None) if proc else None
             returncode = getattr(proc, "returncode", None) if proc else None
-            final_text = self.format_diagnostic_beacon(
-                proc_pid=proc_pid,
-                returncode=returncode,
-                turn_timeout_seconds=turn_timeout_seconds,
-            )
+            if self.timed_out and not self.wedged_diagnostic and not self.last_agy_error:
+                final_text = self.format_timeout_checkpoint_receipt(
+                    proc_pid=proc_pid,
+                    turn_timeout_seconds=turn_timeout_seconds,
+                )
+            else:
+                final_text = self.format_diagnostic_beacon(
+                    proc_pid=proc_pid,
+                    returncode=returncode,
+                    turn_timeout_seconds=turn_timeout_seconds,
+                )
 
         return final_text, was_harvested
 
@@ -1382,6 +1451,31 @@ class TurnCoordinator:
 
         if not any(p and getattr(p, "returncode", None) is None for p in channel_active_procs.values()):
             update_beacon("IDLE", "")
+
+    def format_timeout_checkpoint_receipt(
+        self,
+        proc_pid: Optional[int] = None,
+        turn_timeout_seconds: float = 300.0,
+    ) -> str:
+        """Format a clear checkpoint receipt when a timed-out turn yields no substantive reply."""
+        elapsed_s = max(0, int(time.time() - self.turn_start_time))
+        elapsed_tag = f" ({elapsed_s}s elapsed)" if elapsed_s > 0 else ""
+        pid_tag = f" [PID {proc_pid}]" if proc_pid else ""
+        if self.is_hard_ceiling:
+            return (
+                f"⚠️ **Turn Reached Execution Ceiling{elapsed_tag}:**{pid_tag} "
+                "State is preserved on disk — reply to resume from checkpoint."
+            )
+        reason_detail = (
+            f" ({self.timeout_reason})"
+            if self.timeout_reason
+            else f" ({int(turn_timeout_seconds)}s limit)"
+        )
+        return (
+            f"⚠️ **Turn Timed Out{reason_detail}{elapsed_tag}:**{pid_tag} "
+            "No substantive reply was produced before cutoff. "
+            "Session state is preserved on disk — reply to resume from checkpoint."
+        )
 
     def format_diagnostic_beacon(
         self,

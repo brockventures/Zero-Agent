@@ -612,6 +612,199 @@ class TestBridgeEngine(unittest.IsolatedAsyncioTestCase):
         unregister_active_presence(987654321)
         self.assertNotIn(987654321, channel_active_reply_targets)
 
+    def test_reap_wedged_child_subprocesses_leaf_safety_and_thresholds(self):
+        """Verify leaf-only reaping for /proc/fd FIFO traps and 30s STDIN wedges, protecting root/ancestors/daemons."""
+        from tools.process_probe import reap_wedged_child_subprocesses
+
+        # Nonexistent PID and short silence fail-safe
+        self.assertEqual(reap_wedged_child_subprocesses(None, 20.0), [])
+        self.assertEqual(reap_wedged_child_subprocesses(0, 20.0), [])
+        self.assertEqual(reap_wedged_child_subprocesses(9999999, 20.0), [])
+        self.assertEqual(reap_wedged_child_subprocesses(5000, 11.9), [])
+
+        fake_diag = {
+            "root_pid": 5000,
+            "exists": True,
+            "tree": [
+                {"pid": 5000, "name": "agy", "cmdline": "/usr/local/bin/agy --print=turn", "wchan": "pipe_read", "is_waiting_stdin": False},
+                {"pid": 5001, "name": "bash", "cmdline": "bash -c cat /proc/5000/fd/0", "wchan": "do_wait", "is_waiting_stdin": False, "is_waiting_child": True},
+                {"pid": 5002, "name": "agy", "cmdline": "/usr/local/bin/agy --conversation=abc", "wchan": "n_tty_read", "is_waiting_stdin": True},
+                {"pid": 5003, "name": "python3", "cmdline": "python3 /workspace/tools/bridge.py", "wchan": "n_tty_read", "is_waiting_stdin": True},
+                {"pid": 5004, "name": "cat", "cmdline": "cat /proc/5000/fd/0", "wchan": "pipe_read", "is_waiting_stdin": False},
+                {"pid": 5005, "name": "ssh", "cmdline": "ssh host1 ls", "wchan": "n_tty_read", "is_waiting_stdin": True},
+            ],
+        }
+
+        def fake_children(pid):
+            if pid == 5001:
+                return [5004]
+            return []
+
+        def fake_age(pid):
+            return {5004: 12.0, 5005: 20.0}.get(pid, 40.0)
+
+        # At 15s silence: FIFO leaf 5004 (age 12s >= 10s) is reaped;
+        # STDIN leaf 5005 (< 30s) is spared; root 5000, non-leaf 5001, agy 5002, bridge 5003 are spared.
+        with patch("tools.process_probe.diagnose_process_tree", return_value=fake_diag), \
+             patch("tools.process_probe.get_process_children", side_effect=fake_children), \
+             patch("tools.process_probe.get_process_age", side_effect=fake_age), \
+             patch("tools.process_probe.os.kill") as mock_kill:
+            reaped = reap_wedged_child_subprocesses(5000, 15.0)
+
+        self.assertEqual(len(reaped), 1)
+        self.assertIn("PID 5004", reaped[0])
+        self.assertIn("blocking /proc/fd pipe read", reaped[0])
+        mock_kill.assert_called_once_with(5004, 9)
+
+        # At 35s silence with leaf 5005 age 35s >= 30s: interactive STDIN leaf 5005 is also reaped
+        with patch("tools.process_probe.diagnose_process_tree", return_value=fake_diag), \
+             patch("tools.process_probe.get_process_children", side_effect=fake_children), \
+             patch("tools.process_probe.get_process_age", return_value=35.0), \
+             patch("tools.process_probe.os.kill", side_effect=[None, ProcessLookupError("gone")]) as mock_kill_35:
+            reaped_35 = reap_wedged_child_subprocesses(5000, 35.0)
+
+        # Both leaves attempted, 5005 succeeded, 5004 raised ProcessLookupError cleanly
+        self.assertEqual(mock_kill_35.call_count, 2)
+        killed_pids = {call.args[0] for call in mock_kill_35.call_args_list}
+        self.assertEqual(killed_pids, {5004, 5005})
+        self.assertEqual(len(reaped_35), 1)
+        self.assertIn("PID 5005", reaped_35[0])
+
+    @patch("tools.bridge_engine.diagnose_process_tree")
+    @patch("tools.bridge_engine.reap_wedged_child_subprocesses")
+    def test_probe_process_wedge_reaps_leaf_and_preserves_45s_probe(self, mock_reap, mock_diag):
+        """Verify 12s leaf reaping touches activity without killing the turn, and does not starve >=45s probe."""
+        now = time.time()
+        self.coordinator.last_activity_time = now - 15.0
+        self.coordinator.last_reap_probe_time = now - 12.0
+        self.coordinator.last_probe_time = now - 12.0
+        mock_reap.return_value = ["PID 9001 (cat: cat /proc/1/fd/0) [blocking /proc/fd pipe read]"]
+
+        # Leaf reaped at 15s -> returns False, touches activity, does not time out
+        old_activity = self.coordinator.last_activity_time
+        result = self.coordinator.probe_process_wedge(1234)
+        self.assertFalse(result)
+        self.assertFalse(self.coordinator.timed_out)
+        self.assertGreater(self.coordinator.last_activity_time, old_activity)
+        mock_reap.assert_called_once()
+        mock_diag.assert_not_called()
+
+        # At >= 45s silence when leaf reaper finds nothing, 45s interactive stdin probe still fires independently
+        mock_reap.reset_mock()
+        mock_reap.return_value = []
+        mock_diag.return_value = {
+            "is_interactive_stdin": True,
+            "summary": "Interactive prompt wait",
+            "culprit": {"name": "ssh", "pid": 9002, "wchan": "n_tty_read"},
+        }
+        self.coordinator.last_activity_time = now - 50.0
+        self.coordinator.last_reap_probe_time = now - 2.0  # throttled for reap, but 45s probe should STILL run
+        self.coordinator.last_probe_time = now - 15.0
+
+        self.assertTrue(self.coordinator.probe_process_wedge(1234))
+        mock_reap.assert_not_called()
+        mock_diag.assert_called_once()
+        self.assertTrue(self.coordinator.timed_out)
+
+    @patch("tools.bridge_engine.harvest_transcript_response")
+    def test_harvest_fallback_filters_stale_wait_and_emits_checkpoint_receipt(self, mock_harvest):
+        """Verify short (<160 char) stale wait narration is filtered on timeout and replaced with checkpoint receipt."""
+        self.coordinator.timed_out = True
+        self.coordinator.timeout_reason = "300s turn idle"
+
+        for stale_msg in (
+            "Waiting for the background build to finish.",
+            "Running checks in the background now.",
+            "Pausing tool calls while the task finishes.",
+            "I will wait for it to complete.",
+            "Launched the test suite now.",
+        ):
+            mock_harvest.return_value = stale_msg
+            res, was_harvested = self.coordinator.harvest_fallback("", turn_timeout_seconds=300.0)
+            self.assertFalse(was_harvested, f"Stale wait narration should not be harvested: {stale_msg}")
+            self.assertIn("Turn Timed Out", res)
+            self.assertIn("checkpoint", res.lower())
+            self.assertIn("preserved on disk", res.lower())
+
+        # Short stale wait streamed directly to output_response before timeout also falls back to harvest/checkpoint
+        mock_harvest.return_value = None
+        res_out_wait, was_harvested_out = self.coordinator.harvest_fallback(
+            "I launched the command in the background.", turn_timeout_seconds=300.0
+        )
+        self.assertFalse(was_harvested_out)
+        self.assertIn("checkpoint", res_out_wait.lower())
+
+        # Long (>= 160 char) substantive transcript reply mentioning "in the background" IS preserved
+        long_substantive = (
+            "The deployment completed cleanly and all health checks passed. "
+            "Note that the indexing job continues running in the background as a systemd service "
+            "and all integration endpoints returned HTTP 200 OK."
+        )
+        self.assertGreaterEqual(len(long_substantive), 160)
+        mock_harvest.return_value = long_substantive
+        res_long, was_harvested_long = self.coordinator.harvest_fallback("", turn_timeout_seconds=300.0)
+        self.assertTrue(was_harvested_long)
+        self.assertIn(long_substantive, res_long)
+
+        # Excluded channel (#baseball) still maps empty/timeout harvest to [NO_REPLY]
+        mock_harvest.return_value = "Waiting for background task..."
+        with patch("tools.bridge_engine.is_excluded_channel", return_value=True):
+            res_excl, was_harvested_excl = self.coordinator.harvest_fallback("", turn_timeout_seconds=300.0)
+        self.assertEqual(res_excl, "[NO_REPLY]")
+        self.assertFalse(was_harvested_excl)
+
+    def test_evaluate_completion_cutoffs_fast_transcript_completion(self):
+        """Verify fast transcript completion triggers after 15s silence only when substantive and idle."""
+        now = time.time()
+        self.coordinator.result_received_at = None
+        self.coordinator.agent_response_done_at = None
+        self.coordinator.conv_id = "conv-fast-complete"
+
+        # Before 15s silence -> zero disk I/O
+        self.coordinator.last_activity_time = now - 14.9
+        with patch("tools.task_settle.get_turn_pending_tasks") as mock_pending, \
+             patch("tools.bridge_engine.check_transcript_turn_status") as mock_status:
+            cutoff, label = self.coordinator.evaluate_completion_cutoffs(agent_done_window=15.0)
+        self.assertFalse(cutoff)
+        self.assertEqual(label, "")
+        mock_pending.assert_not_called()
+        mock_status.assert_not_called()
+
+        # At >= 15s silence with completed substantive PLANNER_RESPONSE -> triggers fast completion
+        self.coordinator.last_activity_time = now - 16.0
+        with patch("tools.task_settle.get_turn_pending_tasks", return_value=[]), \
+             patch(
+                 "tools.bridge_engine.check_transcript_turn_status",
+                 return_value={"is_complete": True, "content": "All tests pass.", "reason": "complete"},
+             ):
+            cutoff, label = self.coordinator.evaluate_completion_cutoffs(agent_done_window=15.0)
+        self.assertTrue(cutoff)
+        self.assertIn("Fast transcript completion", label)
+
+        # Pending SDK task blocks fast completion
+        with patch("tools.task_settle.get_turn_pending_tasks", return_value=["task-101"]), \
+             patch("tools.bridge_engine.check_transcript_turn_status") as mock_status:
+            cutoff, label = self.coordinator.evaluate_completion_cutoffs(agent_done_window=15.0)
+        self.assertFalse(cutoff)
+        mock_status.assert_not_called()
+
+        # Active tool call or [NO_REPLY] blocks fast completion
+        with patch("tools.task_settle.get_turn_pending_tasks", return_value=[]), \
+             patch(
+                 "tools.bridge_engine.check_transcript_turn_status",
+                 return_value={"is_complete": False, "has_active_tool": True, "reason": "tool_calls_pending"},
+             ):
+            cutoff, _ = self.coordinator.evaluate_completion_cutoffs(agent_done_window=15.0)
+        self.assertFalse(cutoff)
+
+        with patch("tools.task_settle.get_turn_pending_tasks", return_value=[]), \
+             patch(
+                 "tools.bridge_engine.check_transcript_turn_status",
+                 return_value={"is_complete": True, "content": "[NO_REPLY]", "reason": "no_reply"},
+             ):
+            cutoff, _ = self.coordinator.evaluate_completion_cutoffs(agent_done_window=15.0)
+        self.assertFalse(cutoff)
+
 
 if __name__ == "__main__":
     unittest.main()
