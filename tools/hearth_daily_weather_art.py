@@ -167,32 +167,61 @@ SLOT_CHOREOGRAPHY: dict[str, str] = {
 }
 
 
-def get_slot_lighting(slot: str, condition: str, is_rain: bool) -> str:
+def get_slot_lighting(slot: str, condition: str, is_rain: bool, christmas: bool = False) -> str:
     """Return weather-synchronized slot lighting that avoids sunny/overcast contradictions."""
     cond_norm = (condition or "").strip().lower()
     if is_rain:
-        rain_lighting = {
-            "morning": "Soft diffused rainy morning light, cool wet reflections, gentle rain-washed atmosphere, 8:00 AM dawn ambiance",
-            "afternoon": "Diffused overcast rainy afternoon light, glistening wet reflections, moody silver-gray rain illumination, 2:00 PM daylight",
-            "evening": "Moody rainy twilight dusk, warm wet surface reflections against deep slate-blue clouds, gentle evening rain atmosphere, 6:00 PM dusk",
-        }
+        if christmas:
+            rain_lighting = {
+                "morning": "Soft diffused rainy morning light, cool wet reflections catching warm twinkling Christmas holiday lights, gentle rain-washed atmosphere, 8:00 AM dawn ambiance",
+                "afternoon": "Diffused overcast rainy afternoon light, glistening wet reflections of festive holiday garlands and warm lights, moody silver-gray rain illumination, 2:00 PM daylight",
+                "evening": "Moody rainy Christmas twilight dusk, warm wet surface reflections of glowing holiday lanterns and fairy lights against deep slate-blue clouds, gentle evening rain atmosphere, 6:00 PM dusk",
+            }
+        else:
+            rain_lighting = {
+                "morning": "Soft diffused rainy morning light, cool wet reflections, gentle rain-washed atmosphere, 8:00 AM dawn ambiance",
+                "afternoon": "Diffused overcast rainy afternoon light, glistening wet reflections, moody silver-gray rain illumination, 2:00 PM daylight",
+                "evening": "Moody rainy twilight dusk, warm wet surface reflections against deep slate-blue clouds, gentle evening rain atmosphere, 6:00 PM dusk",
+            }
         return rain_lighting.get(slot, rain_lighting["morning"])
 
     if any(k in cond_norm for k in ("cloud", "overcast", "fog", "mist", "haz")):
         if "partly" in cond_norm:
-            partly_lighting = {
-                "morning": "Dappled morning sunbreaks through drifting clouds, soft low-angle golden dawn light, fresh atmosphere, 8:00 AM dawn ambiance",
-                "afternoon": "Dappled afternoon sunbreaks through drifting clouds, warm natural daylight illumination with soft cloud shadows, 2:00 PM sun",
-                "evening": "Warm golden-hour dusk sunbreaks through drifting evening clouds, glowing amber-violet twilight sky, 6:00 PM dusk",
-            }
+            if christmas:
+                partly_lighting = {
+                    "morning": "Dappled morning sunbreaks through drifting clouds, soft low-angle golden dawn light glinting off twinkling Christmas fairy lights, fresh atmosphere, 8:00 AM dawn ambiance",
+                    "afternoon": "Dappled afternoon sunbreaks through drifting clouds, warm natural daylight illumination with soft cloud shadows and festive holiday sparkle, 2:00 PM sun",
+                    "evening": "Warm golden-hour Christmas dusk sunbreaks through drifting evening clouds, glowing amber-violet twilight sky with warm holiday fairy lights, 6:00 PM dusk",
+                }
+            else:
+                partly_lighting = {
+                    "morning": "Dappled morning sunbreaks through drifting clouds, soft low-angle golden dawn light, fresh atmosphere, 8:00 AM dawn ambiance",
+                    "afternoon": "Dappled afternoon sunbreaks through drifting clouds, warm natural daylight illumination with soft cloud shadows, 2:00 PM sun",
+                    "evening": "Warm golden-hour dusk sunbreaks through drifting evening clouds, glowing amber-violet twilight sky, 6:00 PM dusk",
+                }
             return partly_lighting.get(slot, partly_lighting["morning"])
 
-        overcast_lighting = {
-            "morning": "Soft diffused overcast morning light, gentle misty cloud illumination, shadowless silver-pearl morning atmosphere, 8:00 AM dawn ambiance",
-            "afternoon": "Soft diffused overcast afternoon daylight, even cloud-filtered illumination, atmospheric misty depth, 2:00 PM daylight",
-            "evening": "Soft cloud-diffused twilight dusk, muted violet-amber horizon glow beneath overcast skies, cozy low-contrast evening light, 6:00 PM dusk",
-        }
+        if christmas:
+            overcast_lighting = {
+                "morning": "Soft diffused overcast morning light, gentle misty cloud illumination warmed by twinkling Christmas lights, shadowless silver-pearl morning atmosphere, 8:00 AM dawn ambiance",
+                "afternoon": "Soft diffused overcast afternoon daylight, even cloud-filtered illumination with warm festive holiday light accents, atmospheric misty depth, 2:00 PM daylight",
+                "evening": "Soft cloud-diffused Christmas twilight dusk, muted violet-amber horizon glow beneath overcast skies warmed by glowing holiday lanterns and fairy lights, cozy low-contrast evening light, 6:00 PM dusk",
+            }
+        else:
+            overcast_lighting = {
+                "morning": "Soft diffused overcast morning light, gentle misty cloud illumination, shadowless silver-pearl morning atmosphere, 8:00 AM dawn ambiance",
+                "afternoon": "Soft diffused overcast afternoon daylight, even cloud-filtered illumination, atmospheric misty depth, 2:00 PM daylight",
+                "evening": "Soft cloud-diffused twilight dusk, muted violet-amber horizon glow beneath overcast skies, cozy low-contrast evening light, 6:00 PM dusk",
+            }
         return overcast_lighting.get(slot, overcast_lighting["morning"])
+
+    if christmas:
+        christmas_clear_lighting = {
+            "morning": "Crisp morning sunlight, soft low-angle golden dawn illumination glinting off twinkling Christmas lights, long gentle shadows, fresh December morning atmosphere, 8:00 AM dawn ambiance",
+            "afternoon": "Vibrant clear afternoon daylight, warm luminous natural sunlit ambiance illuminating festive Christmas garlands and ornaments, rich colorful daylight illumination, 2:00 PM sun",
+            "evening": "Cozy Christmas twilight golden-hour dusk, warm amber sunset glow in the sky, twinkling golden holiday fairy lights and glowing lanterns, 6:00 PM dusk",
+        }
+        return christmas_clear_lighting.get(slot, christmas_clear_lighting["morning"])
 
     return SLOT_LIGHTING.get(slot, SLOT_LIGHTING["morning"])
 
@@ -1289,6 +1318,169 @@ BIRTHDAY_THEMING: dict[str, dict[str, str]] = {
 }
 
 
+CHRISTMAS_SCENE_OVERLAYS: list[dict[str, Any]] = [
+    {
+        "key": "evergreen_tree_farm",
+        "name": "Snow-Dusted Evergreen Tree Farm",
+        "general": (
+            "Festive Christmas snow-dusted evergreen tree farm in the open LEFT 58% background with rows of lush fir and spruce trees, "
+            "woven red velvet bows, warm golden string lights, and a rustic wooden sled beside pine garlands; strict zero-text invariant."
+        ),
+        "slots": {
+            "morning": (
+                "Festive Christmas morning at a scenic snow-dusted evergreen tree farm: rows of fragrant fir and pine trees in the open LEFT 58% background "
+                "adorned with crimson satin ribbons, twinkling warm white fairy lights, and a vintage wooden sled; strict zero-text invariant."
+            ),
+            "afternoon": (
+                "Festive Christmas afternoon at a lively snow-dusted evergreen tree farm: towering holiday spruce trees in the open LEFT 58% "
+                "wrapped in red berry garlands, golden bells, and stacked ribbon-tied gift parcels beside blank rustic timber posts; strict zero-text invariant."
+            ),
+            "evening": (
+                "Festive Christmas evening at an enchanted snow-dusted evergreen tree farm: rows of evergreen pines in the open LEFT 58% "
+                "glowing softly with warm amber and gold string lights, rustic brass lanterns lining the path, and cozy holiday twilight wonder; strict zero-text invariant."
+            ),
+        },
+    },
+    {
+        "key": "holiday_village_square",
+        "name": "Twinkling Holiday Village Square",
+        "general": (
+            "Festive twinkling Christmas holiday village square in the open LEFT 58% background featuring timber-framed market stalls draped in cedar garlands, "
+            "glowing streetlamp wreaths, and an illuminated central Christmas tree; strict zero-text invariant."
+        ),
+        "slots": {
+            "morning": (
+                "Festive Christmas morning in a charming twinkling holiday village square: rustic wooden market chalets in the open LEFT 58% "
+                "trimmed with fresh pine boughs, red ribbon bows, holly wreaths, and warm morning lantern glow; strict zero-text invariant."
+            ),
+            "afternoon": (
+                "Festive Christmas afternoon in a bustling twinkling holiday village square: a tall central evergreen Christmas tree in the open LEFT 58% "
+                "sparkling with glass baubles, surrounded by garland-draped market canopies and festive striped ribbon poles; strict zero-text invariant."
+            ),
+            "evening": (
+                "Festive Christmas evening in a magical twinkling holiday village square: warm golden window panes, glowing wrought-iron lampposts wrapped in pine garlands "
+                "and fairy lights, and a luminous central Christmas tree brightening the open LEFT 58% dusk horizon; strict zero-text invariant."
+            ),
+        },
+    },
+    {
+        "key": "cozy_porch_garlands",
+        "name": "Cozy Fireplace & Porch Garlands",
+        "general": (
+            "Cozy Christmas cottage porch and glowing fireplace hearth vista in the open LEFT 58% featuring lush pine garlands, "
+            "flickering warm hearth light through multipane windows, knitted stockings, and brass lanterns; strict zero-text invariant."
+        ),
+        "slots": {
+            "morning": (
+                "Cozy Christmas morning beside a festive timber porch and glowing fireplace window in the open LEFT 58%: fresh evergreen garlands, "
+                "scarlet winterberry sprigs, hanging brass bells, and warm golden hearth light shining through frosted cottage panes; strict zero-text invariant."
+            ),
+            "afternoon": (
+                "Cozy Christmas afternoon overlooking a welcoming cottage veranda in the open LEFT 58%: thick cedar and pine garlands braided with plaid ribbons, "
+                "stacked birch firewood, woven baskets of pinecones, and warm indoor fireplace glow visible through glass doors; strict zero-text invariant."
+            ),
+            "evening": (
+                "Cozy Christmas evening beside a warmly illuminated cottage porch in the open LEFT 58%: glowing amber fireplace light radiating from timber-framed windows, "
+                "twinkling porch garlands, knitted holiday stockings hung near the hearth, and soft candlelit lanterns; strict zero-text invariant."
+            ),
+        },
+    },
+    {
+        "key": "ornaments_and_wreaths",
+        "name": "Festive Ornaments & Holly Wreaths",
+        "general": (
+            "Festive Christmas ornaments and holly wreaths adorning the open LEFT 58% scenery: crimson and gold glass baubles hanging from pine boughs, "
+            "evergreen wreaths tied with velvet bows, and delicate candy-cane accents; strict zero-text invariant."
+        ),
+        "slots": {
+            "morning": (
+                "Festive Christmas morning framed by lush holly wreaths and shimmering ornaments in the open LEFT 58%: glistening red and gold glass baubles "
+                "suspended from evergreen branches, bright crimson holly berries, and crisp morning light catching velvet ribbon bows; strict zero-text invariant."
+            ),
+            "afternoon": (
+                "Festive Christmas afternoon featuring hand-crafted evergreen wreaths and sparkling holiday ornaments in the open LEFT 58%: rustic wooden arches hung "
+                "with braided pine wreaths, gilded pinecones, golden star toppers, and glossy crimson baubles; strict zero-text invariant."
+            ),
+            "evening": (
+                "Festive Christmas evening illuminated by glowing holiday ornaments and evergreen wreaths in the open LEFT 58%: warm fairy lights woven through holly wreaths, "
+                "jewel-toned baubles reflecting soft golden lantern light, and peaceful Christmas twilight ambiance; strict zero-text invariant."
+            ),
+        },
+    },
+    {
+        "key": "north_pole_workshop",
+        "name": "North Pole Storybook Workshop",
+        "general": (
+            "Whimsical North Pole storybook workshop nestled in the open LEFT 58% background with steep snow-trimmed gables, striped peppermint pillars, "
+            "glowing stained-glass windows, and cheerfully stacked wooden toy parcels; strict zero-text invariant."
+        ),
+        "slots": {
+            "morning": (
+                "Whimsical Christmas morning outside a North Pole storybook workshop in the open LEFT 58% background: steeply pitched timber gables trimmed with pine garlands, "
+                "peppermint-striped lamp posts, and painted wooden toy trains peeking from a cozy window ledge; strict zero-text invariant."
+            ),
+            "afternoon": (
+                "Whimsical Christmas afternoon at a bustling North Pole storybook workshop courtyard in the open LEFT 58%: charming gingerbread-trimmed workshop eaves, "
+                "brightly wrapped gift crates tied with satin bows, and delicate clockwork gear ornaments; strict zero-text invariant."
+            ),
+            "evening": (
+                "Whimsical Christmas evening glowing warmly at the North Pole storybook workshop in the open LEFT 58%: golden amber light spilling from arched workshop windows, "
+                "twinkling eaves, peppermint-striped lanterns, and cozy festive chimney smoke curling into the dusk sky; strict zero-text invariant."
+            ),
+        },
+    },
+    {
+        "key": "santas_sleigh_silhouette",
+        "name": "Distant Santa's Sleigh & Starry Sky",
+        "general": (
+            "Enchanting Christmas horizon in the open LEFT 58% featuring a distant Santa's sleigh silhouette pulled by leaping reindeer gliding across the sky "
+            "above decorated evergreen trees and a glowing bright star; strict zero-text invariant."
+        ),
+        "slots": {
+            "morning": (
+                "Enchanting Christmas morning sky in the open LEFT 58% featuring a faint distant Santa's sleigh silhouette and reindeer arcing far across the dawn horizon "
+                "above garland-draped pine treetops and golden starlight; strict zero-text invariant."
+            ),
+            "afternoon": (
+                "Enchanting Christmas afternoon vista in the open LEFT 58% where a distant Santa's sleigh silhouette and reindeer glide high across sunlit clouds "
+                "above festively decorated evergreens and a bright winter star ornament; strict zero-text invariant."
+            ),
+            "evening": (
+                "Enchanting Christmas evening twilight in the open LEFT 58% featuring the iconic distant Santa's sleigh silhouette and eight reindeer soaring across the glowing dusk sky "
+                "above twinkling evergreen spires and a radiant golden North Star; strict zero-text invariant."
+            ),
+        },
+    },
+]
+
+
+def is_christmas_season(target_date: str | None = None, christmas: bool = False) -> bool:
+    """Return True when Christmas seasonal mode is active (explicit flag or any December date)."""
+    if christmas:
+        return True
+    if not target_date or not isinstance(target_date, str):
+        return False
+    try:
+        dt = datetime.strptime(target_date.strip(), "%Y-%m-%d").date()
+        return dt.month == 12
+    except (ValueError, TypeError):
+        return False
+
+
+def select_christmas_overlay(target_date: str | None = None, seed: int | None = None) -> dict[str, Any]:
+    """Deterministically select a rotating Christmas scene overlay for the given date/seed."""
+    offset = seed or 0
+    if target_date and isinstance(target_date, str):
+        try:
+            dt = datetime.strptime(target_date.strip(), "%Y-%m-%d").date()
+            idx = (dt.toordinal() + offset) % len(CHRISTMAS_SCENE_OVERLAYS)
+            return CHRISTMAS_SCENE_OVERLAYS[idx]
+        except (ValueError, TypeError):
+            pass
+    idx = offset % len(CHRISTMAS_SCENE_OVERLAYS)
+    return CHRISTMAS_SCENE_OVERLAYS[idx]
+
+
 def resolve_holiday(target_date: str) -> dict[str, str] | None:
     """Resolve whether target_date (YYYY-MM-DD) matches a US holiday recognized by Hearth.
 
@@ -1398,11 +1590,13 @@ def build_slot_prompt(
     weather_info: dict[str, Any],
     family_context: dict[str, Any] | None = None,
     target_date: str | None = None,
+    christmas: bool = False,
+    christmas_overlay: dict[str, Any] | None = None,
 ) -> str:
     """Build a complete, surgical 16:9 prompt for a specific weather card slot.
 
     Includes style medium, slot lighting, explicit forecast weather atmosphere,
-    weather-matched attire override mandate, scene flavor, holiday/birthday special occasion theming,
+    weather-matched attire override mandate, scene flavor, holiday/birthday/Christmas special occasion theming,
     character consistency clause, right-weighted 42% composition invariant, and negative guardrails.
     """
     temp_f = float(weather_info.get("temp_f", 60.0))
@@ -1420,13 +1614,15 @@ def build_slot_prompt(
     clothing_desc = CLOTHING_STATE_PROMPTS.get(clothing_state, CLOTHING_STATE_PROMPTS["morning_mild"])
     choreography_desc = SLOT_CHOREOGRAPHY.get(slot, SLOT_CHOREOGRAPHY["morning"])
 
+    is_christmas_active = is_christmas_season(target_date, christmas=christmas)
+
     cond_norm = condition.lower()
     is_rain = (
         any(k in cond_norm for k in ("rain", "pour", "drizzle", "shower", "thunder", "storm", "wet"))
         or precip > 0.04
         or precip_prob >= 40.0
     )
-    lighting_desc = get_slot_lighting(slot=slot, condition=condition, is_rain=is_rain)
+    lighting_desc = get_slot_lighting(slot=slot, condition=condition, is_rain=is_rain, christmas=is_christmas_active)
     if is_rain:
         sky_desc = "overcast rain showers, wet glistening surfaces, and raindrop ripples in puddles"
     elif any(k in cond_norm for k in ("cloud", "overcast", "fog", "mist", "haz")):
@@ -1500,12 +1696,25 @@ def build_slot_prompt(
             joined = " ".join(occasion_parts)
             occasion_clause = f" SPECIAL OCCASION THEMING: {joined}"
 
+    # December / explicit Christmas seasonal overlay
+    christmas_clause = ""
+    if is_christmas_active:
+        overlay = christmas_overlay or select_christmas_overlay(target_date)
+        slot_overlay = overlay.get("slots", {}).get(slot) or overlay.get("general", "")
+        theme_label = theme.get("name", "selected artistic")
+        christmas_clause = (
+            f" CHRISTMAS SEASONAL OVERLAY ({overlay['name']}): {slot_overlay} "
+            f"Blend these festive Christmas details harmoniously into the {theme_label} artistic medium "
+            f"while keeping all three siblings in their exact mandatory weather-matched attire ({clothing_state}), "
+            f"matching the forecast weather atmosphere ({condition}, {temp_f:.0f}°F), and preserving the open LEFT 58% composition."
+        )
+
     full_prompt = (
         f"{prompt_style}. "
         f"{choreography_desc} "
         f"{attire_mandate_clause} "
         f"Atmosphere: {lighting_desc}. {weather_atmosphere_clause} "
-        f"Setting: {scene_flavor}.{easter_egg_clause}{special_flavor}{occasion_clause} "
+        f"Setting: {scene_flavor}.{easter_egg_clause}{special_flavor}{occasion_clause}{christmas_clause} "
         f"Characters: {BASE_CHARACTER_CONSISTENCY_CLAUSE} "
         f"Composed in cinematic horizontal 16:9 widescreen with rich artistic storytelling depth."
     )
@@ -1660,6 +1869,7 @@ def run_nightly_pipeline(
     max_retries: int = DEFAULT_MAX_RETRIES,
     force: bool = False,
     backoff_base_seconds: float = DEFAULT_BACKOFF_BASE_SECONDS,
+    christmas: bool = False,
 ) -> dict[str, Any]:
     """Execute the nightly weather art pipeline end-to-end."""
     out_dir = Path(output_dir) if output_dir else DEFAULT_OUTPUT_DIR
@@ -1673,10 +1883,14 @@ def run_nightly_pipeline(
 
     holiday_info = resolve_holiday(resolved_date)
     birthday_info = resolve_birthday(resolved_date)
+    is_christmas_active = is_christmas_season(resolved_date, christmas=christmas)
+    christmas_overlay = select_christmas_overlay(resolved_date, seed=seed) if is_christmas_active else None
     if holiday_info:
         log.info("Detected holiday for %s: %s (%s)", resolved_date, holiday_info["name"], holiday_info["key"])
     if birthday_info:
         log.info("Detected birthday for %s: %s (%s)", resolved_date, birthday_info["name"], birthday_info["key"])
+    if is_christmas_active and christmas_overlay:
+        log.info("Christmas seasonal mode active for %s (overlay=%s)", resolved_date, christmas_overlay["key"])
 
     # 2. Family Context Collection
     family_context = collect_family_context()
@@ -1749,6 +1963,7 @@ def run_nightly_pipeline(
         and existing_manifest is not None
         and existing_date == resolved_date
         and existing_manifest.get("theme_key") == theme_key
+        and bool(existing_manifest.get("christmas_mode", False)) == is_christmas_active
     )
 
     for slot_name in ("morning", "afternoon", "evening"):
@@ -1759,6 +1974,8 @@ def run_nightly_pipeline(
             weather_info=slot_weather,
             family_context=family_context,
             target_date=resolved_date,
+            christmas=is_christmas_active,
+            christmas_overlay=christmas_overlay,
         )
         card_filename = f"daily_{resolved_date}_{slot_name}.jpg"
         target_card_path = out_dir / card_filename
@@ -1911,11 +2128,17 @@ def run_nightly_pipeline(
         manifest_slots[slot_name] = slot_manifest_entry
 
     # 5. Compile and Write daily_manifest.json (Hearth frontend contract)
+    allow_on_holiday = bool(holiday_info) or is_christmas_active
+    festive_style_label = (
+        f"Christmas Edition: {selected_theme['name']}"
+        if is_christmas_active
+        else selected_theme["name"]
+    )
     manifest = {
         "target_date": resolved_date,
         "date": resolved_date,
-        "style_label": selected_theme["name"],
-        "theme_title": selected_theme["name"],
+        "style_label": festive_style_label,
+        "theme_title": festive_style_label,
         "generated_at": datetime.now(PT_TZ).isoformat(),
         "theme_key": theme_key,
         "visual_medium": selected_theme["visual_medium"],
@@ -1923,7 +2146,7 @@ def run_nightly_pipeline(
         "selection_reason": selection_reason,
         "reference_image": ref_img_path,
         "dry_run": dry_run,
-        "allow_on_holiday": bool(holiday_info),
+        "allow_on_holiday": allow_on_holiday,
         "context_used": {
             "switch_titles": family_context["switch"][:5],
             "matched_themes": family_context["matched_themes"],
@@ -1942,6 +2165,11 @@ def run_nightly_pipeline(
         manifest["birthday"] = birthday_info["name"]
         manifest["birthday_child"] = birthday_info["child"]
         manifest["birthday_key"] = birthday_info["key"]
+    if is_christmas_active and christmas_overlay:
+        manifest["christmas_mode"] = True
+        manifest["seasonal_theme"] = "christmas"
+        manifest["christmas_overlay"] = christmas_overlay["key"]
+        manifest["christmas_overlay_name"] = christmas_overlay["name"]
 
     manifest_path = out_dir / "daily_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -1975,7 +2203,8 @@ def run_nightly_pipeline(
         "manifest_path": str(manifest_path),
         "manifest": manifest,
         "deploy": deploy_status,
-        "allow_on_holiday": bool(holiday_info),
+        "allow_on_holiday": allow_on_holiday,
+        "christmas_mode": is_christmas_active,
         "holiday": holiday_info["name"] if holiday_info else None,
         "birthday": birthday_info["name"] if birthday_info else None,
         "retryable_capacity_error": any_retryable_capacity_error,
@@ -1998,6 +2227,7 @@ def main() -> int:
     parser.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES, help="Maximum retry attempts per failed slot (default 2)")
     parser.add_argument("--backoff-base-seconds", type=float, default=DEFAULT_BACKOFF_BASE_SECONDS, help="Base delay in seconds for exponential backoff on capacity errors (default 30.0)")
     parser.add_argument("--force", action="store_true", help="Force regeneration of slots even if valid existing cards exist")
+    parser.add_argument("--christmas", action="store_true", help="Force December Christmas seasonal mode (auto-enabled for all December dates)")
     parser.add_argument("--install-schedule", action="store_true", help="Register daily 6:30 PM PT job in schedule.json")
 
     args = parser.parse_args()
@@ -2020,6 +2250,7 @@ def main() -> int:
         max_retries=args.max_retries,
         force=args.force,
         backoff_base_seconds=args.backoff_base_seconds,
+        christmas=args.christmas,
     )
 
     print(json.dumps(res, indent=2))

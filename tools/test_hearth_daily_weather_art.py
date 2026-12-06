@@ -2524,3 +2524,277 @@ class TestHolidayAndBirthdayTheming:
                 prompt = manifest_bday["slot_details"][slot]["prompt"]
                 assert "SPECIAL OCCASION THEMING" in prompt
                 assert "Rosie" in prompt
+
+
+# ===========================================================================
+# 12. December Christmas Seasonal Mode Tests
+# ===========================================================================
+class TestDecemberChristmasSeasonalMode:
+    """Verifies December auto-activation, --christmas flag, rotating overlays, and manifest tags."""
+
+    def test_is_christmas_season_auto_december_and_explicit_flag(self) -> None:
+        """Verify Christmas seasonal mode activates for all of December (Dec 1-31) and --christmas."""
+        # December dates auto-activate
+        for dt_str in ("2026-12-01", "2026-12-06", "2026-12-24", "2026-12-25", "2026-12-31"):
+            assert hdwa.is_christmas_season(dt_str) is True, f"Expected True for {dt_str}"
+
+        # Non-December dates stay False unless forced
+        for dt_str in ("2026-11-15", "2026-11-30", "2026-01-05", "2026-07-04", None, "", "bad-date"):
+            assert hdwa.is_christmas_season(dt_str) is False, f"Expected False for {dt_str}"
+            assert hdwa.is_christmas_season(dt_str, christmas=True) is True
+
+    def test_christmas_scene_overlays_bank_structure_and_rotation(self) -> None:
+        """Verify rotating Christmas overlay bank has rich left-58% festive details and zero-text guardrails."""
+        overlays = hdwa.CHRISTMAS_SCENE_OVERLAYS
+        assert len(overlays) >= 6
+
+        keys = set()
+        for entry in overlays:
+            assert entry["key"]
+            assert entry["name"]
+            assert entry["general"]
+            keys.add(entry["key"])
+            for slot in ("morning", "afternoon", "evening"):
+                slot_txt = entry["slots"][slot]
+                assert "LEFT 58%" in slot_txt
+                assert "zero-text invariant" in slot_txt.lower()
+                assert "subtle" not in slot_txt.lower()
+        assert len(keys) == len(overlays)
+
+        # Deterministic rotation across consecutive December days
+        seen_keys = [
+            hdwa.select_christmas_overlay(f"2026-12-{day:02d}")["key"]
+            for day in range(1, len(overlays) + 1)
+        ]
+        assert len(set(seen_keys)) == len(overlays)
+        # Same date always selects the same overlay
+        assert hdwa.select_christmas_overlay("2026-12-06")["key"] == hdwa.select_christmas_overlay("2026-12-06")["key"]
+
+    def test_get_slot_lighting_christmas_weather_sync(self) -> None:
+        """Verify Christmas lighting respects rain/cloudy/clear weather and leaves non-Christmas unchanged."""
+        # Non-Christmas remains unchanged
+        assert hdwa.get_slot_lighting("morning", "clear", False) == hdwa.SLOT_LIGHTING["morning"]
+        assert hdwa.get_slot_lighting("afternoon", "clear", False, christmas=False) == hdwa.SLOT_LIGHTING["afternoon"]
+
+        # Christmas rainy & cloudy afternoons still avoid sunny contradiction
+        rainy_xmas = hdwa.get_slot_lighting("afternoon", "rainy", True, christmas=True)
+        assert "Vibrant clear afternoon daylight" not in rainy_xmas
+        assert "rain" in rainy_xmas.lower()
+        assert "2:00 PM" in rainy_xmas
+
+        cloudy_xmas = hdwa.get_slot_lighting("afternoon", "cloudy", False, christmas=True)
+        assert "Vibrant clear afternoon daylight" not in cloudy_xmas
+        assert "overcast" in cloudy_xmas.lower()
+        assert "2:00 PM" in cloudy_xmas
+
+        clear_evening_xmas = hdwa.get_slot_lighting("evening", "clear", False, christmas=True)
+        assert "christmas" in clear_evening_xmas.lower()
+        assert "6:00 PM dusk" in clear_evening_xmas
+
+    def test_build_slot_prompt_december_christmas_and_non_december_unchanged(self) -> None:
+        """Verify December prompts inject Christmas overlays while preserving attire, medium, and character consistency."""
+        theme = hdwa.ART_STYLE_VAULT["studio_ghibli_gouache"]
+        cold_weather = {"temp_f": 44.0, "condition": "clear", "clothing_state": "cold_puffer"}
+        rain_weather = {"temp_f": 54.0, "condition": "rainy", "precipitation": 0.15, "clothing_state": "rainy_boots"}
+        mild_weather = {"temp_f": 58.0, "condition": "partlycloudy", "clothing_state": "morning_mild"}
+
+        # Non-December dates remain completely unchanged
+        base_prompt = hdwa.build_slot_prompt(slot="morning", theme=theme, weather_info=mild_weather)
+        for non_dec in ("2026-11-15", "2026-01-05"):
+            p_non_dec = hdwa.build_slot_prompt(slot="morning", theme=theme, weather_info=mild_weather, target_date=non_dec)
+            assert p_non_dec == base_prompt
+            assert "CHRISTMAS SEASONAL OVERLAY" not in p_non_dec
+
+        # December dates (Dec 6 and Dec 25) auto-activate across weather clothing states
+        for dec_date, slot, weather in [
+            ("2026-12-06", "morning", mild_weather),
+            ("2026-12-06", "afternoon", rain_weather),
+            ("2026-12-25", "evening", cold_weather),
+        ]:
+            prompt = hdwa.build_slot_prompt(slot=slot, theme=theme, weather_info=weather, target_date=dec_date)
+            assert "CHRISTMAS SEASONAL OVERLAY (" in prompt
+            assert theme["name"] in prompt
+            assert f"MANDATORY WEATHER-MATCHED ATTIRE ({weather['clothing_state']})" in prompt
+            assert hdwa.BASE_CHARACTER_CONSISTENCY_CLAUSE in prompt
+            assert "RIGHT 42%" in prompt
+            assert "LEFT 58%" in prompt
+            assert prompt.index(theme["prompt_style"]) < prompt.index(hdwa.SLOT_CHOREOGRAPHY[slot])
+            assert prompt.index(hdwa.SLOT_CHOREOGRAPHY[slot]) < prompt.index("MANDATORY WEATHER-MATCHED ATTIRE")
+            assert prompt.index("MANDATORY WEATHER-MATCHED ATTIRE") < prompt.index("Atmosphere:")
+            assert prompt.index("Atmosphere:") < prompt.index("Setting:")
+            assert prompt.index("Setting:") < prompt.index("Characters:")
+
+        # Dec 25 includes both Holiday Celebration (Christmas) and CHRISTMAS SEASONAL OVERLAY
+        dec25_prompt = hdwa.build_slot_prompt(slot="morning", theme=theme, weather_info=cold_weather, target_date="2026-12-25")
+        assert "Holiday Celebration (Christmas):" in dec25_prompt
+        assert "CHRISTMAS SEASONAL OVERLAY (" in dec25_prompt
+
+        # Explicit christmas=True on a non-December date activates Christmas mode
+        forced_xmas = hdwa.build_slot_prompt(
+            slot="afternoon",
+            theme=theme,
+            weather_info=rain_weather,
+            target_date="2026-11-15",
+            christmas=True,
+        )
+        assert "CHRISTMAS SEASONAL OVERLAY (" in forced_xmas
+        assert "MANDATORY WEATHER-MATCHED ATTIRE (rainy_boots)" in forced_xmas
+        assert hdwa.BASE_CHARACTER_CONSISTENCY_CLAUSE in forced_xmas
+
+    def test_pipeline_december_manifest_allow_on_holiday_and_labels(self) -> None:
+        """Verify pipeline sets allow_on_holiday=True and Christmas labels in December and leaves Nov/Jan unchanged."""
+        with TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            hist_file = tmp_path / "history.json"
+            base_theme = hdwa.ART_STYLE_VAULT["studio_ghibli_gouache"]["name"]
+
+            # 1. Non-Christmas December date (Dec 6)
+            res_dec6 = hdwa.run_nightly_pipeline(
+                target_date="2026-12-06",
+                theme="studio_ghibli_gouache",
+                output_dir=str(tmp_path / "dec06"),
+                dry_run=True,
+                history_file=hist_file,
+            )
+            assert res_dec6["success"] is True
+            assert res_dec6["allow_on_holiday"] is True
+            assert res_dec6["christmas_mode"] is True
+            m_dec6 = res_dec6["manifest"]
+            assert m_dec6["allow_on_holiday"] is True
+            assert m_dec6["christmas_mode"] is True
+            assert m_dec6["seasonal_theme"] == "christmas"
+            assert m_dec6["christmas_overlay"]
+            assert m_dec6["style_label"].startswith("Christmas Edition:")
+            assert base_theme in m_dec6["style_label"]
+            assert m_dec6["theme_title"].startswith("Christmas Edition:")
+            assert base_theme in m_dec6["theme_title"]
+            assert "holiday" not in m_dec6
+            on_disk_dec6 = json.loads((tmp_path / "dec06" / "daily_manifest.json").read_text(encoding="utf-8"))
+            assert on_disk_dec6["allow_on_holiday"] is True
+            assert on_disk_dec6["style_label"].startswith("Christmas Edition:")
+            for slot in ("morning", "afternoon", "evening"):
+                slot_prompt = m_dec6["slot_details"][slot]["prompt"]
+                assert "CHRISTMAS SEASONAL OVERLAY" in slot_prompt
+                assert hdwa.BASE_CHARACTER_CONSISTENCY_CLAUSE in slot_prompt
+
+            # 2. Christmas Day (Dec 25)
+            res_dec25 = hdwa.run_nightly_pipeline(
+                target_date="2026-12-25",
+                theme="studio_ghibli_gouache",
+                output_dir=str(tmp_path / "dec25"),
+                dry_run=True,
+                history_file=hist_file,
+            )
+            m_dec25 = res_dec25["manifest"]
+            assert m_dec25["allow_on_holiday"] is True
+            assert m_dec25["christmas_mode"] is True
+            assert m_dec25["holiday"] == "Christmas"
+            assert m_dec25["style_label"].startswith("Christmas Edition:")
+            assert m_dec25["theme_title"].startswith("Christmas Edition:")
+
+            # 3. Non-December dates (Nov 15 and Jan 5) remain completely unchanged
+            for non_dec_date, folder in (("2026-11-15", "nov15"), ("2026-01-05", "jan05")):
+                res_non_dec = hdwa.run_nightly_pipeline(
+                    target_date=non_dec_date,
+                    theme="studio_ghibli_gouache",
+                    output_dir=str(tmp_path / folder),
+                    dry_run=True,
+                    history_file=hist_file,
+                )
+                m_non_dec = res_non_dec["manifest"]
+                assert res_non_dec["allow_on_holiday"] is False
+                assert res_non_dec["christmas_mode"] is False
+                assert m_non_dec["allow_on_holiday"] is False
+                assert "christmas_mode" not in m_non_dec
+                assert m_non_dec["style_label"] == base_theme
+                assert m_non_dec["theme_title"] == base_theme
+                for slot in ("morning", "afternoon", "evening"):
+                    assert "CHRISTMAS SEASONAL OVERLAY" not in m_non_dec["slot_details"][slot]["prompt"]
+
+            # 4. Explicit christmas=True override on Nov 15
+            res_forced = hdwa.run_nightly_pipeline(
+                target_date="2026-11-15",
+                theme="studio_ghibli_gouache",
+                output_dir=str(tmp_path / "nov15_xmas"),
+                dry_run=True,
+                history_file=hist_file,
+                christmas=True,
+            )
+            m_forced = res_forced["manifest"]
+            assert m_forced["allow_on_holiday"] is True
+            assert m_forced["christmas_mode"] is True
+            assert m_forced["style_label"].startswith("Christmas Edition:")
+            assert m_forced["theme_title"].startswith("Christmas Edition:")
+            assert "CHRISTMAS SEASONAL OVERLAY" in m_forced["slot_details"]["morning"]["prompt"]
+
+    def test_main_cli_christmas_flag(self) -> None:
+        """Verify main() parses and passes --christmas flag (default False, True when passed)."""
+        with (
+            patch("sys.argv", ["hearth_daily_weather_art.py", "--dry-run", "--target-date", "2026-11-15", "--christmas"]),
+            patch.object(hdwa, "run_nightly_pipeline", return_value={"success": True}) as mock_pipeline,
+        ):
+            ret = hdwa.main()
+        assert ret == 0
+        assert mock_pipeline.call_args.kwargs["christmas"] is True
+
+        with (
+            patch("sys.argv", ["hearth_daily_weather_art.py", "--dry-run", "--target-date", "2026-11-15"]),
+            patch.object(hdwa, "run_nightly_pipeline", return_value={"success": True}) as mock_pipeline,
+        ):
+            ret = hdwa.main()
+        assert ret == 0
+        assert mock_pipeline.call_args.kwargs["christmas"] is False
+
+    def test_pipeline_resume_invalidates_reuse_when_christmas_mode_changes(self) -> None:
+        """Verify existing non-Christmas cards are not reused when --christmas is toggled on."""
+        with TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            out_dir = tmp_path / "output"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            hist_file = tmp_path / "history.json"
+
+            morning_card = out_dir / "daily_2026-11-15_morning.jpg"
+            morning_card.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 100)
+
+            existing_manifest = {
+                "target_date": "2026-11-15",
+                "theme_key": "studio_ghibli_gouache",
+                "slot_details": {
+                    "morning": {"valid": True, "filename": "daily_2026-11-15_morning.jpg"},
+                },
+            }
+            (out_dir / "daily_manifest.json").write_text(json.dumps(existing_manifest), encoding="utf-8")
+
+            def fake_generate_image(prompt: str, **kwargs: Any) -> dict[str, Any]:
+                image_name = kwargs.get("image_name", "")
+                target_p = out_dir / f"{image_name}.jpg"
+                target_p.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 100)
+                return {"success": True, "path": str(target_p)}
+
+            fake_check_image = MagicMock(return_value={
+                "valid": True,
+                "width": 1920,
+                "height": 1080,
+                "format": "JPEG",
+                "size_kb": 256.0,
+            })
+
+            with (
+                patch.object(hdwa, "generate_image_subscription", side_effect=fake_generate_image) as mock_gen,
+                patch.object(hdwa, "check_image", fake_check_image),
+                patch.object(hdwa, "deploy_to_host2", return_value=(True, "Synced")),
+            ):
+                result = hdwa.run_nightly_pipeline(
+                    target_date="2026-11-15",
+                    theme="studio_ghibli_gouache",
+                    output_dir=str(out_dir),
+                    dry_run=False,
+                    history_file=hist_file,
+                    christmas=True,
+                )
+
+            assert result["success"] is True
+            assert mock_gen.call_count == 3
+            assert result["manifest"]["christmas_mode"] is True
+            assert result["manifest"]["slot_details"]["morning"].get("reused") is not True
+
