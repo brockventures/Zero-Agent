@@ -7833,6 +7833,110 @@ def test_explicit_approval_prompt_natural_directives_and_questions(tmp_path):
         assert len(reasons_q) > 0
 
 
+def test_home_imperative_approved_plan_bypasses_approval_gate(tmp_path):
+    """Verify plan['approved']=True bypasses approval gate in home channels for direct non-question human prompts only."""
+    import tools.forge as forge_mod
+
+    db_path = tmp_path / "forge_home_imperative.db"
+    forge_mod.init_forge_db(db_path)
+    ifp = tmp_path / "in_flight_turn.json"
+
+    baseball_plan = {
+        "title": "Refresh 2027-2029 Dynasty Projections",
+        "repo": "/workspace/repos/ivy-agent",
+        "origin_channel_id": forge_mod.BASEBALL_CHANNEL_ID,
+        "approved": True,
+        "chunks": [
+            {"title": "Chunk 1", "target_files": ["tools/a.py"], "instructions": "Update a.py."},
+            {"title": "Chunk 2", "target_files": ["tools/b.py"], "instructions": "Update b.py."},
+        ],
+    }
+
+    # 1. Direct plain-text imperative requests in #baseball bypass cleanly when approved=True
+    for prompt_txt in (
+        "Update the whitepapers",
+        "Refresh 2027-2029 dynasty projections",
+        "Rebuild the prospect board caches",
+        "[PREVIOUS SESSION CARRY-FORWARD CONTEXT]:\n• Ryan: Should we rebuild later?\n\n[CURRENT USER PROMPT]: Update the whitepapers",
+    ):
+        ifp.write_text(
+            json.dumps({str(forge_mod.BASEBALL_CHANNEL_ID): {"prompt": prompt_txt}}),
+            encoding="utf-8",
+        )
+        req, reasons = forge_mod.evaluate_plan_approval_gate(
+            baseball_plan,
+            batch_state_path="/tmp/nonexistent.json",
+            in_flight_path=ifp,
+            db_path=db_path,
+        )
+        assert req is False, f"Imperative home prompt '{prompt_txt}' with approved=True should bypass"
+        assert reasons == []
+
+    # 2. Questions, ambiguous prompts, or proactive/background envelopes MUST still require approval
+    for blocked_prompt in (
+        "Should we update the whitepapers",
+        "Update the whitepapers?",
+        "What if we refresh 2027-2029 dynasty projections",
+        "Tell me more about the prospect board",
+        "[SCHEDULED JOB] Refresh 2027-2029 dynasty projections",
+        "[PROACTIVE CHECK] Update the whitepapers",
+        "[FORGE BUILD COMPLETION ENVELOPE — fg-123]\n**Build Title:** Refresh",
+    ):
+        ifp.write_text(
+            json.dumps({str(forge_mod.BASEBALL_CHANNEL_ID): {"prompt": blocked_prompt}}),
+            encoding="utf-8",
+        )
+        req, reasons = forge_mod.evaluate_plan_approval_gate(
+            baseball_plan,
+            batch_state_path="/tmp/nonexistent.json",
+            in_flight_path=ifp,
+            db_path=db_path,
+        )
+        assert req is True, f"Prompt '{blocked_prompt}' MUST NOT bypass approval gate"
+        assert len(reasons) > 0
+
+    # 3. External / Crab Cavern channel MUST NOT bypass even with approved=True + imperative prompt
+    crab_channel_id = 1534452820995080192  # #lounge
+    ifp.write_text(
+        json.dumps({str(crab_channel_id): {"prompt": "Update the whitepapers"}}),
+        encoding="utf-8",
+    )
+    crab_plan = dict(baseball_plan, origin_channel_id=crab_channel_id)
+    req_crab, _ = forge_mod.evaluate_plan_approval_gate(
+        crab_plan,
+        batch_state_path="/tmp/nonexistent.json",
+        in_flight_path=ifp,
+        db_path=db_path,
+    )
+    assert req_crab is True
+
+    # 4. Explicit requires_approval=True overrides approved=True
+    ifp.write_text(
+        json.dumps({str(forge_mod.BASEBALL_CHANNEL_ID): {"prompt": "Update the whitepapers"}}),
+        encoding="utf-8",
+    )
+    req_explicit, _ = forge_mod.evaluate_plan_approval_gate(
+        dict(baseball_plan, requires_approval=True),
+        batch_state_path="/tmp/nonexistent.json",
+        in_flight_path=ifp,
+        db_path=db_path,
+    )
+    assert req_explicit is True
+
+    # 5. Unrelated channel prompt in in_flight_turn.json MUST NOT authorize another channel
+    ifp.write_text(
+        json.dumps({str(forge_mod.ZERO_CHAT_CHANNEL_ID): {"prompt": "Update the whitepapers"}}),
+        encoding="utf-8",
+    )
+    req_other_ch, _ = forge_mod.evaluate_plan_approval_gate(
+        baseball_plan,
+        batch_state_path="/tmp/nonexistent.json",
+        in_flight_path=ifp,
+        db_path=db_path,
+    )
+    assert req_other_ch is True
+
+
 def test_approval_gate_excludes_test_doc_prompt_files_from_blast_radius(tmp_path):
     """Verify test/doc/prompt/example files do not trigger the wide-blast-radius file count gate and routine 2-step scratch probes do not trigger post-calibration gate."""
     import tools.forge as forge_mod

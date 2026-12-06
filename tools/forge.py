@@ -6385,6 +6385,89 @@ def _is_explicit_approval_prompt(prompt_text: str) -> bool:
     return any(d in pt for d in directives)
 
 
+_PROACTIVE_ENVELOPE_MARKERS: tuple[str, ...] = (
+    "[scheduled",
+    "[cron",
+    "[proactive",
+    "[sidecar",
+    "[system reboot",
+    "[forge build completion envelope",
+    "[detached job",
+    "[detached task",
+    "[background task",
+    "[heartbeat",
+    "[morning digest",
+    "[nightly ",
+    "[autonomous ",
+    "[automated ",
+    "[outbox",
+    "[brief ",
+)
+
+_IMPERATIVE_QUESTION_MARKERS: tuple[str, ...] = (
+    "?",
+    "should we",
+    "what if",
+    "tell me more",
+    "can you explain",
+    "could you explain",
+    "would you recommend",
+    "do you think",
+)
+
+
+def _is_non_question_human_home_prompt(prompt_text: str) -> bool:
+    """Return True if prompt_text is a direct, non-question human prompt (not a proactive/background turn)."""
+    if not isinstance(prompt_text, str) or not prompt_text.strip():
+        return False
+
+    raw = prompt_text.strip()
+    raw_lower = raw.lower()
+    if any(marker in raw_lower for marker in _PROACTIVE_ENVELOPE_MARKERS):
+        return False
+
+    active = raw
+    mid_turn_match = re.search(
+        r"\[NEW DIRECTIVE RECEIVED MID-TURN\]:\s*(.+?)(?:\n\s*CRITICAL INSTRUCTIONS FOR REVISED TURN:|$)",
+        active,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if mid_turn_match:
+        active = mid_turn_match.group(1).strip().strip('"').strip("'").strip()
+    else:
+        marker_matches = list(
+            re.finditer(r"(?:\[CURRENT USER PROMPT\]:|--- END [^\r\n]*?---)", active)
+        )
+        if marker_matches:
+            active = active[marker_matches[-1].end() :].strip()
+
+    lines = active.splitlines()
+    idx = 0
+    in_header_block = False
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if not stripped:
+            idx += 1
+            continue
+        if re.match(r"^\[[^\]]+\]", stripped):
+            in_header_block = True
+            idx += 1
+            continue
+        if in_header_block and stripped.startswith(("•", "- ", "* ")):
+            idx += 1
+            continue
+        break
+
+    cleaned = "\n".join(lines[idx:]).strip()
+    if not cleaned:
+        return False
+
+    cleaned_lower = cleaned.lower()
+    if any(qm in cleaned_lower for qm in _IMPERATIVE_QUESTION_MARKERS):
+        return False
+    return True
+
+
 def evaluate_plan_approval_gate(
     plan: dict,
     batch_state_path: Path | str = "/tmp/batch_guard_state.json",
@@ -6396,9 +6479,9 @@ def evaluate_plan_approval_gate(
     Thresholds:
     - Auto-Execute Immediately (Fast Tier 2): 1 chunk, <6 production target files, touches_core_bridge=False, no >180s (>=4 scratch runs) calibration pass.
     - Explicit Bypass:
-      1. plan['approved'] is True or plan['skip_approval'] is True ONLY when FORGE_APPROVED_CARD_EXECUTION=1.
+      1. plan['approved'] is True or plan['skip_approval'] is True when FORGE_APPROVED_CARD_EXECUTION=1.
       2. Plan is a retry: plan['is_retry'] is True or bool(str(plan.get('retry_of_build_id') or '').strip()).
-      3. Active in-flight turn in a home channel has from_choice_button=True, contains '[FORGE BUILD FAILURE ENVELOPE', or matches an explicit approval directive.
+      3. Active in-flight turn in a home channel has from_choice_button=True, contains '[FORGE BUILD FAILURE ENVELOPE', matches an explicit approval directive, OR plan['approved'] is True with an active non-question human home turn in in_flight_turn.json.
       4. Recent failed build in forge_builds for the same origin_channel_id and repo updated within 7200s.
     - Require Approval (Stage Decision Card):
       1. Explicit requires_approval=True (overrides retry bypass).
@@ -6430,6 +6513,16 @@ def evaluate_plan_approval_gate(
                     target_cid = str(plan.get("origin_thread_id") or origin_cid_raw or "")
                     is_home_origin = _is_home_turf_channel(origin_cid_raw)
 
+                    origin_prompts: list[str] = []
+                    if target_cid and isinstance(if_data.get(target_cid), dict):
+                        origin_prompts.append(str(if_data[target_cid].get("prompt") or ""))
+                    if origin_cid_str and origin_cid_str != target_cid and isinstance(if_data.get(origin_cid_str), dict):
+                        origin_prompts.append(str(if_data[origin_cid_str].get("prompt") or ""))
+                    if if_data.get("prompt"):
+                        top_cid = str(if_data.get("channel_id") or "")
+                        if not top_cid or top_cid in {target_cid, origin_cid_str}:
+                            origin_prompts.append(str(if_data["prompt"]))
+
                     if is_home_origin:
                         for cid_key in (target_cid, origin_cid_str):
                             if cid_key and isinstance(if_data.get(cid_key), dict):
@@ -6439,13 +6532,13 @@ def evaluate_plan_approval_gate(
                             top_cid = str(if_data.get("channel_id") or "")
                             if not top_cid or top_cid in {target_cid, origin_cid_str}:
                                 return False, []
+                        if plan.get("approved") is True and any(
+                            _is_non_question_human_home_prompt(p) for p in origin_prompts
+                        ):
+                            return False, []
 
-                    prompts_to_check: list[str] = []
-                    if target_cid and isinstance(if_data.get(target_cid), dict):
-                        prompts_to_check.append(str(if_data[target_cid].get("prompt") or ""))
-                    if origin_cid_str and origin_cid_str != target_cid and isinstance(if_data.get(origin_cid_str), dict):
-                        prompts_to_check.append(str(if_data[origin_cid_str].get("prompt") or ""))
-                    if if_data.get("prompt"):
+                    prompts_to_check: list[str] = list(origin_prompts)
+                    if if_data.get("prompt") and str(if_data["prompt"]) not in prompts_to_check:
                         prompts_to_check.append(str(if_data["prompt"]))
                     for k, v in if_data.items():
                         if isinstance(v, dict) and v.get("prompt"):
