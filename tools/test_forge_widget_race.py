@@ -389,7 +389,7 @@ def test_render_build_widget_v2_payload_states_avatar_dividers_and_done_means_do
     assert any("✅ 1. First Chunk · *30s* · PR #42 · `+10/-2`" in t for t in texts)
     assert any("🔄 **2. Second Chunk**" in t and f"<t:{int(now - 30.0)}:R>" in t and "Editing forge.py" in t for t in texts)
     assert any("○ 3. Third Chunk" in t for t in texts)
-    assert texts[-1] == f"-# Started <t:{int(now - 90.0)}:R>"
+    assert texts[-1] == f"-# Started <t:{int(now - 90.0)}:t>"
 
     # Done-means-done guard: build marked completed while chunk 3 is still pending -> Partially Completed (0xE0AF68)
     with forge_mod.get_db_connection(db_path) as conn:
@@ -489,7 +489,7 @@ def test_render_job_widget_v2_payload_lifecycle_and_log_filtering(tmp_path: Path
     active_texts = [c["content"] for c in c_active["components"] if c["type"] == 10]
     assert any("🔄 **`pytest tools/test_forge_widget_race.py -q`**" in t and f"<t:{int(now - 25.0)}:R>" in t for t in active_texts)
     assert any("2 passed in 0.5s" in t and "--- [Detached Runner]" not in t for t in active_texts)
-    assert active_texts[-1] == f"-# Started <t:{int(now - 25.0)}:R>"
+    assert active_texts[-1] == f"-# Started <t:{int(now - 25.0)}:t>"
 
     meta["status"] = "completed"
     meta["end_time"] = now
@@ -499,7 +499,11 @@ def test_render_job_widget_v2_payload_lifecycle_and_log_filtering(tmp_path: Path
     c_done = done_payload["components"][0]
     assert c_done["accent_color"] == forge_mod.FORGE_V2_COLOR_COMPLETED
     done_texts = [c["content"] for c in c_done["components"] if c["type"] == 10]
-    assert any("✅ `pytest tools/test_forge_widget_race.py -q` · *25s*" in t for t in done_texts)
+    assert f"-# ✅ Completed · `Zero-Agent` · <#{forge_mod.ZERO_OPS_CHANNEL_ID}>" in done_texts[0]
+    assert not any("pytest tools/test_forge_widget_race.py -q" in t for t in done_texts)
+    assert not any("· *25s*" in t for t in done_texts)
+    assert not any("**Recent Output:**" in t for t in done_texts)
+    assert any("Running suite...\n2 passed in 0.5s" == t for t in done_texts)
     assert done_texts[-1] == f"-# Finished <t:{int(now)}:t> · Duration 25s · Auto-clears in 1h"
     assert ":R>" not in done_texts[-1]
     assert forge_mod._count_v2_components(done_payload["components"]) <= 40
@@ -671,7 +675,7 @@ def test_render_build_widget_v2_single_chunk_hides_count_and_terminal_finish_fal
     assert "chunks" not in running_header
     assert "·  ·" not in running_header
     assert running_header == f"## Build {single_id}\n-# Running · `Zero-Agent` · <#{forge_mod.ZERO_OPS_CHANNEL_ID}>"
-    assert running_payload["components"][0]["components"][-1]["content"] == f"-# Started <t:{int(now - 45.0)}:R>"
+    assert running_payload["components"][0]["components"][-1]["content"] == f"-# Started <t:{int(now - 45.0)}:t>"
 
     # 1-chunk completed build omits '1 of 1 chunks' and renders static <t:...:t> finish timestamp
     with forge_mod.get_db_connection(db_path) as conn:
@@ -745,7 +749,7 @@ def test_render_job_widget_v2_terminal_finish_epoch_fallbacks_and_active_preserv
     monkeypatch.setattr(forge_mod, "TASKS_DIR", tmp_path / "tasks")
     now = 1_760_003_000.0
 
-    # Active starting job preserves Started <t:...:R>
+    # Active starting job preserves Started <t:...:t>
     starting_id = "dt-starting-1"
     forge_mod._write_job_meta(
         starting_id,
@@ -761,7 +765,7 @@ def test_render_job_widget_v2_terminal_finish_epoch_fallbacks_and_active_preserv
         db_path=db_path,
     )
     starting_payload = forge_mod.render_job_widget_v2_payload(starting_id, db_path=db_path, now=now)
-    assert starting_payload["components"][0]["components"][-1]["content"] == f"-# Started <t:{int(now - 5.0)}:R>"
+    assert starting_payload["components"][0]["components"][-1]["content"] == f"-# Started <t:{int(now - 5.0)}:t>"
 
     # Terminal failed job without end_time falls back to start_time + max(0.0, duration_seconds)
     no_end_id = "dt-failed-no-end"
@@ -803,3 +807,194 @@ def test_render_job_widget_v2_terminal_finish_epoch_fallbacks_and_active_preserv
     fallback_footer = fallback_payload["components"][0]["components"][-1]["content"]
     assert fallback_footer == f"-# Finished <t:{int(now)}:t> · Duration 12s · Auto-clears in 1h"
     assert ":R>" not in fallback_footer
+
+
+def test_format_channel_mention_registry_and_edge_cases() -> None:
+    assert forge_mod._format_channel_mention("homelab") == "<#1544955535722545253>"
+    assert forge_mod._format_channel_mention("#Homelab") == "<#1544955535722545253>"
+    assert forge_mod._format_channel_mention("<#1544955535722545253>") == "<#1544955535722545253>"
+    assert forge_mod._format_channel_mention("1544955535722545253") == "<#1544955535722545253>"
+    assert forge_mod._format_channel_mention("baseball") == f"<#{forge_mod.BASEBALL_CHANNEL_ID}>"
+    assert forge_mod._format_channel_mention("zero-chat") == f"<#{forge_mod.ZERO_CHAT_CHANNEL_ID}>"
+    assert forge_mod._format_channel_mention("zero-ops") == f"<#{forge_mod.ZERO_OPS_CHANNEL_ID}>"
+    assert forge_mod._format_channel_mention("") == f"<#{forge_mod.ZERO_CHAT_CHANNEL_ID}>"
+    assert forge_mod._format_channel_mention("custom-room") == "#custom-room"
+
+
+def test_job_outcome_summary_trailing_json_and_non_json_filtering(tmp_path: Path) -> None:
+    # 1. Direct summary / result_summary override with 260-char trim
+    long_summary = "S" * 300
+    assert len(forge_mod._extract_job_outcome_summary({"summary": long_summary})) <= 260
+    assert forge_mod._extract_job_outcome_summary({"result_summary": "  Deployed cleanly\n  0 errors  "}) == "Deployed cleanly\n0 errors"
+
+    # 2. Trailing pretty-printed JSON with nested deploy.message, nulls/falses, and exit banners
+    json_log = tmp_path / "json_job.log"
+    json_log.write_text(
+        "--- [Detached Runner] Started at 2026-12-06T19:00:00Z ---\n"
+        "--- Command: python3 scripts/daily_theme.py ---\n"
+        "--- Target Channel: homelab | Timeout: 300s ---\n"
+        "Generating theme assets...\n"
+        "{\n"
+        '  "status": "ok",\n'
+        '  "style_label": "Solstice Paper",\n'
+        '  "target_date": "2026-12-06",\n'
+        '  "deploy": {\n'
+        '    "deployed": true,\n'
+        '    "message": "Published theme to Host 2",\n'
+        '    "error": null\n'
+        "  },\n"
+        '  "dry_run": false,\n'
+        '  "error": null\n'
+        "}\n"
+        "--- Exit Code: 0 ---\n"
+        "[Detached Runner] Task completed successfully in 12s.\n",
+        encoding="utf-8",
+    )
+    summary = forge_mod._extract_job_outcome_summary({"log_file": str(json_log)})
+    assert summary == "Solstice Paper · 2026-12-06\nPublished theme to Host 2"
+    assert "{" not in summary
+    assert "}" not in summary
+    assert "null" not in summary
+    assert "false" not in summary
+
+    # 3. Trailing JSON containing only null/false/empty falls back to prior clean lines
+    null_json_log = tmp_path / "null_json.log"
+    null_json_log.write_text(
+        "[2026-12-06 11:30:00] [INFO] Synced 14 playlists\n"
+        "2026-12-06T11:30:01Z INFO: All checks passed\n"
+        "{\n"
+        '  "error": null,\n'
+        '  "dry_run": false,\n'
+        '  "warnings": []\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    fallback_summary = forge_mod._extract_job_outcome_summary({"log_file": str(null_json_log)})
+    assert fallback_summary == "Synced 14 playlists\nAll checks passed"
+
+    # 4. Non-JSON log with bare braces / key: null fragments never leaks raw braces or nulls
+    noisy_log = tmp_path / "noisy.log"
+    noisy_log.write_text(
+        "[2026-12-06 11:30:00] [INFO] Verified backups intact\n"
+        "{\n"
+        '"stale_key": null,\n'
+        "error: null\n"
+        "}\n"
+        "]\n",
+        encoding="utf-8",
+    )
+    assert forge_mod._extract_job_outcome_summary({"log_file": str(noisy_log)}) == "Verified backups intact"
+
+    # 5. Large (>32KB) log still reads bounded tail and extracts trailing JSON
+    large_log = tmp_path / "large.log"
+    filler = ("2026-12-06 10:00:00 [INFO] " + ("x" * 100) + "\n") * 450
+    large_log.write_text(
+        filler + '{"status": "ok", "message": "Compacted 8 shards", "count": 8, "error": null}\n',
+        encoding="utf-8",
+    )
+    assert forge_mod._extract_job_outcome_summary({"log_file": str(large_log)}) == "Compacted 8 shards"
+
+
+def test_render_job_widget_v2_completed_clean_card_vs_failed_trace_and_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "forge_v2_polish.db"
+    forge_mod.init_forge_db(db_path)
+    tasks_dir = tmp_path / "tasks"
+    monkeypatch.setattr(forge_mod, "TASKS_DIR", tasks_dir)
+    now = 1_760_005_000.0
+
+    # Completed job with trailing JSON, homelab channel, and summary_url
+    comp_id = "dt-polished-done"
+    comp_dir = tasks_dir / comp_id
+    comp_dir.mkdir(parents=True, exist_ok=True)
+    comp_log = comp_dir / "run.log"
+    comp_log.write_text(
+        "--- [Detached Runner] Started ---\n"
+        "{\n"
+        '  "style_label": "Alpine Slate",\n'
+        '  "target_date": "2026-12-06",\n'
+        '  "deploy": {"message": "Synced dashboard theme"},\n'
+        '  "error": null\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    forge_mod._write_job_meta(
+        comp_id,
+        {
+            "task_id": comp_id,
+            "name": "Hearth Daily Theme",
+            "command": "python3 /workspace/tools/very_long_cli_command.py --flag alpha --flag beta",
+            "channel": "homelab",
+            "cwd": "/workspace",
+            "status": "completed",
+            "start_time": now - 176.0,
+            "end_time": now,
+            "duration_seconds": 176.0,
+            "log_file": str(comp_log),
+            "summary_url": " https://example.com/reports/daily-theme ",
+        },
+        db_path=db_path,
+    )
+    done_payload = forge_mod.render_job_widget_v2_payload(comp_id, db_path=db_path, now=now)
+    done_texts = [c["content"] for c in done_payload["components"][0]["components"] if c["type"] == 10]
+    assert done_texts[0] == (
+        "## Hearth Daily Theme\n"
+        "-# ✅ Completed · `Zero-Agent` · <#1544955535722545253> · [View Summary](<https://example.com/reports/daily-theme>)"
+    )
+    assert done_texts[1] == "Alpine Slate · 2026-12-06\nSynced dashboard theme"
+    assert done_texts[2] == f"-# Finished <t:{int(now)}:t> · Duration 2m 56s · Auto-clears in 1h"
+    assert not any("very_long_cli_command.py" in t for t in done_texts)
+    assert not any("**Recent Output:**" in t for t in done_texts)
+    assert not any("· *2m 56s*" in t for t in done_texts)
+
+    # Completed job with empty log falls back cleanly
+    empty_id = "dt-polished-empty"
+    forge_mod._write_job_meta(
+        empty_id,
+        {
+            "task_id": empty_id,
+            "name": "Silent Job",
+            "command": "true",
+            "channel": "zero-ops",
+            "cwd": "/workspace",
+            "status": "completed",
+            "start_time": now - 5.0,
+            "end_time": now,
+            "duration_seconds": 5.0,
+        },
+        db_path=db_path,
+    )
+    empty_payload = forge_mod.render_job_widget_v2_payload(empty_id, db_path=db_path, now=now)
+    empty_texts = [c["content"] for c in empty_payload["components"][0]["components"] if c["type"] == 10]
+    assert empty_texts[1] == "Finished cleanly."
+
+    # Failed job preserves raw command and Recent Output trace, without duplicate inline duration
+    fail_id = "dt-polished-fail"
+    fail_dir = tasks_dir / fail_id
+    fail_dir.mkdir(parents=True, exist_ok=True)
+    fail_log = fail_dir / "run.log"
+    fail_log.write_text("Traceback (most recent call last):\nRuntimeError: boom\n", encoding="utf-8")
+    forge_mod._write_job_meta(
+        fail_id,
+        {
+            "task_id": fail_id,
+            "name": "Broken Job",
+            "command": "python3 tools/broken.py --strict",
+            "channel": "homelab",
+            "cwd": "/workspace",
+            "status": "failed",
+            "start_time": now - 42.0,
+            "end_time": now,
+            "duration_seconds": 42.0,
+            "log_file": str(fail_log),
+        },
+        db_path=db_path,
+    )
+    fail_payload = forge_mod.render_job_widget_v2_payload(fail_id, db_path=db_path, now=now)
+    fail_texts = [c["content"] for c in fail_payload["components"][0]["components"] if c["type"] == 10]
+    assert fail_texts[0] == "## Broken Job\n-# Failed · `Zero-Agent` · <#1544955535722545253>"
+    assert fail_texts[1] == "❌ **`python3 tools/broken.py --strict`**"
+    assert "· *42s*" not in fail_texts[1]
+    assert "**Recent Output:**\n```text\nTraceback (most recent call last):\nRuntimeError: boom\n```" == fail_texts[2]
+    assert fail_texts[3] == f"-# Finished <t:{int(now)}:t> · Duration 42s · Auto-clears in 1h"

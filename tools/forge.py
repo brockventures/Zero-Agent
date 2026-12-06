@@ -4866,7 +4866,14 @@ def update_chunk_and_build_tokens(
 
 def _format_channel_mention(channel_val: Any) -> str:
     """Format origin Discord channel as a clickable mention or readable label."""
-    raw = str(channel_val).strip().lstrip("#")
+    s = str(channel_val or "").strip()
+    if s.startswith("<#") and s.endswith(">"):
+        inner = s[2:-1].strip()
+        if inner.isdigit():
+            return f"<#{inner}>"
+    raw = s.lstrip("#").strip().lower()
+    if not raw:
+        return f"<#{ZERO_CHAT_CHANNEL_ID}>"
     if raw.isdigit():
         return f"<#{raw}>"
     if raw == "baseball":
@@ -4875,7 +4882,17 @@ def _format_channel_mention(channel_val: Any) -> str:
         return f"<#{ZERO_CHAT_CHANNEL_ID}>"
     if raw == "zero-ops":
         return f"<#{ZERO_OPS_CHANNEL_ID}>"
-    return f"#{raw}" if raw else f"<#{ZERO_CHAT_CHANNEL_ID}>"
+    try:
+        from tools.outbox import KNOWN_CHANNELS
+    except Exception:
+        try:
+            from outbox import KNOWN_CHANNELS
+        except Exception:
+            KNOWN_CHANNELS = {}
+    ch_id = KNOWN_CHANNELS.get(raw)
+    if ch_id is not None:
+        return f"<#{ch_id}>"
+    return f"#{s.lstrip('#').strip()}"
 
 
 def _extract_concise_error_line(raw_error: str) -> str:
@@ -5481,26 +5498,7 @@ def render_job_widget_embed(task_id: str, db_path: Path | str = FORGE_DB_PATH) -
     cmd_line = f"**Command:** `{cmd_snippet}`" if cmd_snippet else ""
 
     # Tail up to 4 non-banner lines from log_file, bounding per-line & total output length
-    tail_lines = []
-    log_file = meta.get("log_file")
-    if log_file:
-        lp = Path(log_file)
-        if lp.exists():
-            try:
-                with open(lp, "r", encoding="utf-8", errors="replace") as lf:
-                    for line in lf:
-                        s = line.rstrip()
-                        if (
-                            s
-                            and not s.startswith("--- [Detached Runner]")
-                            and not s.startswith("[Detached Runner]")
-                            and not s.startswith("--- Command:")
-                            and not s.startswith("--- Target Channel:")
-                        ):
-                            tail_lines.append(s[:100] + ("..." if len(s) > 100 else ""))
-            except Exception:
-                pass
-    tail_lines = tail_lines[-4:]
+    tail_lines = _extract_job_log_tail(meta.get("log_file"))
 
     desc_parts = [header_line]
     if cmd_line:
@@ -5527,6 +5525,30 @@ def render_job_widget_embed(task_id: str, db_path: Path | str = FORGE_DB_PATH) -
     }
 
 
+_LOG_TS_PREFIX_RE = re.compile(
+    r"^(?:\[\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]\s*"
+    r"|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s*(?:[-|]\s*)?"
+    r"|\[\d{2}:\d{2}:\d{2}\]\s*)"
+)
+_LOG_LEVEL_PREFIX_RE = re.compile(r"^(?:\[INFO\]|INFO\s*[:\-])\s*", re.IGNORECASE)
+_BARE_BRACE_RE = re.compile(r'^[\[\]{},;:"\'\s]+$')
+_JSON_NULL_FRAG_RE = re.compile(r'^"[^"]+"\s*:\s*(?:null|false|\[\]|\{\}|""),?$', re.IGNORECASE)
+_KEY_NULL_FRAG_RE = re.compile(r"^[A-Za-z0-9_.\-]+\s*:\s*(?:null|None)\s*,?$", re.IGNORECASE)
+
+
+def _is_runner_banner_line(line: str) -> bool:
+    """Return True if `line` is empty or a Detached Runner header/footer banner."""
+    s = line.strip()
+    return (
+        not s
+        or s.startswith("--- [Detached Runner]")
+        or s.startswith("[Detached Runner]")
+        or s.startswith("--- Command:")
+        or s.startswith("--- Target Channel:")
+        or s.startswith("--- Exit Code:")
+    )
+
+
 def _extract_job_log_tail(log_file: Optional[str]) -> list[str]:
     """Tail up to 4 non-banner lines from a detached job log file."""
     tail_lines: list[str] = []
@@ -5536,18 +5558,230 @@ def _extract_job_log_tail(log_file: Optional[str]) -> list[str]:
             try:
                 with open(lp, "r", encoding="utf-8", errors="replace") as lf:
                     for line in lf:
-                        s = line.rstrip()
-                        if (
-                            s
-                            and not s.startswith("--- [Detached Runner]")
-                            and not s.startswith("[Detached Runner]")
-                            and not s.startswith("--- Command:")
-                            and not s.startswith("--- Target Channel:")
-                        ):
+                        if not _is_runner_banner_line(line):
+                            s = line.rstrip()
                             tail_lines.append(s[:100] + ("..." if len(s) > 100 else ""))
             except Exception:
                 pass
     return tail_lines[-4:]
+
+
+def _format_json_outcome_from_dict(data: dict[str, Any]) -> str:
+    """Synthesize a concise 1-2 line summary from a trailing JSON object, skipping null/false/empty fields."""
+    if not isinstance(data, dict) or not data:
+        return ""
+
+    def _is_meaningful(val: Any) -> bool:
+        if val is None or val is False:
+            return False
+        if isinstance(val, str):
+            return bool(val.strip())
+        if isinstance(val, (list, dict)):
+            return len(val) > 0
+        return True
+
+    def _get_nested(d: dict[str, Any], *keys: str) -> Any:
+        cur: Any = d
+        for k in keys:
+            if not isinstance(cur, dict):
+                return None
+            cur = cur.get(k)
+        return cur
+
+    theme_val = next(
+        (
+            str(v).strip()
+            for v in (
+                data.get("theme_title"),
+                data.get("style_label"),
+                data.get("theme"),
+                data.get("title"),
+            )
+            if isinstance(v, str) and v.strip()
+        ),
+        "",
+    )
+    date_val = next(
+        (
+            str(v).strip()
+            for v in (
+                data.get("target_date"),
+                data.get("date"),
+            )
+            if isinstance(v, str) and v.strip()
+        ),
+        "",
+    )
+
+    msg_val = ""
+    for candidate in (
+        data.get("summary"),
+        data.get("result_summary"),
+        _get_nested(data, "deploy", "message"),
+        _get_nested(data, "result", "message"),
+        data.get("message"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            msg_val = " ".join(candidate.strip().split())
+            break
+
+    status_val = data.get("status")
+    status_str = str(status_val).strip() if isinstance(status_val, str) and status_val.strip() else ""
+
+    metric_parts: list[str] = []
+    deployed_val = data.get("deployed")
+    if deployed_val is None:
+        deployed_val = _get_nested(data, "deploy", "deployed")
+    if deployed_val is True:
+        metric_parts.append("deployed")
+
+    seen_metric_keys: set[str] = set()
+    for mk in ("count", "updated", "synced", "created", "passed", "processed", "total"):
+        mv = data.get(mk)
+        if mv is None:
+            mv = _get_nested(data, "deploy", mk)
+        if _is_meaningful(mv) and not isinstance(mv, (dict, list, bool)):
+            if not (msg_val and str(mv) in msg_val):
+                metric_parts.append(f"{mk}: {mv}")
+                seen_metric_keys.add(mk)
+    for k, v in data.items():
+        if (
+            k not in seen_metric_keys
+            and (k.endswith("_count") or k == "files_changed")
+            and isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and v > 0
+        ):
+            if not (msg_val and str(v) in msg_val):
+                metric_parts.append(f"{k}: {v}")
+                seen_metric_keys.add(k)
+
+    lines: list[str] = []
+    if theme_val:
+        header_parts = [p for p in (theme_val, date_val) if p]
+        lines.append(" · ".join(header_parts))
+    elif date_val and msg_val:
+        msg_val = f"{msg_val} · {date_val}"
+    elif date_val:
+        lines.append(date_val)
+
+    if msg_val and msg_val not in lines:
+        lines.append(msg_val)
+
+    tail_parts: list[str] = []
+    if status_str and (not lines and not metric_parts):
+        tail_parts.append(f"status: {status_str}")
+    elif status_str and status_str.lower() not in ("ok", "success", "completed"):
+        tail_parts.append(status_str)
+    tail_parts.extend(metric_parts)
+    if msg_val and any(w in msg_val.lower() for w in ("deploy", "publish")):
+        tail_parts = [p for p in tail_parts if p != "deployed"]
+
+    if tail_parts:
+        tail_line = " · ".join(tail_parts)
+        if len(lines) < 2:
+            lines.append(tail_line)
+        else:
+            lines[1] = f"{lines[1]} ({tail_line})"
+
+    if not lines:
+        scalar_parts: list[str] = []
+        for k, v in data.items():
+            if not _is_meaningful(v):
+                continue
+            if isinstance(v, dict):
+                for sub_k, sub_v in v.items():
+                    if _is_meaningful(sub_v) and not isinstance(sub_v, (dict, list)):
+                        scalar_parts.append(f"{k}.{sub_k}: {sub_v}")
+                        if len(scalar_parts) >= 3:
+                            break
+            elif not isinstance(v, list):
+                scalar_parts.append(f"{k}: {v}")
+            if len(scalar_parts) >= 3:
+                break
+        if scalar_parts:
+            lines.append(" · ".join(scalar_parts))
+
+    if not lines:
+        return ""
+    result = "\n".join(lines[:2])
+    return result[:257].rstrip() + "..." if len(result) > 260 else result
+
+
+def _extract_job_outcome_summary(meta: dict) -> str:
+    """Extract a clean 1-2 line outcome summary for a completed detached job."""
+    for key in ("summary", "result_summary"):
+        val = meta.get(key)
+        if isinstance(val, str) and val.strip():
+            lines = [" ".join(ln.split()) for ln in val.strip().splitlines() if ln.strip()]
+            text = "\n".join(lines)
+            return text[:257].rstrip() + "..." if len(text) > 260 else text
+
+    log_file = meta.get("log_file")
+    if not log_file:
+        return ""
+    lp = Path(log_file)
+    if not lp.exists() or not lp.is_file():
+        return ""
+
+    max_bytes = 32768
+    try:
+        with open(lp, "rb") as lf:
+            lf.seek(0, os.SEEK_END)
+            size = lf.tell()
+            if size > max_bytes:
+                lf.seek(-max_bytes, os.SEEK_END)
+                raw_bytes = lf.read()
+                nl_idx = raw_bytes.find(b"\n")
+                if nl_idx != -1:
+                    raw_bytes = raw_bytes[nl_idx + 1 :]
+            else:
+                lf.seek(0)
+                raw_bytes = lf.read()
+    except Exception:
+        return ""
+
+    text = raw_bytes.decode("utf-8", errors="replace")
+    content_lines = [ln.rstrip() for ln in text.splitlines() if not _is_runner_banner_line(ln)]
+    if not content_lines:
+        return ""
+
+    joined = "\n".join(content_lines)
+    fallback_text = joined
+
+    if joined.rstrip().endswith("}"):
+        brace_positions = [i for i, ch in enumerate(joined) if ch == "{"]
+        for pos in reversed(brace_positions[-150:]):
+            try:
+                parsed = json.loads(joined[pos:])
+            except Exception:
+                continue
+            if isinstance(parsed, dict):
+                synthesized = _format_json_outcome_from_dict(parsed)
+                if synthesized:
+                    return synthesized
+                fallback_text = joined[:pos]
+                break
+
+    meaningful: list[str] = []
+    for ln in fallback_text.splitlines():
+        if _is_runner_banner_line(ln):
+            continue
+        s = ln.strip()
+        if _BARE_BRACE_RE.fullmatch(s) or _JSON_NULL_FRAG_RE.match(s) or _KEY_NULL_FRAG_RE.match(s):
+            continue
+        cleaned = s
+        for _ in range(2):
+            cleaned = _LOG_TS_PREFIX_RE.sub("", cleaned).strip()
+            cleaned = _LOG_LEVEL_PREFIX_RE.sub("", cleaned).strip()
+        if not cleaned or _BARE_BRACE_RE.fullmatch(cleaned) or _KEY_NULL_FRAG_RE.match(cleaned):
+            continue
+        meaningful.append(cleaned)
+
+    if not meaningful:
+        return ""
+    out = "\n".join(meaningful[-2:])
+    return out[:257].rstrip() + "..." if len(out) > 260 else out
 
 
 def render_job_widget_v2_payload(
@@ -5609,10 +5843,16 @@ def render_job_widget_v2_payload(
     else:
         dur_str = "0s"
 
-    tail_lines = _extract_job_log_tail(meta.get("log_file"))
-    recent_out = "\n".join(tail_lines)
-    if len(recent_out) > 280:
-        recent_out = recent_out[:277] + "..."
+    summary_url = _v2_normalize_http_url(meta.get("summary_url")) or _v2_normalize_http_url(meta.get("result_url"))
+    if status == "completed":
+        outcome_summary = _extract_job_outcome_summary(meta) or "Finished cleanly."
+        recent_out = ""
+    else:
+        outcome_summary = ""
+        tail_lines = _extract_job_log_tail(meta.get("log_file"))
+        recent_out = "\n".join(tail_lines)
+        if len(recent_out) > 280:
+            recent_out = recent_out[:277] + "..."
 
     is_terminal = status in TERMINAL_JOB_STATUSES
     if is_terminal:
@@ -5631,24 +5871,41 @@ def render_job_widget_v2_payload(
 
     command = str(meta.get("command") or "").strip()
 
-    def _assemble_payload(title_max: int, cmd_max: int) -> dict:
+    def _assemble_payload(title_max: int, cmd_max: int, summary_max: int) -> dict:
         safe_title = _v2_truncate_text(meta.get("name") or "Background Task", title_max)
-        header_text = f"## {safe_title}\n-# {state_label} · `{repo_name}` · {origin_ref}"
 
+        if status == "completed":
+            subtitle = f"-# ✅ {state_label} · `{repo_name}` · {origin_ref}"
+            if summary_url:
+                subtitle += f" · [View Summary](<{summary_url}>)"
+            header_text = f"## {safe_title}\n{subtitle}"
+
+            summary_body = outcome_summary
+            if len(summary_body) > summary_max:
+                summary_body = summary_body[: max(1, summary_max - 3)].rstrip() + "..."
+
+            children: list[dict] = [
+                _v2_header_component(header_text, avatar_url),
+                _v2_separator(),
+                _v2_text(summary_body),
+                _v2_separator(),
+                _v2_text(footer_text),
+            ]
+            return _wrap_v2_container(children, accent_color)
+
+        header_text = f"## {safe_title}\n-# {state_label} · `{repo_name}` · {origin_ref}"
         cmd_snippet = _v2_truncate_text(command, cmd_max) if command else ""
         step_label = f"`{cmd_snippet}`" if cmd_snippet else safe_title
 
         if status in ("starting", "running"):
             verb = "starting" if status == "starting" else "started"
             step_text = f"🔄 **{step_label}**\n-# {verb} <t:{start_epoch}:R>"
-        elif status == "completed":
-            step_text = f"✅ {step_label} · *{dur_str}*"
         elif status in ("failed", "timed_out", "unknown_exit"):
-            step_text = f"❌ **{step_label}** · *{dur_str}*"
+            step_text = f"❌ **{step_label}**"
         else:
             step_text = f"🛑 **{step_label}**"
 
-        children: list[dict] = [
+        children = [
             _v2_header_component(header_text, avatar_url),
             _v2_separator(),
             _v2_text(step_text),
@@ -5664,11 +5921,11 @@ def render_job_widget_v2_payload(
         children.append(_v2_text(footer_text))
         return _wrap_v2_container(children, accent_color)
 
-    for title_max, cmd_max in ((120, 180), (90, 120), (60, 70)):
-        payload = _assemble_payload(title_max, cmd_max)
+    for title_max, cmd_max, summary_max in ((120, 180, 260), (90, 120, 200), (60, 70, 140)):
+        payload = _assemble_payload(title_max, cmd_max, summary_max)
         if _total_v2_text_chars(payload["components"]) <= FORGE_V2_MAX_CONTENT_CHARS:
             return payload
-    return _assemble_payload(40, 40)
+    return _assemble_payload(40, 40, 100)
 
 
 def post_or_update_job_widget(
