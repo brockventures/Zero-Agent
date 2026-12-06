@@ -1383,7 +1383,8 @@ def init_forge_db(db_path: Path | str = FORGE_DB_PATH) -> None:
                 created_at REAL NOT NULL,
                 executing_started_at REAL,
                 resolved_at REAL,
-                receipt_text TEXT NOT NULL DEFAULT ''
+                receipt_text TEXT NOT NULL DEFAULT '',
+                wake_prompt TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS forge_jobs (
@@ -1429,6 +1430,7 @@ def init_forge_db(db_path: Path | str = FORGE_DB_PATH) -> None:
         _ensure_column(conn, "forge_chunks", "tokens_json", "TEXT NOT NULL DEFAULT '{}'")
         _ensure_column(conn, "forge_chunks", "total_tokens", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "forge_decisions", "executing_started_at", "REAL")
+        _ensure_column(conn, "forge_decisions", "wake_prompt", "TEXT NOT NULL DEFAULT ''")
 
 
 # Initialize schema on import (tolerating broken symlinks or read-only mounts)
@@ -13664,6 +13666,8 @@ def _ensure_decision_action_clarity(
         else:
             proposal_ref = str(p.get("proposal_id") or cal_action or "calendar").strip()
             action_text = f"Execute BRIEF proposal `{proposal_ref}` via BRIEF Approval Gate"
+    elif handler == "wake":
+        action_text = str(p.get("action") or "").strip() or "Trigger follow-up agent continuation"
     elif handler in ("noop", "approval"):
         action_text = str(p.get("action") or p.get("receipt") or p.get("note") or "Approve requested action")
     elif p.get("action"):
@@ -13748,6 +13752,7 @@ def stage_decision(
     db_path: Path | str = FORGE_DB_PATH,
     post_to_discord: bool = False,
     token: Optional[str] = None,
+    wake_prompt: Optional[str] = None,
 ) -> dict:
     """Stage a deterministic Decision Card in SQLite (and optionally post directly to Discord)."""
     if not isinstance(title, str) or not title.strip():
@@ -13762,6 +13767,13 @@ def stage_decision(
         raise ValueError(
             "No-op Decision Cards ('noop', 'approval') are prohibited: every Decision Card must wire a real executable handler."
         )
+    if wake_prompt is not None and not isinstance(wake_prompt, str):
+        raise ValueError("Decision Card 'wake_prompt' must be a string.")
+    clean_wake = wake_prompt.strip() if wake_prompt is not None else ""
+    if len(clean_wake) > 4000:
+        raise ValueError("Decision Card 'wake_prompt' must be at most 4000 characters.")
+    if handler_norm == "wake" and not clean_wake:
+        raise ValueError("Decision Card with handler_type='wake' requires a non-empty 'wake_prompt'.")
     if not isinstance(payload, dict):
         raise ValueError("Decision Card 'payload' must be a dictionary.")
 
@@ -13789,8 +13801,8 @@ def stage_decision(
             """
             INSERT INTO forge_decisions (
                 id, category, title, summary, handler_type, payload_json,
-                channel_id, is_private, status, expires_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                wake_prompt, channel_id, is_private, status, expires_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
             """,
             (
                 decision_id,
@@ -13799,6 +13811,7 @@ def stage_decision(
                 summary.strip(),
                 handler_type.strip(),
                 json.dumps(payload),
+                clean_wake,
                 int(channel_id),
                 priv_flag,
                 now + float(ttl_seconds),
@@ -13841,6 +13854,7 @@ def stage_decision_card(
     is_private: Optional[bool] = None,
     db_path: Path | str = FORGE_DB_PATH,
     post_to_discord: bool = False,
+    wake_prompt: Optional[str] = None,
 ) -> dict:
     """Alias for `stage_decision`: stages a deterministic Decision Card without clipping multi-item summaries."""
     token = None
@@ -13861,6 +13875,7 @@ def stage_decision_card(
         db_path=db_path,
         post_to_discord=post_to_discord,
         token=token,
+        wake_prompt=wake_prompt,
     )
 
 
@@ -14455,6 +14470,10 @@ def execute_approval_card(
                     or f"BRIEF gate execution failed ({gate_res.get('status', 'error')})"
                 )
 
+        elif (handler or "").strip().lower() == "wake":
+            ok = True
+            receipt = "Wake prompt queued"
+
         elif (handler or "").strip().lower() in ("noop", "approval"):
             ok = False
             receipt = f"Unsupported no-op handler_type: {handler} (Decision Cards must execute a real action)"
@@ -14522,6 +14541,16 @@ def execute_approval_card(
         res_dict["target_agent"] = reload_target_agent or _resolve_reload_decision_agent(updated_row or row)
     if not ok:
         res_dict["error"] = receipt
+    if isinstance(row, dict):
+        raw_wake = row.get("wake_prompt", "")
+    else:
+        raw_wake = row["wake_prompt"] if "wake_prompt" in row.keys() else ""
+    row_wake_prompt = str(raw_wake or "").strip()
+    if row_wake_prompt:
+        if ok:
+            res_dict["wake_prompt"] = row_wake_prompt
+        else:
+            res_dict["wake_prompt_suppressed"] = True
     return res_dict
 
 
@@ -15698,6 +15727,7 @@ def main():
     p_dec.add_argument("--payload", required=True, help="JSON string payload")
     p_dec.add_argument("--channel-id", type=int, default=ZERO_CHAT_CHANNEL_ID)
     p_dec.add_argument("--ttl", type=float, default=DEFAULT_DECISION_TTL_SECONDS)
+    p_dec.add_argument("--wake-prompt", default=None, help="Optional bounded wake prompt to trigger on approval success")
     p_dec.add_argument("--post", action="store_true", help="Post immediately via Discord REST API")
 
     sub.add_parser("reconcile", help="Run boot reconciliation and worktree cleanup")
@@ -15784,6 +15814,7 @@ def main():
                 channel_id=args.channel_id,
                 ttl_seconds=args.ttl,
                 post_to_discord=args.post,
+                wake_prompt=args.wake_prompt,
             )
             if _should_clear_offload_for_result(res):
                 clear_offload_dispatched()
