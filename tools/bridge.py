@@ -65,7 +65,9 @@ from tools.bridge_state import (  # noqa: F401
     is_crab_cavern_silenced,
     is_home_channel,
     is_vulcan_agent,
+    is_ivy_agent,
     get_active_agent_role,
+    get_home_session_key,
     get_role_sidecar_jobs,
     parse_silence_until,
     sync_credentials,
@@ -130,6 +132,16 @@ queue_worker_task = None
 ext_queue_worker_task = None
 pulse_bridge_task = None
 scheduler = None
+
+
+def _get_default_agent_display_name() -> str:
+    """Resolve the default display name ('Zero', 'Vulcan', or 'Ivy') for the active role."""
+    role = get_active_agent_role()
+    if role == "vulcan":
+        return "Vulcan"
+    if role == "ivy":
+        return "Ivy"
+    return "Zero"
 
 
 def _get_active_model():
@@ -306,7 +318,7 @@ async def _send_ephemeral_denial(interaction: discord.Interaction, message: str)
         print(f"[Bridge] Warning sending ephemeral auth denial: {e}")
 
 
-@bot.tree.command(name="new", description="Start a new threaded conversation with Zero")
+@bot.tree.command(name="new", description=f"Start a new threaded conversation with {_get_default_agent_display_name()}")
 @app_commands.describe(prompt="Initial prompt or task for the new thread (optional)")
 async def slash_new(interaction: discord.Interaction, prompt: str = ""):
     """Spawn a new thread and begin a fresh conversation session."""
@@ -384,7 +396,7 @@ async def slash_reset(interaction: discord.Interaction):
     is_home = _is_interaction_in_home_channel(interaction)
     mode = "home" if is_home else "external"
     clear_channel_session_id(ch_id, mode)
-    sess_key = "home" if (ch_id == TARGET_CHANNEL_ID) else str(ch_id)
+    sess_key = get_home_session_key() if (ch_id == TARGET_CHANNEL_ID) else str(ch_id)
     reset_session_keys.discard(sess_key)
     try:
         bd = sys.modules.get("tools.bridge_daemons")
@@ -546,7 +558,7 @@ async def slash_quota_autocomplete(interaction: discord.Interaction, current: st
 
 @bot.tree.command(
     name="reload",
-    description=f"Reload {'Vulcan' if is_vulcan_agent() else 'Zero'} bridge in-place or restart the Docker container",
+    description=f"Reload {_get_default_agent_display_name()} bridge in-place or restart the Docker container",
 )
 @app_commands.describe(mode="in-place (fast execv reload) or container (full Docker restart)")
 async def slash_reload(interaction: discord.Interaction, mode: str = "in-place"):
@@ -556,7 +568,7 @@ async def slash_reload(interaction: discord.Interaction, mode: str = "in-place")
         return
     await interaction.response.defer()
     initiator_name = interaction.user.display_name or interaction.user.name
-    default_agent = "Vulcan" if is_vulcan_agent() else "Zero"
+    default_agent = _get_default_agent_display_name()
     agent_name = os.getenv("AGENT_NAME", default_agent).strip() or default_agent
     m = mode.lower().strip()
     if m in ("container", "docker"):

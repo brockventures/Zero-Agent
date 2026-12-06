@@ -19,6 +19,11 @@ import discord
 from tools.bridge_state import (
     TARGET_CHANNEL_ID,
     FORGE_CHANNEL_ID,
+    BASEBALL_CHANNEL_ID,
+    get_active_agent_role,
+    get_extra_agy_dirs,
+    get_primary_channel_id,
+    is_ivy_agent,
     is_vulcan_agent,
     get_runtime_rules,
     get_channel_session_id,
@@ -114,26 +119,75 @@ BANANA_STAND_CHANNEL_ID = 1534436119888793750
 LOUNGE_CHANNEL_ID = 1534452820995080192
 ZERO_OPS_CHANNEL_ID = 1544953279664889888
 
-DEDICATED_CHANNEL_CONFIGS = {
-    TARGET_CHANNEL_ID: {
-        "name": "forge" if is_vulcan_agent() else "zero-chat",
-        "mode": "home",
-        "sess_key": str(FORGE_CHANNEL_ID) if is_vulcan_agent() else "home",
-        "always_warm": True,
-    },
-    ZERO_OPS_CHANNEL_ID: {
-        "name": "zero-ops",
-        "mode": "home",
-        "sess_key": str(ZERO_OPS_CHANNEL_ID),
-        "always_warm": not is_vulcan_agent(),
-    },
-    LOUNGE_CHANNEL_ID: {
-        "name": "lounge",
-        "mode": "external",
-        "sess_key": str(LOUNGE_CHANNEL_ID),
-        "always_warm": not is_vulcan_agent(),
-    },
-}
+
+def _resolve_print_timeout() -> str:
+    """Resolve AGY print timeout dynamically from env, falling back to module default."""
+    raw = os.getenv("AGY_PRINT_TIMEOUT")
+    if raw is not None and raw.strip():
+        return raw.strip()
+    return PRINT_TIMEOUT
+
+
+def _build_agy_worker_cmd(conv_id: str | None = None, active_model: str | None = None) -> list[str]:
+    """Build persistent agy CLI argument list with role extra --add-dir mounts and dynamic timeout."""
+    cmd = [
+        "agy",
+        "--add-dir=/workspace",
+    ]
+    seen_dirs = {"/workspace"}
+    for extra_dir in get_extra_agy_dirs():
+        if extra_dir not in seen_dirs:
+            seen_dirs.add(extra_dir)
+            cmd.append(f"--add-dir={extra_dir}")
+    cmd.extend([
+        "--input-format=stream-json",
+        "--output-format=stream-json",
+        "--dangerously-skip-permissions",
+        f"--print-timeout={_resolve_print_timeout()}",
+        "--print=",
+    ])
+    if conv_id:
+        cmd.append(f"--conversation={conv_id}")
+    if active_model:
+        cmd.append(f"--model={active_model}")
+    return cmd
+
+
+def build_dedicated_channel_configs(target_channel_id: int | None = None) -> dict[int, dict[str, Any]]:
+    """Build role-scoped dedicated persistent channel configurations for Zero, Vulcan, or Ivy."""
+    role = get_active_agent_role()
+    primary_cid = get_primary_channel_id() if target_channel_id is None else int(target_channel_id)
+
+    is_zero_role = role == "zero"
+    primary_name = "forge" if role == "vulcan" else ("baseball" if role == "ivy" else "zero-chat")
+    primary_sess_key = (
+        str(FORGE_CHANNEL_ID)
+        if role == "vulcan"
+        else (str(BASEBALL_CHANNEL_ID) if role == "ivy" else "home")
+    )
+    return {
+        primary_cid: {
+            "name": primary_name,
+            "mode": "home",
+            "sess_key": primary_sess_key,
+            "always_warm": True,
+        },
+        ZERO_OPS_CHANNEL_ID: {
+            "name": "zero-ops",
+            "mode": "home",
+            "sess_key": str(ZERO_OPS_CHANNEL_ID),
+            "always_warm": is_zero_role,
+        },
+        LOUNGE_CHANNEL_ID: {
+            "name": "lounge",
+            "mode": "external",
+            "sess_key": str(LOUNGE_CHANNEL_ID),
+            "always_warm": is_zero_role,
+        },
+    }
+
+
+DEDICATED_CHANNEL_CONFIGS = build_dedicated_channel_configs()
 
 
 def is_dedicated_channel(channel_id: int | str) -> bool:
@@ -276,22 +330,9 @@ class PersistentChannelWorker:
                     self.conv_id = get_channel_session_id(self.channel_id, self.mode)
                 attempted_conv_id = self.conv_id
 
-                cmd = [
-                    "agy",
-                    "--add-dir=/workspace",
-                    "--input-format=stream-json",
-                    "--output-format=stream-json",
-                    "--dangerously-skip-permissions",
-                    f"--print-timeout={PRINT_TIMEOUT}",
-                    "--print=",
-                ]
-                if self.conv_id:
-                    cmd.append(f"--conversation={self.conv_id}")
-
                 from tools.bridge_models import get_channel_model_override
                 active_model = getattr(self, "_forced_model", None) or get_channel_model_override(self.channel_id, self.name) or get_active_model()
-                if active_model:
-                    cmd.append(f"--model={active_model}")
+                cmd = _build_agy_worker_cmd(conv_id=self.conv_id, active_model=active_model)
 
                 print(f"[BridgeDaemon] Spawning persistent worker for #{self.name} (conv={self.conv_id or 'new'})...")
                 proc = await asyncio.create_subprocess_exec(
@@ -822,7 +863,7 @@ class PersistentChannelWorker:
             pid=self.proc.pid if self.proc else None,
             from_choice_button=effective_from_choice,
         )
-        if self.mode == "home" and self.channel_id == TARGET_CHANNEL_ID:
+        if self.mode == "home" and self.channel_id in (TARGET_CHANNEL_ID, get_primary_channel_id()):
             br.active_proc = self.proc
         elif self.mode != "home":
             br.ext_active_proc = self.proc

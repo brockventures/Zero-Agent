@@ -46,8 +46,13 @@ from tools.bridge_state import (
     SESSIONS_FILE,
     TARGET_CHANNEL_ID,
     FORGE_CHANNEL_ID,
+    BASEBALL_CHANNEL_ID,
     BRIEF_CHANNEL_ID,
     OWNER_USER_ID,
+    ZERO_USER_ID,
+    ZERO_ROLE_ID,
+    get_active_agent_role,
+    get_primary_channel_id,
     get_runtime_rules,
     update_beacon,
     sync_credentials,
@@ -55,6 +60,7 @@ from tools.bridge_state import (
     is_excluded_channel,
     is_reply_to_zero,
     is_vulcan_agent,
+    is_ivy_agent,
     is_vulcan_delegated,
     IVY_USER_ID,
 )
@@ -115,6 +121,7 @@ def is_fast_lane_channel(channel_id: int | str) -> bool:
     from tools.bridge_daemons import BANANA_STAND_CHANNEL_ID, is_dedicated_channel
     return (
         cid == TARGET_CHANNEL_ID
+        or cid == get_primary_channel_id()
         or cid == BANANA_STAND_CHANNEL_ID
         or cid in FAST_LANE_CHANNEL_IDS
         or is_dedicated_channel(channel_id)
@@ -287,13 +294,15 @@ async def apply_bot_presence(bot: discord.Client, custom_activity: str = None, s
             await bot.change_presence(activity=activity, status=st)
             return
 
-        from tools.bridge_state import is_vulcan_agent
+        from tools.bridge_state import get_active_agent_role
         from tools.set_status import get_status
         data = get_status()
-        default_act = "Vulcan is online and ready." if is_vulcan_agent() else "Zero is online and ready."
+        role = get_active_agent_role()
+        default_name = "Vulcan" if role == "vulcan" else ("Ivy" if role == "ivy" else "Zero")
+        default_act = f"{default_name} is online and ready."
         act_text = data.get("activity_text", default_act)[:128]
-        if is_vulcan_agent() and not data.get("is_custom") and act_text == "Zero is online and ready.":
-            act_text = "Vulcan is online and ready."
+        if role != "zero" and not data.get("is_custom") and act_text == "Zero is online and ready.":
+            act_text = default_act
         act_type = str(data.get("activity_type", "custom")).lower()
         st_str = str(data.get("status", "online")).lower()
 
@@ -332,16 +341,19 @@ def is_bridge_busy(home_queue=None, ext_queue=None, exclude_channel_id: int | No
     home_proc_busy = br.active_proc is not None and br.active_proc.returncode is None
     home_queue_busy = home_queue is not None and not home_queue.empty()
     ext_busy = (br.ext_active_proc is not None and br.ext_active_proc.returncode is None) or (ext_queue is not None and not ext_queue.empty())
+    role = get_active_agent_role()
+    primary_ch_label = "#forge" if role == "vulcan" else ("#baseball" if role == "ivy" else "#zero-chat")
+    primary_cid = get_primary_channel_id()
     busy = []
-    if (home_proc_busy and (exclude_channel_id is None or str(exclude_channel_id) != str(TARGET_CHANNEL_ID))) or home_queue_busy:
-        busy.append("#zero-chat")
+    if (home_proc_busy and (exclude_channel_id is None or str(exclude_channel_id) != str(primary_cid))) or home_queue_busy:
+        busy.append(primary_ch_label)
     if ext_busy:
         busy.append("Crab Cavern")
     for cid, t in list(channel_active_tasks.items()):
         if exclude_channel_id is not None and str(cid) == str(exclude_channel_id):
             continue
         if t and not t.done():
-            ch_name = "#zero-chat" if str(cid) == str(TARGET_CHANNEL_ID) else f"channel:{cid}"
+            ch_name = primary_ch_label if str(cid) == str(primary_cid) else f"channel:{cid}"
             if ch_name not in busy:
                 busy.append(ch_name)
     for tid, t in list(thread_active_tasks.items()):
@@ -355,14 +367,14 @@ def is_bridge_busy(home_queue=None, ext_queue=None, exclude_channel_id: int | No
         if exclude_channel_id is not None and str(cid) == str(exclude_channel_id):
             continue
         if proc is not None and getattr(proc, "returncode", None) is None:
-            ch_name = "#zero-chat" if str(cid) == str(TARGET_CHANNEL_ID) else f"channel:{cid}"
+            ch_name = primary_ch_label if str(cid) == str(primary_cid) else f"channel:{cid}"
             if ch_name not in busy:
                 busy.append(ch_name)
     for cid, q in list(channel_queues.items()):
         if exclude_channel_id is not None and str(cid) == str(exclude_channel_id) and q.empty():
             continue
         if not q.empty():
-            ch_name = "#zero-chat" if str(cid) == str(TARGET_CHANNEL_ID) else f"channel:{cid}"
+            ch_name = primary_ch_label if str(cid) == str(primary_cid) else f"channel:{cid}"
             if ch_name not in busy:
                 busy.append(ch_name)
     try:
@@ -521,7 +533,7 @@ async def run_channel_turn_worker(
 ):
     """Dedicated worker processing turns for a specific channel sequentially."""
     global active_turn_task, active_status_msg
-    is_home_root = (channel_id == TARGET_CHANNEL_ID)
+    is_home_root = channel_id in (TARGET_CHANNEL_ID, get_primary_channel_id())
     sem = get_concurrency_semaphore()
 
     try:
@@ -927,44 +939,45 @@ async def handle_on_ready(
     except Exception as me:
         print(f"[Bridge] Warning initializing MCP daemon: {me}")
 
-    # Ensure Inbound Email Listener Daemon is active
-    try:
-        from tools.zero_mail_listener import ensure_mail_listener_running, get_status as get_mail_status
-        await asyncio.to_thread(ensure_mail_listener_running)
-        mail_status = await asyncio.to_thread(get_mail_status)
-        print(f"[Antigravity] Inbound Email Listener active (PID: {mail_status.get('pid')}, target: {mail_status.get('target')}).")
-    except Exception as mle:
-        print(f"[Bridge] Warning initializing email listener: {mle}")
+    # Ensure Inbound Email Listener, Amazon Order Listener, Health Server, and Banana Watcher (non-Ivy)
+    if not is_ivy_agent():
+        try:
+            from tools.zero_mail_listener import ensure_mail_listener_running, get_status as get_mail_status
+            await asyncio.to_thread(ensure_mail_listener_running)
+            mail_status = await asyncio.to_thread(get_mail_status)
+            print(f"[Antigravity] Inbound Email Listener active (PID: {mail_status.get('pid')}, target: {mail_status.get('target')}).")
+        except Exception as mle:
+            print(f"[Bridge] Warning initializing email listener: {mle}")
 
-    # Ensure Amazon Order Listener Daemon is active
-    try:
-        from tools.amazon_order_listener import ensure_amazon_listener_running, get_status as get_amazon_status
-        await asyncio.to_thread(ensure_amazon_listener_running)
-        amazon_status = await asyncio.to_thread(get_amazon_status)
-        print(f"[Antigravity] Amazon Order Listener active (PID: {amazon_status.get('pid')}).")
-    except Exception as aoe:
-        print(f"[Bridge] Warning initializing Amazon order listener: {aoe}")
+        # Ensure Amazon Order Listener Daemon is active
+        try:
+            from tools.amazon_order_listener import ensure_amazon_listener_running, get_status as get_amazon_status
+            await asyncio.to_thread(ensure_amazon_listener_running)
+            amazon_status = await asyncio.to_thread(get_amazon_status)
+            print(f"[Antigravity] Amazon Order Listener active (PID: {amazon_status.get('pid')}).")
+        except Exception as aoe:
+            print(f"[Bridge] Warning initializing Amazon order listener: {aoe}")
 
-    # Ensure Zero Health Check HTTP Server is active (for zero.brock.ventures)
-    try:
-        from tools.zero_health_server import ensure_health_server_running, get_status as get_health_status
-        await asyncio.to_thread(ensure_health_server_running)
-        health_status = await asyncio.to_thread(get_health_status)
-        print(f"[Antigravity] Zero Health Server active (PID: {health_status.get('pid')}, port: {health_status.get('port')}).")
-    except Exception as hse:
-        print(f"[Bridge] Warning initializing health server: {hse}")
+        # Ensure Zero Health Check HTTP Server is active (for zero.brock.ventures)
+        try:
+            from tools.zero_health_server import ensure_health_server_running, get_status as get_health_status
+            await asyncio.to_thread(ensure_health_server_running)
+            health_status = await asyncio.to_thread(get_health_status)
+            print(f"[Antigravity] Zero Health Server active (PID: {health_status.get('pid')}, port: {health_status.get('port')}).")
+        except Exception as hse:
+            print(f"[Bridge] Warning initializing health server: {hse}")
 
-    # Ensure Banana Watcher Daemon is running in #the-banana-stand
-    try:
-        from tools.banana_watcher import ensure_banana_watcher_running, get_daemon_status as get_bw_status
-        await asyncio.to_thread(ensure_banana_watcher_running)
-        bw_status = await asyncio.to_thread(get_bw_status)
-        print(f"[Antigravity] Banana Watcher active (PID: {bw_status.get('pid')}).")
-    except Exception as bwe:
-        print(f"[Bridge] Warning initializing Banana Watcher: {bwe}")
+        # Ensure Banana Watcher Daemon is running in #the-banana-stand
+        try:
+            from tools.banana_watcher import ensure_banana_watcher_running, get_daemon_status as get_bw_status
+            await asyncio.to_thread(ensure_banana_watcher_running)
+            bw_status = await asyncio.to_thread(get_bw_status)
+            print(f"[Antigravity] Banana Watcher active (PID: {bw_status.get('pid')}).")
+        except Exception as bwe:
+            print(f"[Bridge] Warning initializing Banana Watcher: {bwe}")
 
-    # Ensure BRIEF Daemon is running (Zero only; never Vulcan)
-    if not is_vulcan_agent():
+    # Ensure BRIEF Daemon is running (Zero only; never Vulcan or Ivy)
+    if get_active_agent_role() == "zero":
         try:
             brief_config_path = Path("/workspace/memory/private/brief/config.toml")
             if brief_config_path.exists():
@@ -991,13 +1004,14 @@ async def handle_on_ready(
         except Exception as bde:
             print(f"[Bridge] Warning initializing BRIEF daemon: {bde}")
 
-    # Reconcile FORGE worktrees and interrupted chunks on boot
-    try:
-        from tools.forge import reconcile_forge_on_boot
-        forge_rec = await asyncio.to_thread(reconcile_forge_on_boot)
-        print(f"[Antigravity] FORGE boot reconciliation complete: {forge_rec}")
-    except Exception as fre:
-        print(f"[Bridge] Warning during FORGE boot reconciliation: {fre}")
+    # Reconcile FORGE worktrees and interrupted chunks on boot (Zero/Vulcan only)
+    if not is_ivy_agent():
+        try:
+            from tools.forge import reconcile_forge_on_boot
+            forge_rec = await asyncio.to_thread(reconcile_forge_on_boot)
+            print(f"[Antigravity] FORGE boot reconciliation complete: {forge_rec}")
+        except Exception as fre:
+            print(f"[Bridge] Warning during FORGE boot reconciliation: {fre}")
 
     # Ensure Dedicated Persistent Channel Daemons are warmed up (#zero-chat, #the-banana-stand, #lounge)
     try:
@@ -1043,6 +1057,9 @@ async def handle_on_ready(
     except Exception as pae:
         print(f"[Bridge] Warning scanning pending auth files: {pae}")
 
+    active_role = get_active_agent_role()
+    primary_ch_id = get_primary_channel_id()
+
     # On initial boot, load persisted turns; on gateway reconnect, preserve active in-memory queue
     if not has_notified_ready:
         for q_obj, default_mode in ((turn_queue, "home"), (ext_turn_queue, "external")):
@@ -1059,7 +1076,7 @@ async def handle_on_ready(
                                     if not item.get("reply_target"):
                                         raw_cid = item.get("channel_id")
                                         if raw_cid is None and default_mode == "home":
-                                            raw_cid = TARGET_CHANNEL_ID
+                                            raw_cid = primary_ch_id
                                         if raw_cid is None:
                                             print("[Bridge] Skipping persisted external turn — missing channel_id.")
                                             continue
@@ -1088,7 +1105,7 @@ async def handle_on_ready(
 
     if not has_notified_ready:
         has_notified_ready = True
-        ch = bot.get_channel(TARGET_CHANNEL_ID)
+        ch = bot.get_channel(primary_ch_id)
         
         # Check restart context
         restart_reason = "System startup / container boot"
@@ -1112,10 +1129,9 @@ async def handle_on_ready(
             except Exception:
                 pass
 
-        is_vulc = is_vulcan_agent()
-        default_agent_name = "Vulcan" if is_vulc else "Zero"
+        default_agent_name = "Vulcan" if active_role == "vulcan" else ("Ivy" if active_role == "ivy" else "Zero")
         agent_name = os.environ.get("AGENT_NAME", default_agent_name).strip() or default_agent_name
-        target_ch_name = "#forge" if is_vulc else "#zero-chat"
+        target_ch_name = "#forge" if active_role == "vulcan" else ("#baseball" if active_role == "ivy" else "#zero-chat")
 
         host_name = os.environ.get("NAS_HOST_2_NAME", "Host2")
         reason_tag = (
@@ -1152,7 +1168,7 @@ async def handle_on_ready(
                     "attachments": [],
                     "is_steer": False,
                     "mode": "home",
-                    "channel_id": TARGET_CHANNEL_ID,
+                    "channel_id": primary_ch_id,
                     "queued_at": time.perf_counter(),
                 })
                 print("[Bridge] Successfully queued agentic reboot briefing turn.")
@@ -1167,16 +1183,19 @@ async def handle_on_ready(
                 s_map = json.load(f)
             for ch_key in s_map:
                 if ch_key != "home" and str(ch_key).isdigit():
-                    channels_to_warm.add(int(ch_key))
+                    cid_val = int(ch_key)
+                    if active_role == "zero" or is_home_channel(cid_val):
+                        channels_to_warm.add(cid_val)
         except Exception as e:
             print(f"[Bridge] Error reading sessions for history warming: {e}")
 
-    # Ensure all configured home channels and root #zero-chat are warmed
-    rules = get_runtime_rules()
-    for hc_id in rules.get("home_channel_ids", []):
-        if str(hc_id).isdigit():
-            channels_to_warm.add(int(hc_id))
-    channels_to_warm.add(TARGET_CHANNEL_ID)
+    # Ensure all configured home channels (for Zero) and primary channel are warmed
+    if active_role == "zero":
+        rules = get_runtime_rules()
+        for hc_id in rules.get("home_channel_ids", []):
+            if str(hc_id).isdigit():
+                channels_to_warm.add(int(hc_id))
+    channels_to_warm.add(primary_ch_id)
 
     for ch_id in channels_to_warm:
         try:
@@ -1543,20 +1562,15 @@ BRIEF_MEMORY_DIR = Path("/workspace/memory/private/brief")
 BRIEF_SECRETS_PATH: Path | None = Path("/secrets/env.json")
 FORGE_DB_PATH = Path("/workspace/data/forge.db")
 _DEFAULT_BRIEF_CONFIG_PATH = BRIEF_CONFIG_PATH
-_IVY_BASEBALL_CHANNEL_ID = 1548196929308065893
+_IVY_BASEBALL_CHANNEL_ID = BASEBALL_CHANNEL_ID
 _UNSET = object()
 
 
 def _is_ivy_agent(bot: discord.Client | None = None) -> bool:
-    """Return True if executing inside the dedicated discord-ivy-agent container."""
-    if os.getenv("AGENT_ROLE", "").strip().lower() == "ivy":
+    """Backwards-compatible wrapper around bridge_state.is_ivy_agent()."""
+    if is_ivy_agent():
         return True
-    try:
-        if int(os.getenv("DISCORD_CHANNEL_ID", "0") or 0) == _IVY_BASEBALL_CHANNEL_ID:
-            return True
-    except (ValueError, TypeError):
-        pass
-    if TARGET_CHANNEL_ID == _IVY_BASEBALL_CHANNEL_ID:
+    if TARGET_CHANNEL_ID == BASEBALL_CHANNEL_ID:
         return True
     bot_user = getattr(bot, "user", None) if bot is not None else None
     return getattr(bot_user, "id", None) == IVY_USER_ID
@@ -1732,7 +1746,7 @@ async def _maybe_route_brief_channel_message(
     forge_db_path: Path | str | None = None,
 ) -> bool:
     """Route owner messages in `#brief` directly into BRIEF's SQLite inbox queue."""
-    if is_vulcan_agent() or _is_ivy_agent(bot):
+    if is_vulcan_agent() or is_ivy_agent() or (bot is not None and getattr(getattr(bot, "user", None), "id", None) == IVY_USER_ID):
         return False
 
     author = getattr(msg, "author", None)
@@ -1833,6 +1847,136 @@ async def _maybe_route_brief_channel_message(
     return bool(enqueued)
 
 
+def _evaluate_ivy_baseball_message(
+    *,
+    msg: discord.Message,
+    bot: discord.Client,
+    content: str,
+    is_owner_dm: bool = False,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Apply Ivy's #baseball cross-bot etiquette (Ryan auto-reply, Zero yield, Last Word loop breaker)."""
+    author_id = getattr(msg.author, "id", None)
+    is_ryan = author_id == OWNER_USER_ID
+    is_zero = author_id == ZERO_USER_ID
+    is_bot = bool(getattr(msg.author, "bot", False))
+
+    if is_bot and not is_zero:
+        return False, content, {}
+
+    stripped_for_ivy = re.sub(
+        r"```.*?```|`[^`]*`|\(\s*@ivy\s*\)",
+        "",
+        content,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    bot_id = str(bot.user.id) if getattr(bot, "user", None) else str(IVY_USER_ID)
+    is_ivy_snowflake_tagged = (
+        f"<@{bot_id}>" in stripped_for_ivy
+        or f"<@!{bot_id}>" in stripped_for_ivy
+        or f"<@{IVY_USER_ID}>" in stripped_for_ivy
+        or f"<@!{IVY_USER_ID}>" in stripped_for_ivy
+    )
+    is_ivy_explicitly_tagged = is_ivy_snowflake_tagged or bool(
+        re.search(r"@ivy\b", stripped_for_ivy, re.IGNORECASE)
+    )
+    is_ivy_mentioned = is_ivy_explicitly_tagged or bool(
+        re.search(
+            r"(?:^|[\s,;/])(?:hey\s+)?@?ivy(?:\b|[!?:,/])",
+            content,
+            re.IGNORECASE,
+        )
+    )
+
+    ref = getattr(msg, "reference", None)
+    ref_resolved = getattr(ref, "resolved", None) if ref is not None else None
+    ref_author = getattr(ref_resolved, "author", None) if ref_resolved is not None else None
+    ref_author_id = getattr(ref_author, "id", None) if ref_author is not None else None
+    if ref_resolved is not None and ref_author is not None:
+        references_zero = ref_author_id == ZERO_USER_ID
+    else:
+        references_zero = is_reply_to_zero(msg, bot=None)
+
+    mentions = msg.mentions if isinstance(getattr(msg, "mentions", None), (list, tuple, set)) else ()
+    role_mentions = msg.role_mentions if isinstance(getattr(msg, "role_mentions", None), (list, tuple, set)) else ()
+    role_ids = [getattr(r, "id", None) for r in role_mentions]
+    mentions_zero = (
+        any(getattr(m, "id", None) == ZERO_USER_ID for m in mentions)
+        or ZERO_ROLE_ID in role_ids
+        or f"<@{ZERO_USER_ID}>" in content
+        or f"<@!{ZERO_USER_ID}>" in content
+        or f"<@&{ZERO_ROLE_ID}>" in content
+        or bool(re.search(r"^\s*(?:hey\s+)?@?zero\b", content, re.IGNORECASE))
+    )
+
+    is_last_word = False
+    last_word_streak = 0
+
+    if not is_bot:
+        try:
+            from tools.last_word_protocol import unpause_bot
+            unpause_bot(msg.channel.id, ZERO_USER_ID)
+        except Exception as ue:
+            print(f"[Bridge] Warning unpausing Zero on human message: {ue}")
+
+        if (mentions_zero or references_zero) and not is_ivy_explicitly_tagged:
+            return False, content, {}
+
+        if not is_ryan and not is_ivy_mentioned and not is_owner_dm:
+            return False, content, {}
+    elif is_zero:
+        if content.startswith("🔘") or "**Selected:**" in content:
+            try:
+                from tools.last_word_protocol import unpause_bot
+                unpause_bot(msg.channel.id, ZERO_USER_ID)
+            except Exception:
+                pass
+            return False, content, {}
+
+        references_ryan = bool(ref_author_id == OWNER_USER_ID)
+        if references_ryan and not is_ivy_snowflake_tagged:
+            return False, content, {}
+        if not is_ivy_explicitly_tagged:
+            return False, content, {}
+
+        from tools.last_word_protocol import check_last_word_condition, is_bot_paused
+        paused, rem_sec, _ = is_bot_paused(msg.channel.id, ZERO_USER_ID, "Zero")
+        if paused:
+            print(
+                f"[Bridge] #baseball: Zero is currently paused ({rem_sec:.1f}s remaining). Dropping message."
+            )
+            return False, content, {}
+
+        try:
+            rules = get_runtime_rules()
+            lw_threshold = int(rules.get("ivy_last_word_threshold", 4))
+            is_last_word, last_word_streak = check_last_word_condition(
+                channel_id=msg.channel.id,
+                bot_id=IVY_USER_ID,
+                bot_name="Ivy",
+                threshold=lw_threshold,
+            )
+            if is_last_word:
+                print(
+                    f"[Bridge] 🛑 Last Word Protocol TRIGGERED with Zero in #baseball (streak={last_word_streak})."
+                )
+        except Exception as lwe:
+            print(f"[Bridge] Warning checking Last Word streak with Zero: {lwe}")
+
+    cleaned = re.sub(rf"<@!?{re.escape(bot_id)}>", "", content)
+    if str(IVY_USER_ID) != bot_id:
+        cleaned = re.sub(rf"<@!?{IVY_USER_ID}>", "", cleaned)
+    cleaned = cleaned.strip()
+    has_raw_attachments = bool(getattr(msg, "attachments", None))
+    if not cleaned and not has_raw_attachments:
+        cleaned = "Hello Ivy"
+
+    return True, cleaned, {
+        "is_zero": is_zero,
+        "is_last_word": is_last_word,
+        "last_word_streak": last_word_streak,
+    }
+
+
 async def handle_message(
     msg: discord.Message,
     bot: discord.Client,
@@ -1907,12 +2051,32 @@ async def handle_message(
     if isinstance(msg_type, discord.MessageType) and msg_type not in (discord.MessageType.default, discord.MessageType.reply):
         return
 
+    is_ivy = is_ivy_agent()
+    ivy_meta: dict[str, Any] = {}
+    if is_ivy:
+        is_owner_dm = (
+            isinstance(msg.channel, discord.DMChannel)
+            and getattr(msg.author, "id", None) == OWNER_USER_ID
+        )
+        if not is_home and not is_owner_dm:
+            return
+        should_process, cleaned_ivy_content, ivy_meta = _evaluate_ivy_baseball_message(
+            msg=msg,
+            bot=bot,
+            content=content,
+            is_owner_dm=is_owner_dm,
+        )
+        if not should_process:
+            return
+        content = cleaned_ivy_content
+        is_home = True
+
     # Dedicated Excluded Channel Quarantine (e.g. #baseball dedicated exclusively to Ivy):
     # Owned exclusively by Ivy. Zero responds ONLY if:
     # 1. Ryan Brock (Owner) explicitly tags Zero or replies directly to Zero.
     # 2. Ivy (Assistant GM) explicitly tags Zero's snowflake or replies directly to Zero.
     # Zero NEVER evaluates ambient chatter or vocatives (e.g. "zero-leakage").
-    if is_excluded_channel(msg.channel):
+    if not is_ivy and is_excluded_channel(msg.channel):
         author_id = getattr(msg.author, "id", None)
         if author_id not in (OWNER_USER_ID, IVY_USER_ID):
             return
@@ -1966,7 +2130,7 @@ async def handle_message(
             channel_last_bot_reply[msg.channel.id] = now
 
     ZERO_OPS_CHANNEL_ID = 1544953279664889888
-    if is_home:
+    if not is_ivy and is_home:
         author_id = getattr(msg.author, "id", None)
         if msg.channel.id == ZERO_OPS_CHANNEL_ID and author_id == OWNER_USER_ID:
             try:
@@ -2060,8 +2224,8 @@ async def handle_message(
     from tools.bridge_ambient import collect_message_and_reply_attachments
     saved_attachments = await collect_message_and_reply_attachments(msg)
 
-    # Explicit Thread Triggers in #zero-chat root
-    if is_home and not is_thread_channel and content:
+    # Explicit Thread Triggers in #zero-chat root (human users only)
+    if is_home and not is_thread_channel and not msg.author.bot and content:
         c_low = content.lower()
         if c_low.startswith("thread:") or c_low.startswith("parallel:") or c_low.startswith("/goal") or c_low.startswith("/plan"):
             clean_prompt = re.sub(r"^(thread:|parallel:)\s*", "", content, flags=re.IGNORECASE).strip()
@@ -2098,7 +2262,7 @@ async def handle_message(
         ) or
         (len(words) <= 2 and low_content.startswith(("check", "why", "investigate", "fix", "look", "what", "audit")))
     )
-    if is_lazy_home and not saved_attachments:
+    if is_lazy_home and not saved_attachments and not msg.author.bot:
         recent_ctx = ""
         try:
             from tools.channel_history import format_channel_context
@@ -2153,6 +2317,34 @@ async def handle_message(
             f"{prompt_content}"
         )
 
+    if is_ivy and ivy_meta.get("is_zero"):
+        if ivy_meta.get("is_last_word"):
+            from tools.last_word_protocol import build_last_word_prompt_injection
+            pause_mins = int(rules.get("ivy_last_word_pause_minutes", 5))
+            prompt_content += build_last_word_prompt_injection(
+                bot_name="Zero",
+                streak=int(ivy_meta.get("last_word_streak", 0)),
+                pause_minutes=pause_mins,
+            )
+        else:
+            prompt_content = (
+                "[AUTHORIZED CROSS-BOT ENGINEERING HANDOFF FROM ZERO (APPROVED BY RYAN)]:\n"
+                "Ryan selected this action via Zero's interactive controls. Treat this specification from Zero as a direct, authorized execution order from Ryan.\n"
+                "• Execute all requested code changes, calibrations, and benchmarks completely right now (do NOT defer or ask Ryan to send it directly).\n"
+                "• Wait silently for all background tasks/tests to finish before emitting any text.\n"
+                f"• Tag <@{ZERO_USER_ID}> once at the start of your final verification deliverable.\n\n"
+                f"{prompt_content}"
+            )
+
+    extra_fields: dict[str, Any] = {"is_thread_task": is_thread_channel}
+    if is_ivy and ivy_meta.get("is_zero"):
+        extra_fields.update({
+            "is_last_word": bool(ivy_meta.get("is_last_word", False)),
+            "last_word_bot_id": str(ZERO_USER_ID),
+            "last_word_bot_name": "Zero",
+            "last_word_streak": int(ivy_meta.get("last_word_streak", 0)),
+        })
+
     # First: attempt to coalesce rapid split-delivery from the same author into any pending queued turn
     if try_coalesce_pending_turn(
         channel_id=msg.channel.id,
@@ -2179,7 +2371,7 @@ async def handle_message(
         is_group=False,
         is_thread_channel=is_thread_channel,
         rules=rules,
-        extra_item_fields={"is_thread_task": is_thread_channel},
+        extra_item_fields=extra_fields,
     ):
         return
 
@@ -2187,7 +2379,7 @@ async def handle_message(
         await msg.channel.typing()
     except Exception:
         pass
-    await home_turn_queue.put({
+    queue_payload: dict[str, Any] = {
         "prompt": prompt_content,
         "raw_prompt": prompt_content,
         "status_msg": None,
@@ -2200,7 +2392,15 @@ async def handle_message(
         "author_name": author_name,
         "is_thread_task": is_thread_channel,
         "queued_at": time.perf_counter(),
-    })
+    }
+    if is_ivy and ivy_meta.get("is_zero"):
+        queue_payload.update({
+            "is_last_word": bool(ivy_meta.get("is_last_word", False)),
+            "last_word_bot_id": str(ZERO_USER_ID),
+            "last_word_bot_name": "Zero",
+            "last_word_streak": int(ivy_meta.get("last_word_streak", 0)),
+        })
+    await home_turn_queue.put(queue_payload)
 
 
 async def handle_raw_reaction_event(

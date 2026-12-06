@@ -70,18 +70,23 @@ _IS_VULCAN_BOOT = (
     os.getenv("AGENT_ROLE", "").strip().lower() == "vulcan"
     or int(os.getenv("DISCORD_CHANNEL_ID", "0") or 0) == 1562899941595160657
 )
+_IS_IVY_BOOT = (
+    os.getenv("AGENT_ROLE", "").strip().lower() == "ivy"
+    or int(os.getenv("DISCORD_CHANNEL_ID", "0") or 0) == 1548196929308065893
+)
+_BOOT_STATE_PREFIX = "vulcan_" if _IS_VULCAN_BOOT else ("ivy_" if _IS_IVY_BOOT else "")
 
 CONFIG_FILE = DATA_DIR / "runtime_config.json"
-IN_FLIGHT_FILE = DATA_DIR / ("vulcan_in_flight_turn.json" if _IS_VULCAN_BOOT else "in_flight_turn.json")
-RESTART_INTENT_FILE = DATA_DIR / ("vulcan_restart_intent.json" if _IS_VULCAN_BOOT else "restart_intent.json")
-QUEUE_FILE = DATA_DIR / ("vulcan_turn_queue.json" if _IS_VULCAN_BOOT else "turn_queue.json")
-EXT_QUEUE_FILE = DATA_DIR / ("vulcan_external_turn_queue.json" if _IS_VULCAN_BOOT else "external_turn_queue.json")
+IN_FLIGHT_FILE = DATA_DIR / f"{_BOOT_STATE_PREFIX}in_flight_turn.json"
+RESTART_INTENT_FILE = DATA_DIR / f"{_BOOT_STATE_PREFIX}restart_intent.json"
+QUEUE_FILE = DATA_DIR / f"{_BOOT_STATE_PREFIX}turn_queue.json"
+EXT_QUEUE_FILE = DATA_DIR / f"{_BOOT_STATE_PREFIX}external_turn_queue.json"
 SESSIONS_FILE = DATA_DIR / "sessions.json"
 SESSION_METADATA_FILE = DATA_DIR / "session_metadata.json"
 RESET_SESSION_KEYS_FILE = DATA_DIR / "reset_session_keys.json"
-BEACON_FILE = DATA_DIR / ("vulcan_liveness_beacon.json" if _IS_VULCAN_BOOT else "liveness_beacon.json")
+BEACON_FILE = DATA_DIR / f"{_BOOT_STATE_PREFIX}liveness_beacon.json"
 BOT_STATUS_FILE = DATA_DIR / "bot_status.json"
-DAEMON_PIDS_FILE = DATA_DIR / ("vulcan_daemon_pids.json" if _IS_VULCAN_BOOT else "daemon_pids.json")
+DAEMON_PIDS_FILE = DATA_DIR / f"{_BOOT_STATE_PREFIX}daemon_pids.json"
 BOT_STATS_FILE = DATA_DIR / "bot_stats.json"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RUNTIME_RULES_FILE = (
@@ -98,6 +103,8 @@ READONLY_NOTIFICATION_CHANNELS = {
 TARGET_CHANNEL_ID = int(os.getenv("DISCORD_CHANNEL_ID", "1542081375287640084"))
 BROCK_GUILD_ID = int(os.getenv("DISCORD_BROCK_GUILD_ID", "1210466877294518272"))
 OWNER_USER_ID = int(os.getenv("DISCORD_OWNER_ID", "179407724335988736"))
+ZERO_USER_ID = int(os.getenv("DISCORD_ZERO_USER_ID", os.getenv("ZERO_USER_ID", "1542285964213358633")))
+ZERO_ROLE_ID = int(os.getenv("ZERO_ROLE_ID", "1542294519914037341"))
 IVY_USER_ID = int(os.getenv("DISCORD_IVY_USER_ID", "1541205716948353074"))
 VULCAN_USER_ID = int(os.getenv("VULCAN_BOT_USER_ID", "1569253686788493384"))
 BANANA_STAND_CHANNEL_ID = 1534436119888793750
@@ -118,10 +125,11 @@ FINANCES_CHANNEL_ID = 1544955532765560924        # #finances
 BROCK_HOUSE_CHANNEL_ID = 1550577908811178095  # #brock-house
 VAULT_CHANNEL_ID = 1550577910757458015        # #vault (isolated memory tier)
 FORGE_CHANNEL_ID = 1562899941595160657        # #forge (build queue & background task telemetry)
+BASEBALL_CHANNEL_ID = 1548196929308065893     # #baseball (dedicated to Ivy)
 GOTCHI_CHAT_CHANNEL_ID = 1562246590943461429  # #gotchi-chat (Ryan's private Gotchi transcript channel)
 BRIEF_CHANNEL_ID = 1574655816236269569        # #brief (personal assistant triage & approvals)
 DEFAULT_EXCLUDED_HOME_CHANNELS = {
-    1548196929308065893,  # #baseball (dedicated to Ivy)
+    BASEBALL_CHANNEL_ID,  # #baseball (dedicated to Ivy)
 }
 DEFAULT_HOME_CHANNELS = {
     TARGET_CHANNEL_ID,
@@ -144,12 +152,54 @@ DEFAULT_HOME_CHANNELS = {
 
 def is_vulcan_agent() -> bool:
     """Return True if executing inside the dedicated discord-vulcan-agent container."""
-    if os.getenv("AGENT_ROLE", "").strip().lower() == "vulcan":
+    env_role = (
+        os.getenv("AGENT_ROLE", "").strip()
+        or os.getenv("ZERO_AGENT_ROLE", "").strip()
+    ).lower()
+    if env_role == "vulcan":
         return True
+    if env_role in ("zero", "ivy"):
+        return False
     try:
         return int(os.getenv("DISCORD_CHANNEL_ID", "0") or 0) == FORGE_CHANNEL_ID
     except (ValueError, TypeError):
         return False
+
+
+def is_ivy_agent() -> bool:
+    """Return True if executing inside the dedicated discord-ivy-agent container."""
+    env_role = (
+        os.getenv("AGENT_ROLE", "").strip()
+        or os.getenv("ZERO_AGENT_ROLE", "").strip()
+    ).lower()
+    if env_role == "ivy":
+        return True
+    if env_role in ("zero", "vulcan"):
+        return False
+    try:
+        return int(os.getenv("DISCORD_CHANNEL_ID", "0") or 0) == BASEBALL_CHANNEL_ID
+    except (ValueError, TypeError):
+        return False
+
+
+def get_extra_agy_dirs(check_exists: bool = True) -> list[str]:
+    """Return deduplicated extra --add-dir paths from AGY_EXTRA_DIRS or role defaults."""
+    raw_env = os.getenv("AGY_EXTRA_DIRS")
+    if raw_env is not None:
+        candidates = [item.strip() for item in raw_env.split(",") if item.strip()]
+    elif is_ivy_agent():
+        candidates = ["/baseball"] if (not check_exists or Path("/baseball").exists()) else []
+    else:
+        candidates = []
+
+    seen: set[str] = set()
+    result: list[str] = []
+    for path_str in candidates:
+        if path_str in seen:
+            continue
+        seen.add(path_str)
+        result.append(path_str)
+    return result
 
 
 _ROLE_SIDECAR_JOBS: dict[str, dict[str, dict[str, Any]]] = {
@@ -238,7 +288,16 @@ def get_active_agent_role(role: str | None = None) -> str:
     ).lower()
     if env_role in _ROLE_SIDECAR_JOBS:
         return env_role
-    return "vulcan" if is_vulcan_agent() else "zero"
+    if is_vulcan_agent():
+        return "vulcan"
+    if is_ivy_agent():
+        return "ivy"
+    return "zero"
+
+
+def get_agent_role(role: str | None = None) -> str:
+    """Alias for get_active_agent_role() returning 'zero', 'vulcan', or 'ivy'."""
+    return get_active_agent_role(role)
 
 
 def get_role_sidecar_jobs(role: str | None = None) -> dict[str, dict[str, Any]]:
@@ -256,8 +315,33 @@ def get_role_sidecar_jobs(role: str | None = None) -> dict[str, dict[str, Any]]:
 
 
 def get_home_session_key() -> str:
-    """Return the home session key ('vulcan-home' for Vulcan, 'home' for Zero)."""
-    return "vulcan-home" if is_vulcan_agent() else "home"
+    """Return the home session key ('vulcan-home' for Vulcan, 'ivy-home' for Ivy, 'home' for Zero)."""
+    role = get_active_agent_role()
+    if role == "vulcan":
+        return "vulcan-home"
+    if role == "ivy":
+        return "ivy-home"
+    return "home"
+
+
+def get_primary_channel_id() -> int:
+    """Resolve the primary home channel ID for the active agent role."""
+    role = get_active_agent_role()
+    if role == "vulcan":
+        return FORGE_CHANNEL_ID
+    if role == "ivy":
+        try:
+            env_cid = int(os.getenv("DISCORD_CHANNEL_ID", "0") or 0)
+            if env_cid and env_cid not in (1542081375287640084, FORGE_CHANNEL_ID):
+                return env_cid
+        except (ValueError, TypeError):
+            pass
+        if TARGET_CHANNEL_ID not in (1542081375287640084, FORGE_CHANNEL_ID):
+            return TARGET_CHANNEL_ID
+        return BASEBALL_CHANNEL_ID
+    if TARGET_CHANNEL_ID not in (FORGE_CHANNEL_ID, BASEBALL_CHANNEL_ID):
+        return TARGET_CHANNEL_ID
+    return 1542081375287640084
 
 
 def is_vulcan_delegated() -> bool:
@@ -273,24 +357,44 @@ def is_vulcan_delegated() -> bool:
     return False
 
 
+def _matches_channel_or_thread(channel, allowed_ids: set[int]) -> bool:
+    """Return True if channel (int, str, or Discord channel/thread) belongs to allowed_ids."""
+    if isinstance(channel, (int, str)):
+        try:
+            return int(channel) in allowed_ids
+        except (ValueError, TypeError):
+            return False
+    ch_id = getattr(channel, "id", None)
+    if ch_id in allowed_ids:
+        return True
+    parent_id = getattr(channel, "parent_id", None)
+    return parent_id in allowed_ids
+
+
+def _get_ivy_home_channel_ids() -> set[int]:
+    """Return Ivy's dedicated home channel IDs (#baseball, plus any custom TARGET_CHANNEL_ID)."""
+    allowed = {BASEBALL_CHANNEL_ID}
+    try:
+        env_cid = int(os.getenv("DISCORD_CHANNEL_ID", "0") or 0)
+        if env_cid and env_cid not in (1542081375287640084, FORGE_CHANNEL_ID):
+            allowed.add(env_cid)
+    except (ValueError, TypeError):
+        pass
+    if TARGET_CHANNEL_ID not in (1542081375287640084, FORGE_CHANNEL_ID):
+        allowed.add(TARGET_CHANNEL_ID)
+    return allowed
+
+
 def is_home_channel(channel) -> bool:
-    """Check if a Discord channel or thread belongs to Zero's (or Vulcan's) home turf."""
+    """Check if a Discord channel or thread belongs to Zero's, Vulcan's, or Ivy's home turf."""
     if not channel:
         return False
 
     if is_vulcan_agent():
-        if isinstance(channel, (int, str)):
-            try:
-                return int(channel) == FORGE_CHANNEL_ID
-            except (ValueError, TypeError):
-                return False
-        ch_id = getattr(channel, "id", None)
-        if ch_id == FORGE_CHANNEL_ID:
-            return True
-        parent_id = getattr(channel, "parent_id", None)
-        if parent_id == FORGE_CHANNEL_ID:
-            return True
-        return False
+        return _matches_channel_or_thread(channel, {FORGE_CHANNEL_ID})
+
+    if is_ivy_agent():
+        return _matches_channel_or_thread(channel, _get_ivy_home_channel_ids())
 
     rules = get_runtime_rules()
     ops_cat_id = rules.get("operations_category_id", OPERATIONS_CATEGORY_ID)
@@ -333,11 +437,11 @@ def is_home_channel(channel) -> bool:
 
 
 def is_excluded_channel(channel) -> bool:
-    """Check if a Discord channel or thread is explicitly excluded from Zero's operational turf (e.g. #baseball owned by Ivy)."""
+    """Check if a Discord channel or thread is explicitly excluded from the active agent's operational turf."""
     if not channel:
         return False
 
-    if is_vulcan_agent():
+    if is_vulcan_agent() or is_ivy_agent():
         return not is_home_channel(channel)
 
     rules = get_runtime_rules()
@@ -1266,12 +1370,12 @@ def check_compaction_needed(
 
 
 def _resolve_session_key(channel_id: int | str, mode: str, target_channel_id: int = TARGET_CHANNEL_ID) -> str:
-    """Resolve the session storage key for a channel or thread, isolating Vulcan from Zero's 'home' key."""
+    """Resolve the session storage key for a channel or thread, isolating Vulcan/Ivy from Zero's 'home' key."""
     cid = int(channel_id)
     if cid == FORGE_CHANNEL_ID:
         return str(FORGE_CHANNEL_ID)
-    if is_vulcan_agent():
-        return get_home_session_key() if (mode == "home" and cid == target_channel_id) else str(channel_id)
+    if cid == BASEBALL_CHANNEL_ID and is_ivy_agent():
+        return str(BASEBALL_CHANNEL_ID)
     return get_home_session_key() if (mode == "home" and cid == target_channel_id) else str(channel_id)
 
 
@@ -1283,6 +1387,8 @@ def get_channel_session_id(channel_id: int | str, mode: str, target_channel_id: 
                 d = json.load(f)
                 key = _resolve_session_key(channel_id, mode, target_channel_id)
                 if int(channel_id) == FORGE_CHANNEL_ID and key not in d and is_vulcan_agent():
+                    return d.get(get_home_session_key())
+                if int(channel_id) == BASEBALL_CHANNEL_ID and key not in d and is_ivy_agent():
                     return d.get(get_home_session_key())
                 return d.get(key)
         except Exception:
@@ -1331,7 +1437,10 @@ def clear_channel_session_id(channel_id: int | str, mode: str, target_channel_id
     try:
         key = _resolve_session_key(channel_id, mode, target_channel_id)
         keys_to_clear = [key]
-        if int(channel_id) == FORGE_CHANNEL_ID and is_vulcan_agent():
+        if (
+            (int(channel_id) == FORGE_CHANNEL_ID and is_vulcan_agent())
+            or (int(channel_id) == BASEBALL_CHANNEL_ID and is_ivy_agent())
+        ):
             fallback_key = get_home_session_key()
             if fallback_key not in keys_to_clear:
                 keys_to_clear.append(fallback_key)

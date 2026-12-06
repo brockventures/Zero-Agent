@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -688,3 +689,422 @@ def test_run_build_pipeline_reclaims_orphaned_running_chunks(tmp_path, monkeypat
 
     assert sup.run_build_pipeline("fg-orphan-1") is True
     assert executed == ["fg-orphan-1-c0"]
+
+
+def test_get_agent_role_and_ivy_detection(monkeypatch):
+    monkeypatch.delenv("AGENT_ROLE", raising=False)
+    monkeypatch.delenv("ZERO_AGENT_ROLE", raising=False)
+    monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
+
+    assert bs.get_agent_role() == "zero"
+    assert bs.get_active_agent_role() == "zero"
+    assert bs.is_ivy_agent() is False
+    assert bs.is_vulcan_agent() is False
+
+    monkeypatch.setenv("AGENT_ROLE", "ivy")
+    assert bs.get_agent_role() == "ivy"
+    assert bs.get_active_agent_role() == "ivy"
+    assert bs.is_ivy_agent() is True
+    assert bs.is_vulcan_agent() is False
+
+    monkeypatch.setenv("AGENT_ROLE", "vulcan")
+    assert bs.get_agent_role() == "vulcan"
+    assert bs.is_vulcan_agent() is True
+    assert bs.is_ivy_agent() is False
+
+    monkeypatch.delenv("AGENT_ROLE", raising=False)
+    monkeypatch.setenv("ZERO_AGENT_ROLE", "ivy")
+    assert bs.get_agent_role() == "ivy"
+    assert bs.is_ivy_agent() is True
+
+    monkeypatch.delenv("ZERO_AGENT_ROLE", raising=False)
+    monkeypatch.setenv("DISCORD_CHANNEL_ID", str(bs.BASEBALL_CHANNEL_ID))
+    assert bs.get_agent_role() == "ivy"
+    assert bs.is_ivy_agent() is True
+    assert bs.is_vulcan_agent() is False
+
+    # Explicit role takes precedence over channel ID fallback
+    monkeypatch.setenv("AGENT_ROLE", "zero")
+    assert bs.get_agent_role() == "zero"
+    assert bs.is_ivy_agent() is False
+
+
+def test_baseball_exclusion_and_home_isolation_across_roles(monkeypatch):
+    zero_chat_id = 1542081375287640084
+    baseball_thread = DummyChannel(777666555, parent_id=bs.BASEBALL_CHANNEL_ID)
+    zero_thread = DummyChannel(777666556, parent_id=zero_chat_id)
+    rules_with_excluded = {
+        "excluded_home_channel_ids": [bs.BASEBALL_CHANNEL_ID],
+        "home_channel_ids": [zero_chat_id, bs.HOMELAB_CHANNEL_ID],
+    }
+
+    with patch("tools.bridge_state.get_runtime_rules", return_value=rules_with_excluded):
+        # Zero: #baseball is strictly excluded; #zero-chat is home
+        monkeypatch.setenv("AGENT_ROLE", "zero")
+        monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
+        assert bs.is_excluded_channel(bs.BASEBALL_CHANNEL_ID) is True
+        assert bs.is_excluded_channel(baseball_thread) is True
+        assert bs.is_home_channel(bs.BASEBALL_CHANNEL_ID) is False
+        assert bs.is_home_channel(baseball_thread) is False
+        assert bs.is_home_channel(zero_chat_id) is True
+        assert bs.is_excluded_channel(zero_chat_id) is False
+
+        # Vulcan: #baseball is strictly excluded; only #forge is home
+        monkeypatch.setenv("AGENT_ROLE", "vulcan")
+        assert bs.is_excluded_channel(bs.BASEBALL_CHANNEL_ID) is True
+        assert bs.is_excluded_channel(baseball_thread) is True
+        assert bs.is_home_channel(bs.BASEBALL_CHANNEL_ID) is False
+        assert bs.is_home_channel(bs.FORGE_CHANNEL_ID) is True
+        assert bs.is_excluded_channel(bs.FORGE_CHANNEL_ID) is False
+
+        # Ivy: #baseball and its threads are home and NOT excluded; Zero/Vulcan channels ARE excluded
+        monkeypatch.setenv("AGENT_ROLE", "ivy")
+        assert bs.is_home_channel(bs.BASEBALL_CHANNEL_ID) is True
+        assert bs.is_home_channel(str(bs.BASEBALL_CHANNEL_ID)) is True
+        assert bs.is_home_channel(baseball_thread) is True
+        assert bs.is_excluded_channel(bs.BASEBALL_CHANNEL_ID) is False
+        assert bs.is_excluded_channel(baseball_thread) is False
+        assert bs.is_home_channel(zero_chat_id) is False
+        assert bs.is_home_channel(zero_thread) is False
+        assert bs.is_home_channel(bs.FORGE_CHANNEL_ID) is False
+        assert bs.is_excluded_channel(zero_chat_id) is True
+        assert bs.is_excluded_channel(bs.FORGE_CHANNEL_ID) is True
+
+
+def test_session_key_isolation_for_ivy(tmp_path, monkeypatch):
+    sess_file = tmp_path / "sessions.json"
+    meta_file = tmp_path / "session_metadata.json"
+    zero_chat_id = 1542081375287640084
+
+    monkeypatch.setattr(bs, "SESSIONS_FILE", sess_file)
+    monkeypatch.setattr(bs, "SESSION_METADATA_FILE", meta_file)
+    monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
+
+    monkeypatch.setenv("AGENT_ROLE", "zero")
+    assert bs.get_home_session_key() == "home"
+    bs.set_channel_session_id(zero_chat_id, "home", "zero-conv-1", target_channel_id=zero_chat_id)
+
+    monkeypatch.setenv("AGENT_ROLE", "ivy")
+    assert bs.get_home_session_key() == "ivy-home"
+    bs.set_channel_session_id(
+        bs.BASEBALL_CHANNEL_ID,
+        "home",
+        "ivy-conv-99",
+        target_channel_id=bs.BASEBALL_CHANNEL_ID,
+    )
+    assert bs.get_channel_session_id(
+        bs.BASEBALL_CHANNEL_ID,
+        "home",
+        target_channel_id=bs.BASEBALL_CHANNEL_ID,
+    ) == "ivy-conv-99"
+
+    raw = json.loads(sess_file.read_text(encoding="utf-8"))
+    assert raw["home"] == "zero-conv-1"
+    assert raw[str(bs.BASEBALL_CHANNEL_ID)] == "ivy-conv-99"
+
+
+def test_extra_agy_dirs_and_daemon_cmd_flags(monkeypatch):
+    import tools.bridge_daemons as bd
+
+    monkeypatch.delenv("AGY_EXTRA_DIRS", raising=False)
+    monkeypatch.setenv("AGENT_ROLE", "zero")
+    assert bs.get_extra_agy_dirs(check_exists=False) == []
+
+    monkeypatch.setenv("AGENT_ROLE", "ivy")
+    # Default when /baseball is absent on host
+    with patch.object(Path, "exists", return_value=False):
+        assert bs.get_extra_agy_dirs(check_exists=True) == []
+    # Default when /baseball exists (or check_exists=False)
+    with patch.object(Path, "exists", return_value=True):
+        assert bs.get_extra_agy_dirs(check_exists=True) == ["/baseball"]
+    assert bs.get_extra_agy_dirs(check_exists=False) == ["/baseball"]
+
+    # Explicit AGY_EXTRA_DIRS with duplicates and /workspace
+    monkeypatch.setenv("AGY_EXTRA_DIRS", " /workspace , /baseball , /extra/data , /baseball ")
+    monkeypatch.setenv("AGY_PRINT_TIMEOUT", "60m")
+    assert bs.get_extra_agy_dirs() == ["/workspace", "/baseball", "/extra/data"]
+
+    cmd = bd._build_agy_worker_cmd(conv_id="conv-ivy-1", active_model="gemini-4-neon-high")
+    assert cmd.count("--add-dir=/workspace") == 1
+    assert cmd.count("--add-dir=/baseball") == 1
+    assert "--add-dir=/extra/data" in cmd
+    assert "--print-timeout=60m" in cmd
+    assert "--conversation=conv-ivy-1" in cmd
+    assert "--model=gemini-4-neon-high" in cmd
+
+    # Dedicated channel config under Ivy role
+    monkeypatch.delenv("AGY_EXTRA_DIRS", raising=False)
+    cfgs = bd.build_dedicated_channel_configs()
+    assert bs.BASEBALL_CHANNEL_ID in cfgs
+    assert cfgs[bs.BASEBALL_CHANNEL_ID]["name"] == "baseball"
+    assert cfgs[bs.BASEBALL_CHANNEL_ID]["sess_key"] == str(bs.BASEBALL_CHANNEL_ID)
+    assert cfgs[bs.BASEBALL_CHANNEL_ID]["always_warm"] is True
+    assert cfgs[bd.ZERO_OPS_CHANNEL_ID]["always_warm"] is False
+    assert cfgs[bd.LOUNGE_CHANNEL_ID]["always_warm"] is False
+
+
+def test_ivy_presence_startup_and_slash_labels(tmp_path, monkeypatch):
+    import tools.bridge as br
+    import tools.bridge_handlers as bh
+
+    monkeypatch.setenv("AGENT_ROLE", "ivy")
+    monkeypatch.delenv("AGENT_NAME", raising=False)
+    monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
+
+    assert br._get_default_agent_display_name() == "Ivy"
+
+    async def _run():
+        bot = AsyncMock()
+        bot.is_ready = lambda: True
+        bot.user = AsyncMock()
+        bot.user.id = bs.IVY_USER_ID
+        fake_baseball = DummyChannel(bs.BASEBALL_CHANNEL_ID)
+        bot.get_channel = lambda cid: fake_baseball if cid == bs.BASEBALL_CHANNEL_ID else None
+
+        with patch("tools.bridge_engine.format_active_presence_text", return_value=None), \
+             patch("tools.set_status.get_status", return_value={"activity_text": "Zero is online and ready.", "is_custom": False}):
+            await bh.apply_bot_presence(bot)
+            _, kwargs = bot.change_presence.call_args
+            assert kwargs["activity"].name == "Ivy is online and ready."
+
+        turn_queue = asyncio.Queue()
+        ext_turn_queue = asyncio.Queue()
+        orig_ready = bh.has_notified_ready
+        bh.has_notified_ready = False
+        try:
+            empty_sessions = tmp_path / "sessions.json"
+            empty_sessions.write_text(json.dumps({"1542081375287640084": "zero-c"}), encoding="utf-8")
+            missing_intent = tmp_path / "ivy_restart_intent.json"
+            missing_inflight = tmp_path / "ivy_in_flight.json"
+
+            with patch.object(bh, "IN_FLIGHT_FILE", missing_inflight), \
+                 patch.object(bh, "RESTART_INTENT_FILE", missing_intent), \
+                 patch.object(bh, "SESSIONS_FILE", empty_sessions), \
+                 patch("tools.bridge_handlers.sync_credentials"), \
+                 patch("tools.bridge_handlers.update_beacon"), \
+                 patch("tools.mcp_daemon.ensure_mcp_daemon_running"), \
+                 patch("tools.mcp_daemon.get_status", return_value={}), \
+                 patch("tools.bridge_daemons.warmup_persistent_daemons", new_callable=AsyncMock), \
+                 patch("tools.bridge_handlers.get_runtime_rules", return_value={"home_channel_ids": [1542081375287640084]}), \
+                 patch("tools.bridge_handlers.warm_channel_history", new_callable=AsyncMock) as mock_warm, \
+                 patch("tools.bridge_handlers.detect_recent_container_oom", return_value=None):
+                await bh.handle_on_ready(
+                    bot=bot,
+                    turn_queue=turn_queue,
+                    ext_turn_queue=ext_turn_queue,
+                    start_workers_fn=None,
+                    start_scheduler_fn=None,
+                )
+                assert not turn_queue.empty()
+                queued = await turn_queue.get()
+                assert "You (Ivy) just completed a reboot/reload" in queued["prompt"]
+                assert "🟢 **Ivy is online and ready.**" in queued["prompt"]
+                assert "#baseball" in queued["prompt"]
+                assert queued["channel_id"] == bs.BASEBALL_CHANNEL_ID
+                # Warmed only #baseball, never Zero's #zero-chat
+                warmed_cids = [call.args[0].id for call in mock_warm.call_args_list]
+                assert warmed_cids == [bs.BASEBALL_CHANNEL_ID]
+        finally:
+            bh.has_notified_ready = orig_ready
+
+        # Slash reload reports Ivy
+        interaction = AsyncMock()
+        interaction.user = AsyncMock()
+        interaction.user.id = bs.OWNER_USER_ID
+        interaction.user.display_name = "Ryan"
+        interaction.channel = fake_baseball
+        interaction.response = AsyncMock()
+        interaction.followup = AsyncMock()
+        with patch.object(br, "_execute_reload", new_callable=AsyncMock):
+            await br.slash_reload.callback(interaction, mode="in-place")
+            sent = interaction.followup.send.call_args.args[0]
+            assert "Ivy" in sent
+
+    asyncio.run(_run())
+
+
+def test_ivy_baseball_cross_bot_routing(monkeypatch):
+    from unittest.mock import MagicMock
+    import tools.bridge_handlers as bh
+
+    monkeypatch.setenv("AGENT_ROLE", "ivy")
+    monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
+
+    bot = AsyncMock()
+    bot.user = MagicMock()
+    bot.user.id = bs.IVY_USER_ID
+
+    baseball_ch = DummyChannel(bs.BASEBALL_CHANNEL_ID)
+    zero_chat_ch = DummyChannel(1542081375287640084)
+
+    def make_msg(
+        *,
+        author_id: int,
+        is_bot: bool,
+        channel,
+        content: str,
+        ref_author_id: int | None = None,
+    ):
+        msg = MagicMock()
+        msg.id = 444555666
+        msg.type = None
+        msg.content = content
+        msg.attachments = []
+        msg.mentions = []
+        msg.role_mentions = []
+        msg.created_at = MagicMock()
+        msg.created_at.timestamp.return_value = time.time() + 10.0
+        msg.created_at.strftime.return_value = "2026-12-06 18:00:00 UTC"
+        msg.author = MagicMock()
+        msg.author.id = author_id
+        msg.author.bot = is_bot
+        msg.author.display_name = "Zero" if author_id == bs.ZERO_USER_ID else "Ryan"
+        msg.author.name = "zero" if author_id == bs.ZERO_USER_ID else "ryan"
+        msg.channel = channel
+        msg.channel.typing = AsyncMock()
+        if ref_author_id is not None:
+            resolved = MagicMock()
+            resolved.author = MagicMock()
+            resolved.author.id = ref_author_id
+            resolved.author.bot = ref_author_id == bs.ZERO_USER_ID
+            resolved.author.display_name = "Zero" if ref_author_id == bs.ZERO_USER_ID else "Ryan"
+            resolved.author.name = "zero" if ref_author_id == bs.ZERO_USER_ID else "ryan"
+            resolved.attachments = []
+            msg.reference = MagicMock()
+            msg.reference.message_id = 111222333
+            msg.reference.resolved = resolved
+        else:
+            msg.reference = None
+        return msg
+
+    async def _run():
+        with patch("tools.bridge_state.get_runtime_rules", return_value={}), \
+             patch("tools.bridge_handlers.get_runtime_rules", return_value={}), \
+             patch("tools.channel_history.record_message"), \
+             patch("tools.channel_history.get_recent_messages", return_value=[{}, {}]), \
+             patch("tools.last_word_protocol.unpause_bot") as mock_unpause, \
+             patch("tools.bridge_handlers.attempt_hybrid_steering", new_callable=AsyncMock, return_value=False):
+
+            # 1. Messages outside #baseball (e.g. #zero-chat) are strictly dropped
+            hq, eq = asyncio.Queue(), asyncio.Queue()
+            await bh.handle_message(
+                make_msg(author_id=bs.OWNER_USER_ID, is_bot=False, channel=zero_chat_ch, content="Hey"),
+                bot, hq, eq,
+            )
+            assert hq.empty() and eq.empty()
+
+            # 2. Ryan in #baseball without @Ivy -> auto-responds & unpauses Zero
+            hq, eq = asyncio.Queue(), asyncio.Queue()
+            await bh.handle_message(
+                make_msg(author_id=bs.OWNER_USER_ID, is_bot=False, channel=baseball_ch, content="Check Cubs SP depth"),
+                bot, hq, eq,
+            )
+            assert hq.qsize() == 1
+            item = await hq.get()
+            assert "Check Cubs SP depth" in item["prompt"]
+            mock_unpause.assert_called_with(bs.BASEBALL_CHANNEL_ID, bs.ZERO_USER_ID)
+
+            # 3. Ryan tagging @Zero or replying to Zero without @Ivy -> Ivy yields silently
+            hq, eq = asyncio.Queue(), asyncio.Queue()
+            await bh.handle_message(
+                make_msg(author_id=bs.OWNER_USER_ID, is_bot=False, channel=baseball_ch, content="@Zero check container logs"),
+                bot, hq, eq,
+            )
+            await bh.handle_message(
+                make_msg(
+                    author_id=bs.OWNER_USER_ID,
+                    is_bot=False,
+                    channel=baseball_ch,
+                    content="Looks good",
+                    ref_author_id=bs.ZERO_USER_ID,
+                ),
+                bot, hq, eq,
+            )
+            assert hq.empty()
+
+            # 4. Ryan replying to Zero WITH @Ivy -> Ivy responds
+            hq, eq = asyncio.Queue(), asyncio.Queue()
+            await bh.handle_message(
+                make_msg(
+                    author_id=bs.OWNER_USER_ID,
+                    is_bot=False,
+                    channel=baseball_ch,
+                    content="@Ivy check that too",
+                    ref_author_id=bs.ZERO_USER_ID,
+                ),
+                bot, hq, eq,
+            )
+            assert hq.qsize() == 1
+
+            # 5. Zero without explicit @Ivy tag -> dropped; Zero replying to Ryan without snowflake -> dropped
+            hq, eq = asyncio.Queue(), asyncio.Queue()
+            await bh.handle_message(
+                make_msg(author_id=bs.ZERO_USER_ID, is_bot=True, channel=baseball_ch, content="Status update"),
+                bot, hq, eq,
+            )
+            await bh.handle_message(
+                make_msg(
+                    author_id=bs.ZERO_USER_ID,
+                    is_bot=True,
+                    channel=baseball_ch,
+                    content="Told @Ivy earlier",
+                    ref_author_id=bs.OWNER_USER_ID,
+                ),
+                bot, hq, eq,
+            )
+            assert hq.empty()
+
+            # 6. Authorized Zero-to-Ivy handoff -> wrapped with handoff header
+            hq, eq = asyncio.Queue(), asyncio.Queue()
+            with patch("tools.last_word_protocol.is_bot_paused", return_value=(False, 0.0, None)), \
+                 patch("tools.last_word_protocol.check_last_word_condition", return_value=(False, 1)):
+                await bh.handle_message(
+                    make_msg(
+                        author_id=bs.ZERO_USER_ID,
+                        is_bot=True,
+                        channel=baseball_ch,
+                        content=f"<@{bs.IVY_USER_ID}> Run the 2026 calibration sweep.",
+                    ),
+                    bot, hq, eq,
+                )
+            assert hq.qsize() == 1
+            handoff_item = await hq.get()
+            assert "[AUTHORIZED CROSS-BOT ENGINEERING HANDOFF FROM ZERO (APPROVED BY RYAN)]:" in handoff_item["prompt"]
+            assert "Run the 2026 calibration sweep." in handoff_item["prompt"]
+            assert handoff_item["is_last_word"] is False
+
+            # 7. Last Word Protocol with Zero: triggers at threshold and drops when paused
+            hq, eq = asyncio.Queue(), asyncio.Queue()
+            with patch("tools.last_word_protocol.is_bot_paused", return_value=(False, 0.0, None)), \
+                 patch("tools.last_word_protocol.check_last_word_condition", return_value=(True, 4)):
+                await bh.handle_message(
+                    make_msg(
+                        author_id=bs.ZERO_USER_ID,
+                        is_bot=True,
+                        channel=baseball_ch,
+                        content=f"<@{bs.IVY_USER_ID}> One more point!",
+                    ),
+                    bot, hq, eq,
+                )
+            assert hq.qsize() == 1
+            lw_item = await hq.get()
+            assert lw_item["is_last_word"] is True
+            assert lw_item["last_word_bot_id"] == str(bs.ZERO_USER_ID)
+            assert lw_item["last_word_bot_name"] == "Zero"
+            assert lw_item["last_word_streak"] == 4
+            assert "[LAST WORD PROTOCOL ACTIVE]:" in lw_item["prompt"]
+
+            hq, eq = asyncio.Queue(), asyncio.Queue()
+            with patch("tools.last_word_protocol.is_bot_paused", return_value=(True, 180.0, {})):
+                await bh.handle_message(
+                    make_msg(
+                        author_id=bs.ZERO_USER_ID,
+                        is_bot=True,
+                        channel=baseball_ch,
+                        content=f"<@{bs.IVY_USER_ID}> Still talking!",
+                    ),
+                    bot, hq, eq,
+                )
+            assert hq.empty()
+
+    asyncio.run(_run())
