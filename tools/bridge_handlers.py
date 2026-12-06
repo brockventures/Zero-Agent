@@ -930,17 +930,17 @@ async def handle_on_ready(
         except Exception as sse:
             print(f"[Bridge] Warning starting scheduler in handle_on_ready: {sse}")
 
-    # Ensure Persistent MCP Daemon is active
-    try:
-        from tools.mcp_daemon import ensure_mcp_daemon_running, get_status
-        await asyncio.to_thread(ensure_mcp_daemon_running)
-        mcp_status = await asyncio.to_thread(get_status)
-        print(f"[Antigravity] Persistent MCP Daemon active (PID: {mcp_status.get('pid')}, healthy: {mcp_status.get('healthy')}).")
-    except Exception as me:
-        print(f"[Bridge] Warning initializing MCP daemon: {me}")
-
-    # Ensure Inbound Email Listener, Amazon Order Listener, Health Server, and Banana Watcher (non-Ivy)
+    # Ensure Persistent MCP Daemon, Inbound Email Listener, Amazon Order Listener, Health Server, and Banana Watcher (non-Ivy)
     if not is_ivy_agent():
+        # Ensure Persistent MCP Daemon is active
+        try:
+            from tools.mcp_daemon import ensure_mcp_daemon_running, get_status
+            await asyncio.to_thread(ensure_mcp_daemon_running)
+            mcp_status = await asyncio.to_thread(get_status)
+            print(f"[Antigravity] Persistent MCP Daemon active (PID: {mcp_status.get('pid')}, healthy: {mcp_status.get('healthy')}).")
+        except Exception as me:
+            print(f"[Bridge] Warning initializing MCP daemon: {me}")
+
         try:
             from tools.zero_mail_listener import ensure_mail_listener_running, get_status as get_mail_status
             await asyncio.to_thread(ensure_mail_listener_running)

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: EXE001
 """
 bridge_watchdog.py — Self-Healing Bridge & Gateway Liveness Watchdog for Zero.
 
@@ -28,6 +29,7 @@ from tools.bridge_state import (
     BEACON_FILE,
     DATA_DIR,
     get_all_active_pids,
+    is_ivy_agent,
     is_vulcan_agent,
 )
 from tools.process_probe import is_process_making_progress, reap_stale_agy_processes
@@ -61,6 +63,8 @@ def check_brief_daemon_supervision(
     """Supervise the BRIEF daemon externally without triggering a Zero bridge reload."""
     if is_vulcan_agent():
         return {"checked": False, "status": "skipped_vulcan"}
+    if is_ivy_agent():
+        return {"checked": False, "status": "skipped_ivy"}
 
     resolved_config_path = Path(config_path)
     if not resolved_config_path.exists():
@@ -180,6 +184,13 @@ def check_subdaemons_supervision(auto_heal: bool = True) -> dict:
         return {
             "checked": False,
             "status": "skipped_vulcan",
+            "daemons": {},
+            "restarted": [],
+        }
+    if is_ivy_agent():
+        return {
+            "checked": False,
+            "status": "skipped_ivy",
             "daemons": {},
             "restarted": [],
         }

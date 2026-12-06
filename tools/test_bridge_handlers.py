@@ -35,6 +35,12 @@ class TestBridgeHandlers(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.orig_testing = os.environ.get("TESTING")
         os.environ["TESTING"] = "1"
+        p_role_env = patch.dict(
+            os.environ,
+            {"AGENT_ROLE": "zero", "ZERO_AGENT_ROLE": "", "DISCORD_CHANNEL_ID": ""},
+        )
+        p_role_env.start()
+        self.addCleanup(p_role_env.stop)
         bh._fastembed_warmup_task = None
         p_vulcan_bs = patch("tools.bridge_state.is_vulcan_agent", return_value=False)
         p_vulcan_bs.start()
@@ -1889,6 +1895,106 @@ class TestBridgeHandlers(unittest.IsolatedAsyncioTestCase):
             m_forge_rec,
         ):
             self.assertIn(expected_fn, offloaded_funcs)
+
+    async def test_handle_on_ready_skips_mcp_daemon_on_ivy_and_runs_on_zero(self):
+        """Verify handle_on_ready skips mcp_daemon startup when is_ivy_agent() is True and runs it for Zero."""
+        mock_channel = MagicMock()
+        mock_bot = MagicMock()
+        mock_bot.user = MagicMock()
+        mock_bot.user.id = 1542285964213358633
+        mock_bot.get_channel.return_value = mock_channel
+
+        # 1. Ivy mode -> mcp_daemon (and other Zero-only daemons) must not be called
+        bh.has_notified_ready = False
+        if bs.RESTART_INTENT_FILE.exists():
+            bs.RESTART_INTENT_FILE.unlink()
+
+        with patch("tools.bridge_handlers.is_ivy_agent", return_value=True), \
+             patch("tools.bridge_handlers.get_active_agent_role", return_value="ivy"), \
+             patch("tools.mcp_daemon.ensure_mcp_daemon_running") as m_mcp_ens, \
+             patch("tools.mcp_daemon.get_status", return_value={"pid": 1, "healthy": True}) as m_mcp_st, \
+             patch("tools.bridge_daemons.warmup_persistent_daemons", new_callable=AsyncMock), \
+             patch("tools.bridge_handlers.warmup_fastembed_embedder", new_callable=AsyncMock, return_value=True), \
+             patch("tools.bridge_handlers.detect_recent_container_oom", return_value=None):
+            await bh.handle_on_ready(
+                mock_bot,
+                turn_queue=AsyncMock(),
+                ext_turn_queue=AsyncMock(),
+                start_workers_fn=MagicMock(),
+                start_scheduler_fn=AsyncMock(),
+            )
+            if bh._fastembed_warmup_task is not None:
+                await bh._fastembed_warmup_task
+
+        m_mcp_ens.assert_not_called()
+        m_mcp_st.assert_not_called()
+
+        # 2. Zero mode -> mcp_daemon is started and queried
+        bh.has_notified_ready = False
+        bh._fastembed_warmup_task = None
+        if bs.RESTART_INTENT_FILE.exists():
+            bs.RESTART_INTENT_FILE.unlink()
+
+        with patch("tools.bridge_handlers.is_ivy_agent", return_value=False), \
+             patch("tools.bridge_handlers.get_active_agent_role", return_value="zero"), \
+             patch("tools.mcp_daemon.ensure_mcp_daemon_running") as m_mcp_ens_z, \
+             patch("tools.mcp_daemon.get_status", return_value={"pid": 11, "healthy": True}) as m_mcp_st_z, \
+             patch("tools.zero_mail_listener.ensure_mail_listener_running"), \
+             patch("tools.zero_mail_listener.get_status", return_value={"pid": 12, "target": "test"}), \
+             patch("tools.amazon_order_listener.ensure_amazon_listener_running"), \
+             patch("tools.amazon_order_listener.get_status", return_value={"pid": 13}), \
+             patch("tools.zero_health_server.ensure_health_server_running"), \
+             patch("tools.zero_health_server.get_status", return_value={"pid": 14, "port": 8080}), \
+             patch("tools.banana_watcher.ensure_banana_watcher_running"), \
+             patch("tools.banana_watcher.get_daemon_status", return_value={"pid": 15}), \
+             patch("tools.forge.reconcile_forge_on_boot", return_value={}), \
+             patch("tools.bridge_daemons.warmup_persistent_daemons", new_callable=AsyncMock), \
+             patch("tools.bridge_handlers.warmup_fastembed_embedder", new_callable=AsyncMock, return_value=True), \
+             patch("tools.bridge_handlers.detect_recent_container_oom", return_value=None):
+            await bh.handle_on_ready(
+                mock_bot,
+                turn_queue=AsyncMock(),
+                ext_turn_queue=AsyncMock(),
+                start_workers_fn=MagicMock(),
+                start_scheduler_fn=AsyncMock(),
+            )
+            if bh._fastembed_warmup_task is not None:
+                await bh._fastembed_warmup_task
+
+        m_mcp_ens_z.assert_called_once()
+        m_mcp_st_z.assert_called_once()
+
+    def test_bridge_watchdog_skips_zero_daemons_in_ivy_mode(self):
+        """Verify bridge_watchdog skips sub-daemons (including mcp_daemon) and BRIEF daemon when is_ivy_agent() is True."""
+        import tools.bridge_watchdog as bw
+
+        with patch("tools.bridge_watchdog.is_vulcan_agent", return_value=False), \
+             patch("tools.bridge_watchdog.is_ivy_agent", return_value=True), \
+             patch("tools.bridge_watchdog.importlib.import_module") as m_import:
+            sub_res = bw.check_subdaemons_supervision(auto_heal=True)
+            brief_res = bw.check_brief_daemon_supervision(auto_heal=True)
+
+        self.assertEqual(
+            sub_res,
+            {"checked": False, "status": "skipped_ivy", "daemons": {}, "restarted": []},
+        )
+        self.assertEqual(brief_res, {"checked": False, "status": "skipped_ivy"})
+        m_import.assert_not_called()
+
+        # Verify non-Ivy (Zero) still checks sub-daemons
+        fake_mod = MagicMock()
+        fake_mod.get_status.return_value = {"pid": 100, "healthy": True}
+        fake_mod.is_running.return_value = True
+        fake_mod.get_daemon_status.return_value = {"pid": 101}
+        with patch("tools.bridge_watchdog.is_vulcan_agent", return_value=False), \
+             patch("tools.bridge_watchdog.is_ivy_agent", return_value=False), \
+             patch("tools.bridge_watchdog.importlib.import_module", return_value=fake_mod) as m_import_z:
+            zero_sub_res = bw.check_subdaemons_supervision(auto_heal=False)
+
+        self.assertTrue(zero_sub_res["checked"])
+        self.assertEqual(zero_sub_res["status"], "running")
+        self.assertIn("mcp_daemon", zero_sub_res["daemons"])
+        self.assertEqual(m_import_z.call_count, len(bw._SUBDAEMON_SPECS))
 
     async def test_handle_on_ready_rehydrates_persisted_turns_and_skips_stale_or_unreachable(self):
         """Verify handle_on_ready checks queued_at_epoch freshness, re-hydrates reply_target, and skips stale/unreachable channels."""
