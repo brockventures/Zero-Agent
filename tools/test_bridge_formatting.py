@@ -471,6 +471,149 @@ class TestBridgeFormatting(unittest.TestCase):
         self.assertGreaterEqual(len(split_children), 2)
         self.assertTrue(split_children[1].startswith("  - *Sub-bullet item:*"))
 
+    def test_chunk_text_section_aware_orphan_header_and_divider_carry_over(self):
+        """Verify markdown headings and dividers are carried over rather than stranded at chunk bottom."""
+        # Divider + heading near chunk boundary should move together into Chunk 2
+        sec1 = "### 1. Pitching Summary\n" + ("- Metric line with verified projection data.\n" * 35)  # ~1600 chars
+        sec2 = "---\n### 2. Bullpen Volatility\n" + ("- Reliever leverage delta across 2026.\n" * 16)  # ~650 chars
+        full_text = f"{sec1}{sec2}"
+        chunks = chunk_text(full_text, 1980)
+        self.assertEqual(len(chunks), 2)
+        self.assertFalse(chunks[0].rstrip().endswith("---"))
+        self.assertFalse(chunks[0].rstrip().endswith("### 2. Bullpen Volatility"))
+        self.assertTrue(chunks[1].startswith("---\n### 2. Bullpen Volatility\n"))
+
+        # Trailing blank line after an orphan heading still carries the heading into Chunk 2
+        body = "Alpha verification line.\n" * 78  # 1950 chars
+        trailing_header = "##### Deep Diagnostics\n\n"
+        child = "- First diagnostic finding that overflows the chunk.\n" * 4
+        chunks_blank = chunk_text(f"{body}{trailing_header}{child}", 1980)
+        self.assertEqual(len(chunks_blank), 2)
+        self.assertFalse(chunks_blank[0].endswith("##### Deep Diagnostics"))
+        self.assertTrue(chunks_blank[1].startswith("##### Deep Diagnostics"))
+        self.assertIn("- First diagnostic finding", chunks_blank[1])
+
+        # Alternate dividers (___ and ***) + header-only prefix never produce empty chunks or infinite loops
+        only_headers = "---\n___\n***\n" + ("### " + "H" * 395 + "\n") * 6
+        header_chunks = chunk_text(only_headers, 1000)
+        self.assertGreaterEqual(len(header_chunks), 2)
+        for c in header_chunks:
+            self.assertTrue(c.strip())
+            self.assertLessEqual(len(c), 1000)
+
+    def test_chunk_text_orphan_helpers_and_code_block_guards(self):
+        """Verify helper classification, code-block guard, and code-fence overhead accounting."""
+        from tools.bridge_formatting import (
+            _finalize_chunk_str,
+            _is_orphan_header_or_parent_bullet,
+            _measure_section_ahead,
+            _pop_trailing_orphan_headers,
+        )
+
+        # Positive matches: headings, dividers, colon-ended parent bullets
+        for pos in (
+            "---",
+            "___",
+            "***",
+            "# Title",
+            "###### Deep Heading",
+            "- **2024 Walk-Forward Holdout:**",
+            "- *Section:*",
+            "- **Header**:",
+            "1. **Step One:**",
+            "- Plain label:",
+        ):
+            self.assertTrue(_is_orphan_header_or_parent_bullet(pos), f"Expected True for {pos!r}")
+
+        # Negative matches: inline bold sentences, bold+italic, code fences, non-colon bullets
+        for neg in (
+            "",
+            "```python",
+            "**Note:** This is an inline bold sentence.",
+            "**Inline bold header:**",
+            "***bold and italic***",
+            "- **Status**: Complete",
+            "- Regular bullet without trailing colon",
+        ):
+            self.assertFalse(_is_orphan_header_or_parent_bullet(neg), f"Expected False for {neg!r}")
+
+        # _pop_trailing_orphan_headers must not run inside code blocks or empty current_chunk
+        code_buf = ["```python\n", "# comment heading\n", "---\n"]
+        self.assertEqual(_pop_trailing_orphan_headers(code_buf, in_code_block=True), [])
+        self.assertEqual(len(code_buf), 3)
+
+        headers_only = ["---\n", "### Heading\n"]
+        self.assertEqual(_pop_trailing_orphan_headers(headers_only), [])
+        self.assertEqual(len(headers_only), 2)
+
+        # _finalize_chunk_str preserves leading horizontal indentation on line 1
+        self.assertEqual(
+            _finalize_chunk_str(["   \n", "  - *Nested:* value\n", "  - *Two:* ok\n"]),
+            "  - *Nested:* value\n  - *Two:* ok",
+        )
+
+        # _measure_section_ahead ignores `#` comments inside code fences
+        sec_lines = [
+            "### Code Section\n",
+            "```python\n",
+            "# comment inside fence\n",
+            "x = 1\n",
+            "```\n",
+            "After code\n",
+            "### Next Section\n",
+        ]
+        measured = _measure_section_ahead(sec_lines, 0)
+        self.assertEqual(measured, sum(len(x) for x in sec_lines[:-1]))
+
+        # Code-fence split preserves close/reopen markers and attaches preceding parent bullet
+        prefix = "Summary line for report.\n" * 60
+        parent = "- **Verified Output:**\n"
+        code = "```python\n" + ("val = 12345\n" * 80) + "```"
+        chunks = chunk_text(f"{prefix}{parent}{code}", 1980)
+        self.assertGreaterEqual(len(chunks), 2)
+        self.assertFalse(chunks[0].endswith("- **Verified Output:**"))
+        self.assertTrue(chunks[1].startswith("- **Verified Output:**\n```python\n"))
+        for c in chunks:
+            self.assertLessEqual(len(c), 1980)
+
+    def test_chunk_text_2001_2100_blank_line_condensation(self):
+        """Verify 2001-2100 char messages condense excess blank lines to fit in 1 message when possible."""
+        # 2040 chars with redundant blank lines and trailing spaces -> condenses <= 2000 into 1 chunk
+        block = ("Line of concise telemetry output.\n\n\n\n   \n" * 12) + ("x" * 1550)
+        self.assertGreater(len(block.strip("\r\n").rstrip()), 2000)
+        self.assertLessEqual(len(block.strip("\r\n").rstrip()), 2100)
+        condensed_chunks = chunk_text(block, 1980)
+        self.assertEqual(len(condensed_chunks), 1)
+        self.assertLessEqual(len(condensed_chunks[0]), 2000)
+        self.assertNotIn("\n\n\n", condensed_chunks[0])
+
+        # 2060 chars without reducible whitespace still splits cleanly under max_len
+        dense_lines = "\n".join(f"Dense line {i:03d} payload data here." for i in range(60))
+        self.assertGreater(len(dense_lines), 2000)
+        self.assertLessEqual(len(dense_lines), 2100)
+        split_chunks = chunk_text(dense_lines, 1980)
+        self.assertEqual(len(split_chunks), 2)
+        for c in split_chunks:
+            self.assertLessEqual(len(c), 1980)
+
+    def test_chunk_text_sub_bullet_indentation_and_empty_input(self):
+        """Verify empty/whitespace input returns [] and leading sub-bullet indentation is preserved."""
+        self.assertEqual(chunk_text(""), [])
+        self.assertEqual(chunk_text("   \n\n\t  "), [])
+
+        # Single-chunk sub-bullet preserves leading horizontal indentation
+        indented_short = "  - *Indented child:* fits in one message."
+        self.assertEqual(chunk_text(indented_short, 1980), [indented_short])
+
+        # Multi-chunk split across colon-ended numbered parent bullet preserves sub-bullet indent
+        intro = "Intro line.\n" * 164  # 1968 chars
+        numbered_parent = "1. **Checklist:**\n"
+        sub1 = "  - *Item A:* first detail.\n"
+        sub2 = "  - *Item B:* second detail.\n" * 4
+        chunks = chunk_text(f"{intro}{numbered_parent}{sub1}{sub2}", 1980)
+        self.assertEqual(len(chunks), 2)
+        self.assertTrue(chunks[1].startswith("1. **Checklist:**\n  - *Item A:*"))
+
     def test_clean_discord_latex(self):
         latex_text = "Let $x$ be the variable and $$\\alpha + \\beta = \\gamma$$ for calculation."
         cleaned = clean_discord_latex(latex_text)

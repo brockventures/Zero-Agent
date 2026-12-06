@@ -567,41 +567,155 @@ def extract_agent_response(raw_text: str, conv_id: str | None = None) -> str:
     return "*(Response completed, but no text output was generated)*"
 
 
+_HR_RE = re.compile(r"^(?:-{3,}|_{3,}|\*{3,})$")
+_HEADING_RE = re.compile(r"^#{1,6}\s+\S")
+_PARENT_BULLET_RE = re.compile(r"^(?:[-*]|\d+\.)\s+\S.*:(?:\*{1,2}|_{1,2})?\s*$")
+
+
+def _is_orphan_header_or_parent_bullet(line_s: str) -> bool:
+    """Return True if a stripped line is a markdown divider, section heading, or colon-ended parent bullet."""
+    if not line_s or line_s.startswith("```"):
+        return False
+    if _HR_RE.match(line_s):
+        return True
+    if _HEADING_RE.match(line_s):
+        return True
+    return bool(_PARENT_BULLET_RE.match(line_s))
+
+
+def _pop_trailing_orphan_headers(buf: list[str], in_code_block: bool = False) -> list[str]:
+    """Pop trailing section dividers, markdown headers, and colon-ended parent bullets from buf
+    so they are carried into the next chunk instead of stranded at the bottom of the current chunk."""
+    if in_code_block or not buf:
+        return []
+    idx = len(buf) - 1
+    popped_indices: list[int] = []
+    has_orphan = False
+    while idx >= 0:
+        s = buf[idx].strip()
+        if not s:
+            popped_indices.append(idx)
+            idx -= 1
+            continue
+        if _is_orphan_header_or_parent_bullet(s):
+            popped_indices.append(idx)
+            has_orphan = True
+            idx -= 1
+            continue
+        break
+
+    if not has_orphan:
+        return []
+
+    cut_start = min(popped_indices)
+    # Only pop if substantive body content remains in buf before cut_start
+    remaining = "".join(buf[:cut_start]).strip()
+    if not remaining:
+        return []
+
+    carried = buf[cut_start:]
+    del buf[cut_start:]
+    # Strip leading blank lines from carried
+    while carried and not carried[0].strip():
+        carried.pop(0)
+    return carried
+
+
+def _finalize_chunk_str(buf: list[str]) -> str:
+    """Join chunk lines while preserving leading horizontal indentation on line 1 (e.g. `  - *Sub-bullet:*`)."""
+    joined = re.sub(r"^(?:[ \t]*\r?\n)+", "", "".join(buf))
+    return joined.strip("\r\n").rstrip()
+
+
+def _measure_section_ahead(lines: list[str], start_idx: int) -> int:
+    """Measure character length from start_idx (at a divider or heading) to the next section boundary."""
+    total = 0
+    saw_heading = False
+    in_code = False
+    for j in range(start_idx, len(lines)):
+        s = lines[j].strip()
+        if s.startswith("```"):
+            in_code = not in_code
+        elif not in_code:
+            if j > start_idx:
+                if _HR_RE.match(s):
+                    break
+                if _HEADING_RE.match(s) and saw_heading:
+                    break
+            if _HEADING_RE.match(s):
+                saw_heading = True
+        total += len(lines[j])
+    return total
+
+
 def chunk_text(text: str, max_len: int = 1980) -> list[str]:
-    """Split text into Discord-safe chunks while preserving markdown code block integrity.
-    - If text is slightly over limit (e.g. 1980-2100 chars), collapses redundant empty lines
+    """Split text into Discord-safe chunks while preserving markdown code block integrity,
+    sub-bullet indentation across chunk boundaries, and keeping section headers/dividers/parent bullets
+    attached to their child content.
+    - If text is slightly over limit (e.g. 2001-2100 chars), collapses redundant empty lines
       and trailing whitespace to squeeze it into a single message without splitting.
     - Preserves code block formatting across chunks.
     - If a code block crosses a split boundary, cleanly closes it in the first chunk and re-opens it in the next.
-    - Prefers breaking before code blocks so blocks stay intact whenever possible.
+    - Prefers breaking before code blocks, dividers, and section headings so blocks and sections stay intact.
     """
-    cleaned = text.strip()
+    cleaned = text.strip("\r\n").rstrip()
+    if not cleaned.strip():
+        return []
     # Discord's native single-message limit is 2000. If the whole text fits, never split.
     if len(cleaned) <= 2000:
         return [cleaned]
 
     # Boundary squeeze: if barely over limit (<=2100 chars), collapse whitespace to fit in 1 message
     if len(cleaned) <= 2100:
-        condensed = re.sub(r"\n{3,}", "\n\n", cleaned)
-        condensed = re.sub(r"[ \t]+\n", "\n", condensed).strip()
+        condensed = re.sub(r"[ \t]+\n", "\n", cleaned)
+        condensed = re.sub(r"\n{3,}", "\n\n", condensed).strip("\r\n").rstrip()
         if len(condensed) <= 2000:
             return [condensed]
 
     lines = cleaned.splitlines(keepends=True)
-    chunks = []
-    current_chunk = []
+    chunks: list[str] = []
+    current_chunk: list[str] = []
     current_len = 0
     in_code_block = False
     code_lang = ""
+    section_threshold = min(400, max(1, max_len // 3))
 
-    def _finalize_chunk(buf: list[str]) -> str:
-        # Strip leading/trailing newlines and trailing whitespace, but preserve leading spaces
-        # on the first non-empty line so nested 2-space bullets are never flattened across splits.
-        return "".join(buf).strip("\r\n").rstrip()
+    def _flush_with_orphan_carry(next_line_len: int) -> None:
+        nonlocal current_chunk, current_len
+        carried = _pop_trailing_orphan_headers(current_chunk, in_code_block=in_code_block)
+        carried_len = sum(len(x) for x in carried)
+        if carried and carried_len + next_line_len > max_len:
+            current_chunk.extend(carried)
+            carried = []
+            carried_len = 0
+        finalized = _finalize_chunk_str(current_chunk)
+        if finalized:
+            chunks.append(finalized)
+        current_chunk = list(carried)
+        current_len = carried_len
 
     for idx, line in enumerate(lines):
         stripped = line.strip()
         is_code_fence = stripped.startswith("```")
+
+        # Section-aware lookahead: if encountering a divider or heading outside a code block,
+        # and the new section would overflow current_chunk (while current_chunk already has substantive content),
+        # flush current_chunk BEFORE the divider/heading so the section stays intact.
+        if (
+            not in_code_block
+            and current_chunk
+            and current_len >= section_threshold
+            and (_HR_RE.match(stripped) or _HEADING_RE.match(stripped))
+        ):
+            # Avoid double-splitting if current_chunk only contains trailing headers/dividers
+            has_body_before = any(
+                ln.strip() and not _is_orphan_header_or_parent_bullet(ln.strip())
+                for ln in current_chunk
+            )
+            if has_body_before:
+                sec_len = _measure_section_ahead(lines, idx)
+                if current_len + sec_len > max_len:
+                    _flush_with_orphan_carry(len(line))
 
         # If entering a code block, look ahead to closing fence to see if the entire block fits in current_chunk.
         # If it fits within the remaining budget of current_chunk, DO NOT break early (keeps handoff envelopes
@@ -616,46 +730,48 @@ def chunk_text(text: str, max_len: int = 1980) -> list[str]:
                     found_close = True
                     break
             if found_close and (current_len + block_len > max_len):
-                chunks.append(_finalize_chunk(current_chunk))
-                current_chunk = []
-                current_len = 0
+                _flush_with_orphan_carry(len(line))
 
         overhead = (len(code_lang) + 12) if in_code_block else 0
 
-        # Prevent orphaned section headers (### ...) or colon-terminated parent bullets (- **Label:**)
-        # at the bottom of a chunk when their first child line would immediately overflow into the next chunk.
-        if not in_code_block and current_chunk and (
-            re.match(r"^#{1,4}\s+\S", stripped)
-            or re.match(r"^(?:[-*]|\d+\.)\s+.*:(?:\*{1,2}|_)?\s*$", stripped)
-        ):
-            lookahead_len = len(line)
-            for j in range(idx + 1, len(lines)):
-                lookahead_len += len(lines[j])
-                if lines[j].strip():
-                    break
-            if current_len + lookahead_len + overhead > max_len and lookahead_len <= max_len:
-                chunks.append(_finalize_chunk(current_chunk))
-                current_chunk = []
-                current_len = 0
-
         # If a single line exceeds max_len on its own, flush current chunk and split the line
         if len(line) + overhead > max_len:
+            rem = line
             if current_chunk:
                 if in_code_block:
-                    current_chunk.append("\n```\n")
-                chunks.append(_finalize_chunk(current_chunk))
-                current_chunk = []
-                current_len = 0
-                if in_code_block:
-                    prefix = f"```{code_lang}\n"
-                    current_chunk.append(prefix)
-                    current_len = len(prefix)
+                    has_code_body = any(
+                        not ln.strip().startswith("```") and ln.strip()
+                        for ln in current_chunk
+                    )
+                    if has_code_body:
+                        current_chunk.append("\n```\n")
+                        finalized = _finalize_chunk_str(current_chunk)
+                        if finalized:
+                            chunks.append(finalized)
+                        rem = f"```{code_lang}\n{line}"
+                    else:
+                        rem = "".join(current_chunk) + line
+                    current_chunk = []
+                    current_len = 0
+                else:
+                    carried = _pop_trailing_orphan_headers(current_chunk, in_code_block=in_code_block)
+                    finalized = _finalize_chunk_str(current_chunk)
+                    if finalized:
+                        chunks.append(finalized)
+                    current_chunk = []
+                    current_len = 0
+                    if carried:
+                        rem = "".join(carried) + line
+            elif in_code_block:
+                rem = f"```{code_lang}\n{line}"
 
-            rem = line
             effective_max = max_len - (len(code_lang) + 12 if in_code_block else 0)
+            if effective_max <= 0:
+                effective_max = max(1, max_len)
+            prefix_len = (len(code_lang) + 4) if in_code_block else 0
             while len(rem) > effective_max:
                 split_idx = rem.rfind(" ", 0, effective_max)
-                if split_idx <= 0:
+                if split_idx <= (prefix_len if in_code_block else 0):
                     split_idx = effective_max
                 sub_part = rem[:split_idx].rstrip()
                 if in_code_block:
@@ -673,13 +789,14 @@ def chunk_text(text: str, max_len: int = 1980) -> list[str]:
         if current_len + len(line) + overhead > max_len and current_chunk:
             if in_code_block:
                 current_chunk.append("\n```\n")
-            chunks.append(_finalize_chunk(current_chunk))
-            current_chunk = []
-            current_len = 0
-            if in_code_block:
+                finalized = _finalize_chunk_str(current_chunk)
+                if finalized:
+                    chunks.append(finalized)
                 prefix = f"```{code_lang}\n"
-                current_chunk.append(prefix)
+                current_chunk = [prefix]
                 current_len = len(prefix)
+            else:
+                _flush_with_orphan_carry(len(line))
 
         if is_code_fence:
             if not in_code_block:
@@ -693,9 +810,11 @@ def chunk_text(text: str, max_len: int = 1980) -> list[str]:
         current_len += len(line)
 
     if current_chunk:
-        chunks.append(_finalize_chunk(current_chunk))
+        finalized = _finalize_chunk_str(current_chunk)
+        if finalized:
+            chunks.append(finalized)
 
-    return [c for c in chunks if c]
+    return [c for c in chunks if c.strip()]
 
 
 def convert_markdown_to_mobile_html(md_text: str) -> str:
