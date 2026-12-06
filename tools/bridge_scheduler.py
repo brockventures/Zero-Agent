@@ -2853,9 +2853,8 @@ class BridgeScheduler:
                     except Exception:
                         pass
 
-                    hygiene_res = {"synced_files": [], "killed_pids": []}
                     try:
-                        hygiene_res = await asyncio.wait_for(
+                        await asyncio.wait_for(
                             asyncio.to_thread(self._ensure_vulcan_runtime_hygiene),
                             timeout=5.0,
                         )
@@ -2884,7 +2883,7 @@ class BridgeScheduler:
                     await self.flush_outbox_queue(channel_filter=FORGE_CHANNEL_ID)
 
                     vulcan_reload_flag = DATA_DIR / "reload_vulcan.flag"
-                    if vulcan_reload_flag.exists() or hygiene_res.get("synced_files"):
+                    if vulcan_reload_flag.exists():
                         busy = self.is_busy_fn() if self.is_busy_fn else []
                         if not busy:
                             try:
@@ -2897,7 +2896,7 @@ class BridgeScheduler:
                                     None,
                                     initiator="scheduler",
                                     force=True,
-                                    reason="Vulcan /app/bridge*.py sync or reload_vulcan.flag trigger",
+                                    reason="Vulcan reload_vulcan.flag trigger",
                                 )
 
                     await asyncio.sleep(15)
