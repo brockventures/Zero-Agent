@@ -1649,6 +1649,66 @@ class TestBridgeStreamEngineIntegration(unittest.IsolatedAsyncioTestCase):
         mock_status.delete.assert_awaited_once()
         self.assertEqual(result, "")
 
+    def test_transcript_stops_at_background_task_completion_boundary(self):
+        """Verify harvest_transcript_response and check_transcript_turn_status stop at background-task completion SYSTEM_MESSAGE."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            brain_base = Path(tmp_dir)
+            conv_id = "conv-bg-wakeup-boundary"
+            log_dir = brain_base / conv_id / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            full_path = log_dir / "transcript_full.jsonl"
+            compact_path = log_dir / "transcript.jsonl"
+
+            # Pre-completion draft followed by background-task completion SYSTEM_MESSAGE (no post-wakeup response yet)
+            steps = [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Check NAS"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Pre-completion draft that must not leak."},
+                {
+                    "step_index": 2,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": "Background task task-34 finished with result: exit code 0",
+                },
+            ]
+            full_path.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+            # Even if transcript.jsonl lacks the SYSTEM_MESSAGE, harvest_transcript_response must return None immediately
+            compact_path.write_text(
+                "\n".join(json.dumps(s) for s in steps[:2]) + "\n",
+                encoding="utf-8",
+            )
+
+            self.assertIsNone(harvest_transcript_response(conv_id, brain_base_dir=brain_base))
+            status = check_transcript_turn_status(conv_id, brain_base_dir=brain_base)
+            self.assertFalse(status["is_complete"])
+            self.assertTrue(status.get("has_active_tool"))
+            self.assertEqual(status["reason"], "task_wakeup_pending")
+            self.assertEqual(status["step_index"], 2)
+
+            # Case-insensitive lowercase 'system_message' also triggers boundary
+            steps_lower = list(steps)
+            steps_lower[2] = {
+                "step_index": 2,
+                "type": "system_message",
+                "content": "Task ID task-34 finished with result: ok",
+            }
+            full_path.write_text("\n".join(json.dumps(s) for s in steps_lower) + "\n", encoding="utf-8")
+            self.assertIsNone(harvest_transcript_response(conv_id, brain_base_dir=brain_base))
+            status_low = check_transcript_turn_status(conv_id, brain_base_dir=brain_base)
+            self.assertEqual(status_low["reason"], "task_wakeup_pending")
+            self.assertTrue(status_low.get("has_active_tool"))
+
+            # Post-wakeup substantive PLANNER_RESPONSE is harvested cleanly without merging pre-completion draft
+            steps_post = steps + [
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "All NAS checks passed cleanly."}
+            ]
+            full_path.write_text("\n".join(json.dumps(s) for s in steps_post) + "\n", encoding="utf-8")
+            self.assertEqual(
+                harvest_transcript_response(conv_id, brain_base_dir=brain_base),
+                "All NAS checks passed cleanly.",
+            )
+            status_done = check_transcript_turn_status(conv_id, brain_base_dir=brain_base)
+            self.assertTrue(status_done["is_complete"])
+            self.assertEqual(status_done["content"], "All NAS checks passed cleanly.")
+
 
 if __name__ == "__main__":
     unittest.main()

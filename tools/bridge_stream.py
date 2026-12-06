@@ -405,6 +405,7 @@ def harvest_transcript_response(
             candidates: list[tuple[str, str]] = []
             post_interruption_count = 0
             saw_interruption = False
+            hit_bg_completion_boundary = False
             for line in reversed(lines):
                 line_s = line.strip()
                 if not line_s:
@@ -415,6 +416,7 @@ def harvest_transcript_response(
                     if min_step_index >= 0 and sidx is not None and int(sidx) <= min_step_index:
                         break
                     step_type = data.get("type")
+                    step_type_up = step_type.upper() if isinstance(step_type, str) else ""
                     source = data.get("source")
                     role = data.get("role")
 
@@ -424,6 +426,10 @@ def harvest_transcript_response(
                         or source in ("USER_EXPLICIT", "USER")
                         or role in ("user", "USER")
                     ):
+                        break
+
+                    if step_type_up == "SYSTEM_MESSAGE" and _is_background_task_completion(line_s):
+                        hit_bg_completion_boundary = True
                         break
 
                     if step_type == "ERROR_MESSAGE" or "stream was interrupted" in line_s.lower():
@@ -468,6 +474,8 @@ def harvest_transcript_response(
                     continue
 
             if not candidates:
+                if hit_bg_completion_boundary:
+                    return None
                 continue
 
             if saw_interruption and post_interruption_count == 0:
@@ -613,6 +621,7 @@ def check_transcript_turn_status(
                     if min_step_index >= 0 and sidx is not None and int(sidx) <= min_step_index:
                         return {"is_complete": False, "content": None, "reason": "stale_prior_turn_step", "step_index": sidx}
                     stype = data.get("type")
+                    stype_up = stype.upper() if isinstance(stype, str) else ""
                     source = data.get("source")
                     role = data.get("role")
 
@@ -636,6 +645,29 @@ def check_transcript_turn_status(
                                 "step_index": empty_or_leak_sidx,
                             }
                         return {"is_complete": False, "content": None, "reason": "user_input_boundary"}
+
+                    if stype_up == "SYSTEM_MESSAGE" and _is_background_task_completion(line_s):
+                        if saw_interruption:
+                            return {
+                                "is_complete": False,
+                                "content": None,
+                                "reason": "stream_interrupted",
+                                "step_index": interrupted_sidx or sidx,
+                            }
+                        if empty_or_leak_sidx is not None:
+                            return {
+                                "is_complete": False,
+                                "content": None,
+                                "reason": "empty_or_leak_content",
+                                "step_index": empty_or_leak_sidx,
+                            }
+                        return {
+                            "is_complete": False,
+                            "content": None,
+                            "has_active_tool": True,
+                            "reason": "task_wakeup_pending",
+                            "step_index": sidx,
+                        }
 
                     if stype == "ERROR_MESSAGE" or "stream was interrupted" in line_s.lower():
                         saw_interruption = True

@@ -684,21 +684,35 @@ def is_internal_cli_leak(text: str) -> bool:
         or "and the task finishes:" in lower
     ):
         return True
-    if (
-        not is_substantive
-        and len(cleaned) <= 220
-        and (
-            re.search(
-                r"\b(?:emit|output|emitting|outputting)\s+(?:zero|no)\s+(?:visible\s+)?(?:text|output)\b",
-                lower,
+    if not is_substantive and (
+        (
+            len(cleaned) <= 220
+            and (
+                re.search(
+                    r"\b(?:emit|output|emitting|outputting)\s+(?:zero|no)\s+(?:visible\s+)?(?:text|output)\b",
+                    lower,
+                )
+                or re.search(r"\bin\s+(?:a\s+|the\s+)?thought\s+block\b", lower)
+                or re.search(r"\b(?:will\s+output|outputting)\s+nothing\b", lower)
+                or re.search(r"\bno\s+(?:visible\s+)?(?:text|output)\s+(?:needed|required)\b", lower)
+                or (
+                    len(cleaned) <= 160
+                    and "\n\n" not in cleaned
+                    and re.search(r"\bend\s+the\s+turn\s+silently\b", lower)
+                )
             )
-            or re.search(r"\bin\s+(?:a\s+|the\s+)?thought\s+block\b", lower)
-            or re.search(r"\b(?:will\s+output|outputting)\s+nothing\b", lower)
-            or re.search(r"\bno\s+(?:visible\s+)?(?:text|output)\s+(?:needed|required)\b", lower)
-            or (
-                len(cleaned) <= 160
-                and "\n\n" not in cleaned
-                and re.search(r"\bend\s+the\s+turn\s+silently\b", lower)
+        )
+        or (
+            len(cleaned) <= 260
+            and (
+                re.search(
+                    r"\b(?:do\s+not|don't|never|not)\s+(?:emit|output)\s+(?:any\s+)?(?:visible\s+)?(?:text|output)\b",
+                    lower,
+                )
+                or re.search(
+                    r"\b(?:just|let\s+me|should|can|will|to)?\s*(?:output|emit)\s+(?:nothing|(?:an?\s+)?empty\s+string)\b",
+                    lower,
+                )
             )
         )
     ):

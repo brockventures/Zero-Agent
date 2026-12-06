@@ -830,6 +830,7 @@ class TurnCoordinator:
             return
 
         ev_name = event.get("event") or event.get("type")
+        ev_name_low = ev_name.lower() if isinstance(ev_name, str) else ev_name
         phase_cid = self._active_phase_channel_id()
 
         if stream_parser:
@@ -839,21 +840,33 @@ class TurnCoordinator:
         if ctrl is not None:
             ctrl.ingest_event(event)
 
-        if ev_name == "init":
+        if ev_name_low == "init":
             new_cid = event.get("conversation_id")
             if new_cid:
                 self.conv_id = new_cid
                 set_channel_session_id(self.channel_id, self.mode, new_cid)
 
-        elif ev_name == "step_update":
+        elif ev_name_low == "step_update":
             # Any new step update means the turn is actively continuing; clear any prior intermediate result timestamp
             self.result_received_at = None
             step = event.get("step_update", {})
-            stype = step.get("step_type")
+            if not isinstance(step, dict):
+                step = {}
+            stype_raw = step.get("step_type")
+            stype = stype_raw.lower() if isinstance(stype_raw, str) else stype_raw
             sstate = step.get("state")
+            sstate_up = sstate.upper() if isinstance(sstate, str) else sstate
             tname = step.get("tool_name") or (step.get("tool_info") or {}).get("name")
 
-            if (stype in ("tool", "system_message", "system") or tname) and sstate != "DONE":
+            if stype in ("system_message", "system"):
+                self.agent_response_done_at = None
+                self.result_received_at = None
+                set_channel_turn_phase(phase_cid, "tool_loop", tool_name=tname)
+                if timer:
+                    timer.mark_event(tool_name=tname)
+                if tname:
+                    self.current_action = f"Calling tool: {tname}..."
+            elif (stype == "tool" or tname) and sstate_up != "DONE":
                 set_channel_turn_phase(phase_cid, "tool_loop", tool_name=tname)
                 if timer:
                     timer.mark_event(tool_name=tname)
@@ -889,7 +902,7 @@ class TurnCoordinator:
                         if timer:
                             timer.mark_event(is_token=True)
                         self.current_action = "Drafting response..."
-                if step.get("state") == "DONE" and self.had_substantive_delta:
+                if sstate_up == "DONE" and self.had_substantive_delta:
                     is_pending = (
                         getattr(stream_parser, "has_pending_background_task", False)
                         is True
@@ -903,7 +916,14 @@ class TurnCoordinator:
                     if not is_pending and self.agent_response_done_at is None:
                         self.agent_response_done_at = time.time()
 
-        elif ev_name == "result" or "result" in event:
+        elif ev_name_low in ("system_message", "system"):
+            self.agent_response_done_at = None
+            self.result_received_at = None
+            set_channel_turn_phase(phase_cid, "tool_loop")
+            if timer:
+                timer.mark_event()
+
+        elif ev_name_low == "result" or "result" in event:
             res_data = event.get("result", {}) if isinstance(event.get("result"), dict) else event
             res_cid = res_data.get("conversation_id")
             if res_cid:

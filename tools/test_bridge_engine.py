@@ -805,6 +805,51 @@ class TestBridgeEngine(unittest.IsolatedAsyncioTestCase):
             cutoff, _ = self.coordinator.evaluate_completion_cutoffs(agent_done_window=15.0)
         self.assertFalse(cutoff)
 
+    def test_system_message_clears_stale_completion_timers(self):
+        """Verify system_message/system events (step_update or top-level, any state) clear stale completion timers."""
+        # 1. step_update system_message with state=DONE
+        self.coordinator.agent_response_done_at = time.time() - 20.0
+        self.coordinator.result_received_at = time.time() - 5.0
+        self.coordinator.current_action = "Drafting response..."
+        self.coordinator.process_stream_event({
+            "event": "step_update",
+            "step_update": {"step_type": "system_message", "state": "DONE"},
+        })
+        self.assertIsNone(self.coordinator.agent_response_done_at)
+        self.assertIsNone(self.coordinator.result_received_at)
+        self.assertNotIn("None", self.coordinator.current_action)
+
+        # 2. step_update case-insensitive SYSTEM_MESSAGE with IN_PROGRESS
+        self.coordinator.agent_response_done_at = time.time() - 20.0
+        self.coordinator.result_received_at = time.time() - 5.0
+        self.coordinator.process_stream_event({
+            "event": "step_update",
+            "step_update": {"step_type": "SYSTEM_MESSAGE", "state": "IN_PROGRESS"},
+        })
+        self.assertIsNone(self.coordinator.agent_response_done_at)
+        self.assertIsNone(self.coordinator.result_received_at)
+        self.assertNotIn("None", self.coordinator.current_action)
+
+        # 3. Top-level SYSTEM_MESSAGE containing a 'result' key must NOT fall through and arm result_received_at
+        self.coordinator.agent_response_done_at = time.time() - 20.0
+        self.coordinator.result_received_at = time.time() - 5.0
+        self.coordinator.process_stream_event({
+            "event": "SYSTEM_MESSAGE",
+            "result": {"status": "SUCCESS", "conversation_id": "conv-sys-1"},
+        })
+        self.assertIsNone(self.coordinator.agent_response_done_at)
+        self.assertIsNone(self.coordinator.result_received_at)
+
+        # 4. Top-level 'system' event
+        self.coordinator.agent_response_done_at = time.time() - 20.0
+        self.coordinator.result_received_at = time.time() - 5.0
+        self.coordinator.process_stream_event({
+            "type": "system",
+            "content": "Task wakeup delivered",
+        })
+        self.assertIsNone(self.coordinator.agent_response_done_at)
+        self.assertIsNone(self.coordinator.result_received_at)
+
 
 if __name__ == "__main__":
     unittest.main()

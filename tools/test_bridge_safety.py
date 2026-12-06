@@ -377,6 +377,9 @@ class TestBridgeSafety(unittest.TestCase):
             "In a thought block — no visible text needed.",
             "No output required while waiting.",
             "Let's end the turn silently.",
+            "Testing... no, wait — do NOT emit any visible text! Just output nothing. Wait: I can output empty string or nothing at all. Let me output nothing.",
+            "Don't emit visible output while the background job settles.",
+            "I should output an empty string and wait.",
         ]
         for msg in leaks:
             self.assertTrue(is_internal_cli_leak(msg), f"Expected leak for: {msg!r}")
