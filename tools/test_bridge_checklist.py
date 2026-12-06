@@ -4,6 +4,7 @@ test_bridge_checklist.py — Unit tests for Discord Components V2 Live Subtask C
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import unittest
@@ -269,11 +270,12 @@ class TestChecklistLayoutView(unittest.TestCase):
         self.assertNotIn("Database Migration Rollout", joined)
         self.assertEqual(texts[0], "✅ Load config · *42s*")
         self.assertIn("✅ Load config · *42s*", joined)
-        self.assertIn("🔄 **Run migration**\n-# started <t:1700000010:R>", joined)
+        self.assertIn("🔄 **Run migration** · *40s*", joined)
         self.assertIn("○ Verify health", joined)
         self.assertIn("⏭️ ~~Optional lint~~", joined)
         self.assertIn("❌ **Smoke test** · *5s*", joined)
-        self.assertEqual(texts[-1], "-# In Progress · 1/5 · Started <t:1700000000:R>")
+        self.assertEqual(texts[-1], "-# In Progress · 1/5 · Elapsed 50s")
+        self.assertNotIn(":R>", joined)
         # Explicit mode omits raw current_action when state_override is None
         self.assertNotIn("Running alembic upgrade", joined)
 
@@ -291,8 +293,9 @@ class TestChecklistLayoutView(unittest.TestCase):
         self.assertEqual(migrated_texts[0], "✅ Load config · *42s*")
         self.assertEqual(migrated_texts[-2], "-# Continued in thread")
         self.assertEqual(
-            migrated_texts[-1], "-# Continued in Thread · 1/5 · Started <t:1700000000:R>"
+            migrated_texts[-1], "-# Continued in Thread · 1/5 · Elapsed 50s"
         )
+        self.assertNotIn(":R>", migrated_joined)
 
         # Finalized states and accent colors
         t_done = ChecklistTracker(turn_start_time=1000.0)
@@ -340,15 +343,16 @@ class TestChecklistLayoutView(unittest.TestCase):
         self.assertNotIn(":R>", fail_joined)
 
     def test_single_step_hides_count_and_finalized_uses_static_finish_time(self):
-        # Single-step active card omits X/1 progress and keeps Started :R> in footer
+        # Single-step active card omits X/1 progress and renders explicit Elapsed duration in footer
         t_single_active = ChecklistTracker(turn_start_time=2000.0)
         t_single_active.apply_steps([{"title": "Solo step", "status": "in_progress"}], now=2005.0)
         v_single_active = build_checklist_layout_view(t_single_active, "Single Active", now=2010.0)
         single_active_texts = _extract_view_texts(v_single_active)
         self.assertNotIn("## ", "\n".join(single_active_texts))
-        self.assertEqual(single_active_texts[0], "🔄 **Solo step**\n-# started <t:2005:R>")
+        self.assertEqual(single_active_texts[0], "🔄 **Solo step** · *5s*")
         self.assertNotIn("/1", "\n".join(single_active_texts))
-        self.assertEqual(single_active_texts[-1], "-# In Progress · Started <t:2000:R>")
+        self.assertEqual(single_active_texts[-1], "-# In Progress · Elapsed 10s")
+        self.assertNotIn(":R>", "\n".join(single_active_texts))
 
         # Single-step finalized card uses finalized_at (not fallback now) for <t:...:t>
         t_single_active.finalize(now=2045.0)
@@ -373,7 +377,7 @@ class TestChecklistLayoutView(unittest.TestCase):
         multi_active_texts = _extract_view_texts(v_multi_active)
         self.assertNotIn("## ", "\n".join(multi_active_texts))
         self.assertTrue(multi_active_texts[0].startswith("✅ Step 1"))
-        self.assertEqual(multi_active_texts[-1], "-# In Progress · 1/2 · Started <t:3000:R>")
+        self.assertEqual(multi_active_texts[-1], "-# In Progress · 1/2 · Elapsed 15s")
 
         t_multi.finalize(now=3060.0)
         v_multi_done = build_checklist_layout_view(t_multi, "Multi Done", now=3060.0)
@@ -698,10 +702,12 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
 
         await ctrl.sync_card(root_target, now=205.0)
         self.assertIs(ctrl.message, root_msg)
+        self.assertIsNotNone(ctrl._tick_task)
 
         detached = await ctrl.detach_for_thread_migration(now=206.0)
         self.assertTrue(detached)
         self.assertIsNone(ctrl.message)
+        self.assertIsNone(ctrl._tick_task)
         self.assertFalse(ctrl.tracker.finalized)
         root_msg.edit.assert_awaited_once()
         migrated_view = root_msg.edit.call_args.kwargs["view"]
@@ -720,7 +726,10 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         updated, consumed = await ctrl.sync_card(thread_target, now=206.5)
         self.assertEqual((updated, consumed), (True, False))
         self.assertIs(ctrl.message, thread_msg)
+        self.assertIsNotNone(ctrl._tick_task)
         thread_target.send.assert_awaited_once()
+        self.assertTrue(await ctrl.finalize(now=207.0))
+        self.assertIsNone(ctrl._tick_task)
 
     async def test_avatar_forwarding_on_explicit_steps_and_finalize(self):
         ctrl = ChecklistCardController(
@@ -842,6 +851,9 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("## ", adopted_texts)
         self.assertIn("Inspect CoreDNS config", adopted_texts)
         self.assertNotIn("Updating Plan", adopted_texts)
+        self.assertIsNotNone(turn2._tick_task)
+        self.assertTrue(await turn2.finalize(now=103.0))
+        self.assertIsNone(turn2._tick_task)
 
         # Case A: Adopted message finalized with ZERO new steps uses inherited_steps cleanly
         card_msg_a = MagicMock()
@@ -1159,6 +1171,167 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
             (False, False),
         )
         card_msg.edit.assert_not_called()
+        self.assertTrue(await ctrl.finalize(now=1003.0))
+        self.assertIsNone(ctrl._tick_task)
+
+    async def test_live_tick_loop_updates_elapsed_and_cleans_up_on_finalize(self):
+        ctrl = ChecklistCardController(
+            title="Live Tick Card",
+            min_edit_interval=0.0,
+            tick_interval=0.03,
+            max_tick_duration=5.0,
+        )
+        card_msg = MagicMock()
+        card_msg.edit = AsyncMock()
+        target = MagicMock()
+        target.reply = AsyncMock(return_value=card_msg)
+
+        self.assertTrue(
+            ctrl.ingest_event(
+                self._make_step_event([{"title": "Stream logs", "status": "in_progress"}])
+            )
+        )
+        self.assertEqual(await ctrl.sync_card(target), (True, False))
+        self.assertIsNotNone(ctrl._tick_task)
+        self.assertFalse(ctrl._tick_task.done())
+
+        await asyncio.sleep(0.12)
+        self.assertGreaterEqual(card_msg.edit.await_count, 2)
+
+        tick_view = card_msg.edit.call_args.kwargs["view"]
+        tick_texts = _extract_view_texts(tick_view)
+        self.assertRegex(tick_texts[0], r"^🔄 \*\*Stream logs\*\* · \*\d+s\*$")
+        self.assertRegex(tick_texts[-1], r"^-# In Progress · Elapsed \d+s$")
+        self.assertNotIn(":R>", "\n".join(tick_texts))
+
+        self.assertTrue(await ctrl.finalize())
+        self.assertIsNone(ctrl._tick_task)
+        self.assertTrue(ctrl.tracker.finalized)
+        final_texts = _extract_view_texts(card_msg.edit.call_args.kwargs["view"])
+        self.assertIn("-# Completed · Finished <t:", final_texts[-1])
+
+        edits_at_finalize = card_msg.edit.await_count
+        await asyncio.sleep(0.06)
+        self.assertEqual(card_msg.edit.await_count, edits_at_finalize)
+
+    async def test_tick_respects_min_edit_interval_and_survives_discord_errors(self):
+        # Direct tick() respects min_edit_interval
+        throttled = ChecklistCardController(
+            title="Throttled Tick",
+            min_edit_interval=5.0,
+            tick_interval=None,
+            turn_start_time=1000.0,
+        )
+        card_msg = MagicMock()
+        card_msg.edit = AsyncMock()
+        target = MagicMock()
+        target.reply = AsyncMock(return_value=card_msg)
+
+        throttled.ingest_event(
+            self._make_step_event([{"title": "Wait", "status": "in_progress"}]),
+            now=1000.0,
+        )
+        await throttled.sync_card(target, now=1000.0)
+        self.assertFalse(await throttled.tick(now=1002.0))
+        card_msg.edit.assert_not_called()
+
+        self.assertTrue(await throttled.tick(now=1005.0))
+        card_msg.edit.assert_awaited_once()
+        ticked_texts = _extract_view_texts(card_msg.edit.call_args.kwargs["view"])
+        self.assertEqual(ticked_texts[0], "🔄 **Wait** · *5s*")
+        self.assertEqual(ticked_texts[-1], "-# In Progress · Elapsed 5s")
+        await throttled.finalize(now=1006.0)
+
+        # Background tick loop catches _DISCORD_OP_ERRORS without dying
+        resilient = ChecklistCardController(
+            title="Error Resilient Tick",
+            min_edit_interval=0.0,
+            tick_interval=0.03,
+            max_tick_duration=5.0,
+        )
+        resilient_msg = MagicMock()
+        resilient_msg.edit = AsyncMock(
+            side_effect=[RuntimeError("transient 502"), None, None, None, None]
+        )
+        resilient_target = MagicMock()
+        resilient_target.reply = AsyncMock(return_value=resilient_msg)
+
+        resilient.ingest_event(
+            self._make_step_event([{"title": "Recover", "status": "in_progress"}])
+        )
+        await resilient.sync_card(resilient_target)
+        await asyncio.sleep(0.12)
+        self.assertGreaterEqual(resilient_msg.edit.await_count, 2)
+        self.assertIsNotNone(resilient._tick_task)
+        self.assertFalse(resilient._tick_task.done())
+        self.assertTrue(await resilient.finalize())
+        self.assertIsNone(resilient._tick_task)
+
+    async def test_tick_loop_cancels_on_retry_disable_and_max_duration(self):
+        # 1. Adopted card starts tick loop in sync_card and cancels on prepare_for_retry
+        adopted_msg = MagicMock()
+        adopted_msg.edit = AsyncMock()
+        retry_ctrl = ChecklistCardController(
+            title="Adopted Retry",
+            min_edit_interval=0.0,
+            tick_interval=0.03,
+            message=adopted_msg,
+        )
+        retry_ctrl.ingest_event(
+            self._make_step_event([{"title": "Step A", "status": "in_progress"}])
+        )
+        self.assertEqual(await retry_ctrl.sync_card(MagicMock()), (True, False))
+        tick_task = retry_ctrl._tick_task
+        self.assertIsNotNone(tick_task)
+        returned_msg = await retry_ctrl.prepare_for_retry()
+        self.assertIs(returned_msg, adopted_msg)
+        self.assertIsNone(retry_ctrl._tick_task)
+        self.assertTrue(tick_task.done())
+
+        # 2. set_enabled(False) cancels active tick task cleanly
+        disable_ctrl = ChecklistCardController(
+            title="Disable Cancel",
+            min_edit_interval=0.0,
+            tick_interval=0.03,
+        )
+        disable_msg = MagicMock()
+        disable_msg.edit = AsyncMock()
+        disable_target = MagicMock()
+        disable_target.reply = AsyncMock(return_value=disable_msg)
+        disable_ctrl.ingest_event(
+            self._make_step_event([{"title": "Step B", "status": "in_progress"}])
+        )
+        await disable_ctrl.sync_card(disable_target)
+        disabled_task = disable_ctrl._tick_task
+        self.assertIsNotNone(disabled_task)
+        disable_ctrl.set_enabled(False)
+        self.assertIsNone(disable_ctrl._tick_task)
+        await asyncio.sleep(0.02)
+        self.assertTrue(disabled_task.done())
+
+        # 3. max_tick_duration uses monotonic elapsed time (ignores synthetic historical turn_start_time)
+        cap_ctrl = ChecklistCardController(
+            title="Max Duration Cap",
+            min_edit_interval=0.0,
+            tick_interval=0.02,
+            max_tick_duration=0.08,
+            turn_start_time=100.0,
+        )
+        cap_msg = MagicMock()
+        cap_msg.edit = AsyncMock()
+        cap_target = MagicMock()
+        cap_target.reply = AsyncMock(return_value=cap_msg)
+        cap_ctrl.ingest_event(
+            self._make_step_event([{"title": "Step C", "status": "in_progress"}]),
+            now=105.0,
+        )
+        await cap_ctrl.sync_card(cap_target, now=105.0)
+        cap_task = cap_ctrl._tick_task
+        self.assertIsNotNone(cap_task)
+        await asyncio.sleep(0.14)
+        self.assertGreaterEqual(cap_msg.edit.await_count, 1)
+        self.assertTrue(cap_task.done())
+        self.assertIsNone(cap_ctrl._tick_task)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ timing and completion state, and renders a live-updating Components V2 `LayoutVi
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -568,8 +569,9 @@ def _format_step_line(
     if status == "in_progress":
         if pause_spinners:
             return f"⏸️ **{title}**"
-        started_ts = int(step.started_at if step.started_at is not None else fallback_now)
-        return f"🔄 **{title}**\n-# started <t:{started_ts}:R>"
+        started_at = step.started_at if step.started_at is not None else fallback_now
+        dur = format_step_duration(max(0.0, fallback_now - started_at))
+        return f"🔄 **{title}** · *{dur}*"
 
     if status == "failed":
         if step.started_at is not None and step.completed_at is not None:
@@ -695,20 +697,19 @@ def build_checklist_layout_view(
             if tracker.total_count > 1
             else ""
         )
+        total_dur = format_step_duration(tracker.elapsed_seconds(ts))
         if tracker.finalized:
             finish_epoch = (
                 int(float(tracker.finalized_at))
                 if tracker.finalized_at is not None
                 else int(ts)
             )
-            total_dur = format_step_duration(tracker.elapsed_seconds(ts))
             footer = (
                 f"-# {state_label}{progress_part} · "
                 f"Finished <t:{finish_epoch}:t> · Duration {total_dur}"
             )
         else:
-            start_epoch = int(tracker.turn_start_time)
-            footer = f"-# {state_label}{progress_part} · Started <t:{start_epoch}:R>"
+            footer = f"-# {state_label}{progress_part} · Elapsed {total_dur}"
         children.append(discord.ui.TextDisplay(content=footer))
 
         container = discord.ui.Container(*children, accent_color=accent_color)
@@ -775,6 +776,8 @@ class ChecklistCardController:
         message: Any | None = None,
         inherited_steps: list[ChecklistStep] | None = None,
         avatar_url: str | None = None,
+        tick_interval: float | None = 5.0,
+        max_tick_duration: float = 1800.0,
     ) -> None:
         self.title: str = sanitize_checklist_title(title, prompt=prompt)
         self._suppressed_by_envelope: bool = is_internal_silent_envelope(prompt)
@@ -789,10 +792,125 @@ class ChecklistCardController:
         self.avatar_url: str | None = _normalize_http_url(avatar_url)
         self.last_edit_time: float = 0.0
         self._last_rendered_sig: tuple[Any, ...] | None = None
+        if tick_interval is None:
+            self.tick_interval: float | None = None
+        else:
+            tick_val = float(tick_interval)
+            self.tick_interval = tick_val if (math.isfinite(tick_val) and tick_val > 0.0) else None
+        max_dur_val = float(max_tick_duration)
+        self.max_tick_duration: float = (
+            max(0.0, max_dur_val) if math.isfinite(max_dur_val) else 1800.0
+        )
+        self._edit_lock: asyncio.Lock = asyncio.Lock()
+        self._tick_task: asyncio.Task[None] | None = None
+        self._last_current_action: str = ""
 
     def set_enabled(self, enabled: bool) -> None:
         """Update controller enablement while preserving silent-envelope suppression."""
         self.enabled = bool(enabled) and not self._suppressed_by_envelope
+        if not self.enabled:
+            self._cancel_tick_task_nowait()
+
+    def _cancel_tick_task_nowait(self) -> asyncio.Task[None] | None:
+        """Detach and cancel any active background tick task without awaiting."""
+        task = self._tick_task
+        self._tick_task = None
+        if task is None or task.done():
+            return None
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if task is current:
+            return None
+        task.cancel()
+        return task
+
+    async def _await_cancelled_task(self, task: asyncio.Task[None] | None) -> None:
+        if task is not None:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    async def _stop_tick_loop(self) -> None:
+        """Cancel and await any active background tick task outside `_edit_lock`."""
+        await self._await_cancelled_task(self._cancel_tick_task_nowait())
+
+    def _ensure_tick_loop(self) -> None:
+        """Start the periodic elapsed-time tick task when a live card is active."""
+        if (
+            not self.enabled
+            or self.message is None
+            or self.tracker.finalized
+            or not self.tracker.steps
+            or self.tick_interval is None
+            or self.tick_interval <= 0.0
+            or self.max_tick_duration <= 0.0
+        ):
+            return
+        if self._tick_task is not None and not self._tick_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._tick_task = loop.create_task(self._tick_loop())
+
+    async def _tick_loop(self) -> None:
+        """Periodically refresh active checklist elapsed durations until stopped or expired."""
+        started_monotonic = time.monotonic()
+        interval = self.tick_interval
+        if interval is None or interval <= 0.0:
+            return
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                if not self.enabled or self.message is None or self.tracker.finalized:
+                    break
+                if (time.monotonic() - started_monotonic) >= self.max_tick_duration:
+                    break
+                try:
+                    await self.tick()
+                except _DISCORD_OP_ERRORS as exc:
+                    logger.debug("Checklist card background tick failed: %s", exc)
+        finally:
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if self._tick_task is current:
+                self._tick_task = None
+
+    async def tick(self, now: float | None = None) -> bool:
+        """Refresh the live checklist card in-place so elapsed durations stay current."""
+        async with self._edit_lock:
+            ts = float(now) if now is not None else time.time()
+            if (
+                not self.enabled
+                or self.message is None
+                or self.tracker.finalized
+                or not self.tracker.steps
+            ):
+                return False
+            if (ts - self.last_edit_time) < self.min_edit_interval:
+                return False
+
+            view = build_checklist_layout_view(
+                self.tracker,
+                self.title,
+                current_action=self._last_current_action,
+                now=ts,
+                avatar_url=self.avatar_url,
+            )
+            try:
+                await self.message.edit(view=view)
+            except _DISCORD_OP_ERRORS as exc:
+                logger.debug("Checklist card tick edit failed: %s", exc)
+                return False
+
+            self.last_edit_time = ts
+            return True
 
     def _current_signature(self, current_action: str) -> tuple[Any, ...]:
         normalized_action = (
@@ -851,11 +969,51 @@ class ChecklistCardController:
 
         Returns `(updated, consumed_status_msg)`.
         """
-        ts = float(now) if now is not None else time.time()
-        if not self.should_render(now=ts):
-            return False, False
+        async with self._edit_lock:
+            ts = float(now) if now is not None else time.time()
+            if not self.should_render(now=ts):
+                return False, False
 
-        if self.message is None:
+            self._last_current_action = current_action
+
+            if self.message is None:
+                view = build_checklist_layout_view(
+                    self.tracker,
+                    self.title,
+                    current_action=current_action,
+                    now=ts,
+                    avatar_url=self.avatar_url,
+                )
+                sent_msg = await self._send_initial_card(target, view)
+                if sent_msg is None:
+                    return False, False
+
+                self.message = sent_msg
+                self.last_edit_time = ts
+                self._last_rendered_sig = self._current_signature(current_action)
+
+                consumed_status_msg = False
+                if status_msg is not None:
+                    if hasattr(status_msg, "delete") and callable(status_msg.delete):
+                        try:
+                            await status_msg.delete()
+                        except _DISCORD_OP_ERRORS as exc:
+                            logger.debug("Failed deleting replaced status_msg: %s", exc)
+                    consumed_status_msg = True
+
+                self._ensure_tick_loop()
+                return True, consumed_status_msg
+
+            bypass_throttle = force or self._needs_adopted_sync
+            if not bypass_throttle and (ts - self.last_edit_time) < self.min_edit_interval:
+                self._ensure_tick_loop()
+                return False, False
+
+            sig = self._current_signature(current_action)
+            if not bypass_throttle and sig == self._last_rendered_sig:
+                self._ensure_tick_loop()
+                return False, False
+
             view = build_checklist_layout_view(
                 self.tracker,
                 self.title,
@@ -863,16 +1021,20 @@ class ChecklistCardController:
                 now=ts,
                 avatar_url=self.avatar_url,
             )
-            sent_msg = await self._send_initial_card(target, view)
-            if sent_msg is None:
+            try:
+                await self.message.edit(view=view)
+            except _DISCORD_OP_ERRORS as exc:
+                logger.debug("Checklist card edit failed: %s", exc)
+                self._ensure_tick_loop()
                 return False, False
 
-            self.message = sent_msg
+            was_adopted_sync = self._needs_adopted_sync
+            self._needs_adopted_sync = False
             self.last_edit_time = ts
-            self._last_rendered_sig = self._current_signature(current_action)
+            self._last_rendered_sig = sig
 
             consumed_status_msg = False
-            if status_msg is not None:
+            if was_adopted_sync and status_msg is not None:
                 if hasattr(status_msg, "delete") and callable(status_msg.delete):
                     try:
                         await status_msg.delete()
@@ -880,44 +1042,8 @@ class ChecklistCardController:
                         logger.debug("Failed deleting replaced status_msg: %s", exc)
                 consumed_status_msg = True
 
+            self._ensure_tick_loop()
             return True, consumed_status_msg
-
-        bypass_throttle = force or self._needs_adopted_sync
-        if not bypass_throttle and (ts - self.last_edit_time) < self.min_edit_interval:
-            return False, False
-
-        sig = self._current_signature(current_action)
-        if not bypass_throttle and sig == self._last_rendered_sig:
-            return False, False
-
-        view = build_checklist_layout_view(
-            self.tracker,
-            self.title,
-            current_action=current_action,
-            now=ts,
-            avatar_url=self.avatar_url,
-        )
-        try:
-            await self.message.edit(view=view)
-        except _DISCORD_OP_ERRORS as exc:
-            logger.debug("Checklist card edit failed: %s", exc)
-            return False, False
-
-        was_adopted_sync = self._needs_adopted_sync
-        self._needs_adopted_sync = False
-        self.last_edit_time = ts
-        self._last_rendered_sig = sig
-
-        consumed_status_msg = False
-        if was_adopted_sync and status_msg is not None:
-            if hasattr(status_msg, "delete") and callable(status_msg.delete):
-                try:
-                    await status_msg.delete()
-                except _DISCORD_OP_ERRORS as exc:
-                    logger.debug("Failed deleting replaced status_msg: %s", exc)
-            consumed_status_msg = True
-
-        return True, consumed_status_msg
 
     def _build_transition_view(
         self,
@@ -954,27 +1080,30 @@ class ChecklistCardController:
         now: float | None = None,
     ) -> tuple[Any | None, list[ChecklistStep]]:
         """Pause spinners in-place with an 'Updating Plan' state and release message ownership."""
-        ts = float(now) if now is not None else time.time()
-        msg = self.message
-        steps = _clone_steps(self.tracker.steps or self._inherited_steps)
-        self.message = None
-        self._needs_adopted_sync = False
-        self.last_edit_time = 0.0
-        self._last_rendered_sig = None
+        await self._stop_tick_loop()
+        raced_task: asyncio.Task[None] | None = None
+        async with self._edit_lock:
+            ts = float(now) if now is not None else time.time()
+            msg = self.message
+            steps = _clone_steps(self.tracker.steps or self._inherited_steps)
+            self.message = None
+            self._needs_adopted_sync = False
+            self.last_edit_time = 0.0
+            self._last_rendered_sig = None
+            raced_task = self._cancel_tick_task_nowait()
 
-        if msg is None:
-            return None, steps
-
-        view = self._build_transition_view(
-            state_override="Updating Plan",
-            accent_color_override=ACCENT_COLOR_ACTIVE,
-            action_note=note,
-            ts=ts,
-        )
-        try:
-            await msg.edit(view=view)
-        except _DISCORD_OP_ERRORS as exc:
-            logger.debug("Checklist card steering prepare edit failed: %s", exc)
+            if msg is not None:
+                view = self._build_transition_view(
+                    state_override="Updating Plan",
+                    accent_color_override=ACCENT_COLOR_ACTIVE,
+                    action_note=note,
+                    ts=ts,
+                )
+                try:
+                    await msg.edit(view=view)
+                except _DISCORD_OP_ERRORS as exc:
+                    logger.debug("Checklist card steering prepare edit failed: %s", exc)
+        await self._await_cancelled_task(raced_task)
         return msg, steps
 
     async def prepare_for_retry(
@@ -983,26 +1112,29 @@ class ChecklistCardController:
         now: float | None = None,
     ) -> Any | None:
         """Pause spinners in-place with a 'Retrying' state and release message ownership."""
-        ts = float(now) if now is not None else time.time()
-        msg = self.message
-        self.message = None
-        self._needs_adopted_sync = False
-        self.last_edit_time = 0.0
-        self._last_rendered_sig = None
+        await self._stop_tick_loop()
+        raced_task: asyncio.Task[None] | None = None
+        async with self._edit_lock:
+            ts = float(now) if now is not None else time.time()
+            msg = self.message
+            self.message = None
+            self._needs_adopted_sync = False
+            self.last_edit_time = 0.0
+            self._last_rendered_sig = None
+            raced_task = self._cancel_tick_task_nowait()
 
-        if msg is None:
-            return None
-
-        view = self._build_transition_view(
-            state_override="Retrying",
-            accent_color_override=ACCENT_COLOR_RETRY,
-            action_note=reason,
-            ts=ts,
-        )
-        try:
-            await msg.edit(view=view)
-        except _DISCORD_OP_ERRORS as exc:
-            logger.debug("Checklist card retry prepare edit failed: %s", exc)
+            if msg is not None:
+                view = self._build_transition_view(
+                    state_override="Retrying",
+                    accent_color_override=ACCENT_COLOR_RETRY,
+                    action_note=reason,
+                    ts=ts,
+                )
+                try:
+                    await msg.edit(view=view)
+                except _DISCORD_OP_ERRORS as exc:
+                    logger.debug("Checklist card retry prepare edit failed: %s", exc)
+        await self._await_cancelled_task(raced_task)
         return msg
 
     async def detach_for_thread_migration(
@@ -1014,32 +1146,36 @@ class ChecklistCardController:
 
         Keeps `self.tracker` active so the next `sync_card(thread)` posts a fresh card.
         """
-        ts = float(now) if now is not None else time.time()
-        old_msg = self.message
-        self.message = None
-        self._needs_adopted_sync = False
-        self.last_edit_time = 0.0
-        self._last_rendered_sig = None
+        await self._stop_tick_loop()
+        raced_task: asyncio.Task[None] | None = None
+        result = False
+        async with self._edit_lock:
+            ts = float(now) if now is not None else time.time()
+            old_msg = self.message
+            self.message = None
+            self._needs_adopted_sync = False
+            self.last_edit_time = 0.0
+            self._last_rendered_sig = None
+            raced_task = self._cancel_tick_task_nowait()
 
-        if old_msg is None:
-            return False
-
-        view = build_checklist_layout_view(
-            self.tracker,
-            self.title,
-            current_action=note,
-            now=ts,
-            state_override="Continued in Thread",
-            accent_color_override=ACCENT_COLOR_MIGRATED,
-            pause_spinners=True,
-            avatar_url=self.avatar_url,
-        )
-        try:
-            await old_msg.edit(view=view)
-            return True
-        except _DISCORD_OP_ERRORS as exc:
-            logger.debug("Checklist card migration edit failed: %s", exc)
-            return False
+            if old_msg is not None:
+                view = build_checklist_layout_view(
+                    self.tracker,
+                    self.title,
+                    current_action=note,
+                    now=ts,
+                    state_override="Continued in Thread",
+                    accent_color_override=ACCENT_COLOR_MIGRATED,
+                    pause_spinners=True,
+                    avatar_url=self.avatar_url,
+                )
+                try:
+                    await old_msg.edit(view=view)
+                    result = True
+                except _DISCORD_OP_ERRORS as exc:
+                    logger.debug("Checklist card migration edit failed: %s", exc)
+        await self._await_cancelled_task(raced_task)
+        return result
 
     async def finalize(
         self,
@@ -1048,33 +1184,37 @@ class ChecklistCardController:
         now: float | None = None,
     ) -> bool:
         """Finalize tracker state and force a final Components V2 card edit."""
-        ts = float(now) if now is not None else time.time()
-        if self.message is None:
-            if not self.enabled or not self.tracker.steps:
-                return False
-            self.tracker.finalize(now=ts, failed=failed, timed_out=timed_out)
-            return False
+        await self._stop_tick_loop()
+        raced_task: asyncio.Task[None] | None = None
+        result = False
+        async with self._edit_lock:
+            ts = float(now) if now is not None else time.time()
+            if self.message is None:
+                if self.enabled and self.tracker.steps:
+                    self.tracker.finalize(now=ts, failed=failed, timed_out=timed_out)
+                raced_task = self._cancel_tick_task_nowait()
+            else:
+                if not self.tracker.steps and self._inherited_steps:
+                    self.tracker.steps = _clone_steps(self._inherited_steps)
+                    self.tracker.explicit_mode = True
 
-        if not self.tracker.steps and self._inherited_steps:
-            self.tracker.steps = _clone_steps(self._inherited_steps)
-            self.tracker.explicit_mode = True
+                self.tracker.finalize(now=ts, failed=failed, timed_out=timed_out)
+                raced_task = self._cancel_tick_task_nowait()
 
-        self.tracker.finalize(now=ts, failed=failed, timed_out=timed_out)
-
-        view = build_checklist_layout_view(
-            self.tracker,
-            self.title,
-            current_action="",
-            now=ts,
-            avatar_url=self.avatar_url,
-        )
-        try:
-            await self.message.edit(view=view)
-        except _DISCORD_OP_ERRORS as exc:
-            logger.debug("Checklist card final edit failed: %s", exc)
-            return False
-
-        self._needs_adopted_sync = False
-        self.last_edit_time = ts
-        self._last_rendered_sig = self._current_signature("")
-        return True
+                view = build_checklist_layout_view(
+                    self.tracker,
+                    self.title,
+                    current_action="",
+                    now=ts,
+                    avatar_url=self.avatar_url,
+                )
+                try:
+                    await self.message.edit(view=view)
+                    self._needs_adopted_sync = False
+                    self.last_edit_time = ts
+                    self._last_rendered_sig = self._current_signature("")
+                    result = True
+                except _DISCORD_OP_ERRORS as exc:
+                    logger.debug("Checklist card final edit failed: %s", exc)
+        await self._await_cancelled_task(raced_task)
+        return result
