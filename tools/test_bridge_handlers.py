@@ -2855,7 +2855,7 @@ class TestBriefChannelIngress(unittest.IsolatedAsyncioTestCase):
 
         home_queue.put.assert_not_awaited()
         ext_queue.put.assert_not_awaited()
-        msg.add_reaction.assert_awaited_once_with("👀")
+        msg.add_reaction.assert_not_awaited()
 
         events = self._read_inbox_events()
         self.assertEqual(len(events), 1)

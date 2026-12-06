@@ -501,7 +501,7 @@ def test_delivery_gate_daily_proactive_cap_and_live_discord_post(
         assert len(webhook_posts[0]["body"]["embeds"]) == 1
         assert "<https://example.com/1>" in webhook_posts[0]["body"]["embeds"][0]["description"]
         assert webhook_posts[0]["body"]["embeds"][0]["color"] == BRIEF_EMBED_COLORS["BRIEF"]
-        assert webhook_posts[0]["body"]["embeds"][0]["footer"]["text"] == "BRIEF \u2022 Nov 24, 10:00 AM PT"
+        assert "footer" not in webhook_posts[0]["body"]["embeds"][0]
         assert webhook_posts[2]["body"]["embeds"][0]["color"] == BRIEF_EMBED_COLORS["Urgent"]
 
         # Budget is tracked per PT day and resets next day (still using cached webhook).
@@ -1982,7 +1982,7 @@ def test_classify_brief_category_and_build_embed_structure(
         tag="intake/discord/brief",
     ) == ("BRIEF", 0x3B82F6)
 
-    # 2. Heading promotion and PT footer formatting.
+    # 2. Heading promotion and footer omission.
     t_pt = _pt_ts(2026, 12, 3, 9, 5)
     mb_embed = build_brief_discord_embed(
         "## Morning Brief — Thu Dec 3\n\n- **8:05am** School dropoff",
@@ -1992,7 +1992,7 @@ def test_classify_brief_category_and_build_embed_structure(
     assert mb_embed["title"] == "Morning Brief — Thu Dec 3"
     assert mb_embed["description"] == "- **8:05am** School dropoff"
     assert mb_embed["color"] == 0xD4A017
-    assert mb_embed["footer"] == {"text": "BRIEF \u2022 Dec 3, 9:05 AM PT"}
+    assert "footer" not in mb_embed
 
     bold_embed = build_brief_discord_embed(
         "**Wealthfront Login Alert**\nNew sign-in detected.",
@@ -2068,7 +2068,6 @@ def test_classify_brief_category_and_build_embed_structure(
                 "title": "Package Shipped",
                 "description": "Arriving at **5pm** via UPS.",
                 "color": 0x14B8A6,
-                "footer": {"text": "BRIEF \u2022 Dec 3, 7:15 AM PT"},
             }
         ]
     finally:
@@ -2808,5 +2807,56 @@ def test_disable_legacy_schedule_jobs_idempotent_and_valid_json(
     # 4. Missing file raises FileNotFoundError.
     with pytest.raises(FileNotFoundError):
         disable_legacy_schedule_jobs(tmp_path / "nonexistent_schedule.json")
+
+
+def test_maybe_route_brief_channel_message_skips_eyes_reaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import tools.bridge_handlers as bh
+
+    state_dir = tmp_path / "brief_state"
+    memory_dir = tmp_path / "brief_memory"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = memory_dir / "config.toml"
+    cfg_path.write_text(
+        f'[runtime]\nmode = "gate"\n\n[channel]\nchannel_id = {DEFAULT_CHANNEL_ID}\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(bh, "is_vulcan_agent", lambda: False)
+    monkeypatch.setattr(bh, "_is_ivy_agent", lambda _bot: False)
+
+    bot = SimpleNamespace(user=SimpleNamespace(id=999001))
+    msg = SimpleNamespace(
+        id=445566,
+        author=SimpleNamespace(id=bh.OWNER_USER_ID, bot=False, display_name="Owner", name="Owner"),
+        channel=SimpleNamespace(id=DEFAULT_CHANNEL_ID),
+        mentions=[],
+        created_at=None,
+        reference=None,
+        add_reaction=AsyncMock(),
+    )
+
+    routed = asyncio.run(
+        bh._maybe_route_brief_channel_message(
+            msg,
+            bot,
+            "Check my flight tomorrow",
+            brief_config_path=cfg_path,
+            brief_state_dir=state_dir,
+            brief_memory_dir=memory_dir,
+            brief_secrets_path=None,
+            forge_db_path=tmp_path / "forge.db",
+        )
+    )
+
+    assert routed is True
+    msg.add_reaction.assert_not_awaited()
 
 

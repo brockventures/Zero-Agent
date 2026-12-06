@@ -430,7 +430,8 @@ def build_brief_discord_embed(
     tz_name: str = "America/Los_Angeles",
     now: float | datetime | None = None,
 ) -> dict[str, Any]:
-    """Build a category color-coded Discord embed card with PT footer."""
+    """Build a category color-coded Discord embed card without a footer."""
+    del tz_name, now
     category_label, color = classify_brief_category(
         formatted_text,
         tag=tag,
@@ -471,15 +472,10 @@ def build_brief_discord_embed(
             title = extracted_title
             description = "\n".join(lines[first_idx + 1 :]).strip()
 
-    dt = _resolve_tz_datetime(now, tz_name=tz_name)
-    tz_label = "PT" if tz_name == "America/Los_Angeles" else (dt.tzname() or "PT")
-    footer_text = f"BRIEF \u2022 {dt.strftime('%b %-d, %-I:%M %p')} {tz_label}"
-
     return {
         "title": _truncate_embed_text(title, 256),
         "description": _truncate_embed_text(description, 4096),
         "color": color,
-        "footer": {"text": footer_text},
     }
 
 

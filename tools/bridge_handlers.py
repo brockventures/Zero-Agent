@@ -1753,16 +1753,7 @@ async def _maybe_route_brief_channel_message(
         print(f"[Bridge] Warning routing #brief message to BriefQueue: {exc}")
         return False
 
-    if not enqueued:
-        return False
-
-    with contextlib.suppress(Exception):
-        add_reaction = getattr(msg, "add_reaction", None)
-        if callable(add_reaction):
-            res = add_reaction("👀")
-            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
-                await res
-    return True
+    return bool(enqueued)
 
 
 async def handle_message(
