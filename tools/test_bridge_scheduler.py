@@ -2625,7 +2625,9 @@ class TestProvisionIvy(unittest.TestCase):
             os.chmod(ep_path, 0o755)
 
             def _exec_local_ssh(_host, cmd, timeout=60):
-                proc = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+                self.assertTrue(cmd.startswith("sudo -n python3 -c "), msg=cmd)
+                local_cmd = cmd.replace("sudo -n ", "")
+                proc = subprocess.run(["bash", "-c", local_cmd], capture_output=True, text=True, timeout=timeout)
                 return proc.returncode, proc.stdout, proc.stderr
 
             with patch.object(pi.nas_config, "HOST_2_IP", "198.51.100.84"), \
@@ -2681,7 +2683,159 @@ class TestProvisionIvy(unittest.TestCase):
             self.assertFalse(res_rb_start["dry_run"])
             self.assertEqual(res_rb_start["action"], "rollback")
             self.assertEqual(mock_ssh_rb.call_count, 1)
-            self.assertIn("docker compose -f /opt/docker/discord-ivy-agent/docker-compose.yml up -d", mock_ssh_rb.call_args[0][1])
+            self.assertIn("sudo -n python3 -c ", mock_ssh_rb.call_args[0][1])
+            self.assertIn(
+                "sudo -n /usr/local/bin/docker compose -f /opt/docker/discord-ivy-agent/docker-compose.yml up -d --force-recreate",
+                mock_ssh_rb.call_args[0][1],
+            )
+
+    def test_apply_cutover_sudo_elevation_and_error_surfacing(self):
+        import tools.provision_ivy as pi
+
+        plan = pi._build_rollback_plan("/opt/docker/discord-ivy-agent")
+        self.assertTrue(any("sudo -n cp -f docker-compose.yml.pre-unification.bak docker-compose.yml" in s for s in plan))
+        self.assertTrue(any("sudo -n cp -f entrypoint.sh.pre-unification.bak entrypoint.sh" in s for s in plan))
+        self.assertTrue(
+            any("sudo -n /usr/local/bin/docker compose -f /opt/docker/discord-ivy-agent/docker-compose.yml up -d --force-recreate" in s for s in plan)
+        )
+
+        with patch.object(pi.nas_config, "HOST_2_IP", "198.51.100.84"), \
+             patch.object(pi.nas_config, "run_ssh", return_value=(0, "STAGED_OK", "")) as mock_ssh_ok:
+            res_ok = pi.provision_ivy_on_host2(
+                apply=True,
+                start_container=True,
+                docker_root="/opt/docker",
+            )
+        self.assertTrue(res_ok["ok"])
+        self.assertIsNone(res_ok["error"])
+        remote_cmd = mock_ssh_ok.call_args[0][1]
+        self.assertTrue(remote_cmd.startswith("sudo -n python3 -c "))
+        self.assertIn(
+            "sudo -n /usr/local/bin/docker compose -f /opt/docker/discord-ivy-agent/docker-compose.yml up -d --force-recreate",
+            remote_cmd,
+        )
+
+        # Cutover SSH failure surfaces concise error
+        with patch.object(pi.nas_config, "HOST_2_IP", "198.51.100.84"), \
+             patch.object(
+                 pi.nas_config,
+                 "run_ssh",
+                 return_value=(1, "", "Traceback...\nPermissionError: [Errno 13] Permission denied"),
+             ):
+            res_err = pi.provision_ivy_on_host2(apply=True, docker_root="/opt/docker")
+        self.assertFalse(res_err["ok"])
+        self.assertEqual(res_err["error"], "PermissionError: [Errno 13] Permission denied")
+
+        # Rollback SSH failure surfaces concise error
+        with patch.object(pi.nas_config, "HOST_2_IP", "198.51.100.84"), \
+             patch.object(
+                 pi.nas_config,
+                 "run_ssh",
+                 return_value=(1, "", "sudo: a password is required"),
+             ):
+            res_rb_err = pi.provision_ivy_on_host2(rollback=True, apply=True, docker_root="/opt/docker")
+        self.assertFalse(res_rb_err["ok"])
+        self.assertEqual(res_rb_err["error"], "sudo: a password is required")
+
+        # Validation failure paths also populate concise top-level error without calling SSH
+        with patch.object(pi.nas_config, "HOST_2_IP", "198.51.100.84"), \
+             patch.object(
+                 pi,
+                 "validate_ivy_compose_yaml",
+                 return_value={"ok": False, "mode": "unified", "errors": ["Missing DB_HOST=baseball_db"]},
+             ), \
+             patch.object(pi.nas_config, "run_ssh") as mock_ssh_never:
+            res_val_cut = pi.provision_ivy_on_host2(docker_root="/opt/docker")
+            res_val_rb = pi.provision_ivy_on_host2(rollback=True, docker_root="/opt/docker")
+        mock_ssh_never.assert_not_called()
+        self.assertFalse(res_val_cut["ok"])
+        self.assertIn("Missing DB_HOST=baseball_db", res_val_cut["error"])
+        self.assertFalse(res_val_rb["ok"])
+        self.assertIn("Missing DB_HOST=baseball_db", res_val_rb["error"])
+
+    def test_preflight_ivy_on_host2_and_cli(self):
+        import contextlib
+        import io
+        import tools.provision_ivy as pi
+
+        # Success even when unprivileged test -w fails (root-owned dr-xr-xr-x+) while sudo -n test -w succeeds
+        ok_stdout = "\n".join([
+            "CHECK_SUDO_TRUE=1",
+            "PREFLIGHT_SUDO_PY_OK",
+            "CHECK_SUDO_PYTHON3=1",
+            "CHECK_IVY_DIR_EXISTS=1",
+            "CHECK_IVY_DIR_WRITABLE_SUDO=1",
+            "CHECK_IVY_DIR_WRITABLE_UNPRIVILEGED=0",
+            "CHECK_ZERO_BRIDGE_ROOT=0",
+            "CHECK_ZERO_BRIDGE_WORKSPACE=1",
+            "Docker Compose version v2.24.0",
+            "CHECK_DOCKER_COMPOSE_SUDO=1",
+        ])
+
+        with patch.object(pi.nas_config, "HOST_2_IP", "198.51.100.84"), \
+             patch.object(pi.nas_config, "run_ssh", return_value=(0, ok_stdout, "")) as mock_ssh:
+            res = pi.preflight_ivy_on_host2(docker_root="/opt/docker")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                exit_code = pi.main(["--preflight", "--docker-root", "/opt/docker"])
+
+        self.assertEqual(exit_code, 0)
+        cli_json = json.loads(buf.getvalue())
+        self.assertTrue(cli_json["ok"])
+        self.assertEqual(cli_json["action"], "preflight")
+        self.assertTrue(res["ok"])
+        self.assertIsNone(res["error"])
+        self.assertEqual(res["host"], "198.51.100.84")
+        self.assertEqual(res["ivy_dir"], "/opt/docker/discord-ivy-agent")
+        self.assertEqual(res["zero_dir"], "/opt/docker/discord-agy-agent")
+        self.assertFalse(res["checks"]["ivy_dir_writable_unprivileged"])
+        self.assertTrue(res["checks"]["ivy_dir_writable_sudo"])
+        self.assertTrue(res["checks"]["zero_bridge_exists"])
+        self.assertTrue(res["checks"]["docker_compose_sudo"])
+
+        self.assertEqual(mock_ssh.call_count, 2)
+        preflight_host, preflight_cmd = mock_ssh.call_args_list[0][0][:2]
+        self.assertEqual(preflight_host, "198.51.100.84")
+        self.assertEqual(mock_ssh.call_args_list[0][1].get("timeout"), 30)
+        self.assertNotIn("2>/dev/null", preflight_cmd)
+        self.assertNotIn("&&", preflight_cmd)
+        self.assertIn("sudo -n true", preflight_cmd)
+        self.assertIn("PREFLIGHT_SUDO_PY_OK", preflight_cmd)
+        self.assertIn("sudo -n test -w", preflight_cmd)
+        self.assertIn("sudo -n /usr/local/bin/docker compose version", preflight_cmd)
+
+        # Partial check failure (e.g. sudo -n denied) surfaces failed checks + stderr
+        fail_stdout = "\n".join([
+            "CHECK_SUDO_TRUE=0",
+            "CHECK_SUDO_PYTHON3=0",
+            "CHECK_IVY_DIR_EXISTS=1",
+            "CHECK_IVY_DIR_WRITABLE_SUDO=0",
+            "CHECK_IVY_DIR_WRITABLE_UNPRIVILEGED=0",
+            "CHECK_ZERO_BRIDGE_ROOT=1",
+            "CHECK_ZERO_BRIDGE_WORKSPACE=1",
+            "CHECK_DOCKER_COMPOSE_SUDO=0",
+        ])
+        with patch.object(pi.nas_config, "HOST_2_IP", "198.51.100.84"), \
+             patch.object(pi.nas_config, "run_ssh", return_value=(0, fail_stdout, "sudo: a password is required")):
+            res_fail = pi.preflight_ivy_on_host2(docker_root="/opt/docker")
+            buf_fail = io.StringIO()
+            with contextlib.redirect_stdout(buf_fail):
+                exit_fail = pi.main(["--preflight", "--docker-root", "/opt/docker"])
+
+        self.assertEqual(exit_fail, 1)
+        fail_json = json.loads(buf_fail.getvalue())
+        self.assertFalse(fail_json["ok"])
+        self.assertFalse(res_fail["ok"])
+        self.assertIn("sudo_true", res_fail["error"])
+        self.assertIn("sudo: a password is required", res_fail["error"])
+
+        # SSH transport failure surfaces returncode & stderr
+        with patch.object(pi.nas_config, "HOST_2_IP", "198.51.100.84"), \
+             patch.object(pi.nas_config, "run_ssh", return_value=(255, "", "ssh: connect to host 198.51.100.84 port 22: Connection timed out")):
+            res_ssh_fail = pi.preflight_ivy_on_host2(docker_root="/opt/docker")
+        self.assertFalse(res_ssh_fail["ok"])
+        self.assertEqual(res_ssh_fail["returncode"], 255)
+        self.assertIn("Connection timed out", res_ssh_fail["error"])
 
 
 if __name__ == "__main__":

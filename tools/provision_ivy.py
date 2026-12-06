@@ -362,20 +362,50 @@ def resolve_ivy_bot_token() -> str:
     return ""
 
 
+def _extract_last_meaningful_line(text: str | None) -> str:
+    """Return the last non-empty stripped line from command output."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
+
+
+def _extract_concise_error(
+    stdout: str | None,
+    stderr: str | None,
+    *,
+    returncode: int | None = None,
+    default: str = "Operation failed",
+) -> str:
+    """Return a concise single-line error from stderr, stdout, or exit code."""
+    err_line = _extract_last_meaningful_line(stderr)
+    if err_line:
+        return err_line
+    out_line = _extract_last_meaningful_line(stdout)
+    if out_line and out_line not in {
+        "STAGED_OK",
+        "ROLLBACK_RESTORED_BACKUP",
+        "ROLLBACK_WROTE_STANDALONE",
+        "ROLLBACK_RESTORED_ENTRYPOINT",
+    }:
+        return out_line
+    if returncode is not None and returncode != 0:
+        return f"Remote SSH command exited with code {returncode}"
+    return default
+
+
 def _build_rollback_plan(ivy_dir: str) -> list[str]:
     """Return ordered rollback commands to revert discord-ivy-agent to standalone bridge.py."""
     return [
         f"cd {shlex.quote(ivy_dir)}",
         (
             "if [ -f docker-compose.yml.pre-unification.bak ]; then "
-            "cp -f docker-compose.yml.pre-unification.bak docker-compose.yml; "
-            "else cp -f docker-compose.rollback.yml docker-compose.yml; fi"
+            "sudo -n cp -f docker-compose.yml.pre-unification.bak docker-compose.yml; "
+            "else sudo -n cp -f docker-compose.rollback.yml docker-compose.yml; fi"
         ),
         (
             "if [ -f entrypoint.sh.pre-unification.bak ]; then "
-            "cp -f entrypoint.sh.pre-unification.bak entrypoint.sh; fi"
+            "sudo -n cp -f entrypoint.sh.pre-unification.bak entrypoint.sh; fi"
         ),
-        f"sudo /usr/local/bin/docker compose -f {shlex.quote(ivy_dir)}/docker-compose.yml up -d --force-recreate",
+        f"sudo -n /usr/local/bin/docker compose -f {shlex.quote(ivy_dir)}/docker-compose.yml up -d --force-recreate",
     ]
 
 
@@ -412,6 +442,7 @@ def provision_ivy_on_host2(
         files = {f"{ivy_dir}/docker-compose.yml": rollback_yml}
 
         if not validation["ok"]:
+            val_errors = [str(e).strip() for e in validation.get("errors", []) if str(e).strip()]
             return {
                 "ok": False,
                 "dry_run": effective_dry_run,
@@ -421,6 +452,7 @@ def provision_ivy_on_host2(
                 "validation": validation,
                 "rollback_plan": rollback_plan,
                 "files": files,
+                "error": "; ".join(val_errors) or "Rollback compose validation failed",
             }
 
         if effective_dry_run:
@@ -465,11 +497,11 @@ def provision_ivy_on_host2(
             "    shutil.copy2(ep_bak, ep_p)\n"
             "    print('ROLLBACK_RESTORED_ENTRYPOINT')\n"
         )
-        remote_cmd = f"python3 -c {shlex.quote(remote_py)}"
+        remote_cmd = f"sudo -n python3 -c {shlex.quote(remote_py)}"
         if start_container:
             remote_cmd += (
                 f" && cd {shlex.quote(ivy_dir)} && "
-                f"sudo /usr/local/bin/docker compose -f {shlex.quote(ivy_dir)}/docker-compose.yml up -d --force-recreate"
+                f"sudo -n /usr/local/bin/docker compose -f {shlex.quote(ivy_dir)}/docker-compose.yml up -d --force-recreate"
             )
         res = nas_config.run_ssh(nas_config.HOST_2_IP, remote_cmd, timeout=60)
         if isinstance(res, tuple):
@@ -479,6 +511,12 @@ def provision_ivy_on_host2(
             out = getattr(res, "stdout", "")
             err = getattr(res, "stderr", "")
         ok = rc == 0 and ("ROLLBACK_RESTORED_BACKUP" in (out or "") or "ROLLBACK_WROTE_STANDALONE" in (out or ""))
+        error_msg = None if ok else _extract_concise_error(
+            out,
+            err,
+            returncode=rc,
+            default="Host 2 rollback failed without expected completion marker",
+        )
         return {
             "ok": ok,
             "dry_run": False,
@@ -486,6 +524,7 @@ def provision_ivy_on_host2(
             "returncode": rc,
             "stdout": (out or "").strip(),
             "stderr": (err or "").strip(),
+            "error": error_msg,
             "ivy_dir": ivy_dir,
             "validation": validation,
             "rollback_plan": rollback_plan,
@@ -505,6 +544,7 @@ def provision_ivy_on_host2(
     rollback_plan = _build_rollback_plan(ivy_dir)
 
     if not validation["ok"]:
+        val_errors = [str(e).strip() for e in validation.get("errors", []) if str(e).strip()]
         return {
             "ok": False,
             "dry_run": effective_dry_run,
@@ -514,6 +554,7 @@ def provision_ivy_on_host2(
             "validation": validation,
             "rollback_plan": rollback_plan,
             "files": files,
+            "error": "; ".join(val_errors) or "Unified compose validation failed",
         }
 
     if effective_dry_run:
@@ -594,11 +635,11 @@ def provision_ivy_on_host2(
         "    env_p.write_text(def_p.read_text(encoding='utf-8'), encoding='utf-8')\n"
         "print('STAGED_OK')\n"
     )
-    remote_cmd = f"python3 -c {shlex.quote(remote_py)}"
+    remote_cmd = f"sudo -n python3 -c {shlex.quote(remote_py)}"
     if start_container:
         remote_cmd += (
             f" && cd {shlex.quote(ivy_dir)} && "
-            f"sudo /usr/local/bin/docker compose -f {shlex.quote(ivy_dir)}/docker-compose.yml up -d --force-recreate"
+            f"sudo -n /usr/local/bin/docker compose -f {shlex.quote(ivy_dir)}/docker-compose.yml up -d --force-recreate"
         )
 
     res = nas_config.run_ssh(nas_config.HOST_2_IP, remote_cmd, timeout=60)
@@ -609,6 +650,12 @@ def provision_ivy_on_host2(
         out = getattr(res, "stdout", "")
         err = getattr(res, "stderr", "")
     ok = rc == 0 and "STAGED_OK" in (out or "")
+    error_msg = None if ok else _extract_concise_error(
+        out,
+        err,
+        returncode=rc,
+        default="Host 2 cutover failed without STAGED_OK marker",
+    )
     return {
         "ok": ok,
         "dry_run": False,
@@ -616,9 +663,114 @@ def provision_ivy_on_host2(
         "returncode": rc,
         "stdout": (out or "").strip(),
         "stderr": (err or "").strip(),
+        "error": error_msg,
         "ivy_dir": ivy_dir,
         "validation": validation,
         "rollback_plan": rollback_plan,
+    }
+
+
+def preflight_ivy_on_host2(
+    *,
+    docker_root: str | None = None,
+    baseball_dir: str | None = None,
+    scratch_dir: str | None = None,
+) -> dict:
+    """Run a read-only Host 2 SSH preflight verifying sudo -n privileges, paths, and docker compose."""
+    d_root = _resolve_docker_root(docker_root)
+    zero_dir = f"{d_root}/discord-agy-agent"
+    ivy_dir = f"{d_root}/{CONTAINER_NAME}"
+    bb_host_dir = _resolve_baseball_dir(d_root, baseball_dir=baseball_dir)
+    scratch_host_dir = _resolve_scratch_dir(scratch_dir=scratch_dir)
+
+    q_ivy = shlex.quote(ivy_dir)
+    q_zero_bridge = shlex.quote(f"{zero_dir}/bridge.py")
+    q_zero_ws_bridge = shlex.quote(f"{zero_dir}/workspace/tools/bridge.py")
+
+    remote_checks = [
+        'if sudo -n true; then echo "CHECK_SUDO_TRUE=1"; else echo "CHECK_SUDO_TRUE=0"; fi',
+        'if sudo -n python3 -c "print(\'PREFLIGHT_SUDO_PY_OK\')"; then echo "CHECK_SUDO_PYTHON3=1"; else echo "CHECK_SUDO_PYTHON3=0"; fi',
+        f'if test -d {q_ivy} || sudo -n test -d {q_ivy}; then echo "CHECK_IVY_DIR_EXISTS=1"; else echo "CHECK_IVY_DIR_EXISTS=0"; fi',
+        f'if sudo -n test -w {q_ivy}; then echo "CHECK_IVY_DIR_WRITABLE_SUDO=1"; else echo "CHECK_IVY_DIR_WRITABLE_SUDO=0"; fi',
+        f'if test -w {q_ivy}; then echo "CHECK_IVY_DIR_WRITABLE_UNPRIVILEGED=1"; else echo "CHECK_IVY_DIR_WRITABLE_UNPRIVILEGED=0"; fi',
+        f'if test -f {q_zero_bridge} || sudo -n test -f {q_zero_bridge}; then echo "CHECK_ZERO_BRIDGE_ROOT=1"; else echo "CHECK_ZERO_BRIDGE_ROOT=0"; fi',
+        f'if test -f {q_zero_ws_bridge} || sudo -n test -f {q_zero_ws_bridge}; then echo "CHECK_ZERO_BRIDGE_WORKSPACE=1"; else echo "CHECK_ZERO_BRIDGE_WORKSPACE=0"; fi',
+        'if sudo -n /usr/local/bin/docker compose version; then echo "CHECK_DOCKER_COMPOSE_SUDO=1"; else echo "CHECK_DOCKER_COMPOSE_SUDO=0"; fi',
+    ]
+    remote_cmd = "; ".join(remote_checks)
+
+    res = nas_config.run_ssh(nas_config.HOST_2_IP, remote_cmd, timeout=30)
+    if isinstance(res, tuple):
+        rc, out, err = res
+    else:
+        rc = getattr(res, "returncode", 1)
+        out = getattr(res, "stdout", "")
+        err = getattr(res, "stderr", "")
+
+    out_str = out or ""
+    err_str = err or ""
+
+    sudo_true = "CHECK_SUDO_TRUE=1" in out_str
+    sudo_python3 = "PREFLIGHT_SUDO_PY_OK" in out_str and "CHECK_SUDO_PYTHON3=1" in out_str
+    ivy_dir_exists = "CHECK_IVY_DIR_EXISTS=1" in out_str
+    ivy_dir_writable_sudo = "CHECK_IVY_DIR_WRITABLE_SUDO=1" in out_str
+    ivy_dir_writable_unprivileged = "CHECK_IVY_DIR_WRITABLE_UNPRIVILEGED=1" in out_str
+    zero_bridge_root_exists = "CHECK_ZERO_BRIDGE_ROOT=1" in out_str
+    zero_bridge_workspace_exists = "CHECK_ZERO_BRIDGE_WORKSPACE=1" in out_str
+    zero_bridge_exists = zero_bridge_root_exists or zero_bridge_workspace_exists
+    docker_compose_sudo = "CHECK_DOCKER_COMPOSE_SUDO=1" in out_str
+
+    checks = {
+        "sudo_true": sudo_true,
+        "sudo_python3": sudo_python3,
+        "ivy_dir_exists": ivy_dir_exists,
+        "ivy_dir_writable_sudo": ivy_dir_writable_sudo,
+        "ivy_dir_writable_unprivileged": ivy_dir_writable_unprivileged,
+        "zero_bridge_exists": zero_bridge_exists,
+        "zero_bridge_root_exists": zero_bridge_root_exists,
+        "zero_bridge_workspace_exists": zero_bridge_workspace_exists,
+        "docker_compose_sudo": docker_compose_sudo,
+    }
+    required_checks = (
+        "sudo_true",
+        "sudo_python3",
+        "ivy_dir_exists",
+        "ivy_dir_writable_sudo",
+        "zero_bridge_exists",
+        "docker_compose_sudo",
+    )
+    ok = rc == 0 and all(checks[k] for k in required_checks)
+
+    error_msg: str | None = None
+    if not ok:
+        if rc != 0:
+            error_msg = _extract_concise_error(
+                out_str,
+                err_str,
+                returncode=rc,
+                default="Host 2 SSH preflight command failed",
+            )
+        else:
+            failed = [k for k in required_checks if not checks[k]]
+            detail = _extract_last_meaningful_line(err_str) or _extract_last_meaningful_line(out_str)
+            if detail and not detail.startswith("CHECK_"):
+                error_msg = f"Preflight failed ({', '.join(failed)}): {detail}"
+            else:
+                error_msg = f"Preflight failed: {', '.join(failed)}"
+
+    return {
+        "ok": ok,
+        "action": "preflight",
+        "host": nas_config.HOST_2_IP,
+        "ivy_dir": ivy_dir,
+        "zero_dir": zero_dir,
+        "baseball_dir": bb_host_dir,
+        "scratch_dir": scratch_host_dir,
+        "checks": checks,
+        "returncode": rc,
+        "stdout": out_str.strip(),
+        "stderr": err_str.strip(),
+        "error": error_msg,
     }
 
 
@@ -647,6 +799,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Recreate/restart discord-ivy-agent via docker compose up -d after --apply.",
     )
     parser.add_argument(
+        "--preflight",
+        action="store_true",
+        help="Run read-only Host 2 SSH preflight check without modifying files.",
+    )
+    parser.add_argument(
         "--docker-root",
         default=None,
         help="Override Host 2 Docker root path.",
@@ -662,6 +819,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Override Host 2 Ivy scratch directory mount path.",
     )
     args = parser.parse_args(argv)
+
+    if args.preflight:
+        result = preflight_ivy_on_host2(
+            docker_root=args.docker_root,
+            baseball_dir=args.baseball_dir,
+            scratch_dir=args.scratch_dir,
+        )
+        print(json.dumps(result, indent=2))
+        return 0 if result.get("ok") else 1
 
     dry_run = True if args.dry_run else (not args.apply)
     result = provision_ivy_on_host2(
