@@ -227,6 +227,8 @@ async def _dispatch_scheduled(
     job_name: str = "Sidecar",
     channel_id: int | None = None,
     job_id: str | None = None,
+    timeout: float | None = None,
+    interval_seconds: float | None = None,
 ):
     if job_id and str(job_id).startswith("dec-wake-"):
         if not bot or not home_turn_queue:
@@ -273,6 +275,8 @@ async def _dispatch_scheduled(
         button_choice_fn=_button_choice_callback,
         channel_id=channel_id,
         job_id=job_id,
+        timeout=timeout,
+        interval_seconds=interval_seconds,
     )
 
 

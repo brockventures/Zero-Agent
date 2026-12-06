@@ -2436,6 +2436,259 @@ class TestIvyBridgeScheduler(unittest.IsolatedAsyncioTestCase):
         mock_vulc_hyg.assert_not_called()
         mock_eval.assert_awaited_once_with(is_startup=True)
 
+    async def test_short_interval_anti_storm_allows_60s_reminders_and_blocks_10s_duplicate(self):
+        import contextlib
+        import io
+
+        now_box = [1000.0]
+        mock_run = MagicMock(return_value=MagicMock(returncode=0, stdout="", stderr=""))
+
+        with patch.dict(os.environ, {"AGENT_ROLE": "ivy"}, clear=False), \
+             patch("tools.bridge_scheduler.time.time", side_effect=lambda: now_box[0]), \
+             patch("tools.bridge_scheduler.subprocess.run", mock_run):
+            ok1 = await bshed.dispatch_scheduled_prompt(
+                "Run reminders",
+                job_name="One-Shot Channel Reminders Dispatcher",
+                job_id="reminders",
+                interval_seconds=60,
+            )
+            self.assertTrue(ok1)
+            self.assertEqual(mock_run.call_count, 1)
+
+            # Duplicate trigger at +10s (< 42s = 60 * 0.7) must be dropped by anti-storm
+            now_box[0] = 1010.0
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                dropped = await bshed.dispatch_scheduled_prompt(
+                    "Run reminders",
+                    job_name="One-Shot Channel Reminders Dispatcher",
+                    job_id="reminders",
+                    interval_seconds=60,
+                )
+            self.assertIsNone(dropped)
+            self.assertEqual(mock_run.call_count, 1)
+            self.assertIn("within 42s", buf.getvalue())
+
+            # Legitimate next 60s tick (+60s >= 42s) must dispatch cleanly
+            now_box[0] = 1060.0
+            ok2 = await bshed.dispatch_scheduled_prompt(
+                "Run reminders",
+                job_name="One-Shot Channel Reminders Dispatcher",
+                job_id="reminders",
+                interval_seconds=60,
+            )
+            self.assertTrue(ok2)
+            self.assertEqual(mock_run.call_count, 2)
+
+            # Very short interval floors cooldown at 15s (10 * 0.7 = 7 -> 15s)
+            bshed.LAST_SCHEDULED_DISPATCH.clear()
+            now_box[0] = 2000.0
+            self.assertTrue(
+                await bshed.dispatch_scheduled_prompt(
+                    "Run fast",
+                    job_name="Fast Interval",
+                    job_id="fast_job",
+                    interval_seconds=10,
+                )
+            )
+            now_box[0] = 2010.0
+            self.assertIsNone(
+                await bshed.dispatch_scheduled_prompt(
+                    "Run fast",
+                    job_name="Fast Interval",
+                    job_id="fast_job",
+                    interval_seconds=10,
+                )
+            )
+            now_box[0] = 2016.0
+            self.assertTrue(
+                await bshed.dispatch_scheduled_prompt(
+                    "Run fast",
+                    job_name="Fast Interval",
+                    job_id="fast_job",
+                    interval_seconds=10,
+                )
+            )
+            self.assertEqual(mock_run.call_count, 4)
+
+    async def test_default_and_long_interval_keep_210s_anti_storm_cooldown(self):
+        now_box = [5000.0]
+        mock_run = MagicMock(return_value=MagicMock(returncode=0, stdout="", stderr=""))
+
+        with patch.dict(os.environ, {"AGENT_ROLE": "ivy"}, clear=False), \
+             patch("tools.bridge_scheduler.time.time", side_effect=lambda: now_box[0]), \
+             patch("tools.bridge_scheduler.subprocess.run", mock_run):
+            for idx, iv in enumerate((None, 300, 600, True, 0, -30)):
+                bshed.LAST_SCHEDULED_DISPATCH.clear()
+                jid = f"cooldown_job_{idx}"
+                now_box[0] = 5000.0
+                self.assertTrue(
+                    await bshed.dispatch_scheduled_prompt(
+                        f"Run {jid}",
+                        job_name=jid,
+                        job_id=jid,
+                        interval_seconds=iv,
+                    )
+                )
+                now_box[0] = 5150.0  # 150s < 210s -> blocked
+                self.assertIsNone(
+                    await bshed.dispatch_scheduled_prompt(
+                        f"Run {jid}",
+                        job_name=jid,
+                        job_id=jid,
+                        interval_seconds=iv,
+                    )
+                )
+                now_box[0] = 5215.0  # 215s >= 210s -> allowed
+                self.assertTrue(
+                    await bshed.dispatch_scheduled_prompt(
+                        f"Run {jid}",
+                        job_name=jid,
+                        job_id=jid,
+                        interval_seconds=iv,
+                    )
+                )
+            self.assertEqual(mock_run.call_count, 12)
+
+    async def test_evaluate_and_dispatch_forwards_interval_and_safe_dispatch_falls_back(self):
+        sched_file = self.temp_path / "schedule.json"
+        now_ts = time.time()
+        sched_file.write_text(
+            json.dumps([
+                {
+                    "id": "reminders",
+                    "name": "One-Shot Channel Reminders Dispatcher",
+                    "enabled": True,
+                    "schedule_type": "interval",
+                    "interval_seconds": 60,
+                    "next_run_ts": now_ts - 5,
+                    "timeout_seconds": 90,
+                    "prompt": "Dispatch due reminders",
+                },
+                {
+                    "id": "recheck_daily",
+                    "name": "Recheck Daily Job",
+                    "enabled": True,
+                    "schedule_type": "daily",
+                    "hour_pt": 8,
+                    "minute_pt": 0,
+                    "active_recheck_seconds": 45,
+                    "next_run_ts": now_ts - 5,
+                    "prompt": "Check daily recheck",
+                },
+                {
+                    "id": "bool_guard_daily",
+                    "name": "Bool Guard Daily Job",
+                    "enabled": True,
+                    "schedule_type": "daily",
+                    "hour_pt": 8,
+                    "minute_pt": 0,
+                    "active_recheck_seconds": True,
+                    "interval_seconds": 30,
+                    "next_run_ts": now_ts - 5,
+                    "prompt": "Ignore non-interval and bool",
+                },
+            ]),
+            encoding="utf-8",
+        )
+
+        dispatch_mock = AsyncMock(return_value=True)
+        scheduler = bshed.BridgeScheduler(dispatch_fn=dispatch_mock)
+
+        with patch.dict(os.environ, {"AGENT_ROLE": "ivy"}, clear=False), \
+             patch("tools.bridge_scheduler.should_run_job", return_value=(True, "on_time")):
+            await scheduler._evaluate_and_dispatch_jobs(is_startup=False)
+            await asyncio.gather(*list(scheduler._active_job_tasks), return_exceptions=True)
+
+        self.assertEqual(dispatch_mock.await_count, 3)
+        calls_by_id = {c.kwargs["job_id"]: c.kwargs for c in dispatch_mock.await_args_list}
+        self.assertEqual(calls_by_id["reminders"]["interval_seconds"], 60)
+        self.assertEqual(calls_by_id["reminders"]["timeout"], 90)
+        self.assertEqual(calls_by_id["recheck_daily"]["interval_seconds"], 45)
+        self.assertNotIn("interval_seconds", calls_by_id["bool_guard_daily"])
+
+        # Custom dispatch_fn accepting timeout & job_id, but NOT interval_seconds
+        seen_with_timeout = []
+
+        async def dispatch_with_timeout(prompt, job_name="Sidecar", channel_id=None, job_id=None, timeout=None):
+            seen_with_timeout.append((prompt, job_name, channel_id, job_id, timeout))
+            return True
+
+        scheduler_timeout = bshed.BridgeScheduler(dispatch_fn=dispatch_with_timeout)
+        with patch.dict(os.environ, {"AGENT_ROLE": "ivy"}, clear=False):
+            await scheduler_timeout._safe_dispatch(
+                "Dispatch due reminders",
+                "Reminders",
+                bs.BASEBALL_CHANNEL_ID,
+                job_id="reminders",
+                timeout=90,
+                interval_seconds=60,
+            )
+        self.assertEqual(
+            seen_with_timeout,
+            [("Dispatch due reminders", "Reminders", bs.BASEBALL_CHANNEL_ID, "reminders", 90)],
+        )
+
+        # Legacy dispatch_fn accepting only (prompt, job_name, channel_id)
+        seen_legacy = []
+
+        async def dispatch_legacy(prompt, job_name="Sidecar", channel_id=None):
+            seen_legacy.append((prompt, job_name, channel_id))
+            return True
+
+        scheduler_legacy = bshed.BridgeScheduler(dispatch_fn=dispatch_legacy)
+        with patch.dict(os.environ, {"AGENT_ROLE": "ivy"}, clear=False):
+            await scheduler_legacy._safe_dispatch(
+                "Dispatch due reminders",
+                "Reminders",
+                bs.BASEBALL_CHANNEL_ID,
+                job_id="reminders",
+                timeout=90,
+                interval_seconds=60,
+            )
+        self.assertEqual(seen_legacy, [("Dispatch due reminders", "Reminders", bs.BASEBALL_CHANNEL_ID)])
+
+        # Minimal dispatch_fn accepting only (prompt, job_name)
+        seen_minimal = []
+
+        async def dispatch_minimal(prompt, job_name="Sidecar"):
+            seen_minimal.append((prompt, job_name))
+            return True
+
+        scheduler_minimal = bshed.BridgeScheduler(dispatch_fn=dispatch_minimal)
+        with patch.dict(os.environ, {"AGENT_ROLE": "ivy"}, clear=False):
+            await scheduler_minimal._safe_dispatch(
+                "Dispatch due reminders",
+                "Reminders",
+                bs.BASEBALL_CHANNEL_ID,
+                job_id="reminders",
+                timeout=90,
+                interval_seconds=60,
+            )
+        self.assertEqual(seen_minimal, [("Dispatch due reminders", "Reminders")])
+
+    async def test_bridge_dispatch_scheduled_forwards_timeout_and_interval_seconds(self):
+        import tools.bridge as bridge_mod
+
+        mock_dsp = AsyncMock()
+        with patch.object(bridge_mod, "dispatch_scheduled_prompt", mock_dsp):
+            await bridge_mod._dispatch_scheduled(
+                prompt="Dispatch due reminders",
+                job_name="Reminders",
+                channel_id=bs.BASEBALL_CHANNEL_ID,
+                job_id="reminders",
+                timeout=75,
+                interval_seconds=60,
+            )
+        mock_dsp.assert_awaited_once()
+        kwargs = mock_dsp.await_args.kwargs
+        self.assertEqual(kwargs["prompt"], "Dispatch due reminders")
+        self.assertEqual(kwargs["job_name"], "Reminders")
+        self.assertEqual(kwargs["channel_id"], bs.BASEBALL_CHANNEL_ID)
+        self.assertEqual(kwargs["job_id"], "reminders")
+        self.assertEqual(kwargs["timeout"], 75)
+        self.assertEqual(kwargs["interval_seconds"], 60)
+
 
 class TestProvisionIvy(unittest.TestCase):
     """Verify tools/provision_ivy.py dry-run compose rendering, module resolution, and rollback."""

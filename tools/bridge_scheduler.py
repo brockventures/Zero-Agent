@@ -8,6 +8,7 @@ anti-storm guards, liveness wedge detection, and outbox queue flushing.
 import asyncio
 import inspect
 import json
+import math
 import os
 import re
 import subprocess
@@ -46,6 +47,23 @@ def _is_vulcan_mode() -> bool:
         return bool(_bs.is_vulcan_agent())
     except Exception:
         return False
+
+
+def _as_positive_seconds(val: object) -> int | float | None:
+    """Return val when it is a finite positive int/float (excluding bool), else None."""
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0:
+        return val
+    return None
+
+
+def _resolve_job_interval_seconds(job: dict) -> int | float | None:
+    """Resolve effective interval seconds for anti-storm cooldown scaling."""
+    recheck = _as_positive_seconds(job.get("active_recheck_seconds"))
+    if recheck is not None:
+        return recheck
+    if job.get("schedule_type") == "interval":
+        return _as_positive_seconds(job.get("interval_seconds"))
+    return None
 
 ZERO_OPS_CHANNEL_ID = 1544953279664889888
 SHOPPING_CHANNEL_ID = 1544955538033348618
@@ -719,6 +737,7 @@ async def dispatch_scheduled_prompt(
     channel_id: int | None = None,
     job_id: str | None = None,
     timeout: int | float | None = None,
+    interval_seconds: int | float | None = None,
 ):
     """Inject a scheduled sidecar prompt into the message queue with anti-storm guard."""
     global LAST_SCHEDULED_DISPATCH
@@ -734,13 +753,20 @@ async def dispatch_scheduled_prompt(
     ):
         channel_id = VAULT_CHANNEL_ID
 
-    # Anti-storm guard: prevent any job from dispatching more than once per 5 minutes
-    # (210s threshold aligns with 300s * 0.7 min_period to avoid boundary drops on 5m degraded re-checks)
+    # Anti-storm guard: prevent any job from re-triggering inside its cooldown window
+    # (210s default aligns with 300s * 0.7 min_period; shorter interval jobs scale as interval * 0.7, floored at 15s)
     now_ts = time.time()
+    storm_cooldown = 210.0
+    valid_interval = _as_positive_seconds(interval_seconds)
+    if valid_interval is not None:
+        storm_cooldown = min(210.0, max(15.0, float(valid_interval) * 0.7))
     storm_key = job_id or job_name
     last_disp = LAST_SCHEDULED_DISPATCH.get(storm_key, 0)
-    if (now_ts - last_disp) < 210:
-        print(f"[Scheduler] Anti-storm block: {job_name} attempted re-trigger within 210s (last: {now_ts - last_disp:.1f}s ago). Dropping.")
+    if (now_ts - last_disp) < storm_cooldown:
+        print(
+            f"[Scheduler] Anti-storm block: {job_name} attempted re-trigger within {storm_cooldown:.0f}s "
+            f"(last: {now_ts - last_disp:.1f}s ago). Dropping."
+        )
         return
     LAST_SCHEDULED_DISPATCH[storm_key] = now_ts
     LAST_SCHEDULED_DISPATCH[job_name] = now_ts
@@ -2399,6 +2425,7 @@ class BridgeScheduler:
         cid: int | None,
         job_id: str | None = None,
         timeout: int | float | None = None,
+        interval_seconds: int | float | None = None,
     ):
         """Safely execute a single scheduled job dispatch in a decoupled background task."""
         try:
@@ -2407,17 +2434,22 @@ class BridgeScheduler:
                 call_kwargs["job_id"] = job_id
             if timeout is not None:
                 call_kwargs["timeout"] = timeout
-            try:
-                res = await self.dispatch_fn(prompt, **call_kwargs)
-            except TypeError:
-                call_kwargs.pop("timeout", None)
+            if interval_seconds is not None:
+                call_kwargs["interval_seconds"] = interval_seconds
+
+            fallback_keys = ("interval_seconds", "timeout", "job_id", "channel_id")
+            idx = 0
+            while True:
                 try:
                     res = await self.dispatch_fn(prompt, **call_kwargs)
+                    break
                 except TypeError:
-                    try:
-                        res = await self.dispatch_fn(prompt, job_name=name, channel_id=cid)
-                    except TypeError:
-                        res = await self.dispatch_fn(prompt, job_name=name)
+                    while idx < len(fallback_keys) and fallback_keys[idx] not in call_kwargs:
+                        idx += 1
+                    if idx >= len(fallback_keys):
+                        raise
+                    call_kwargs.pop(fallback_keys[idx])
+                    idx += 1
             succeeded = not (
                 res is False
                 or (isinstance(res, tuple) and len(res) > 0 and res[0] is False)
@@ -2493,11 +2525,12 @@ class BridgeScheduler:
                             j_prompt = j.get("prompt") or j_name
                             j_cid = j.get("channel_id") or (BASEBALL_CHANNEL_ID if in_ivy else None)
                             j_timeout = j.get("timeout_seconds") or j.get("timeout")
+                            j_interval = _resolve_job_interval_seconds(j)
                             if should_run:
                                 j["last_attempt_ts"] = now_ts
                                 j["last_attempt_at"] = datetime.now(PT_TZ).strftime("%Y-%m-%d %I:%M %p PT")
                                 print(f"{prefix} Triggering {j_name} ({reason}, next: {j['next_run_ts']})")
-                                jobs_to_dispatch.append((j_prompt, j_name, j_cid, j.get("id"), j_timeout))
+                                jobs_to_dispatch.append((j_prompt, j_name, j_cid, j.get("id"), j_timeout, j_interval))
                             else:
                                 print(f"{prefix} Skipping {j_name} ({reason}, advanced next to: {j['next_run_ts']})")
 
@@ -2520,7 +2553,17 @@ class BridgeScheduler:
                 cid = item[2] if len(item) > 2 else None
                 jid = item[3] if len(item) > 3 else None
                 timeout_val = item[4] if len(item) > 4 else None
-                task = asyncio.create_task(self._safe_dispatch(prompt, name, cid, job_id=jid, timeout=timeout_val))
+                interval_val = item[5] if len(item) > 5 else None
+                task = asyncio.create_task(
+                    self._safe_dispatch(
+                        prompt,
+                        name,
+                        cid,
+                        job_id=jid,
+                        timeout=timeout_val,
+                        interval_seconds=interval_val,
+                    )
+                )
                 self._active_job_tasks.add(task)
                 task.add_done_callback(self._active_job_tasks.discard)
 
