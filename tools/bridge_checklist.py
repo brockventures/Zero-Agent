@@ -625,48 +625,14 @@ def build_checklist_layout_view(
         state_override=state_override,
         accent_color_override=accent_color_override,
     )
-    valid_avatar_url = _normalize_http_url(avatar_url)
 
     def _assemble_view(
-        title_max: int,
         action_max: int,
         step_max: int,
         max_steps: int,
         allow_dividers: bool,
     ) -> discord.ui.LayoutView:
-        safe_title = _truncate_text(title or "General Task Execution", title_max)
-        safe_action = _truncate_text(current_action, action_max) if current_action else ""
-
-        header_status = (
-            f"-# {state_label}"
-            if tracker.total_count <= 1
-            else f"-# {state_label} · {tracker.done_count} of {tracker.total_count} completed"
-        )
-        header_lines = [
-            f"## {safe_title}",
-            header_status,
-        ]
-        show_action = bool(safe_action) and (
-            state_override is not None
-            or (not tracker.finalized and not tracker.explicit_mode)
-        )
-        if show_action:
-            header_lines.append(f"-# {safe_action}")
-
-        header_display = discord.ui.TextDisplay(content="\n".join(header_lines))
-        header_item: discord.ui.Item[Any]
-        if valid_avatar_url is not None:
-            header_item = discord.ui.Section(
-                header_display,
-                accessory=discord.ui.Thumbnail(media=valid_avatar_url),
-            )
-        else:
-            header_item = header_display
-
-        children: list[discord.ui.Item[Any]] = [
-            header_item,
-            discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small),
-        ]
+        children: list[discord.ui.Item[Any]] = []
 
         visible_steps = tracker.steps[:max_steps] if max_steps > 0 else []
         if not tracker.steps:
@@ -712,10 +678,23 @@ def build_checklist_layout_view(
                     discord.ui.TextDisplay(content=f"-# … and {overflow} more {suffix}")
                 )
 
+        safe_action = _truncate_text(current_action, action_max) if current_action else ""
+        show_action = bool(safe_action) and (
+            state_override is not None
+            or (not tracker.finalized and not tracker.explicit_mode)
+        )
+        if show_action:
+            children.append(discord.ui.TextDisplay(content=f"-# {safe_action}"))
+
         children.append(
             discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small)
         )
 
+        progress_part = (
+            f" · {tracker.done_count}/{tracker.total_count}"
+            if tracker.total_count > 1
+            else ""
+        )
         if tracker.finalized:
             finish_epoch = (
                 int(float(tracker.finalized_at))
@@ -723,10 +702,13 @@ def build_checklist_layout_view(
                 else int(ts)
             )
             total_dur = format_step_duration(tracker.elapsed_seconds(ts))
-            footer = f"-# Finished <t:{finish_epoch}:t> · Duration {total_dur}"
+            footer = (
+                f"-# {state_label}{progress_part} · "
+                f"Finished <t:{finish_epoch}:t> · Duration {total_dur}"
+            )
         else:
             start_epoch = int(tracker.turn_start_time)
-            footer = f"-# Started <t:{start_epoch}:R>"
+            footer = f"-# {state_label}{progress_part} · Started <t:{start_epoch}:R>"
         children.append(discord.ui.TextDisplay(content=footer))
 
         container = discord.ui.Container(*children, accent_color=accent_color)
@@ -741,20 +723,20 @@ def build_checklist_layout_view(
         )
 
     step_cap = min(MAX_RENDERED_STEPS, len(tracker.steps)) if tracker.steps else 0
-    budgets = ((120, 120, 180), (90, 90, 110), (60, 60, 50), (40, 40, 30))
+    budgets = ((120, 180), (90, 110), (60, 50), (40, 30))
 
-    for title_max, action_max, step_max in budgets:
-        view = _assemble_view(title_max, action_max, step_max, step_cap, allow_dividers=True)
+    for action_max, step_max in budgets:
+        view = _assemble_view(action_max, step_max, step_cap, allow_dividers=True)
         if _fits_v2_limits(view):
             return view
 
     for max_steps in range(step_cap, -1, -1):
-        for title_max, action_max, step_max in budgets:
-            view = _assemble_view(title_max, action_max, step_max, max_steps, allow_dividers=False)
+        for action_max, step_max in budgets:
+            view = _assemble_view(action_max, step_max, max_steps, allow_dividers=False)
             if _fits_v2_limits(view):
                 return view
 
-    return _assemble_view(40, 40, 30, 0, allow_dividers=False)
+    return _assemble_view(40, 30, 0, allow_dividers=False)
 
 
 def build_interrupted_checklist_view(
@@ -765,28 +747,12 @@ def build_interrupted_checklist_view(
 ) -> discord.ui.LayoutView:
     """Build a standalone Components V2 LayoutView marking an active checklist card as interrupted."""
     ts = float(now) if now is not None else time.time()
-    clean_title = sanitize_checklist_title(title) if title else "Active Task"
-    safe_title = _truncate_text(clean_title or "Active Task", 120)
     safe_reason = _truncate_text(reason or "Interrupted by restart", 180)
-    valid_avatar_url = _normalize_http_url(avatar_url)
-
-    header_display = discord.ui.TextDisplay(content=f"## {safe_title}\n-# Interrupted")
-    header_item: discord.ui.Item[Any]
-    if valid_avatar_url is not None:
-        header_item = discord.ui.Section(
-            header_display,
-            accessory=discord.ui.Thumbnail(media=valid_avatar_url),
-        )
-    else:
-        header_item = header_display
-
     epoch = int(ts)
     children: list[discord.ui.Item[Any]] = [
-        header_item,
-        discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small),
         discord.ui.TextDisplay(content=f"⚠️ {safe_reason}"),
         discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small),
-        discord.ui.TextDisplay(content=f"-# Interrupted <t:{epoch}:t>"),
+        discord.ui.TextDisplay(content=f"-# Interrupted · <t:{epoch}:t>"),
     ]
     container = discord.ui.Container(*children, accent_color=ACCENT_COLOR_INTERRUPTED)
     view = discord.ui.LayoutView(timeout=None)

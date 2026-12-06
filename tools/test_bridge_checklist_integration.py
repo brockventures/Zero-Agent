@@ -209,8 +209,8 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         final_view = card_msg.edit.call_args.kwargs["view"]
         self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
         joined = "\n".join(_extract_view_texts(final_view))
-        self.assertIn("Completed · 2 of 2 completed", joined)
-        self.assertRegex(joined, r"-# Finished <t:\d+:t> · Duration ")
+        self.assertNotIn("## ", joined)
+        self.assertRegex(joined, r"-# Completed · 2/2 · Finished <t:\d+:t> · Duration ")
         self.assertNotIn(":R>", joined)
         card_msg.delete.assert_not_called()
 
@@ -447,7 +447,7 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         final_thread_view = thread_card_msg.edit.call_args.kwargs["view"]
         self.assertEqual(_extract_accent_color(final_thread_view), ACCENT_COLOR_DONE)
         final_thread_text = "\n".join(_extract_view_texts(final_thread_view))
-        self.assertRegex(final_thread_text, r"-# Finished <t:\d+:t> · Duration ")
+        self.assertRegex(final_thread_text, r"-# Completed · 3/3 · Finished <t:\d+:t> · Duration ")
         self.assertNotIn(":R>", final_thread_text)
         self.assertEqual(root_card_msg.edit.await_count, 1)
 
@@ -583,11 +583,13 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         posted_view = reply_target2.reply.call_args.kwargs["view"]
         self.assertEqual(_extract_accent_color(posted_view), ACCENT_COLOR_ACTIVE)
         thumbs = [item for item in posted_view.walk_children() if isinstance(item, discord.ui.Thumbnail)]
-        self.assertEqual(len(thumbs), 1)
-        self.assertEqual(thumbs[0].media.url, "https://cdn.example.com/zero-bot.png")
+        self.assertEqual(thumbs, [])
+        sections = [item for item in posted_view.walk_children() if isinstance(item, discord.ui.Section)]
+        self.assertEqual(sections, [])
         seps = [item for item in posted_view.walk_children() if isinstance(item, discord.ui.Separator)]
-        self.assertEqual(len(seps), 4)  # 2 boundary + 2 inter-step dividers
+        self.assertEqual(len(seps), 3)  # 1 footer boundary + 2 inter-step dividers
         posted_text = "\n".join(_extract_view_texts(posted_view))
+        self.assertNotIn("## ", posted_text)
         self.assertNotIn("Updating task checklist", posted_text)
         self.assertNotIn("Reading:", posted_text)
 
@@ -613,7 +615,7 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
         final_text = "\n".join(_extract_view_texts(final_view))
         self.assertNotIn("Searching:", final_text)
-        self.assertRegex(final_text, r"-# Finished <t:\d+:t> · Duration ")
+        self.assertRegex(final_text, r"-# Completed · 3/3 · Finished <t:\d+:t> · Duration ")
         self.assertNotIn(":R>", final_text)
 
     async def test_silent_envelope_prompts_disable_card_and_sanitize_titles(self):
@@ -797,8 +799,8 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         final_view = card_msg.edit.call_args.kwargs["view"]
         self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
         final_text = "\n".join(_extract_view_texts(final_view))
-        self.assertIn("Completed · 2 of 2 completed", final_text)
-        self.assertRegex(final_text, r"-# Finished <t:\d+:t> · Duration ")
+        self.assertNotIn("## ", final_text)
+        self.assertRegex(final_text, r"-# Completed · 2/2 · Finished <t:\d+:t> · Duration ")
         self.assertNotIn(":R>", final_text)
         self.assertNotIn("🔄", final_text)
 
@@ -863,9 +865,9 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         fail_view = card_msg.edit.call_args.kwargs["view"]
         self.assertEqual(_extract_accent_color(fail_view), ACCENT_COLOR_FAILED)
         fail_text = "\n".join(_extract_view_texts(fail_view))
-        self.assertIn("-# Timed Out", fail_text)
-        self.assertNotIn("of 1 completed", fail_text)
-        self.assertRegex(fail_text, r"-# Finished <t:\d+:t> · Duration ")
+        self.assertNotIn("## ", fail_text)
+        self.assertNotIn("/1", fail_text)
+        self.assertRegex(fail_text, r"-# Timed Out · Finished <t:\d+:t> · Duration ")
         self.assertNotIn(":R>", fail_text)
 
         # Verify Discord edit errors during finalize NEVER mask original exception
@@ -1087,8 +1089,8 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         final_view = card_msg.edit.call_args.kwargs["view"]
         self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
         final_text = "\n".join(_extract_view_texts(final_view))
-        self.assertIn("Completed · 2 of 2 completed", final_text)
-        self.assertRegex(final_text, r"-# Finished <t:\d+:t> · Duration ")
+        self.assertNotIn("## ", final_text)
+        self.assertRegex(final_text, r"-# Completed · 2/2 · Finished <t:\d+:t> · Duration ")
         self.assertNotIn(":R>", final_text)
 
         deliver_mock.assert_awaited_once()
@@ -1190,8 +1192,7 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         final_view = card_msg.edit.call_args_list[1].kwargs["view"]
         self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
         final_text = "\n".join(_extract_view_texts(final_view))
-        self.assertIn("-# Completed", final_text)
-        self.assertRegex(final_text, r"-# Finished <t:\d+:t> · Duration ")
+        self.assertRegex(final_text, r"-# Completed · Finished <t:\d+:t> · Duration ")
         self.assertNotIn(":R>", final_text)
         deliver_mock.assert_awaited_once()
         self.assertIsNone(deliver_mock.call_args.kwargs["status_msg"])
@@ -1359,7 +1360,7 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
             final_b_view = card_msg_b.edit.call_args_list[-1].kwargs["view"]
             self.assertEqual(_extract_accent_color(final_b_view), ACCENT_COLOR_DONE)
             final_b_text = "\n".join(_extract_view_texts(final_b_view))
-            self.assertIn("Completed · 2 of 2 completed", final_b_text)
+            self.assertRegex(final_b_text, r"-# Completed · 2/2 · Finished <t:\d+:t> · Duration ")
             self.assertIn("Step 2", final_b_text)
 
             # Part C: Stale (>300s) stashed card is discarded
@@ -1683,7 +1684,7 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
         final_text = "\n".join(_extract_view_texts(final_view))
         self.assertIn("Flush EOF line", final_text)
-        self.assertIn("Completed · 2 of 2 completed", final_text)
+        self.assertRegex(final_text, r"-# Completed · 2/2 · Finished <t:\d+:t> · Duration ")
         deliver_mock.assert_awaited_once()
 
     async def test_in_flight_checklist_persistence_and_startup_recovery(self):
@@ -1752,8 +1753,10 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
                     self.assertIsInstance(v, discord.ui.LayoutView)
                     self.assertEqual(_extract_accent_color(v), ACCENT_COLOR_INTERRUPTED)
                     txt = "\n".join(_extract_view_texts(v))
-                    self.assertIn(expected_title, txt)
-                    self.assertIn("Interrupted", txt)
+                    self.assertNotIn("## ", txt)
+                    self.assertNotIn(expected_title, txt)
+                    self.assertIn("⚠️ ", txt)
+                    self.assertRegex(txt, r"-# Interrupted · <t:\d+:t>")
 
                 # 2. Legacy flat top-level dict fallback
                 tmp_in_flight.write_text(
@@ -1785,7 +1788,11 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
                 msg_card_3.edit.assert_awaited_once()
                 legacy_view = msg_card_3.edit.call_args.kwargs["view"]
                 self.assertEqual(_extract_accent_color(legacy_view), ACCENT_COLOR_INTERRUPTED)
-                self.assertIn("Legacy Card", "\n".join(_extract_view_texts(legacy_view)))
+                legacy_txt = "\n".join(_extract_view_texts(legacy_view))
+                self.assertNotIn("## ", legacy_txt)
+                self.assertNotIn("Legacy Card", legacy_txt)
+                self.assertIn("⚠️ ", legacy_txt)
+                self.assertRegex(legacy_txt, r"-# Interrupted · <t:\d+:t>")
 
 
 if __name__ == "__main__":

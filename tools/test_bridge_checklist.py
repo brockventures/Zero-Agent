@@ -265,18 +265,19 @@ class TestChecklistLayoutView(unittest.TestCase):
 
         texts = _extract_view_texts(view)
         joined = "\n".join(texts)
-        self.assertIn("## Database Migration Rollout", joined)
-        self.assertIn("-# In Progress · 1 of 5 completed", joined)
+        self.assertNotIn("## ", joined)
+        self.assertNotIn("Database Migration Rollout", joined)
+        self.assertEqual(texts[0], "✅ Load config · *42s*")
         self.assertIn("✅ Load config · *42s*", joined)
         self.assertIn("🔄 **Run migration**\n-# started <t:1700000010:R>", joined)
         self.assertIn("○ Verify health", joined)
         self.assertIn("⏭️ ~~Optional lint~~", joined)
         self.assertIn("❌ **Smoke test** · *5s*", joined)
-        self.assertIn("-# Started <t:1700000000:R>", joined)
+        self.assertEqual(texts[-1], "-# In Progress · 1/5 · Started <t:1700000000:R>")
         # Explicit mode omits raw current_action when state_override is None
         self.assertNotIn("Running alembic upgrade", joined)
 
-        # state_override retains current_action subtitle (e.g. thread migration note)
+        # state_override retains current_action subtitle just before the bottom separator
         migrated_view = build_checklist_layout_view(
             tracker,
             title="Database Migration Rollout",
@@ -284,9 +285,14 @@ class TestChecklistLayoutView(unittest.TestCase):
             now=1700000050.0,
             state_override="Continued in Thread",
         )
-        migrated_joined = "\n".join(_extract_view_texts(migrated_view))
-        self.assertIn("-# Continued in thread", migrated_joined)
-        self.assertIn("-# Started <t:1700000000:R>", migrated_joined)
+        migrated_texts = _extract_view_texts(migrated_view)
+        migrated_joined = "\n".join(migrated_texts)
+        self.assertNotIn("## ", migrated_joined)
+        self.assertEqual(migrated_texts[0], "✅ Load config · *42s*")
+        self.assertEqual(migrated_texts[-2], "-# Continued in thread")
+        self.assertEqual(
+            migrated_texts[-1], "-# Continued in Thread · 1/5 · Started <t:1700000000:R>"
+        )
 
         # Finalized states and accent colors
         t_done = ChecklistTracker(turn_start_time=1000.0)
@@ -297,9 +303,10 @@ class TestChecklistLayoutView(unittest.TestCase):
         self.assertEqual(c_done.accent_color, ACCENT_COLOR_DONE)
         done_texts = _extract_view_texts(v_done)
         done_joined = "\n".join(done_texts)
-        self.assertIn("-# Completed", done_texts[0])
-        self.assertNotIn("of 1 completed", done_joined)
-        self.assertIn("-# Finished <t:1080:t> · Duration 1m 20s", done_texts[-1])
+        self.assertNotIn("## ", done_joined)
+        self.assertTrue(done_texts[0].startswith("✅ A"))
+        self.assertNotIn("1/1", done_joined)
+        self.assertEqual(done_texts[-1], "-# Completed · Finished <t:1080:t> · Duration 1m 20s")
         self.assertNotIn(":R>", done_joined)
 
         t_partial = ChecklistTracker(turn_start_time=1000.0)
@@ -312,8 +319,11 @@ class TestChecklistLayoutView(unittest.TestCase):
         self.assertEqual(c_partial.accent_color, ACCENT_COLOR_PARTIAL)
         partial_texts = _extract_view_texts(v_partial)
         partial_joined = "\n".join(partial_texts)
-        self.assertIn("-# Partially Completed · 1 of 2 completed", partial_texts[0])
-        self.assertIn("-# Finished <t:1020:t> · Duration 20s", partial_texts[-1])
+        self.assertTrue(partial_texts[0].startswith("✅ A"))
+        self.assertEqual(
+            partial_texts[-1],
+            "-# Partially Completed · 1/2 · Finished <t:1020:t> · Duration 20s",
+        )
         self.assertNotIn(":R>", partial_joined)
 
         t_fail = ChecklistTracker(turn_start_time=1000.0)
@@ -324,31 +334,36 @@ class TestChecklistLayoutView(unittest.TestCase):
         self.assertEqual(c_fail.accent_color, ACCENT_COLOR_FAILED)
         fail_texts = _extract_view_texts(v_fail)
         fail_joined = "\n".join(fail_texts)
-        self.assertIn("-# Failed", fail_texts[0])
-        self.assertNotIn("of 1 completed", fail_joined)
-        self.assertIn("-# Finished <t:1020:t> · Duration 20s", fail_texts[-1])
+        self.assertTrue(fail_texts[0].startswith("❌ **A**"))
+        self.assertNotIn("1/1", fail_joined)
+        self.assertEqual(fail_texts[-1], "-# Failed · Finished <t:1020:t> · Duration 20s")
         self.assertNotIn(":R>", fail_joined)
 
     def test_single_step_hides_count_and_finalized_uses_static_finish_time(self):
-        # Single-step active card omits 'X of 1 completed' and keeps Started :R>
+        # Single-step active card omits X/1 progress and keeps Started :R> in footer
         t_single_active = ChecklistTracker(turn_start_time=2000.0)
         t_single_active.apply_steps([{"title": "Solo step", "status": "in_progress"}], now=2005.0)
         v_single_active = build_checklist_layout_view(t_single_active, "Single Active", now=2010.0)
         single_active_texts = _extract_view_texts(v_single_active)
-        self.assertEqual(single_active_texts[0], "## Single Active\n-# In Progress")
-        self.assertNotIn("of 1 completed", "\n".join(single_active_texts))
-        self.assertEqual(single_active_texts[-1], "-# Started <t:2000:R>")
+        self.assertNotIn("## ", "\n".join(single_active_texts))
+        self.assertEqual(single_active_texts[0], "🔄 **Solo step**\n-# started <t:2005:R>")
+        self.assertNotIn("/1", "\n".join(single_active_texts))
+        self.assertEqual(single_active_texts[-1], "-# In Progress · Started <t:2000:R>")
 
         # Single-step finalized card uses finalized_at (not fallback now) for <t:...:t>
         t_single_active.finalize(now=2045.0)
         v_single_done = build_checklist_layout_view(t_single_active, "Single Done", now=2099.0)
         single_done_texts = _extract_view_texts(v_single_done)
-        self.assertEqual(single_done_texts[0], "## Single Done\n-# Completed")
-        self.assertNotIn("of 1 completed", "\n".join(single_done_texts))
-        self.assertEqual(single_done_texts[-1], "-# Finished <t:2045:t> · Duration 45s")
+        self.assertNotIn("## ", "\n".join(single_done_texts))
+        self.assertTrue(single_done_texts[0].startswith("✅ Solo step"))
+        self.assertNotIn("/1", "\n".join(single_done_texts))
+        self.assertEqual(
+            single_done_texts[-1],
+            "-# Completed · Finished <t:2045:t> · Duration 45s",
+        )
         self.assertNotIn(":R>", single_done_texts[-1])
 
-        # Multi-step card retains 'X of Y completed' for both active and finalized states
+        # Multi-step card includes X/Y progress in footer for both active and finalized states
         t_multi = ChecklistTracker(turn_start_time=3000.0)
         t_multi.apply_steps(
             [{"title": "Step 1", "status": "done"}, {"title": "Step 2", "status": "in_progress"}],
@@ -356,14 +371,19 @@ class TestChecklistLayoutView(unittest.TestCase):
         )
         v_multi_active = build_checklist_layout_view(t_multi, "Multi Active", now=3015.0)
         multi_active_texts = _extract_view_texts(v_multi_active)
-        self.assertEqual(multi_active_texts[0], "## Multi Active\n-# In Progress · 1 of 2 completed")
-        self.assertEqual(multi_active_texts[-1], "-# Started <t:3000:R>")
+        self.assertNotIn("## ", "\n".join(multi_active_texts))
+        self.assertTrue(multi_active_texts[0].startswith("✅ Step 1"))
+        self.assertEqual(multi_active_texts[-1], "-# In Progress · 1/2 · Started <t:3000:R>")
 
         t_multi.finalize(now=3060.0)
         v_multi_done = build_checklist_layout_view(t_multi, "Multi Done", now=3060.0)
         multi_done_texts = _extract_view_texts(v_multi_done)
-        self.assertEqual(multi_done_texts[0], "## Multi Done\n-# Completed · 2 of 2 completed")
-        self.assertEqual(multi_done_texts[-1], "-# Finished <t:3060:t> · Duration 1m")
+        self.assertNotIn("## ", "\n".join(multi_done_texts))
+        self.assertTrue(multi_done_texts[0].startswith("✅ Step 1"))
+        self.assertEqual(
+            multi_done_texts[-1],
+            "-# Completed · 2/2 · Finished <t:3060:t> · Duration 1m",
+        )
         self.assertNotIn(":R>", multi_done_texts[-1])
 
         # Manual finalized tracker without finalized_at falls back cleanly to int(ts)
@@ -374,7 +394,7 @@ class TestChecklistLayoutView(unittest.TestCase):
         t_manual.finalized_at = None
         v_manual = build_checklist_layout_view(t_manual, "Manual Fallback", now=4030.0)
         manual_texts = _extract_view_texts(v_manual)
-        self.assertEqual(manual_texts[-1], "-# Finished <t:4030:t> · Duration 30s")
+        self.assertEqual(manual_texts[-1], "-# Completed · Finished <t:4030:t> · Duration 30s")
         self.assertNotIn(":R>", manual_texts[-1])
 
     def test_step_cap_and_4000_char_v2_safety(self):
@@ -419,14 +439,15 @@ class TestChecklistLayoutView(unittest.TestCase):
         self.assertIn("-# Partially Completed ·", joined)
         self.assertNotIn("-# Completed ·", joined)
 
-    def test_avatar_section_thumbnail_and_inter_step_dividers(self):
+    def test_headerless_layout_no_avatar_section_and_inter_step_dividers(self):
         tracker_5 = ChecklistTracker(turn_start_time=1000.0)
         tracker_5.apply_steps(
             [{"title": f"Step {i}", "status": "done" if i < 4 else "in_progress"} for i in range(1, 6)],
             now=1005.0,
         )
 
-        # With valid avatar_url: header wrapped in Section + Thumbnail, 4 inter-step dividers + 2 boundary dividers = 6
+        # Even with valid avatar_url (backwards-compat arg), no Section/Thumbnail/## header is rendered;
+        # 4 inter-step dividers + 1 footer boundary divider = 5 separators
         view_with_avatar = build_checklist_layout_view(
             tracker_5,
             "Polished Card",
@@ -436,70 +457,62 @@ class TestChecklistLayoutView(unittest.TestCase):
         sections = [item for item in view_with_avatar.walk_children() if isinstance(item, discord.ui.Section)]
         thumbnails = [item for item in view_with_avatar.walk_children() if isinstance(item, discord.ui.Thumbnail)]
         seps_5 = [item for item in view_with_avatar.walk_children() if isinstance(item, discord.ui.Separator)]
-        self.assertEqual(len(sections), 1)
-        self.assertEqual(len(thumbnails), 1)
-        self.assertEqual(thumbnails[0].media.url, "https://cdn.example.com/zero-avatar.png")
-        self.assertEqual(len(seps_5), 6)
+        self.assertEqual(sections, [])
+        self.assertEqual(thumbnails, [])
+        self.assertEqual(len(seps_5), 5)
         self.assertLessEqual(view_with_avatar.total_children_count, MAX_V2_COMPONENTS)
+        container_5 = next(c for c in view_with_avatar.children if isinstance(c, discord.ui.Container))
+        self.assertIsInstance(container_5.children[0], discord.ui.TextDisplay)
+        self.assertTrue(container_5.children[0].content.startswith("✅ Step 1"))
+        self.assertNotIn("## ", "\n".join(_extract_view_texts(view_with_avatar)))
 
-        # Without valid avatar_url: plain TextDisplay header (no Section/Thumbnail)
-        view_no_avatar = build_checklist_layout_view(tracker_5, "Plain Header", now=1010.0, avatar_url="not-a-url")
-        self.assertEqual(
-            [item for item in view_no_avatar.walk_children() if isinstance(item, discord.ui.Section)],
-            [],
-        )
-        self.assertEqual(
-            [item for item in view_no_avatar.walk_children() if isinstance(item, discord.ui.Thumbnail)],
-            [],
-        )
-
-        # Exactly 8 steps keeps inter-step dividers (7 inter-step + 2 boundary = 9) and stays within V2 limit
+        # Exactly 8 steps keeps inter-step dividers (7 inter-step + 1 footer boundary = 8) and stays within V2 limit
         tracker_8 = ChecklistTracker(turn_start_time=1000.0)
         tracker_8.apply_steps([{"title": f"Step {i}", "status": "done"} for i in range(1, 9)], now=1005.0)
         view_8 = build_checklist_layout_view(
             tracker_8, "Eight Steps", now=1010.0, avatar_url="https://cdn.example.com/zero.png"
         )
         seps_8 = [item for item in view_8.walk_children() if isinstance(item, discord.ui.Separator)]
-        self.assertEqual(len(seps_8), 9)
+        self.assertEqual(len(seps_8), 8)
         self.assertLessEqual(view_8.total_children_count, MAX_V2_COMPONENTS)
 
-        # 9..12 steps omits inter-step dividers (only header + footer separators = 2)
+        # 9..12 steps omits inter-step dividers (only footer boundary separator = 1)
         tracker_12 = ChecklistTracker(turn_start_time=1000.0)
         tracker_12.apply_steps([{"title": f"Step {i}", "status": "done"} for i in range(1, 15)], now=1005.0)
         view_12 = build_checklist_layout_view(
             tracker_12, "Twelve Steps", now=1010.0, avatar_url="https://cdn.example.com/zero.png"
         )
         seps_12 = [item for item in view_12.walk_children() if isinstance(item, discord.ui.Separator)]
-        self.assertEqual(len(seps_12), 2)
+        self.assertEqual(len(seps_12), 1)
         self.assertLessEqual(view_12.total_children_count, MAX_V2_COMPONENTS)
 
     def test_v2_component_ceiling_drops_dividers_and_caps_steps(self):
         tracker_8 = ChecklistTracker(turn_start_time=1000.0)
         tracker_8.apply_steps([{"title": f"Step {i}", "status": "done"} for i in range(1, 9)], now=1005.0)
 
-        # With default MAX_V2_COMPONENTS=40, 8 steps with avatar keep 9 separators (22 components)
+        # With default MAX_V2_COMPONENTS=40, 8 steps keep 8 separators (1 Container + 8 steps + 8 seps + 1 footer = 18)
         full_view = build_checklist_layout_view(
             tracker_8, "Eight Steps", now=1010.0, avatar_url="https://cdn.example.com/zero.png"
         )
-        self.assertEqual(_count_v2_components(full_view), 22)
+        self.assertEqual(_count_v2_components(full_view), 18)
 
-        # Tight cap (20): drops inter-step dividers first while keeping all 8 steps (16 components)
-        with patch.object(bridge_checklist_mod, "MAX_V2_COMPONENTS", 20):
+        # Tight cap (16): drops inter-step dividers first while keeping all 8 steps (11 components)
+        with patch.object(bridge_checklist_mod, "MAX_V2_COMPONENTS", 16):
             no_div_view = build_checklist_layout_view(
                 tracker_8, "Eight Steps", now=1010.0, avatar_url="https://cdn.example.com/zero.png"
             )
-        self.assertLessEqual(_count_v2_components(no_div_view), 20)
+        self.assertLessEqual(_count_v2_components(no_div_view), 16)
         self.assertLessEqual(no_div_view.content_length(), MAX_V2_CONTENT_CHARS)
         seps_no_div = [item for item in no_div_view.walk_children() if isinstance(item, discord.ui.Separator)]
-        self.assertEqual(len(seps_no_div), 2)
+        self.assertEqual(len(seps_no_div), 1)
         self.assertIn("Step 8", "\n".join(_extract_view_texts(no_div_view)))
 
-        # Even tighter cap (13): drops dividers AND reduces visible_steps with overflow notice
-        with patch.object(bridge_checklist_mod, "MAX_V2_COMPONENTS", 13):
+        # Even tighter cap (9): drops dividers AND reduces visible_steps with overflow notice
+        with patch.object(bridge_checklist_mod, "MAX_V2_COMPONENTS", 9):
             capped_view = build_checklist_layout_view(
                 tracker_8, "Eight Steps", now=1010.0, avatar_url="https://cdn.example.com/zero.png"
             )
-        self.assertLessEqual(_count_v2_components(capped_view), 13)
+        self.assertLessEqual(_count_v2_components(capped_view), 9)
         self.assertLessEqual(capped_view.content_length(), MAX_V2_CONTENT_CHARS)
         capped_joined = "\n".join(_extract_view_texts(capped_view))
         self.assertIn("… and ", capped_joined)
@@ -525,14 +538,24 @@ class TestChecklistLayoutView(unittest.TestCase):
         self.assertLessEqual(view.content_length(), MAX_V2_CONTENT_CHARS)
         container = next(c for c in view.children if isinstance(c, discord.ui.Container))
         self.assertEqual(container.accent_color, ACCENT_COLOR_INTERRUPTED)
-        texts = "\n".join(_extract_view_texts(view))
+        extracted = _extract_view_texts(view)
+        texts = "\n".join(extracted)
+        self.assertNotIn("## ", texts)
         self.assertNotIn("System Time", texts)
-        self.assertIn("Deploy Backup Monitor", texts)
-        self.assertIn("-# Interrupted", texts)
-        self.assertIn("⚠️ Host container restarted", texts)
-        self.assertIn("-# Interrupted <t:1700000123:t>", texts)
+        self.assertNotIn("Deploy Backup Monitor", texts)
+        self.assertEqual(
+            extracted,
+            [
+                "⚠️ Host container restarted",
+                "-# Interrupted · <t:1700000123:t>",
+            ],
+        )
+        seps = [item for item in view.walk_children() if isinstance(item, discord.ui.Separator)]
+        self.assertEqual(len(seps), 1)
+        sections = [item for item in view.walk_children() if isinstance(item, discord.ui.Section)]
+        self.assertEqual(sections, [])
         thumbs = [item for item in view.walk_children() if isinstance(item, discord.ui.Thumbnail)]
-        self.assertEqual(len(thumbs), 1)
+        self.assertEqual(thumbs, [])
 
 
 class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
@@ -716,7 +739,7 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await ctrl.sync_card(target, now=2000.5), (False, False))
         target.reply.assert_not_called()
 
-        # Explicit update_steps renders immediately with avatar thumbnail
+        # Explicit update_steps renders headerless card cleanly (accepts avatar_url for compat without Thumbnail/Section)
         self.assertTrue(
             ctrl.ingest_event(
                 self._make_step_event([{"title": "Verify build", "status": "in_progress"}]),
@@ -727,14 +750,18 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await ctrl.sync_card(target, now=2001.0), (True, False))
         posted_view = target.reply.call_args.kwargs["view"]
         thumbs = [item for item in posted_view.walk_children() if isinstance(item, discord.ui.Thumbnail)]
-        self.assertEqual(len(thumbs), 1)
-        self.assertEqual(thumbs[0].media.url, "https://cdn.example.com/avatar.png")
+        self.assertEqual(thumbs, [])
+        posted_texts = _extract_view_texts(posted_view)
+        self.assertTrue(posted_texts[0].startswith("🔄 **Verify build**"))
+        self.assertNotIn("## ", "\n".join(posted_texts))
 
-        # Finalize preserves avatar thumbnail on final edit
+        # Finalize preserves headerless footer layout on final edit
         self.assertTrue(await ctrl.finalize(now=2002.5))
         final_view = card_msg.edit.call_args.kwargs["view"]
         final_thumbs = [item for item in final_view.walk_children() if isinstance(item, discord.ui.Thumbnail)]
-        self.assertEqual(len(final_thumbs), 1)
+        self.assertEqual(final_thumbs, [])
+        final_texts = _extract_view_texts(final_view)
+        self.assertIn("-# Completed · Finished <t:2002:t> · Duration ", final_texts[-1])
 
     async def test_silent_envelope_suppression_survives_set_enabled(self):
         silent_ctrl = ChecklistCardController(
@@ -811,7 +838,8 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         status_msg.delete.assert_awaited_once()
         adopted_view = card_msg.edit.call_args.kwargs["view"]
         adopted_texts = "\n".join(_extract_view_texts(adopted_view))
-        self.assertIn("Verify DNS Failover Rules", adopted_texts)
+        self.assertEqual(turn2.title, "Verify DNS Failover Rules")
+        self.assertNotIn("## ", adopted_texts)
         self.assertIn("Inspect CoreDNS config", adopted_texts)
         self.assertNotIn("Updating Plan", adopted_texts)
 
@@ -832,7 +860,7 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         final_a_container = next(c for c in final_a_view.children if isinstance(c, discord.ui.Container))
         self.assertEqual(final_a_container.accent_color, ACCENT_COLOR_DONE)
         final_a_texts = "\n".join(_extract_view_texts(final_a_view))
-        self.assertIn("-# Completed · 2 of 2 completed", final_a_texts)
+        self.assertIn("-# Completed · 2/2 · Finished <t:205:t> · Duration 5s", final_a_texts)
         self.assertIn("✅ Check error patterns", final_a_texts)
         self.assertNotIn("Updating Plan", final_a_texts)
 
@@ -850,11 +878,11 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         final_b_container = next(c for c in final_b_view.children if isinstance(c, discord.ui.Container))
         self.assertEqual(final_b_container.accent_color, ACCENT_COLOR_DONE)
         final_b_texts = "\n".join(_extract_view_texts(final_b_view))
-        self.assertIn("-# Completed", final_b_texts)
+        self.assertNotIn("0/0", final_b_texts)
         self.assertNotIn("0 of 0 completed", final_b_texts)
         self.assertNotIn("Waiting for steps", final_b_texts)
         self.assertIn("-# Task completed.", final_b_texts)
-        self.assertIn("-# Finished <t:310:t> · Duration 10s", final_b_texts)
+        self.assertIn("-# Completed · Finished <t:310:t> · Duration 10s", final_b_texts)
 
         # Double steering before new steps arrive preserves inherited_steps
         card_msg_c = MagicMock()
