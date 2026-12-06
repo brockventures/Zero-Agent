@@ -33,6 +33,7 @@ from tools.bridge_checklist import (
     ChecklistTracker,
     _count_v2_components,
     build_checklist_layout_view,
+    build_checklist_push_preview,
     build_interrupted_checklist_view,
     extract_update_steps_payload,
     format_step_duration,
@@ -589,6 +590,7 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
             enabled=True,
             min_edit_interval=1.5,
             turn_start_time=500.0,
+            push_preview_enabled=False,
         )
         self.assertEqual(ctrl.tracker.turn_start_time, 500.0)
         self.assertTrue(bool(ctrl.title))
@@ -664,7 +666,11 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent_msg.edit.await_count, 3)
 
     async def test_send_fallback_and_error_resilience(self):
-        ctrl = ChecklistCardController(title="Thread Fallback Test", turn_start_time=100.0)
+        ctrl = ChecklistCardController(
+            title="Thread Fallback Test",
+            turn_start_time=100.0,
+            push_preview_enabled=False,
+        )
         ctrl.ingest_event(self._make_step_event([{"title": "Step 1", "status": "in_progress"}]), now=101.0)
 
         # Thread-like target without .reply falls back to .send
@@ -685,7 +691,11 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctrl.tracker.final_state, "failed")
 
     async def test_detach_for_thread_migration(self):
-        ctrl = ChecklistCardController(title="Escalation Card", turn_start_time=200.0)
+        ctrl = ChecklistCardController(
+            title="Escalation Card",
+            turn_start_time=200.0,
+            push_preview_enabled=False,
+        )
         ctrl.ingest_event(
             self._make_step_event(
                 [
@@ -737,6 +747,7 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
             turn_start_time=2000.0,
             min_edit_interval=0.0,
             avatar_url="https://cdn.example.com/avatar.png",
+            push_preview_enabled=False,
         )
         target = MagicMock()
         card_msg = MagicMock()
@@ -1151,6 +1162,7 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
             title="Explicit Signature Card",
             turn_start_time=1000.0,
             min_edit_interval=0.0,
+            push_preview_enabled=False,
         )
         target = MagicMock()
         card_msg = MagicMock()
@@ -1221,6 +1233,7 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
             min_edit_interval=5.0,
             tick_interval=None,
             turn_start_time=1000.0,
+            push_preview_enabled=False,
         )
         card_msg = MagicMock()
         card_msg.edit = AsyncMock()
@@ -1248,6 +1261,7 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
             min_edit_interval=0.0,
             tick_interval=0.03,
             max_tick_duration=5.0,
+            push_preview_enabled=False,
         )
         resilient_msg = MagicMock()
         resilient_msg.edit = AsyncMock(
@@ -1316,6 +1330,7 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
             tick_interval=0.02,
             max_tick_duration=0.08,
             turn_start_time=100.0,
+            push_preview_enabled=False,
         )
         cap_msg = MagicMock()
         cap_msg.edit = AsyncMock()
@@ -1332,6 +1347,196 @@ class TestChecklistCardController(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(cap_msg.edit.await_count, 1)
         self.assertTrue(cap_task.done())
         self.assertIsNone(cap_ctrl._tick_task)
+
+    def test_build_checklist_push_preview_formatting_and_truncation(self):
+        # Empty tracker with blank title returns empty string (not "Active Task")
+        empty_tracker = ChecklistTracker(turn_start_time=100.0)
+        self.assertEqual(build_checklist_push_preview(empty_tracker, ""), "")
+        self.assertEqual(build_checklist_push_preview(empty_tracker, "   "), "")
+
+        # Empty tracker with non-blank title falls back to sanitized title
+        self.assertEqual(
+            build_checklist_push_preview(empty_tracker, "[System Time]\n\nDeploy **nginx** proxy"),
+            "Working on: Deploy Nginx Proxy",
+        )
+
+        # Single step omits (1 steps) suffix
+        single_tracker = ChecklistTracker(turn_start_time=100.0)
+        single_tracker.apply_steps(
+            [{"title": "Inspect `bridge_checklist.py`", "status": "in_progress"}]
+        )
+        self.assertEqual(
+            build_checklist_push_preview(single_tracker, "Ignored"),
+            "Working on: Inspect bridge_checklist.py",
+        )
+
+        # Multi-step picks first in_progress step, strips markdown/links/mentions, keeps (N steps)
+        multi_tracker = ChecklistTracker(turn_start_time=100.0)
+        multi_tracker.apply_steps(
+            [
+                {"title": "Read logs", "status": "done"},
+                {
+                    "title": "## Fix [**proxy** `config`](https://example.com) for <@123456> ~~old~~ #ops",
+                    "status": "in_progress",
+                },
+                {"title": "Run tests", "status": "pending"},
+            ]
+        )
+        self.assertEqual(
+            build_checklist_push_preview(multi_tracker, "Fallback"),
+            "Working on: Fix proxy config for old ops (3 steps)",
+        )
+
+        # No in_progress step falls back to first step title
+        pending_tracker = ChecklistTracker(turn_start_time=100.0)
+        pending_tracker.apply_steps(
+            [
+                {"title": "Prepare workspace", "status": "done"},
+                {"title": "Verify output", "status": "pending"},
+            ]
+        )
+        self.assertEqual(
+            build_checklist_push_preview(pending_tracker),
+            "Working on: Prepare workspace (2 steps)",
+        )
+
+        # Long step title reserves budget for prefix + (N steps) suffix within 120 chars
+        long_tracker = ChecklistTracker(turn_start_time=100.0)
+        long_tracker.apply_steps(
+            [
+                {"title": "A" * 160, "status": "in_progress"},
+                {"title": "Step 2", "status": "pending"},
+                {"title": "Step 3", "status": "pending"},
+                {"title": "Step 4", "status": "pending"},
+            ]
+        )
+        preview = build_checklist_push_preview(long_tracker)
+        self.assertLessEqual(len(preview), 120)
+        self.assertTrue(preview.startswith("Working on: "))
+        self.assertTrue(preview.endswith("… (4 steps)"))
+
+    async def test_push_preview_send_then_upgrade_to_v2(self):
+        events: list[tuple[str, tuple, dict]] = []
+
+        async def _reply(*args, **kwargs):
+            events.append(("reply", args, kwargs))
+            return preview_msg
+
+        async def _edit(*args, **kwargs):
+            events.append(("edit", args, kwargs))
+
+        preview_msg = MagicMock()
+        preview_msg.edit = AsyncMock(side_effect=_edit)
+        target = MagicMock()
+        target.reply = AsyncMock(side_effect=_reply)
+        status_msg = MagicMock()
+        status_msg.delete = AsyncMock()
+
+        ctrl = ChecklistCardController(
+            title="Push Preview Card",
+            turn_start_time=1000.0,
+            tick_interval=None,
+        )
+        self.assertTrue(ctrl.push_preview_enabled)
+        ctrl.ingest_event(
+            self._make_step_event(
+                [
+                    {"title": "Audit **config**", "status": "in_progress"},
+                    {"title": "Restart proxy", "status": "pending"},
+                ]
+            ),
+            now=1001.0,
+        )
+        updated, consumed = await ctrl.sync_card(target, status_msg=status_msg, now=1001.0)
+        self.assertEqual((updated, consumed), (True, True))
+        self.assertIs(ctrl.message, preview_msg)
+        status_msg.delete.assert_awaited_once()
+
+        self.assertEqual([ev[0] for ev in events], ["reply", "edit"])
+        self.assertEqual(events[0][1], ("Working on: Audit config (2 steps)",))
+        self.assertEqual(events[0][2], {})
+        edit_kwargs = events[1][2]
+        self.assertIsNone(edit_kwargs["content"])
+        self.assertEqual(edit_kwargs["embeds"], [])
+        self.assertEqual(edit_kwargs["attachments"], [])
+        self.assertIsInstance(edit_kwargs["view"], discord.ui.LayoutView)
+
+    async def test_push_preview_send_fallback_and_minimal_edit_typeerror_fallback(self):
+        # Thread target without .reply uses .send(preview), and minimal mock edit(view=...) works
+        call_log: list[str] = []
+
+        class MinimalMsg:
+            async def edit(self, *, view=None):
+                call_log.append("edit_view_only")
+                self.last_view = view
+
+        minimal_msg = MinimalMsg()
+        thread_target = MagicMock(spec=["send"])
+        thread_target.send = AsyncMock(return_value=minimal_msg)
+
+        ctrl = ChecklistCardController(
+            title="Minimal Edit Card",
+            tick_interval=None,
+        )
+        ctrl.ingest_event(
+            self._make_step_event([{"title": "Run check", "status": "in_progress"}])
+        )
+        updated, consumed = await ctrl.sync_card(thread_target)
+        self.assertEqual((updated, consumed), (True, False))
+        self.assertIs(ctrl.message, minimal_msg)
+        thread_target.send.assert_awaited_once_with("Working on: Run check")
+        self.assertEqual(call_log, ["edit_view_only"])
+        self.assertIsInstance(minimal_msg.last_view, discord.ui.LayoutView)
+
+    async def test_push_preview_upgrade_error_deletes_preview_and_falls_back_to_direct_v2(self):
+        preview_msg = MagicMock()
+        preview_msg.edit = AsyncMock(side_effect=RuntimeError("V2 edit rejected"))
+        preview_msg.delete = AsyncMock(side_effect=RuntimeError("Delete also failed"))
+
+        direct_msg = MagicMock()
+        direct_msg.edit = AsyncMock()
+
+        target = MagicMock()
+        target.reply = AsyncMock(side_effect=[preview_msg, direct_msg])
+
+        ctrl = ChecklistCardController(
+            title="Fallback Direct V2",
+            tick_interval=0.03,
+            min_edit_interval=0.0,
+        )
+        ctrl.ingest_event(
+            self._make_step_event([{"title": "Deploy service", "status": "in_progress"}])
+        )
+        updated, consumed = await ctrl.sync_card(target)
+        self.assertEqual((updated, consumed), (True, False))
+        self.assertIs(ctrl.message, direct_msg)
+        self.assertEqual(target.reply.await_count, 2)
+        self.assertEqual(target.reply.call_args_list[0].args, ("Working on: Deploy service",))
+        self.assertIsInstance(target.reply.call_args_list[1].kwargs["view"], discord.ui.LayoutView)
+        preview_msg.delete.assert_awaited_once()
+        self.assertIsNotNone(ctrl._tick_task)
+        self.assertTrue(await ctrl.finalize())
+        self.assertIsNone(ctrl._tick_task)
+
+    async def test_push_preview_disabled_posts_v2_directly(self):
+        card_msg = MagicMock()
+        card_msg.edit = AsyncMock()
+        target = MagicMock()
+        target.reply = AsyncMock(return_value=card_msg)
+
+        ctrl = ChecklistCardController(
+            title="Disabled Preview",
+            tick_interval=None,
+            push_preview_enabled=False,
+        )
+        ctrl.ingest_event(
+            self._make_step_event([{"title": "Direct V2 step", "status": "in_progress"}])
+        )
+        updated, consumed = await ctrl.sync_card(target)
+        self.assertEqual((updated, consumed), (True, False))
+        target.reply.assert_awaited_once()
+        self.assertIsInstance(target.reply.call_args.kwargs["view"], discord.ui.LayoutView)
+        card_msg.edit.assert_not_called()
 
 
 if __name__ == "__main__":

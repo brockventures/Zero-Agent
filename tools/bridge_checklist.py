@@ -609,6 +609,45 @@ def _clone_steps(steps: list[ChecklistStep] | None) -> list[ChecklistStep]:
     ]
 
 
+_MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_PUSH_PREVIEW_MD_TOKENS_RE = re.compile(r"\*\*|\*|~~|`|#")
+
+
+def _strip_plain_text_markdown(text: str) -> str:
+    """Strip common Discord markdown tokens, links, and mentions for plain-text previews."""
+    cleaned = _DISCORD_MENTION_RE.sub(" ", str(text or ""))
+    cleaned = _MARKDOWN_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _PUSH_PREVIEW_MD_TOKENS_RE.sub("", cleaned)
+    return " ".join(cleaned.split())
+
+
+def build_checklist_push_preview(tracker: ChecklistTracker, title: str = "") -> str:
+    """Build a concise plain-text notification preview (<=120 chars) for a checklist card."""
+    if tracker.steps:
+        raw_focus = next(
+            (s.title for s in tracker.steps if s.status == "in_progress"),
+            tracker.steps[0].title,
+        )
+        focus = _strip_plain_text_markdown(raw_focus)
+        if not focus and isinstance(title, str) and title.strip():
+            focus = _strip_plain_text_markdown(sanitize_checklist_title(title))
+    else:
+        if not isinstance(title, str) or not title.strip():
+            return ""
+        focus = _strip_plain_text_markdown(sanitize_checklist_title(title))
+
+    if not focus:
+        return ""
+
+    prefix = "Working on: "
+    suffix = f" ({tracker.total_count} steps)" if tracker.total_count > 1 else ""
+    max_total = 120
+    budget = max_total - len(prefix) - len(suffix)
+    if budget <= 0:
+        return _truncate_text(f"{prefix}{focus}{suffix}", max_total)
+    return f"{prefix}{_truncate_text(focus, budget)}{suffix}"
+
+
 def build_checklist_layout_view(
     tracker: ChecklistTracker,
     title: str,
@@ -778,6 +817,7 @@ class ChecklistCardController:
         avatar_url: str | None = None,
         tick_interval: float | None = 5.0,
         max_tick_duration: float = 1800.0,
+        push_preview_enabled: bool = True,
     ) -> None:
         self.title: str = sanitize_checklist_title(title, prompt=prompt)
         self._suppressed_by_envelope: bool = is_internal_silent_envelope(prompt)
@@ -804,6 +844,7 @@ class ChecklistCardController:
         self._edit_lock: asyncio.Lock = asyncio.Lock()
         self._tick_task: asyncio.Task[None] | None = None
         self._last_current_action: str = ""
+        self.push_preview_enabled: bool = bool(push_preview_enabled)
 
     def set_enabled(self, enabled: bool) -> None:
         """Update controller enablement while preserving silent-envelope suppression."""
@@ -939,23 +980,68 @@ class ChecklistCardController:
         """Return True when the checklist card is enabled and has explicit steps to render."""
         return bool(self.enabled and self.tracker.steps)
 
-    async def _send_initial_card(
-        self, target: Any, view: discord.ui.LayoutView
-    ) -> Any | None:
+    async def _send_via_target(self, target: Any, *args: Any, **kwargs: Any) -> Any | None:
         if target is None:
             return None
         if hasattr(target, "reply") and callable(target.reply):
             try:
-                return await target.reply(view=view)
+                return await target.reply(*args, **kwargs)
             except _DISCORD_OP_ERRORS as exc:
                 logger.debug("Checklist card reply failed; falling back to send: %s", exc)
         if hasattr(target, "send") and callable(target.send):
             try:
-                return await target.send(view=view)
+                return await target.send(*args, **kwargs)
             except _DISCORD_OP_ERRORS as exc:
                 logger.debug("Checklist card send failed: %s", exc)
                 return None
         return None
+
+    async def _send_initial_card(
+        self,
+        target: Any,
+        view: discord.ui.LayoutView,
+        preview_text: str | None = None,
+    ) -> Any | None:
+        if target is None:
+            return None
+
+        preview = (
+            preview_text
+            if preview_text is not None
+            else (
+                build_checklist_push_preview(self.tracker, self.title)
+                if self.push_preview_enabled
+                else ""
+            )
+        )
+        if self.push_preview_enabled and preview:
+            sent_msg = await self._send_via_target(target, preview)
+            if sent_msg is None:
+                return None
+            try:
+                try:
+                    await sent_msg.edit(
+                        content=None,
+                        embeds=[],
+                        attachments=[],
+                        view=view,
+                    )
+                except TypeError:
+                    await sent_msg.edit(view=view)
+                return sent_msg
+            except _DISCORD_OP_ERRORS as exc:
+                logger.debug(
+                    "Checklist push preview upgrade failed; deleting preview and sending V2 directly: %s",
+                    exc,
+                )
+                if hasattr(sent_msg, "delete") and callable(sent_msg.delete):
+                    try:
+                        await sent_msg.delete()
+                    except _DISCORD_OP_ERRORS as del_exc:
+                        logger.debug("Failed deleting un-upgraded preview message: %s", del_exc)
+                return await self._send_via_target(target, view=view)
+
+        return await self._send_via_target(target, view=view)
 
     async def sync_card(
         self,
@@ -984,7 +1070,14 @@ class ChecklistCardController:
                     now=ts,
                     avatar_url=self.avatar_url,
                 )
-                sent_msg = await self._send_initial_card(target, view)
+                preview_text = (
+                    build_checklist_push_preview(self.tracker, self.title)
+                    if self.push_preview_enabled
+                    else ""
+                )
+                sent_msg = await self._send_initial_card(
+                    target, view, preview_text=preview_text
+                )
                 if sent_msg is None:
                     return False, False
 
