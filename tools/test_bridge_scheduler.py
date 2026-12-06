@@ -2199,5 +2199,341 @@ class TestBridgeScheduler(unittest.IsolatedAsyncioTestCase):
         mock_turn_queue.put.assert_not_called()
 
 
+class TestIvyBridgeScheduler(unittest.IsolatedAsyncioTestCase):
+    """Verify AGENT_ROLE=ivy role-scoped baseball scheduling and Zero-only path gating."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.temp_path = Path(self.temp_dir)
+        self.orig_data_dir = bs.DATA_DIR
+        self.orig_sched_data_dir = bshed.DATA_DIR
+        self.orig_beacon = bs.BEACON_FILE
+        self.orig_bot_status = bs.BOT_STATUS_FILE
+
+        bs.DATA_DIR = self.temp_path
+        bshed.DATA_DIR = self.temp_path
+        bs.BEACON_FILE = self.temp_path / "ivy_liveness_beacon.json"
+        bs.BOT_STATUS_FILE = self.temp_path / "bot_status.json"
+        bshed.LAST_SCHEDULED_DISPATCH.clear()
+
+    def tearDown(self):
+        bs.DATA_DIR = self.orig_data_dir
+        bshed.DATA_DIR = self.orig_sched_data_dir
+        bs.BEACON_FILE = self.orig_beacon
+        bs.BOT_STATUS_FILE = self.orig_bot_status
+        bshed.LAST_SCHEDULED_DISPATCH.clear()
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    async def test_ivy_dispatches_baseball_jobs_with_configurable_timeouts(self):
+        import subprocess as _sp
+
+        calls = []
+
+        def fake_run(cmd, capture_output=True, text=True, timeout=None, **kwargs):
+            calls.append((cmd, timeout))
+            m = MagicMock()
+            m.returncode = 0
+            m.stdout = "OK"
+            m.stderr = ""
+            return m
+
+        with patch.dict(
+            os.environ,
+            {
+                "AGENT_ROLE": "ivy",
+                "IVY_JOB_TIMEOUT_FG_RADAR": "333",
+            },
+            clear=False,
+        ), patch("tools.bridge_scheduler.subprocess.run", side_effect=fake_run):
+            ok_pm = await bshed.dispatch_scheduled_prompt(
+                "Sync player master map",
+                job_name="Player Master Map Sync",
+                job_id="player_master_sync",
+            )
+            self.assertTrue(ok_pm)
+
+            bshed.LAST_SCHEDULED_DISPATCH.clear()
+            ok_rt = await bshed.dispatch_scheduled_prompt(
+                "Roster and transactions",
+                job_name="Roster & Transactions Sync",
+                job_id="roster_and_transactions_sync",
+            )
+            self.assertTrue(ok_rt)
+
+            bshed.LAST_SCHEDULED_DISPATCH.clear()
+            for jid in (
+                "morning_baseball_sync",
+                "fg_radar",
+                "beat_directives_scan",
+                "baseball_staleness_check",
+                "custom_ivy_sidecar",
+            ):
+                bshed.LAST_SCHEDULED_DISPATCH.clear()
+                ok_side = await bshed.dispatch_scheduled_prompt(
+                    f"Run {jid}",
+                    job_name=jid,
+                    job_id=jid,
+                )
+                self.assertTrue(ok_side)
+
+            bshed.LAST_SCHEDULED_DISPATCH.clear()
+            ok_override = await bshed.dispatch_scheduled_prompt(
+                "Run staleness with explicit timeout",
+                job_name="Baseball Staleness Override",
+                job_id="baseball_staleness_check",
+                timeout=99,
+            )
+            self.assertTrue(ok_override)
+
+        self.assertEqual(
+            calls,
+            [
+                (["python3", "/baseball/big-database/tools/sync_player_master_map.py", "--sync"], 300),
+                (["python3", "/baseball/big-projections/team_roster_allocator.py", "--year", "2027"], 600),
+                (["python3", "/baseball/big-projections/build_public_standings_page.py"], 600),
+                (["python3", "/workspace/tools/sidecars.py", "morning_baseball_sync"], 420),
+                (["python3", "/workspace/tools/sidecars.py", "fg_radar"], 333),
+                (["python3", "/workspace/tools/sidecars.py", "beat_directives_scan"], 240),
+                (["python3", "/workspace/tools/sidecars.py", "baseball_staleness_check"], 180),
+                (["python3", "/workspace/tools/sidecars.py", "custom_ivy_sidecar"], 120),
+                (["python3", "/workspace/tools/sidecars.py", "baseball_staleness_check"], 99),
+            ],
+        )
+
+        # Verify subprocess.TimeoutExpired is handled gracefully and returns False
+        bshed.LAST_SCHEDULED_DISPATCH.clear()
+        with patch.dict(os.environ, {"AGENT_ROLE": "ivy"}, clear=False), patch(
+            "tools.bridge_scheduler.subprocess.run",
+            side_effect=_sp.TimeoutExpired(cmd=["python3"], timeout=240),
+        ):
+            ok_to = await bshed.dispatch_scheduled_prompt(
+                "Run fg_radar",
+                job_name="FG Radar",
+                job_id="fg_radar",
+            )
+            self.assertFalse(ok_to)
+
+    async def test_ivy_scheduler_ignores_zero_cards_and_sidecars(self):
+        with patch.dict(os.environ, {"AGENT_ROLE": "ivy"}, clear=False), \
+             patch("tools.bridge_scheduler.run_morning_inbox_triage_card") as mock_card, \
+             patch("tools.sidecars.run_sidecar_job") as mock_zero_sidecar, \
+             patch("tools.bridge_scheduler.subprocess.run") as mock_subproc:
+            mock_subproc.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            await bshed.dispatch_scheduled_prompt(
+                "morning_inbox_triage_card",
+                job_name="Morning Inbox & RCS Triage Card",
+                job_id="morning_inbox_triage_card",
+            )
+            mock_card.assert_not_called()
+            mock_zero_sidecar.assert_not_called()
+            mock_subproc.assert_called_once_with(
+                ["python3", "/workspace/tools/sidecars.py", "morning_inbox_triage_card"],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+
+    async def test_ivy_evaluate_and_dispatch_uses_isolated_schedule_json(self):
+        sched_file = self.temp_path / "schedule.json"
+        now_ts = time.time()
+        sched_file.write_text(
+            json.dumps([
+                {
+                    "id": "fg_radar",
+                    "name": "FanGraphs Radar",
+                    "enabled": True,
+                    "schedule_type": "daily",
+                    "hour_pt": 7,
+                    "minute_pt": 0,
+                    "next_run_ts": now_ts - 15,
+                    "timeout_seconds": 275,
+                    "catchup_if_missed": True,
+                    "catchup_window_seconds": 7200,
+                },
+                {
+                    "id": "zero_only_excluded",
+                    "name": "Zero Only Job",
+                    "role": "zero",
+                    "enabled": True,
+                    "schedule_type": "daily",
+                    "hour_pt": 7,
+                    "minute_pt": 0,
+                    "next_run_ts": now_ts - 15,
+                },
+            ]),
+            encoding="utf-8",
+        )
+
+        dispatch_mock = AsyncMock(return_value=True)
+        scheduler = bshed.BridgeScheduler(dispatch_fn=dispatch_mock)
+
+        with patch.dict(os.environ, {"AGENT_ROLE": "ivy"}, clear=False), \
+             patch("tools.scheduler_tool.load_schedule", side_effect=AssertionError("Zero scheduler_tool.load_schedule must not be called under Ivy")):
+            await scheduler._evaluate_and_dispatch_jobs(is_startup=False)
+            await asyncio.gather(*list(scheduler._active_job_tasks), return_exceptions=True)
+
+        dispatch_mock.assert_awaited_once_with(
+            "FanGraphs Radar",
+            job_name="FanGraphs Radar",
+            channel_id=bs.BASEBALL_CHANNEL_ID,
+            job_id="fg_radar",
+            timeout=275,
+        )
+        persisted = json.loads(sched_file.read_text(encoding="utf-8"))
+        self.assertEqual([j["id"] for j in persisted], ["fg_radar", "zero_only_excluded"])
+        self.assertGreater(persisted[0]["next_run_ts"], now_ts)
+        self.assertIn("last_success_ts", persisted[0])
+
+    async def test_ivy_save_schedule_respects_live_data_write_guard(self):
+        bshed.DATA_DIR = bs._LIVE_WORKSPACE_DATA_DIR
+        bs.DATA_DIR = bs._LIVE_WORKSPACE_DATA_DIR
+        with patch.dict(os.environ, {"AGENT_ROLE": "ivy"}, clear=False):
+            saved = bshed._save_ivy_schedule([{"id": "fg_radar"}])
+        self.assertFalse(saved)
+
+    async def test_ivy_loop_and_housekeeping_gate_zero_only_paths(self):
+        scheduler = bshed.BridgeScheduler(dispatch_fn=AsyncMock())
+        scheduler._running = True
+        scheduler._last_lifecycle_sweep_ts = 0.0
+
+        def stop_after_one_sleep(_):
+            scheduler._running = False
+            raise asyncio.CancelledError()
+
+        swept_cids = []
+        with patch.dict(os.environ, {"AGENT_ROLE": "ivy", "FORGE_TEST_LIFECYCLE_SWEEP": "1"}, clear=False), \
+             patch.object(scheduler, "_evaluate_and_dispatch_jobs", new_callable=AsyncMock) as mock_eval, \
+             patch("tools.forge.forge_supervisor.tick_sync") as mock_forge_tick, \
+             patch("tools.forge.sweep_ephemeral_lifecycle_messages", side_effect=lambda cid: swept_cids.append(cid)), \
+             patch("tools.task_settle.check_and_dispatch_completed_tasks") as mock_settle, \
+             patch("tools.bridge_scheduler.ensure_peer_shared_customizations_registered"), \
+             patch("tools.process_probe.reap_stale_agy_processes"), \
+             patch.object(scheduler, "flush_outbox_queue", new_callable=AsyncMock) as mock_flush, \
+             patch("asyncio.sleep", side_effect=stop_after_one_sleep):
+            try:
+                await scheduler._loop()
+            except asyncio.CancelledError:
+                pass
+
+        mock_eval.assert_awaited_once_with(is_startup=False)
+        mock_forge_tick.assert_not_called()
+        mock_settle.assert_called_once()
+        mock_flush.assert_awaited_once_with()
+        self.assertEqual(swept_cids, [bs.BASEBALL_CHANNEL_ID])
+        self.assertNotIn(bshed.ZERO_OPS_CHANNEL_ID, swept_cids)
+
+    async def test_ivy_start_evaluates_startup_jobs_without_vulcan_hygiene(self):
+        scheduler = bshed.BridgeScheduler(dispatch_fn=AsyncMock())
+        with patch.dict(os.environ, {"AGENT_ROLE": "ivy"}, clear=False), \
+             patch("tools.bridge_scheduler.ensure_peer_shared_customizations_registered"), \
+             patch.object(scheduler, "_ensure_vulcan_runtime_hygiene") as mock_vulc_hyg, \
+             patch.object(scheduler, "_evaluate_and_dispatch_jobs", new_callable=AsyncMock) as mock_eval, \
+             patch.object(scheduler, "_loop", new_callable=AsyncMock), \
+             patch.object(scheduler, "_heartbeat_loop", new_callable=AsyncMock):
+            await scheduler.start()
+            await scheduler.stop()
+
+        mock_vulc_hyg.assert_not_called()
+        mock_eval.assert_awaited_once_with(is_startup=True)
+
+
+class TestProvisionIvy(unittest.TestCase):
+    """Verify tools/provision_ivy.py dry-run compose rendering, module resolution, and rollback."""
+
+    def test_render_and_validate_unified_ivy_compose(self):
+        import tools.provision_ivy as pi
+
+        compose = pi.render_ivy_compose_yaml(docker_root="/opt/docker", baseball_dir="/srv/baseball")
+        validation = pi.validate_ivy_compose_yaml(compose, mode="unified")
+        self.assertTrue(validation["ok"], msg=f"Validation failed: {validation['errors']}")
+
+        self.assertIn("container_name: discord-ivy-agent", compose)
+        self.assertIn("  ivy-baseball-agent:", compose)
+        self.assertIn("AGENT_ROLE=ivy", compose)
+        self.assertIn("AGY_EXTRA_DIRS=/baseball", compose)
+        self.assertIn("AGY_PRINT_TIMEOUT=60m", compose)
+        self.assertIn(f"DISCORD_CHANNEL_ID={bs.BASEBALL_CHANNEL_ID}", compose)
+        self.assertIn("PYTHONPATH=/opt/zero/workspace:/app:/workspace", compose)
+        self.assertIn("/opt/docker/discord-ivy-agent/workspace:/workspace", compose)
+        self.assertIn("/srv/baseball:/baseball", compose)
+        self.assertIn("/opt/docker/discord-ivy-agent/data:/workspace/data", compose)
+        self.assertIn("/opt/docker/discord-agy-agent/app/bridge.py:/app/bridge.py:ro", compose)
+        self.assertIn("/opt/docker/discord-agy-agent/app/entrypoint.sh:/app/entrypoint.sh:ro", compose)
+        self.assertIn("/opt/docker/discord-agy-agent/workspace:/opt/zero/workspace:ro", compose)
+        self.assertIn("/opt/docker/discord-agy-agent/workspace/tools:/app/tools:ro", compose)
+        self.assertNotIn("discord-agy-agent/workspace:/workspace\n", compose)
+
+    def test_validate_ivy_compose_rejects_missing_module_resolution(self):
+        import tools.provision_ivy as pi
+
+        broken = pi.render_ivy_compose_yaml(docker_root="/opt/docker").replace(
+            "      - PYTHONPATH=/opt/zero/workspace:/app:/workspace\n", ""
+        )
+        res = pi.validate_ivy_compose_yaml(broken, mode="unified")
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("PYTHONPATH" in err for err in res["errors"]))
+
+        broken_mounts = pi.render_ivy_compose_yaml(docker_root="/opt/docker").replace(
+            "      - /opt/docker/discord-agy-agent/workspace/tools:/app/tools:ro\n", ""
+        )
+        res_mounts = pi.validate_ivy_compose_yaml(broken_mounts, mode="unified")
+        self.assertFalse(res_mounts["ok"])
+        self.assertTrue(any("/app/tools" in err for err in res_mounts["errors"]))
+
+    def test_dry_run_default_and_rollback_perform_zero_ssh_calls(self):
+        import tools.provision_ivy as pi
+
+        with patch.object(pi.nas_config, "HOST_2_IP", "198.51.100.84"), \
+             patch.object(pi.nas_config, "run_ssh") as mock_ssh:
+            res_default = pi.provision_ivy_on_host2(docker_root="/opt/docker")
+            self.assertTrue(res_default["ok"])
+            self.assertTrue(res_default["dry_run"])
+            self.assertEqual(res_default["action"], "cutover")
+            self.assertEqual(res_default["host"], "198.51.100.84")
+            self.assertIn("/opt/docker/discord-ivy-agent/docker-compose.yml", res_default["files"])
+            self.assertIn("/opt/docker/discord-ivy-agent/docker-compose.rollback.yml", res_default["files"])
+
+            res_rb = pi.provision_ivy_on_host2(rollback=True, docker_root="/opt/docker")
+            self.assertTrue(res_rb["ok"])
+            self.assertTrue(res_rb["dry_run"])
+            self.assertEqual(res_rb["action"], "rollback")
+            rb_compose = res_rb["files"]["/opt/docker/discord-ivy-agent/docker-compose.yml"]
+            self.assertIn("/opt/docker/discord-ivy-agent/workspace/bridge.py:/app/bridge.py:ro", rb_compose)
+            self.assertNotIn(":/app/entrypoint.sh", rb_compose)
+            self.assertNotIn(":/opt/zero/workspace", rb_compose)
+            self.assertTrue(pi.validate_ivy_compose_yaml(rb_compose, mode="rollback")["ok"])
+
+            # CLI default and --rollback (without --apply) also perform zero SSH calls
+            self.assertEqual(pi.main(["--docker-root", "/opt/docker"]), 0)
+            self.assertEqual(pi.main(["--rollback", "--docker-root", "/opt/docker"]), 0)
+
+        mock_ssh.assert_not_called()
+
+    def test_explicit_apply_cutover_and_rollback_invoke_ssh(self):
+        import tools.provision_ivy as pi
+
+        with patch.object(pi.nas_config, "HOST_2_IP", "198.51.100.84"), \
+             patch.object(pi.nas_config, "run_ssh", return_value=(0, "STAGED_OK", "")) as mock_ssh:
+            res_apply = pi.provision_ivy_on_host2(apply=True, docker_root="/opt/docker")
+            self.assertTrue(res_apply["ok"])
+            self.assertFalse(res_apply["dry_run"])
+            self.assertEqual(mock_ssh.call_count, 1)
+            self.assertEqual(mock_ssh.call_args[0][0], "198.51.100.84")
+
+        with patch.object(pi.nas_config, "HOST_2_IP", "198.51.100.84"), \
+             patch.object(pi.nas_config, "run_ssh", return_value=(0, "ROLLBACK_RESTORED_BACKUP", "")) as mock_ssh_rb:
+            res_rb_apply = pi.provision_ivy_on_host2(
+                rollback=True,
+                apply=True,
+                start_container=True,
+                docker_root="/opt/docker",
+            )
+            self.assertTrue(res_rb_apply["ok"])
+            self.assertFalse(res_rb_apply["dry_run"])
+            self.assertEqual(res_rb_apply["action"], "rollback")
+            self.assertEqual(mock_ssh_rb.call_count, 1)
+            self.assertIn("docker compose -f /opt/docker/discord-ivy-agent/docker-compose.yml up -d", mock_ssh_rb.call_args[0][1])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,18 +6,23 @@ anti-storm guards, liveness wedge detection, and outbox queue flushing.
 """
 
 import asyncio
+import inspect
 import json
 import os
+import re
+import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
 import discord
 
+import tools.bridge_state as _bs
 from tools.bridge_state import (
     DATA_DIR,
     BEACON_FILE,
     BOT_STATUS_FILE,
     TARGET_CHANNEL_ID,
+    BASEBALL_CHANNEL_ID,
     HOMELAB_CHANNEL_ID,
     FINANCES_CHANNEL_ID,
     VAULT_CHANNEL_ID,
@@ -25,6 +30,22 @@ from tools.bridge_state import (
     is_home_channel,
     update_beacon,
 )
+
+
+def _is_ivy_mode() -> bool:
+    """Resolve Ivy role dynamically via bridge_state so test patches apply cleanly."""
+    try:
+        return bool(_bs.is_ivy_agent())
+    except Exception:
+        return False
+
+
+def _is_vulcan_mode() -> bool:
+    """Resolve Vulcan role dynamically via bridge_state so test patches apply cleanly."""
+    try:
+        return bool(_bs.is_vulcan_agent())
+    except Exception:
+        return False
 
 ZERO_OPS_CHANNEL_ID = 1544953279664889888
 SHOPPING_CHANNEL_ID = 1544955538033348618
@@ -39,6 +60,284 @@ import tools.bridge_runner as br
 
 LAST_SCHEDULED_DISPATCH = {}
 _last_bot_status_mtime = 0.0
+
+IVY_SIDE_JOB_TIMEOUTS: dict[str, int] = {
+    "player_master_sync": 300,
+    "roster_and_transactions_sync": 600,
+    "morning_baseball_sync": 420,
+    "fg_radar": 240,
+    "beat_directives_scan": 240,
+    "baseball_staleness_check": 180,
+}
+DEFAULT_IVY_JOB_TIMEOUT = 120
+_IVY_SIDECAR_CMD_RE = re.compile(r"sidecars\.py\s+([A-Za-z0-9_-]+)")
+
+
+def _get_scheduler_data_dir() -> Path:
+    """Resolve active scheduler data directory, honoring test overrides on either module."""
+    live_data_dir = getattr(_bs, "_LIVE_WORKSPACE_DATA_DIR", Path("/workspace/data"))
+    local_dir = Path(DATA_DIR)
+    if local_dir != live_data_dir:
+        return local_dir
+    state_dir = Path(_bs.DATA_DIR)
+    if state_dir != live_data_dir:
+        return state_dir
+    return local_dir
+
+
+def resolve_ivy_job_timeout(
+    job_id: str,
+    job: dict | None = None,
+    timeout_override: int | float | None = None,
+) -> int:
+    """Resolve configurable execution timeout (seconds) for an Ivy scheduled job."""
+    if isinstance(timeout_override, (int, float)) and not isinstance(timeout_override, bool) and timeout_override > 0:
+        return int(timeout_override)
+    if isinstance(job, dict):
+        for key in ("timeout_seconds", "timeout"):
+            val = job.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                return int(val)
+    norm_id = re.sub(r"[^A-Za-z0-9]+", "_", (job_id or "").strip()).strip("_").upper()
+    if norm_id:
+        env_val = os.getenv(f"IVY_JOB_TIMEOUT_{norm_id}", "").strip()
+        if env_val.isdigit() and int(env_val) > 0:
+            return int(env_val)
+    if job_id in IVY_SIDE_JOB_TIMEOUTS:
+        return IVY_SIDE_JOB_TIMEOUTS[job_id]
+    default_env = os.getenv("IVY_JOB_DEFAULT_TIMEOUT", "").strip()
+    if default_env.isdigit() and int(default_env) > 0:
+        return int(default_env)
+    return DEFAULT_IVY_JOB_TIMEOUT
+
+
+def _load_ivy_schedule() -> list[dict]:
+    """Load Ivy's /workspace/data/schedule.json without injecting Zero default jobs."""
+    sched_file = _get_scheduler_data_dir() / "schedule.json"
+    if not sched_file.exists():
+        return []
+    try:
+        loaded = json.loads(sched_file.read_text(encoding="utf-8"))
+        if isinstance(loaded, list):
+            return [j for j in loaded if isinstance(j, dict)]
+    except Exception as e:
+        print(f"[IvyScheduler] Failed reading {sched_file}: {e}")
+    return []
+
+
+def _save_ivy_schedule(jobs: list[dict]) -> bool:
+    """Persist Ivy's schedule.json atomically while respecting pytest live-data write guards."""
+    sched_file = _get_scheduler_data_dir() / "schedule.json"
+    if _bs._is_live_workspace_data_write_blocked(sched_file):
+        return False
+    sched_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = sched_file.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp_file.write_text(json.dumps(jobs, indent=2), encoding="utf-8")
+        tmp_file.replace(sched_file)
+        return True
+    except Exception as e:
+        print(f"[IvyScheduler] Failed writing {sched_file}: {e}")
+        return False
+    finally:
+        if tmp_file.exists():
+            try:
+                tmp_file.unlink()
+            except Exception:
+                pass
+
+
+def _load_ivy_status_map() -> dict:
+    """Load Ivy's sidecar_status.json from the active scheduler data directory."""
+    status_file = _get_scheduler_data_dir() / "sidecar_status.json"
+    if not status_file.exists():
+        return {}
+    try:
+        loaded = json.loads(status_file.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+def _calculate_ivy_next_run(job: dict, from_ts: float | None = None) -> float:
+    """Calculate next run epoch timestamp for an Ivy schedule entry in PT."""
+    now_ts = float(from_ts if from_ts is not None else time.time())
+    now_dt = datetime.fromtimestamp(now_ts, tz=PT_TZ)
+    stype = job.get("schedule_type", "daily")
+
+    if stype == "interval":
+        interval = job.get("interval_seconds", 3600)
+        return float(now_ts + (interval if isinstance(interval, (int, float)) and interval > 0 else 3600))
+
+    target_hour = int(job.get("hour_pt", 0) or 0)
+    target_minute = int(job.get("minute_pt", 0) or 0)
+
+    if stype == "daily":
+        candidate = now_dt.replace(hour=target_hour, minute=target_minute, second=0, microsecond=0)
+        if candidate.timestamp() <= now_ts:
+            nxt_dt = datetime.fromtimestamp(now_ts + 86400, tz=PT_TZ)
+            candidate = nxt_dt.replace(hour=target_hour, minute=target_minute, second=0, microsecond=0)
+        return float(candidate.timestamp())
+
+    if stype == "weekly":
+        target_dow = int(job.get("day_of_week", 6) or 0)
+        days_ahead = (target_dow - now_dt.weekday()) % 7
+        candidate = now_dt.replace(hour=target_hour, minute=target_minute, second=0, microsecond=0)
+        if days_ahead == 0 and candidate.timestamp() <= now_ts:
+            days_ahead = 7
+        nxt_dt = datetime.fromtimestamp(now_ts + days_ahead * 86400, tz=PT_TZ)
+        candidate = nxt_dt.replace(hour=target_hour, minute=target_minute, second=0, microsecond=0)
+        return float(candidate.timestamp())
+
+    if stype == "monthly":
+        target_dom = int(job.get("day_of_month", 1) or 1)
+        try:
+            candidate = now_dt.replace(day=target_dom, hour=target_hour, minute=target_minute, second=0, microsecond=0)
+        except ValueError:
+            candidate = now_dt.replace(day=28, hour=target_hour, minute=target_minute, second=0, microsecond=0)
+        if candidate.timestamp() <= now_ts:
+            year = now_dt.year + (1 if now_dt.month == 12 else 0)
+            month = 1 if now_dt.month == 12 else now_dt.month + 1
+            try:
+                candidate = now_dt.replace(year=year, month=month, day=target_dom, hour=target_hour, minute=target_minute, second=0, microsecond=0)
+            except ValueError:
+                candidate = now_dt.replace(year=year, month=month, day=28, hour=target_hour, minute=target_minute, second=0, microsecond=0)
+        return float(candidate.timestamp())
+
+    if stype == "one_shot":
+        return float(job.get("target_ts", now_ts))
+
+    return float(now_ts + 86400)
+
+
+async def _run_ivy_subprocess(cmd: list[str], timeout_sec: int, label: str) -> tuple[bool, int, str, str]:
+    """Run an Ivy scheduled subprocess off the asyncio event loop with a bounded timeout."""
+    try:
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+        rc = int(getattr(proc, "returncode", 1))
+        out = (getattr(proc, "stdout", "") or "").strip()
+        err = (getattr(proc, "stderr", "") or "").strip()
+        return (rc == 0, rc, out, err)
+    except subprocess.TimeoutExpired:
+        print(f"[IvyScheduler] ⚠️ Job {label} timed out after {timeout_sec}s: {' '.join(cmd)}")
+        return (False, -1, "", f"Timed out after {timeout_sec}s")
+    except Exception as exc:
+        print(f"[IvyScheduler] ⚠️ Error running job {label}: {exc}")
+        return (False, -1, "", str(exc))
+
+
+async def _dispatch_ivy_scheduled_job(
+    prompt: str = "",
+    job_name: str = "Ivy Sidecar",
+    bot: discord.Client = None,
+    channel_id: int | None = None,
+    job_id: str | None = None,
+    timeout: int | float | None = None,
+) -> bool:
+    """Execute role-scoped Ivy baseball/maintenance scheduled jobs without touching Zero sidecars."""
+    jid = (job_id or "").strip()
+    if not jid:
+        if prompt == "[INTERNAL_SESSION_ROLLOVER]" or job_name in ("Session Rollover", "Daily Session Rollover"):
+            jid = "session_rollover"
+        else:
+            m = _IVY_SIDECAR_CMD_RE.search(prompt or "")
+            if m:
+                jid = m.group(1)
+            elif job_name:
+                jid = re.sub(r"[^A-Za-z0-9_-]+", "_", job_name.strip().lower()).strip("_")
+
+    job_timeout = resolve_ivy_job_timeout(jid, timeout_override=timeout)
+
+    if jid == "session_rollover" or prompt == "[INTERNAL_SESSION_ROLLOVER]" or job_name in ("Session Rollover", "Daily Session Rollover"):
+        try:
+            from tools.session_rollover import run_daily_session_rollover
+            sig = inspect.signature(run_daily_session_rollover)
+            if "bot" in sig.parameters or "dry_run" in sig.parameters:
+                res = await asyncio.to_thread(run_daily_session_rollover, bot=bot, dry_run=False)
+            else:
+                res = await asyncio.to_thread(run_daily_session_rollover)
+            ok = bool(res[0]) if isinstance(res, tuple) and len(res) > 0 else True
+            msg = str(res[1]) if isinstance(res, tuple) and len(res) > 1 else str(res)
+            print(f"[IvyScheduler] 🔄 Nightly session rollover complete (ok={ok}): {msg}")
+            if not ok and bot:
+                dest_cid = channel_id or BASEBALL_CHANNEL_ID
+                ch = bot.get_channel(dest_cid) or await bot.fetch_channel(dest_cid)
+                if ch:
+                    await _send_with_push_preview(ch, msg or "⚠️ Daily session rollover failed.")
+            return ok
+        except Exception as e:
+            print(f"[IvyScheduler] Error running session_rollover: {e}")
+            return False
+
+    if jid in ("dreaming", "dream"):
+        try:
+            from tools.memory_manager import run_dreaming_consolidation
+            res = await asyncio.to_thread(run_dreaming_consolidation, 24, False)
+            ok = bool(res[0]) if isinstance(res, tuple) and len(res) > 0 else True
+            msg = str(res[1]) if isinstance(res, tuple) and len(res) > 1 else str(res)
+            print(f"[IvyScheduler] 🌙 Dreaming complete (ok={ok}): {msg}")
+            return ok
+        except ImportError:
+            pass
+        except Exception as e:
+            print(f"[IvyScheduler] ⚠️ Error running dreaming: {e}")
+            return False
+
+    if jid in ("memory_doctor", "doctor"):
+        try:
+            from tools.memory_manager import run_memory_doctor
+            res = await asyncio.to_thread(run_memory_doctor, True)
+            ok = bool(res[0]) if isinstance(res, tuple) and len(res) > 0 else True
+            msg = str(res[1]) if isinstance(res, tuple) and len(res) > 1 else str(res)
+            print(f"[IvyScheduler] 🩺 Memory doctor complete (ok={ok}): {msg}")
+            return ok
+        except ImportError:
+            pass
+        except Exception as e:
+            print(f"[IvyScheduler] ⚠️ Error running memory_doctor: {e}")
+            return False
+
+    if jid in ("transcript_index_sync", "sync_index"):
+        try:
+            from tools.memory_manager import rebuild_indexes
+            res = await asyncio.to_thread(rebuild_indexes, True, True)
+            print(f"[IvyScheduler] 🔍 Index sync complete: {res}")
+            return True
+        except ImportError:
+            pass
+        except Exception as e:
+            print(f"[IvyScheduler] ⚠️ Error running transcript_index_sync: {e}")
+            return False
+
+    if jid == "player_master_sync":
+        cmd = ["python3", "/baseball/big-database/tools/sync_player_master_map.py", "--sync"]
+        ok, rc, _out, _err = await _run_ivy_subprocess(cmd, job_timeout, jid)
+        print(f"[IvyScheduler] 🆔 Player master map sync complete exit={rc}")
+        return ok
+
+    if jid == "roster_and_transactions_sync":
+        cmd1 = ["python3", "/baseball/big-projections/team_roster_allocator.py", "--year", "2027"]
+        ok1, rc1, _out1, _err1 = await _run_ivy_subprocess(cmd1, job_timeout, f"{jid}:allocator")
+        print(f"[IvyScheduler] ⚾ Roster & transactions sync complete exit={rc1}")
+        cmd2 = ["python3", "/baseball/big-projections/build_public_standings_page.py"]
+        ok2, rc2, _out2, _err2 = await _run_ivy_subprocess(cmd2, job_timeout, f"{jid}:standings")
+        print(f"[IvyScheduler] 📊 Public standings page build complete exit={rc2}")
+        return ok1 and ok2
+
+    if not jid:
+        print(f"[IvyScheduler] ⚠️ Skipping Ivy job with empty job_id (name={job_name!r}).")
+        return False
+
+    cmd = ["python3", "/workspace/tools/sidecars.py", jid]
+    ok, rc, out, _err = await _run_ivy_subprocess(cmd, job_timeout, jid)
+    print(f"[IvyScheduler] Job {jid} exit={rc}: {out}")
+    return ok
 
 DEFAULT_PEER_SHARED_RULES = (
     "discord_formatting.md",
@@ -419,15 +718,16 @@ async def dispatch_scheduled_prompt(
     button_choice_fn = None,
     channel_id: int | None = None,
     job_id: str | None = None,
+    timeout: int | float | None = None,
 ):
     """Inject a scheduled sidecar prompt into the message queue with anti-storm guard."""
     global LAST_SCHEDULED_DISPATCH
 
-
+    in_ivy = _is_ivy_mode()
     # Strictly isolate all Kalshi and Quant paper trading sidecars to #vault (except outbox agent turns)
     is_outbox_turn = bool(job_id and str(job_id).startswith("outbox_turn_"))
 
-    if not is_outbox_turn and (
+    if not is_outbox_turn and not in_ivy and (
         (job_id and any(k in job_id.lower() for k in ("kalshi", "quant")))
         or any(k in job_name.lower() for k in ("kalshi", "quant"))
         or any(k in prompt.lower() for k in ("sidecars.py kalshi", "sidecars.py quant", "kalshi_bot"))
@@ -445,7 +745,9 @@ async def dispatch_scheduled_prompt(
     LAST_SCHEDULED_DISPATCH[storm_key] = now_ts
     LAST_SCHEDULED_DISPATCH[job_name] = now_ts
 
-    async def get_dest_channel(default_cid: int = TARGET_CHANNEL_ID):
+    default_target_cid = BASEBALL_CHANNEL_ID if in_ivy else TARGET_CHANNEL_ID
+
+    async def get_dest_channel(default_cid: int = default_target_cid):
         if not bot:
             return None
         dest_id = channel_id or default_cid
@@ -460,12 +762,12 @@ async def dispatch_scheduled_prompt(
     # against scheduled sidecar interceptors. Route straight to the target channel's turn_queue.
     if is_outbox_turn:
         if bot and turn_queue:
-            target_cid = channel_id or TARGET_CHANNEL_ID
+            target_cid = channel_id or default_target_cid
             ch = await get_dest_channel()
             if not ch:
                 print(f"[Scheduler] Could not fetch channel {target_cid} for outbox agent turn")
                 return
-            mode = "home" if (target_cid == TARGET_CHANNEL_ID or is_home_channel(ch) or is_home_channel(target_cid)) else "external"
+            mode = "home" if (target_cid == default_target_cid or is_home_channel(ch) or is_home_channel(target_cid)) else "external"
             await turn_queue.put({
                 "prompt": prompt,
                 "status_msg": None,
@@ -477,6 +779,17 @@ async def dispatch_scheduled_prompt(
                 "model_override": None,
             })
         return
+
+    # Role-scoped Ivy scheduler dispatch: never touch Zero-only proactive cards or household sidecars
+    if in_ivy:
+        return await _dispatch_ivy_scheduled_job(
+            prompt=prompt,
+            job_name=job_name,
+            bot=bot,
+            channel_id=channel_id,
+            job_id=job_id,
+            timeout=timeout,
+        )
 
     if job_id == "session_rollover" or prompt == "[INTERNAL_SESSION_ROLLOVER]" or job_name in ("Session Rollover", "Daily Session Rollover"):
         try:
@@ -1958,6 +2271,11 @@ def should_run_job(job: dict, now_ts: float, status_map: dict | None = None) -> 
     if not job.get("enabled", True):
         return False, "disabled"
 
+    if _is_ivy_mode():
+        job_role = str(job.get("role") or "").strip().lower()
+        if job_role and job_role != "ivy":
+            return False, f"role_mismatch_{job_role}"
+
     quiet_pair = _coerce_quiet_hours(job.get("quiet_hours"))
 
     if quiet_pair is not None:
@@ -2051,9 +2369,14 @@ class BridgeScheduler:
 
     def _record_job_success(self, job_id: str | None, job_name: str, success_ts: float) -> None:
         """Persist last_success_ts and last_run_ts only after a dispatched job succeeds."""
-        from tools.scheduler_tool import load_schedule, save_schedule
+        if _is_ivy_mode():
+            jobs = _load_ivy_schedule()
+            save_fn = _save_ivy_schedule
+        else:
+            from tools.scheduler_tool import load_schedule, save_schedule
+            jobs = load_schedule()
+            save_fn = save_schedule
 
-        jobs = load_schedule()
         success_at = datetime.fromtimestamp(success_ts, tz=PT_TZ).strftime("%Y-%m-%d %I:%M %p PT")
         updated = False
         for j in jobs:
@@ -2067,18 +2390,34 @@ class BridgeScheduler:
                 updated = True
                 break
         if updated:
-            save_schedule(jobs)
+            save_fn(jobs)
 
-    async def _safe_dispatch(self, prompt: str, name: str, cid: int | None, job_id: str | None = None):
+    async def _safe_dispatch(
+        self,
+        prompt: str,
+        name: str,
+        cid: int | None,
+        job_id: str | None = None,
+        timeout: int | float | None = None,
+    ):
         """Safely execute a single scheduled job dispatch in a decoupled background task."""
         try:
+            call_kwargs: dict = {"job_name": name, "channel_id": cid}
+            if job_id is not None:
+                call_kwargs["job_id"] = job_id
+            if timeout is not None:
+                call_kwargs["timeout"] = timeout
             try:
-                res = await self.dispatch_fn(prompt, job_name=name, channel_id=cid, job_id=job_id)
+                res = await self.dispatch_fn(prompt, **call_kwargs)
             except TypeError:
+                call_kwargs.pop("timeout", None)
                 try:
-                    res = await self.dispatch_fn(prompt, job_name=name, channel_id=cid)
+                    res = await self.dispatch_fn(prompt, **call_kwargs)
                 except TypeError:
-                    res = await self.dispatch_fn(prompt, job_name=name)
+                    try:
+                        res = await self.dispatch_fn(prompt, job_name=name, channel_id=cid)
+                    except TypeError:
+                        res = await self.dispatch_fn(prompt, job_name=name)
             succeeded = not (
                 res is False
                 or (isinstance(res, tuple) and len(res) > 0 and res[0] is False)
@@ -2096,11 +2435,22 @@ class BridgeScheduler:
     async def _evaluate_and_dispatch_jobs(self, is_startup: bool = False):
         """Evaluate all jobs in schedule.json, strictly enforcing catchup window rules and persistence."""
         try:
-            from tools.scheduler_tool import load_schedule, save_schedule, calculate_next_run, _load_sidecar_status_map
+            in_ivy = _is_ivy_mode()
+            if in_ivy:
+                load_fn = _load_ivy_schedule
+                save_fn = _save_ivy_schedule
+                calc_next_fn = _calculate_ivy_next_run
+                status_fn = _load_ivy_status_map
+            else:
+                from tools.scheduler_tool import load_schedule, save_schedule, calculate_next_run, _load_sidecar_status_map
+                load_fn = load_schedule
+                save_fn = save_schedule
+                calc_next_fn = calculate_next_run
+                status_fn = _load_sidecar_status_map
 
             def _eval_sync():
-                jobs = load_schedule()
-                status_map = _load_sidecar_status_map()
+                jobs = load_fn()
+                status_map = status_fn()
                 now_ts = time.time()
                 jobs_to_dispatch = []
                 updated = False
@@ -2109,6 +2459,10 @@ class BridgeScheduler:
                     try:
                         if not isinstance(j, dict) or not j.get("enabled", True):
                             continue
+                        if in_ivy:
+                            j_role = str(j.get("role") or "").strip().lower()
+                            if j_role and j_role != "ivy":
+                                continue
 
                         if isinstance(j.get("quiet_hours"), dict):
                             coerced_q = _coerce_quiet_hours(j.get("quiet_hours"))
@@ -2117,7 +2471,7 @@ class BridgeScheduler:
 
                         next_ts = j.get("next_run_ts")
                         if not next_ts:
-                            j["next_run_ts"] = calculate_next_run(j, from_ts=now_ts)
+                            j["next_run_ts"] = calc_next_fn(j, from_ts=now_ts)
                             updated = True
                             continue
 
@@ -2132,16 +2486,20 @@ class BridgeScheduler:
                                 j["enabled"] = False
                                 j["next_run_ts"] = None
                             else:
-                                j["next_run_ts"] = calculate_next_run(j, from_ts=now_ts)
+                                j["next_run_ts"] = calc_next_fn(j, from_ts=now_ts)
 
                             prefix = "[BridgeScheduler Startup]" if is_startup else "[BridgeScheduler]"
+                            j_name = j.get("name") or j.get("id") or "Scheduled Job"
+                            j_prompt = j.get("prompt") or j_name
+                            j_cid = j.get("channel_id") or (BASEBALL_CHANNEL_ID if in_ivy else None)
+                            j_timeout = j.get("timeout_seconds") or j.get("timeout")
                             if should_run:
                                 j["last_attempt_ts"] = now_ts
                                 j["last_attempt_at"] = datetime.now(PT_TZ).strftime("%Y-%m-%d %I:%M %p PT")
-                                print(f"{prefix} Triggering {j['name']} ({reason}, next: {j['next_run_ts']})")
-                                jobs_to_dispatch.append((j["prompt"], j["name"], j.get("channel_id"), j.get("id")))
+                                print(f"{prefix} Triggering {j_name} ({reason}, next: {j['next_run_ts']})")
+                                jobs_to_dispatch.append((j_prompt, j_name, j_cid, j.get("id"), j_timeout))
                             else:
-                                print(f"{prefix} Skipping {j['name']} ({reason}, advanced next to: {j['next_run_ts']})")
+                                print(f"{prefix} Skipping {j_name} ({reason}, advanced next to: {j['next_run_ts']})")
 
                             updated = True
                     except Exception as je:
@@ -2151,7 +2509,7 @@ class BridgeScheduler:
 
                 # CRITICAL: Persist schedule to disk BEFORE dispatching
                 if updated:
-                    save_schedule(jobs)
+                    save_fn(jobs)
                 return jobs_to_dispatch
 
             jobs_to_dispatch = await asyncio.to_thread(_eval_sync)
@@ -2161,7 +2519,8 @@ class BridgeScheduler:
                 prompt, name = item[0], item[1]
                 cid = item[2] if len(item) > 2 else None
                 jid = item[3] if len(item) > 3 else None
-                task = asyncio.create_task(self._safe_dispatch(prompt, name, cid, job_id=jid))
+                timeout_val = item[4] if len(item) > 4 else None
+                task = asyncio.create_task(self._safe_dispatch(prompt, name, cid, job_id=jid, timeout=timeout_val))
                 self._active_job_tasks.add(task)
                 task.add_done_callback(self._active_job_tasks.discard)
 
@@ -2201,7 +2560,7 @@ class BridgeScheduler:
                 await asyncio.to_thread(self._ensure_vulcan_runtime_hygiene)
             except Exception as e:
                 print(f"[BridgeScheduler] Warning running Vulcan startup hygiene: {e}")
-        # Evaluate missed/due jobs on startup (Zero only; Vulcan runs lean #forge-only loop)
+        # Evaluate missed/due jobs on startup (Zero and Ivy; Vulcan runs lean #forge-only loop)
         if not is_vulc:
             try:
                 await self._evaluate_and_dispatch_jobs(is_startup=True)
@@ -2443,29 +2802,30 @@ class BridgeScheduler:
         # Ephemeral Lifecycle Message Sweeper (5-minute TTL for reload & online check-in notices)
         try:
             allow_in_test = os.environ.get("FORGE_TEST_LIFECYCLE_SWEEP", "").strip().lower() in {"1", "true", "yes"}
-            if (not os.environ.get("PYTEST_CURRENT_TEST")) or allow_in_test:
-                from tools.bridge_state import is_vulcan_agent
-                if not is_vulcan_agent():
-                    now_ts = time.time()
-                    last_sweep_ts = float(getattr(self, "_last_lifecycle_sweep_ts", 0.0) or 0.0)
-                    if (now_ts - last_sweep_ts) >= 60.0:
-                        self._last_lifecycle_sweep_ts = now_ts
-                        from tools.forge import is_ivy_container, sweep_ephemeral_lifecycle_messages
-                        candidate_cids = [TARGET_CHANNEL_ID]
-                        if not is_ivy_container():
-                            candidate_cids.append(ZERO_OPS_CHANNEL_ID)
-                        seen_cids: list[int] = []
-                        for raw_cid in candidate_cids:
-                            if not raw_cid:
-                                continue
-                            cid = int(raw_cid)
-                            if cid not in seen_cids:
-                                seen_cids.append(cid)
-                        for cid in seen_cids:
-                            try:
-                                sweep_ephemeral_lifecycle_messages(cid)
-                            except Exception:
-                                pass
+            if ((not os.environ.get("PYTEST_CURRENT_TEST")) or allow_in_test) and not _is_vulcan_mode():
+                now_ts = time.time()
+                last_sweep_ts = float(getattr(self, "_last_lifecycle_sweep_ts", 0.0) or 0.0)
+                if (now_ts - last_sweep_ts) >= 60.0:
+                    self._last_lifecycle_sweep_ts = now_ts
+                    from tools.forge import is_ivy_container, sweep_ephemeral_lifecycle_messages
+                    in_ivy = _is_ivy_mode()
+                    ivy_mode = in_ivy or is_ivy_container()
+                    primary_cid = BASEBALL_CHANNEL_ID if in_ivy else TARGET_CHANNEL_ID
+                    candidate_cids = [primary_cid]
+                    if not ivy_mode:
+                        candidate_cids.append(ZERO_OPS_CHANNEL_ID)
+                    seen_cids: list[int] = []
+                    for raw_cid in candidate_cids:
+                        if not raw_cid:
+                            continue
+                        cid = int(raw_cid)
+                        if cid not in seen_cids:
+                            seen_cids.append(cid)
+                    for cid in seen_cids:
+                        try:
+                            sweep_ephemeral_lifecycle_messages(cid)
+                        except Exception:
+                            pass
         except Exception:
             pass
 
@@ -2475,10 +2835,12 @@ class BridgeScheduler:
             try:
                 now_ts = time.time()
                 try:
-                    from tools.bridge_state import is_vulcan_agent, FORGE_CHANNEL_ID
-                    in_vulcan = is_vulcan_agent()
+                    from tools.bridge_state import FORGE_CHANNEL_ID
+                    in_vulcan = _is_vulcan_mode()
+                    in_ivy = _is_ivy_mode()
                 except Exception:
                     in_vulcan = False
+                    in_ivy = False
 
                 if in_vulcan:
                     # Lean #forge-only loop for Vulcan: gateway heartbeat, runtime hygiene (/app/bridge*.py sync
@@ -2559,9 +2921,10 @@ class BridgeScheduler:
                         with open(BEACON_FILE) as bf:
                             bdata = json.load(bf)
                         if bdata.get("state") == "PROCESSING":
-                            target_cid = bdata.get("channel_id") or TARGET_CHANNEL_ID
+                            default_cid = BASEBALL_CHANNEL_ID if in_ivy else TARGET_CHANNEL_ID
+                            target_cid = bdata.get("channel_id") or default_cid
                             target_proc = dict(getattr(br, "channel_active_procs", {})).get(target_cid)
-                            if target_proc is None and target_cid == TARGET_CHANNEL_ID:
+                            if target_proc is None and target_cid == default_cid:
                                 target_proc = br.active_proc
                             has_running_proc = target_proc is not None and getattr(target_proc, "returncode", None) is None
                             if not has_running_proc:
@@ -2588,7 +2951,7 @@ class BridgeScheduler:
                                             try:
                                                 ch = await self.bot.fetch_channel(target_cid)
                                             except Exception:
-                                                ch = self.bot.get_channel(TARGET_CHANNEL_ID)
+                                                ch = self.bot.get_channel(default_cid)
                                         if ch:
                                             p_text = bdata.get('prompt') or '(empty)'
                                             await _send_with_push_preview(ch, f"⚠️ **Wedge Alert:** Agent has been silent for >{int(silence/60)}m without output. Prompt: `{p_text}`")
@@ -2611,26 +2974,33 @@ class BridgeScheduler:
                     except Exception:
                         pass
 
-                # FORGE Supervisor Tick: expire stale Decision Cards & dispatch completed SDK tasks via Outbox
-                # Offloaded to a worker thread with a bounded timeout so synchronous SQLite/HTTP calls inside
-                # tick_sync() never block the main Discord gateway asyncio event loop past the 30s heartbeat window.
-                try:
-                    from tools.forge import forge_supervisor
-                    await asyncio.wait_for(asyncio.to_thread(forge_supervisor.tick_sync), timeout=12.0)
-                except asyncio.TimeoutError:
-                    print("[BridgeScheduler] Warning: forge_supervisor.tick_sync() timed out after 12s (offloaded thread)")
-                except Exception:
+                # FORGE Supervisor Tick (Zero only): expire stale Decision Cards & dispatch completed SDK tasks via Outbox.
+                # Under AGENT_ROLE=ivy, skip ForgeSupervisor entirely and only settle Ivy's completed SDK tasks.
+                if in_ivy:
                     try:
                         from tools.task_settle import check_and_dispatch_completed_tasks
                         await asyncio.wait_for(asyncio.to_thread(check_and_dispatch_completed_tasks), timeout=8.0)
                     except Exception:
                         pass
+                    await self.flush_outbox_queue()
+                else:
+                    try:
+                        from tools.forge import forge_supervisor
+                        await asyncio.wait_for(asyncio.to_thread(forge_supervisor.tick_sync), timeout=12.0)
+                    except asyncio.TimeoutError:
+                        print("[BridgeScheduler] Warning: forge_supervisor.tick_sync() timed out after 12s (offloaded thread)")
+                    except Exception:
+                        try:
+                            from tools.task_settle import check_and_dispatch_completed_tasks
+                            await asyncio.wait_for(asyncio.to_thread(check_and_dispatch_completed_tasks), timeout=8.0)
+                        except Exception:
+                            pass
 
-                # Outbox Queue Flusher (Cross-Channel Asynchronous Dispatch)
-                from tools.bridge_state import FORGE_CHANNEL_ID, is_vulcan_delegated
-                await self.flush_outbox_queue(
-                    exclude_channels={FORGE_CHANNEL_ID} if is_vulcan_delegated() else None
-                )
+                    # Outbox Queue Flusher (Cross-Channel Asynchronous Dispatch)
+                    from tools.bridge_state import FORGE_CHANNEL_ID, is_vulcan_delegated
+                    await self.flush_outbox_queue(
+                        exclude_channels={FORGE_CHANNEL_ID} if is_vulcan_delegated() else None
+                    )
 
                 # Zero-downtime bridge reload trigger
                 reload_flag = DATA_DIR / "reload_bridge.flag"
