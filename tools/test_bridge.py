@@ -269,5 +269,179 @@ class TestBridgeSignalHygiene(unittest.TestCase):
         self.assertEqual(res.returncode, 42)
 
 
+class TestRoleSidecarJobsAndSlashRun(unittest.IsolatedAsyncioTestCase):
+
+    def _make_home_interaction(self, user_id: int, channel_id: int):
+        import discord
+        interaction = MagicMock()
+        interaction.id = 777888999
+        interaction.type = discord.InteractionType.application_command
+        interaction.user = MagicMock()
+        interaction.user.id = user_id
+        interaction.user.name = "Owner"
+        interaction.user.display_name = "Owner"
+        interaction.channel_id = channel_id
+        interaction.channel = MagicMock()
+        interaction.channel.id = channel_id
+        interaction.channel.category_id = None
+        interaction.channel.parent_id = None
+        interaction.channel.parent = None
+        interaction.response = MagicMock()
+        interaction.response.is_done = MagicMock(return_value=False)
+        interaction.response.send_message = AsyncMock()
+        interaction.response.defer = AsyncMock()
+        interaction.followup = MagicMock()
+        interaction.followup.send = AsyncMock()
+        return interaction
+
+    def test_role_sidecar_registry_resolution_and_immutability(self):
+        """Verify get_role_sidecar_jobs resolves zero/vulcan/ivy registries and returns fresh copies."""
+        import os
+        from tools.bridge_state import get_active_agent_role, get_role_sidecar_jobs
+
+        expected_keys = {
+            "zero": {"list", "dream", "doctor", "rollover", "sync_index"},
+            "vulcan": {"list", "queue_check"},
+            "ivy": {"list", "dream", "doctor", "rollover", "sync_index", "sync_player_map"},
+        }
+        for role_name, keys in expected_keys.items():
+            jobs = get_role_sidecar_jobs(role_name)
+            self.assertEqual(set(jobs.keys()), keys)
+            for spec in jobs.values():
+                self.assertIsInstance(spec["description"], str)
+                self.assertTrue(spec["description"])
+                self.assertIsInstance(spec["cmd"], list)
+                self.assertTrue(all(isinstance(part, str) for part in spec["cmd"]))
+                self.assertIsInstance(spec["timeout"], int)
+                self.assertGreater(spec["timeout"], 0)
+
+        # Mutating returned registry must not corrupt subsequent lookups
+        mutated = get_role_sidecar_jobs("vulcan")
+        mutated["queue_check"]["cmd"].append("--mutated")
+        mutated["injected"] = {"description": "bad", "cmd": ["echo"], "timeout": 1}
+        fresh = get_role_sidecar_jobs("vulcan")
+        self.assertNotIn("injected", fresh)
+        self.assertNotIn("--mutated", fresh["queue_check"]["cmd"])
+
+        # Env-based default role resolution (AGENT_ROLE -> ZERO_AGENT_ROLE -> is_vulcan_agent)
+        with patch.dict(os.environ, {"AGENT_ROLE": "ivy", "ZERO_AGENT_ROLE": ""}, clear=False):
+            self.assertEqual(get_active_agent_role(), "ivy")
+            self.assertIn("sync_player_map", get_role_sidecar_jobs())
+
+        with patch.dict(os.environ, {"AGENT_ROLE": "", "ZERO_AGENT_ROLE": "vulcan"}, clear=False):
+            self.assertEqual(get_active_agent_role(), "vulcan")
+            self.assertEqual(set(get_role_sidecar_jobs().keys()), {"list", "queue_check"})
+
+        with patch.dict(os.environ, {"AGENT_ROLE": "", "ZERO_AGENT_ROLE": ""}, clear=False), \
+             patch("tools.bridge_state.is_vulcan_agent", return_value=True):
+            self.assertEqual(get_active_agent_role(), "vulcan")
+
+        with patch.dict(os.environ, {"AGENT_ROLE": "", "ZERO_AGENT_ROLE": ""}, clear=False), \
+             patch("tools.bridge_state.is_vulcan_agent", return_value=False):
+            self.assertEqual(get_active_agent_role(), "zero")
+
+    async def test_slash_run_autocomplete_filtering_by_role(self):
+        """Verify slash_run_autocomplete filters per active role and caps at 25 choices."""
+        import tools.bridge as bridge
+
+        interaction = self._make_home_interaction(bridge.OWNER_USER_ID, bridge.TARGET_CHANNEL_ID)
+
+        with patch("tools.bridge.get_active_agent_role", return_value="ivy"):
+            choices_all = await bridge.slash_run_autocomplete(interaction, "")
+            values_all = [c.value for c in choices_all]
+            self.assertEqual(
+                values_all,
+                ["list", "dream", "doctor", "rollover", "sync_index", "sync_player_map"],
+            )
+            choices_sync = await bridge.slash_run_autocomplete(interaction, "sync")
+            self.assertEqual([c.value for c in choices_sync], ["sync_index", "sync_player_map"])
+
+        with patch("tools.bridge.get_active_agent_role", return_value="vulcan"):
+            choices_vulcan = await bridge.slash_run_autocomplete(interaction, "queue")
+            self.assertEqual([c.value for c in choices_vulcan], ["queue_check"])
+
+        with patch("tools.bridge.get_active_agent_role", return_value="zero"):
+            choices_zero = await bridge.slash_run_autocomplete(interaction, "")
+            self.assertLessEqual(len(choices_zero), 25)
+            zero_values = [c.value for c in choices_zero]
+            # Role sidecar jobs appear deduplicated even if also in ON_DEMAND_TRIGGERS (e.g. doctor)
+            self.assertEqual(zero_values.count("doctor"), 1)
+            self.assertIn("sync_index", zero_values)
+            choices_hb = await bridge.slash_run_autocomplete(interaction, "heartbeat")
+            self.assertEqual([c.value for c in choices_hb], ["heartbeat"])
+
+    async def test_slash_run_list_exec_timeout_and_unknown_job(self):
+        """Verify /run handles list, async subprocess execution + truncation, timeout kill/reap, and unknown jobs."""
+        import tools.bridge as bridge
+
+        interaction = self._make_home_interaction(bridge.OWNER_USER_ID, bridge.TARGET_CHANNEL_ID)
+
+        # 1. list displays active role jobs without spawning subprocesses
+        with patch("tools.bridge.get_active_agent_role", return_value="vulcan"), \
+             patch("tools.bridge.asyncio.create_subprocess_exec", new_callable=AsyncMock) as mock_exec:
+            await bridge.slash_run.callback(interaction, "list")
+            mock_exec.assert_not_awaited()
+            interaction.response.defer.assert_awaited_once()
+            sent_list = interaction.followup.send.call_args[0][0]
+            self.assertIn("vulcan", sent_list)
+            self.assertIn("queue_check", sent_list)
+
+        # 2. Registered job executes asynchronously via create_subprocess_exec and truncates long output cleanly
+        interaction2 = self._make_home_interaction(bridge.OWNER_USER_ID, bridge.TARGET_CHANNEL_ID)
+        fake_proc = MagicMock()
+        fake_proc.returncode = 0
+        fake_proc.communicate = AsyncMock(return_value=(("X" * 3500).encode("utf-8"), b""))
+        fake_proc.kill = MagicMock()
+        fake_proc.wait = AsyncMock(return_value=0)
+
+        with patch("tools.bridge.get_active_agent_role", return_value="vulcan"), \
+             patch("tools.bridge.asyncio.create_subprocess_exec", new=AsyncMock(return_value=fake_proc)) as mock_exec:
+            await bridge.slash_run.callback(interaction2, "queue_check")
+            mock_exec.assert_awaited_once()
+            args_called = mock_exec.call_args[0]
+            self.assertEqual(list(args_called), ["python3", "/workspace/tools/forge.py", "status"])
+            sent_out = interaction2.followup.send.call_args[0][0]
+            self.assertLessEqual(len(sent_out), 2000)
+            self.assertIn("```text", sent_out)
+            self.assertIn("[truncated]", sent_out)
+
+        # 3. Timeout kills and reaps the child process
+        interaction3 = self._make_home_interaction(bridge.OWNER_USER_ID, bridge.TARGET_CHANNEL_ID)
+        slow_proc = MagicMock()
+        slow_proc.returncode = None
+        slow_proc.communicate = AsyncMock(side_effect=TimeoutError())
+        slow_proc.kill = MagicMock()
+        slow_proc.wait = AsyncMock(return_value=-9)
+
+        with patch("tools.bridge.get_active_agent_role", return_value="ivy"), \
+             patch("tools.bridge.asyncio.create_subprocess_exec", new=AsyncMock(return_value=slow_proc)):
+            await bridge.slash_run.callback(interaction3, "doctor")
+            slow_proc.kill.assert_called_once()
+            slow_proc.wait.assert_awaited_once()
+            sent_timeout = interaction3.followup.send.call_args[0][0]
+            self.assertIn("timed out", sent_timeout)
+
+        # 4. Unknown job rejected cleanly (and non-zero roles do not fall back to Zero ON_DEMAND_TRIGGERS)
+        interaction4 = self._make_home_interaction(bridge.OWNER_USER_ID, bridge.TARGET_CHANNEL_ID)
+        with patch("tools.bridge.get_active_agent_role", return_value="vulcan"):
+            await bridge.slash_run.callback(interaction4, "heartbeat")
+            sent_unknown = interaction4.followup.send.call_args[0][0]
+            self.assertIn("Unknown job `heartbeat`", sent_unknown)
+            self.assertIn("queue_check", sent_unknown)
+
+        # 5. Unauthorized caller & non-home channel rejected ephemerally before defer()
+        non_owner = self._make_home_interaction(999111222, bridge.TARGET_CHANNEL_ID)
+        await bridge.slash_run.callback(non_owner, "list")
+        non_owner.response.defer.assert_not_awaited()
+        non_owner.response.send_message.assert_awaited_once()
+        self.assertTrue(non_owner.response.send_message.call_args[1].get("ephemeral"))
+
+        non_home = self._make_home_interaction(bridge.OWNER_USER_ID, 1534452820995080192)
+        await bridge.slash_run.callback(non_home, "list")
+        non_home.response.defer.assert_not_awaited()
+        non_home.response.send_message.assert_awaited_once()
+        self.assertTrue(non_home.response.send_message.call_args[1].get("ephemeral"))
+
+
 if __name__ == "__main__":
     unittest.main()

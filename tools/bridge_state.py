@@ -17,6 +17,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 PT_TZ = ZoneInfo("America/Los_Angeles")
@@ -149,6 +150,109 @@ def is_vulcan_agent() -> bool:
         return int(os.getenv("DISCORD_CHANNEL_ID", "0") or 0) == FORGE_CHANNEL_ID
     except (ValueError, TypeError):
         return False
+
+
+_ROLE_SIDECAR_JOBS: dict[str, dict[str, dict[str, Any]]] = {
+    "zero": {
+        "list": {
+            "description": "List registered on-demand /run sidecar jobs for Zero",
+            "cmd": ["python3", "/workspace/tools/sidecars.py", "status"],
+            "timeout": 30,
+        },
+        "dream": {
+            "description": "Run nightly dreaming memory consolidation",
+            "cmd": ["python3", "/workspace/tools/sidecars.py", "dream"],
+            "timeout": 180,
+        },
+        "doctor": {
+            "description": "Run memory store audit and schema verification",
+            "cmd": ["python3", "/workspace/tools/sidecars.py", "doctor"],
+            "timeout": 180,
+        },
+        "rollover": {
+            "description": "Run daily session rollover, index cleanup, and vacuum",
+            "cmd": ["python3", "/workspace/tools/sidecars.py", "rollover"],
+            "timeout": 180,
+        },
+        "sync_index": {
+            "description": "Rebuild and sync FTS5 + dense vector memory/transcript index",
+            "cmd": ["python3", "/workspace/tools/memory_manager.py", "rebuild"],
+            "timeout": 300,
+        },
+    },
+    "vulcan": {
+        "list": {
+            "description": "List registered on-demand /run sidecar jobs for Vulcan",
+            "cmd": ["python3", "/workspace/tools/forge.py", "status"],
+            "timeout": 30,
+        },
+        "queue_check": {
+            "description": "Inspect FORGE build queue, active tasks, and pending decisions",
+            "cmd": ["python3", "/workspace/tools/forge.py", "status"],
+            "timeout": 30,
+        },
+    },
+    "ivy": {
+        "list": {
+            "description": "List registered on-demand /run sidecar jobs for Ivy",
+            "cmd": ["python3", "/workspace/tools/sidecars.py", "list"],
+            "timeout": 30,
+        },
+        "dream": {
+            "description": "Run nightly baseball operations dreaming memory consolidation",
+            "cmd": ["python3", "/workspace/tools/sidecars.py", "dream"],
+            "timeout": 180,
+        },
+        "doctor": {
+            "description": "Run weekly memory doctor audit and schema verification",
+            "cmd": ["python3", "/workspace/tools/sidecars.py", "doctor"],
+            "timeout": 180,
+        },
+        "rollover": {
+            "description": "Run daily session rollover, index cleanup, and vacuum",
+            "cmd": ["python3", "/workspace/tools/sidecars.py", "rollover"],
+            "timeout": 180,
+        },
+        "sync_index": {
+            "description": "Rebuild and sync FTS5 + dense vector memory/transcript index",
+            "cmd": ["python3", "/workspace/tools/sidecars.py", "sync_index"],
+            "timeout": 300,
+        },
+        "sync_player_map": {
+            "description": "Synchronize canonical PlayerID Master Map across systems",
+            "cmd": ["python3", "/workspace/tools/sidecars.py", "sync_player_map"],
+            "timeout": 180,
+        },
+    },
+}
+
+
+def get_active_agent_role(role: str | None = None) -> str:
+    """Resolve the active agent role ('zero', 'vulcan', or 'ivy')."""
+    explicit = (role or "").strip().lower()
+    if explicit in _ROLE_SIDECAR_JOBS:
+        return explicit
+    env_role = (
+        os.getenv("AGENT_ROLE", "").strip()
+        or os.getenv("ZERO_AGENT_ROLE", "").strip()
+    ).lower()
+    if env_role in _ROLE_SIDECAR_JOBS:
+        return env_role
+    return "vulcan" if is_vulcan_agent() else "zero"
+
+
+def get_role_sidecar_jobs(role: str | None = None) -> dict[str, dict[str, Any]]:
+    """Return fresh copies of registered on-demand /run sidecar jobs for the active role."""
+    resolved_role = get_active_agent_role(role)
+    registry = _ROLE_SIDECAR_JOBS.get(resolved_role, _ROLE_SIDECAR_JOBS["zero"])
+    return {
+        job_name: {
+            "description": str(spec["description"]),
+            "cmd": list(spec["cmd"]),
+            "timeout": int(spec["timeout"]),
+        }
+        for job_name, spec in registry.items()
+    }
 
 
 def get_home_session_key() -> str:

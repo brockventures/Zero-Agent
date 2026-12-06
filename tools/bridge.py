@@ -65,6 +65,8 @@ from tools.bridge_state import (  # noqa: F401
     is_crab_cavern_silenced,
     is_home_channel,
     is_vulcan_agent,
+    get_active_agent_role,
+    get_role_sidecar_jobs,
     parse_silence_until,
     sync_credentials,
     clear_channel_session_id,
@@ -714,52 +716,143 @@ async def slash_crab_autocomplete(interaction: discord.Interaction, current: str
     return [app_commands.Choice(name=label, value=val) for label, val in options if not cur or cur in label.lower() or cur in val.lower()]
 
 
-@bot.tree.command(name="run", description="Run any on-demand sidecar or operational task")
-@app_commands.describe(job="Name of the sidecar or operational job to trigger")
-async def slash_run(interaction: discord.Interaction, job: str):
+@bot.tree.command(name="run", description="Run an on-demand role sidecar or operational task")
+@app_commands.describe(job="Sidecar or operational job to run (defaults to 'list')")
+async def slash_run(interaction: discord.Interaction, job: str = "list"):
     ok, err = _check_slash_authorized(interaction, require_home=True)
     if not ok:
         await _send_ephemeral_denial(interaction, err)
         return
     await interaction.response.defer()
-    clean_job = job.strip().lower().lstrip("!/")
-    cmd_key = f"/{clean_job}"
+    clean_job = job.strip().lower().lstrip("!/") or "list"
+    active_role = get_active_agent_role()
+    role_jobs = get_role_sidecar_jobs(active_role)
 
-    if cmd_key not in ON_DEMAND_TRIGGERS:
-        valid_jobs = ", ".join(f"`{k.lstrip('/')}`" for k in sorted(ON_DEMAND_TRIGGERS.keys())[:25])
-        await interaction.followup.send(f"❌ Unknown job `{clean_job}`. Try one of: {valid_jobs}...")
+    if clean_job == "list":
+        lines = [f"📋 **Registered `/run` sidecar jobs (`{active_role}`):**"]
+        for name, entry in role_jobs.items():
+            lines.append(f"- `{name}` — {entry['description']} (timeout `{entry['timeout']}s`)")
+        if active_role == "zero":
+            lines.append(f"- *Plus {len(ON_DEMAND_TRIGGERS)} Zero prompt triggers (use `/run` autocomplete to browse).*")
+        await interaction.followup.send("\n".join(lines)[:1980])
         return
 
-    if cmd_key in ("/kalshi", "/kalshi_review", "/kalshi_audit", "/kalshi_sprint"):
-        if interaction.channel_id != VAULT_CHANNEL_ID:
-            await interaction.followup.send(f"🔒 *Kalshi quant trading operations and sidecars exclusively operate in <#{VAULT_CHANNEL_ID}>.*")
+    if clean_job in role_jobs:
+        entry = role_jobs[clean_job]
+        cmd = list(entry["cmd"])
+        timeout_sec = int(entry.get("timeout", 180) or 180)
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=timeout_sec,
+            )
+        except TimeoutError:
+            if proc is not None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            await interaction.followup.send(
+                f"⏱️ **`/run {clean_job}`** timed out after `{timeout_sec}s` and was terminated."
+            )
+            return
+        except Exception as e:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            await interaction.followup.send(f"⚠️ Error running sidecar `{clean_job}`: {e}")
             return
 
-    prompt_text = ON_DEMAND_TRIGGERS[cmd_key]
-    turn_mode = "home" if _is_interaction_in_home_channel(interaction) else "external"
-    resp_msg = await interaction.followup.send(f"🚀 **Triggered `/run {clean_job}`** — queuing execution...")
-    await home_turn_queue.put({
-        "prompt": prompt_text,
-        "status_msg": None,
-        "reply_target": resp_msg or interaction.channel,
-        "attachments": [],
-        "is_steer": False,
-        "mode": turn_mode,
-        "channel_id": interaction.channel_id,
-        "queued_at": time.perf_counter(),
-    })
+        stdout_text = (stdout_bytes or b"").decode("utf-8", errors="replace").strip()
+        stderr_text = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+        out = stdout_text or stderr_text or f"Completed `{clean_job}` (exit={proc.returncode})."
+        out = scrub_credentials(out).replace("```", "`\u200b``")
+        header = f"⚙️ **`/run {clean_job}`** (exit `{proc.returncode}`):\n```text\n"
+        footer = "\n```"
+        max_body = max(100, 1980 - len(header) - len(footer))
+        if len(out) > max_body:
+            trunc_marker = "\n... [truncated]"
+            out = out[: max(0, max_body - len(trunc_marker))] + trunc_marker
+        await interaction.followup.send(f"{header}{out}{footer}")
+        return
+
+    cmd_key = f"/{clean_job}"
+    if active_role == "zero" and cmd_key in ON_DEMAND_TRIGGERS:
+        if cmd_key in ("/kalshi", "/kalshi_review", "/kalshi_audit", "/kalshi_sprint"):
+            if interaction.channel_id != VAULT_CHANNEL_ID:
+                await interaction.followup.send(f"🔒 *Kalshi quant trading operations and sidecars exclusively operate in <#{VAULT_CHANNEL_ID}>.*")
+                return
+
+        prompt_text = ON_DEMAND_TRIGGERS[cmd_key]
+        turn_mode = "home" if _is_interaction_in_home_channel(interaction) else "external"
+        resp_msg = await interaction.followup.send(f"🚀 **Triggered `/run {clean_job}`** — queuing execution...")
+        await home_turn_queue.put({
+            "prompt": prompt_text,
+            "status_msg": None,
+            "reply_target": resp_msg or interaction.channel,
+            "attachments": [],
+            "is_steer": False,
+            "mode": turn_mode,
+            "channel_id": interaction.channel_id,
+            "queued_at": time.perf_counter(),
+        })
+        return
+
+    valid_items = list(role_jobs.keys())
+    if active_role == "zero":
+        for k in sorted(ON_DEMAND_TRIGGERS.keys()):
+            name = k.lstrip("/")
+            if name not in role_jobs:
+                valid_items.append(name)
+    valid_jobs = ", ".join(f"`{name}`" for name in valid_items[:25])
+    suffix = "..." if len(valid_items) > 25 else ""
+    await interaction.followup.send(
+        f"❌ Unknown job `{clean_job}` for role `{active_role}`. Try one of: {valid_jobs}{suffix}"
+    )
 
 
 @slash_run.autocomplete("job")
 async def slash_run_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
     cur = current.lower().strip().lstrip("!/")
+    active_role = get_active_agent_role()
+    role_jobs = get_role_sidecar_jobs(active_role)
     choices: list[app_commands.Choice[str]] = []
-    for k, desc in sorted(ON_DEMAND_TRIGGERS.items()):
-        job_name = k.lstrip("/")
-        short_desc = desc.split(".")[0].replace("Run the ", "").replace("Run ", "")
-        label = f"{job_name} — {short_desc}"[:100]
-        if not cur or cur in job_name.lower() or cur in short_desc.lower():
+    seen: set[str] = set()
+
+    for job_name, entry in role_jobs.items():
+        desc = str(entry.get("description", ""))
+        label = f"{job_name} — {desc}"[:100]
+        if not cur or cur in job_name.lower() or cur in desc.lower():
             choices.append(app_commands.Choice(name=label, value=job_name))
+            seen.add(job_name)
+
+    if active_role == "zero":
+        for k, desc in sorted(ON_DEMAND_TRIGGERS.items()):
+            job_name = k.lstrip("/")
+            if job_name in seen:
+                continue
+            short_desc = desc.split(".")[0].replace("Run the ", "").replace("Run ", "")
+            label = f"{job_name} — {short_desc}"[:100]
+            if not cur or cur in job_name.lower() or cur in short_desc.lower():
+                choices.append(app_commands.Choice(name=label, value=job_name))
+                seen.add(job_name)
+
     return choices[:25]
 
 
