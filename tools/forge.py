@@ -6234,8 +6234,33 @@ _CHECKLIST_FOOTER_RE = re.compile(
     r"^-#\s+(?:Finished\s+<t:\d+:t>\s+·\s+Duration\b|Started\s+<t:\d+:[Rt]>)",
     re.MULTILINE,
 )
+_CHECKLIST_HEADERLESS_FOOTER_RE = re.compile(
+    r"^-#\s+(In Progress|Completed|Partially Completed|Failed|Timed Out|Interrupted|Continued in Thread|Updating Plan|Retrying)"
+    r"(?:\s*·\s*\d+/\d+)?"
+    r"\s*·\s*(?:Finished\s+<t:\d+:t>\s+·\s+Duration\b|Started\s+<t:\d+:[Rt]>|<t:\d+:t>)",
+    re.MULTILINE,
+)
+_CHECKLIST_BODY_INDICATORS: tuple[str, ...] = (
+    "✅",
+    "🔄",
+    "❌",
+    "⏭️",
+    "○",
+    "⏸️",
+    "⚠️",
+    "-# Task ",
+    "-# Waiting for steps...",
+    "-# … and ",
+)
 _CHECKLIST_TERMINAL_STATES: frozenset[str] = frozenset(
-    {"Completed", "Partially Completed", "Failed", "Timed Out", "Continued in Thread"}
+    {
+        "Completed",
+        "Partially Completed",
+        "Failed",
+        "Timed Out",
+        "Continued in Thread",
+        "Interrupted",
+    }
 )
 
 
@@ -6256,11 +6281,14 @@ def is_stale_forge_checklist_card(msg: dict, cutoff: float, now: float) -> bool:
     if not text_blocks:
         return False
     joined = "\n".join(text_blocks)
-    if not re.search(r"^##\s+\S", joined, re.MULTILINE):
-        return False
-    status_match = _CHECKLIST_HEADER_STATUS_RE.search(joined)
-    if not status_match or not _CHECKLIST_FOOTER_RE.search(joined):
-        return False
+    if re.search(r"^##\s+\S", joined, re.MULTILINE):
+        status_match = _CHECKLIST_HEADER_STATUS_RE.search(joined)
+        if not status_match or not _CHECKLIST_FOOTER_RE.search(joined):
+            return False
+    else:
+        status_match = _CHECKLIST_HEADERLESS_FOOTER_RE.search(joined)
+        if not status_match or not any(indicator in joined for indicator in _CHECKLIST_BODY_INDICATORS):
+            return False
 
     ts_str = msg.get("edited_timestamp") or msg.get("timestamp")
     msg_ts = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00")).timestamp() if ts_str else 0.0

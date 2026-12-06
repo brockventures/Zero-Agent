@@ -9491,6 +9491,18 @@ def test_sweep_stale_forge_channel_embeds_checklist_cards(tmp_path, monkeypatch)
             }
         ]
 
+    def _v2_headerless_checklist(body_lines: list[str], footer_line: str):
+        items: list[dict] = [{"type": 10, "content": line} for line in body_lines]
+        items.append({"type": 14})
+        items.append({"type": 10, "content": footer_line})
+        return [
+            {
+                "type": 17,
+                "accent_color": 0x73DACA,
+                "components": items,
+            }
+        ]
+
     fake_messages = [
         # 1. Completed checklist card older than 1h -> swept
         {
@@ -9562,6 +9574,107 @@ def test_sweep_stale_forge_channel_embeds_checklist_cards(tmp_path, monkeypatch)
             "embeds": [],
             "components": [{"type": 17, "components": [{"type": 10, "content": "## Some Other Card\nJust info"}]}],
         },
+        # 8. Headerless Completed checklist card older than 1h -> swept
+        {
+            "id": "5000000008",
+            "timestamp": expired_iso,
+            "content": "",
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": _v2_headerless_checklist(
+                ["✅ Inspect config · *3s*", "✅ Apply fix · *9s*"],
+                "-# Completed · 2/2 · Finished <t:1700000000:t> · Duration 12s",
+            ),
+        },
+        # 9. Headerless Interrupted checklist card older than 1h -> swept
+        {
+            "id": "5000000009",
+            "timestamp": expired_iso,
+            "content": "",
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": _v2_headerless_checklist(
+                ["⚠️ Interrupted by restart"],
+                "-# Interrupted · <t:1700000000:t>",
+            ),
+        },
+        # 10. Headerless Continued in Thread checklist card older than 1h -> swept
+        {
+            "id": "5000000010",
+            "timestamp": expired_iso,
+            "content": "",
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": _v2_headerless_checklist(
+                ["⏸️ **Verify deployment**", "○ Cleanup"],
+                "-# Continued in Thread · 1/3 · Started <t:1700000000:R>",
+            ),
+        },
+        # 11. Headerless fresh In Progress checklist card (< 2h) -> kept
+        {
+            "id": "5000000011",
+            "timestamp": expired_iso,
+            "content": "",
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": _v2_headerless_checklist(
+                ["🔄 **Run tests**\n-# started <t:1700000000:R>", "○ Report"],
+                "-# In Progress · 0/2 · Started <t:1700000000:R>",
+            ),
+        },
+        # 12. Headerless stale In Progress checklist card (> 2h) -> swept
+        {
+            "id": "5000000012",
+            "timestamp": orphan_iso,
+            "content": "",
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": _v2_headerless_checklist(
+                ["-# Waiting for steps..."],
+                "-# In Progress · Started <t:1700000000:R>",
+            ),
+        },
+        # 13. Non-checklist V2 container without heading -> kept
+        {
+            "id": "5000000013",
+            "timestamp": expired_iso,
+            "content": "",
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": [
+                {
+                    "type": 17,
+                    "components": [
+                        {"type": 10, "content": "Build status update: Finished deploying service."},
+                        {"type": 10, "content": "-# Completed · Finished recently"},
+                    ],
+                }
+            ],
+        },
+        # 14. Headed non-checklist V2 card with checklist-like icons -> kept
+        {
+            "id": "5000000014",
+            "timestamp": expired_iso,
+            "content": "",
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": [
+                {
+                    "type": 17,
+                    "components": [
+                        {"type": 10, "content": "## FORGE Summary\n⚠️ Check logs"},
+                        {"type": 10, "content": "-# Interrupted · <t:1700000000:t>"},
+                    ],
+                }
+            ],
+        },
     ]
 
     deleted_ids: list[str] = []
@@ -9587,8 +9700,104 @@ def test_sweep_stale_forge_channel_embeds_checklist_cards(tmp_path, monkeypatch)
         token="fake-token",
         db_paths=[db_p],
     )
-    assert set(swept) == {"checklist-5000000001", "checklist-5000000002", "checklist-5000000005"}
-    assert set(deleted_ids) == {"5000000001", "5000000002", "5000000005"}
+    assert set(swept) == {
+        "checklist-5000000001",
+        "checklist-5000000002",
+        "checklist-5000000005",
+        "checklist-5000000008",
+        "checklist-5000000009",
+        "checklist-5000000010",
+        "checklist-5000000012",
+    }
+    assert set(deleted_ids) == {
+        "5000000001",
+        "5000000002",
+        "5000000005",
+        "5000000008",
+        "5000000009",
+        "5000000010",
+        "5000000012",
+    }
+
+
+def test_is_stale_forge_checklist_card_headerless_variants():
+    from datetime import datetime, timezone
+
+    now = 1700010000.0
+    cutoff = now - 3600.0
+    expired_iso = datetime.fromtimestamp(now - 3700.0, tz=timezone.utc).isoformat()
+    fresh_iso = datetime.fromtimestamp(now - 600.0, tz=timezone.utc).isoformat()
+    orphan_iso = datetime.fromtimestamp(now - 7300.0, tz=timezone.utc).isoformat()
+
+    def _msg(ts_iso: str, body: str, footer: str, *, pinned: bool = False) -> dict:
+        return {
+            "id": "6100000001",
+            "timestamp": ts_iso,
+            "author": {"bot": True},
+            "pinned": pinned,
+            "embeds": [],
+            "components": [
+                {
+                    "type": 17,
+                    "components": [
+                        {"type": 10, "content": body},
+                        {"type": 14},
+                        {"type": 10, "content": footer},
+                    ],
+                }
+            ],
+        }
+
+    # Terminal headerless states sweep once <= cutoff, kept when fresh
+    for state, body in (
+        ("Completed", "-# Task completed."),
+        ("Partially Completed", "✅ Step 1 · *1s*\n○ Step 2"),
+        ("Failed", "❌ **Step 1** · *4s*"),
+        ("Timed Out", "⏭️ ~~Skipped step~~"),
+    ):
+        footer = f"-# {state} · 1/2 · Finished <t:1700000000:t> · Duration 4s"
+        assert forge_mod.is_stale_forge_checklist_card(_msg(expired_iso, body, footer), cutoff, now) is True
+        assert forge_mod.is_stale_forge_checklist_card(_msg(fresh_iso, body, footer), cutoff, now) is False
+
+    # Overflow-only fallback body indicator
+    assert (
+        forge_mod.is_stale_forge_checklist_card(
+            _msg(
+                expired_iso,
+                "-# … and 3 more steps",
+                "-# Completed · 3/3 · Finished <t:1700000000:t> · Duration 10s",
+            ),
+            cutoff,
+            now,
+        )
+        is True
+    )
+
+    # Active transition states only sweep after 2h
+    for state in ("In Progress", "Updating Plan", "Retrying"):
+        footer = f"-# {state} · 1/3 · Started <t:1700000000:R>"
+        assert forge_mod.is_stale_forge_checklist_card(_msg(expired_iso, "🔄 **Step 1**", footer), cutoff, now) is False
+        assert forge_mod.is_stale_forge_checklist_card(_msg(orphan_iso, "🔄 **Step 1**", footer), cutoff, now) is True
+
+    # Non-checklist V2 card with prose footer (no Discord timestamp token) stays False
+    assert (
+        forge_mod.is_stale_forge_checklist_card(
+            _msg(expired_iso, "✅ Deployment verified", "-# Completed · Finished today"),
+            cutoff,
+            now,
+        )
+        is False
+    )
+
+    # Non-checklist V2 card with valid footer but no checklist body indicator stays False
+    assert (
+        forge_mod.is_stale_forge_checklist_card(
+            _msg(expired_iso, "Generic status update", "-# Completed · Finished <t:1700000000:t> · Duration 2s"),
+            cutoff,
+            now,
+        )
+        is False
+    )
 
 
 def test_extract_concise_error_line_skips_hints_and_renders_in_widgets(tmp_path):
