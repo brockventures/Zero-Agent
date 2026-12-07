@@ -29,6 +29,7 @@ from tools.forge import (
     _summarize_chunk_for_edit_modal,
     build_decision_edit_modal,
     evaluate_plan_approval_gate,
+    execute_approval_card,
     get_db_connection,
     init_forge_db,
     stage_decision,
@@ -721,3 +722,186 @@ def test_build_decision_edit_modal_routing(tmp_path: Path) -> None:
     # Backward compatibility check for ForgeDecisionEditModal
     legacy_modal = ForgeDecisionEditModal("dec-legacy", {"command": "echo ok"}, db_path=tmp_path / "f.db")
     assert legacy_modal.title == "Edit Staged Action"
+
+
+def _run_staged_send_mail(
+    tmp_path: Path,
+    payload: dict,
+    *,
+    returncode: int = 0,
+    stderr: str = "",
+) -> tuple[dict, list[str], dict]:
+    db_file = tmp_path / "forge_send_mail_test.db"
+    init_forge_db(db_file)
+    staged = stage_decision(
+        category="email",
+        title="Send Email",
+        summary="Dispatch outbound email",
+        handler_type="send_mail",
+        payload=payload,
+        channel_id=1542081375287640084,
+        db_path=db_file,
+    )
+    mock_proc = MagicMock(returncode=returncode, stdout="", stderr=stderr)
+    with patch("tools.forge.subprocess.run", return_value=mock_proc) as mock_run:
+        res = execute_approval_card(staged["decision_id"], user_id=OWNER_USER_ID, db_path=db_file)
+    mock_run.assert_called_once()
+    cmd = mock_run.call_args.args[0]
+    kwargs = mock_run.call_args.kwargs
+    return res, cmd, kwargs
+
+
+def test_execute_approval_card_send_mail_minimal_omits_optional_flags(tmp_path: Path) -> None:
+    res, cmd, kwargs = _run_staged_send_mail(
+        tmp_path,
+        {
+            "to": "alice@example.com",
+            "subject": "Status Update",
+            "body": "Everything is green.",
+            "cc": "   ",
+            "attachments": [None, "   "],
+            "thread_id": "",
+            "from_email": "  ",
+            "is_draft": False,
+        },
+    )
+    assert res["ok"] is True
+    assert res["status"] == "approved"
+    assert res["receipt"] == "Email dispatched to `alice@example.com`"
+    assert kwargs["env"]["FORGE_APPROVED_CARD_EXECUTION"] == "1"
+    assert cmd[1].endswith("tools/send_mail.py")
+    assert cmd[2:] == [
+        "--to",
+        "alice@example.com",
+        "--subject",
+        "Status Update",
+        "--body",
+        "Everything is green.",
+    ]
+    for omitted in ("--cc", "--attach", "--thread-id", "--from", "--draft"):
+        assert omitted not in cmd
+
+
+def test_execute_approval_card_send_mail_forwards_all_optional_flags(tmp_path: Path) -> None:
+    long_cc = [f"cc{i}@example.com" for i in range(25)]  # > 300 chars combined; must not truncate
+    expected_cc = ", ".join(long_cc)
+    assert len(expected_cc) > 300
+
+    res, cmd, _ = _run_staged_send_mail(
+        tmp_path,
+        {
+            "to": ["alice@example.com", None, "  ", "bob@example.com"],
+            "cc": [*long_cc, None, " "],
+            "subject": "Project Attachments",
+            "body": "Please review attached files.",
+            "attachments": ["/tmp/spec.pdf", None, "  ", "/tmp/data.csv"],
+            "thread_id": "thr-abc-123",
+            "from_email": "zero@example.com",
+            "is_draft": True,
+        },
+    )
+    assert res["ok"] is True
+    assert cmd[2:] == [
+        "--to",
+        "alice@example.com, bob@example.com",
+        "--subject",
+        "Project Attachments",
+        "--body",
+        "Please review attached files.",
+        "--cc",
+        expected_cc,
+        "--attach",
+        "/tmp/spec.pdf",
+        "--attach",
+        "/tmp/data.csv",
+        "--thread-id",
+        "thr-abc-123",
+        "--from",
+        "zero@example.com",
+        "--draft",
+    ]
+
+
+def test_execute_approval_card_send_mail_aliases_single_attachment_and_body_fallback(tmp_path: Path) -> None:
+    # Missing body falls back to text; string cc/attachments, threadId, from, and draft aliases work
+    res_alias, cmd_alias, _ = _run_staged_send_mail(
+        tmp_path / "case1",
+        {
+            "to": "alice@example.com",
+            "cc": "carol@example.com",
+            "subject": "Alias Check",
+            "text": "Fallback text body",
+            "attachments": "/tmp/single_report.pdf",
+            "threadId": "thr-camel-456",
+            "from": "sender@example.com",
+            "draft": True,
+        },
+    )
+    assert res_alias["ok"] is True
+    assert cmd_alias[2:] == [
+        "--to",
+        "alice@example.com",
+        "--subject",
+        "Alias Check",
+        "--body",
+        "Fallback text body",
+        "--cc",
+        "carol@example.com",
+        "--attach",
+        "/tmp/single_report.pdf",
+        "--thread-id",
+        "thr-camel-456",
+        "--from",
+        "sender@example.com",
+        "--draft",
+    ]
+
+    # Explicit empty body="" must NOT fall back to text; attach alias list/str works
+    res_empty_body, cmd_empty_body, _ = _run_staged_send_mail(
+        tmp_path / "case2",
+        {
+            "to": "alice@example.com",
+            "subject": "Empty Body",
+            "body": "",
+            "text": "Should not be used",
+            "attach": ["/tmp/one.txt", None, "/tmp/two.txt"],
+        },
+    )
+    assert res_empty_body["ok"] is True
+    assert cmd_empty_body[2:] == [
+        "--to",
+        "alice@example.com",
+        "--subject",
+        "Empty Body",
+        "--body",
+        "",
+        "--attach",
+        "/tmp/one.txt",
+        "--attach",
+        "/tmp/two.txt",
+    ]
+
+    # Single string attach alias is not iterated character-by-character; nonzero returncode reports failure
+    res_fail, cmd_fail, _ = _run_staged_send_mail(
+        tmp_path / "case3",
+        {
+            "to": "alice@example.com",
+            "subject": "Failure Case",
+            "attach": "/tmp/only_one.bin",
+        },
+        returncode=1,
+        stderr="SMTP auth failed",
+    )
+    assert res_fail["ok"] is False
+    assert res_fail["status"] == "failed"
+    assert "send_mail failed: SMTP auth failed" in res_fail["receipt"]
+    assert cmd_fail[2:] == [
+        "--to",
+        "alice@example.com",
+        "--subject",
+        "Failure Case",
+        "--body",
+        "",
+        "--attach",
+        "/tmp/only_one.bin",
+    ]

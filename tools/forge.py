@@ -15430,6 +15430,75 @@ def _format_shell_decision_receipt(
     return f"Failed (exit {returncode}): {err_line[:220]}"
 
 
+def _normalize_email_addresses(value: Any) -> str:
+    """Normalize an email address field (str or list/tuple of str) without length truncation."""
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(v).strip() for v in value if v is not None and str(v).strip())
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _build_send_mail_cmd(payload: dict) -> tuple[list[str], str]:
+    """Build subprocess argv and normalized recipient string for tools/send_mail.py."""
+    to_addr = _normalize_email_addresses(payload.get("to"))
+    subj = str(payload.get("subject") or "")
+    raw_body = payload.get("body")
+    if raw_body is None:
+        raw_body = payload.get("text")
+    body = "" if raw_body is None else str(raw_body)
+
+    cmd = [
+        sys.executable,
+        str(WORKSPACE_DIR / "tools" / "send_mail.py"),
+        "--to",
+        to_addr,
+        "--subject",
+        subj,
+        "--body",
+        body,
+    ]
+
+    cc_addr = _normalize_email_addresses(payload.get("cc"))
+    if cc_addr:
+        cmd.extend(["--cc", cc_addr])
+
+    raw_attachments = payload.get("attachments")
+    if not raw_attachments:
+        raw_attachments = payload.get("attach")
+    if isinstance(raw_attachments, (list, tuple)):
+        attachment_items = raw_attachments
+    elif raw_attachments is not None:
+        attachment_items = [raw_attachments]
+    else:
+        attachment_items = []
+    for item in attachment_items:
+        if item is None:
+            continue
+        path_str = str(item).strip()
+        if path_str:
+            cmd.extend(["--attach", path_str])
+
+    raw_thread_id = payload.get("thread_id")
+    if raw_thread_id is None or not str(raw_thread_id).strip():
+        raw_thread_id = payload.get("threadId")
+    thread_id_val = str(raw_thread_id).strip() if raw_thread_id is not None else ""
+    if thread_id_val:
+        cmd.extend(["--thread-id", thread_id_val])
+
+    raw_from = payload.get("from_email")
+    if raw_from is None or not str(raw_from).strip():
+        raw_from = payload.get("from")
+    from_val = str(raw_from).strip() if raw_from is not None else ""
+    if from_val:
+        cmd.extend(["--from", from_val])
+
+    if payload.get("is_draft") or payload.get("draft"):
+        cmd.append("--draft")
+
+    return cmd, to_addr
+
+
 def execute_approval_card(
     decision_id: str,
     user_id: int = OWNER_USER_ID,
@@ -15514,10 +15583,7 @@ def execute_approval_card(
             receipt = _format_shell_decision_receipt(proc.returncode, proc.stdout, proc.stderr, payload)
 
         elif handler == "send_mail":
-            to_addr = payload["to"]
-            subj = payload["subject"]
-            body = payload["body"]
-            cmd = [sys.executable, str(WORKSPACE_DIR / "tools" / "send_mail.py"), "--to", to_addr, "--subject", subj, "--body", body]
+            cmd, to_addr = _build_send_mail_cmd(payload)
             proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
             ok = proc.returncode == 0
             receipt = f"Email dispatched to `{to_addr}`" if ok else f"send_mail failed: {proc.stderr[:160]}"
