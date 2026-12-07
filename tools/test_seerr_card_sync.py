@@ -1063,3 +1063,242 @@ def test_sync_fail_soft_on_arr_errors_and_only_queries_needed_arr(monkeypatch):
     # Only Sonarr queried; Radarr never queried when no active movie candidates exist
     assert any(TEST_SONARR_URL in url for url, _ in client.get_calls)
     assert not any(TEST_RADARR_URL in url for url, _ in client.get_calls)
+
+
+def test_sync_seerr_cards_message_ids_filter_and_empty_short_circuit(monkeypatch):
+    monkeypatch.setenv("SEERR_BASE_URL", TEST_SEERR_URL)
+    monkeypatch.setenv("SEERR_API_KEY", TEST_SEERR_KEY)
+    monkeypatch.setenv("RADARR_BASE_URL", TEST_RADARR_URL)
+    monkeypatch.setenv("RADARR_API_KEY", TEST_RADARR_KEY)
+    monkeypatch.delenv("SONARR_BASE_URL", raising=False)
+    monkeypatch.delenv("SONARR_API_KEY", raising=False)
+    monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs.time, "sleep", lambda _sec: None)
+
+    messages = [
+        {
+            "id": "msg-old-unreleased",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-11-10T08:00:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Clayface (2026)",
+                    status="Processing",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/clayface.jpg",
+                )
+            ],
+        },
+        {
+            "id": "msg-new-active",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-11-19T08:20:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Dune (2021)",
+                    status="Processing",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/dune.jpg",
+                )
+            ],
+        },
+    ]
+    webhooks = [{"id": scs.DEFAULT_WEBHOOK_ID, "token": "wh-secret"}]
+    seerr_pages = [{
+        "pageInfo": {"pages": 1},
+        "results": [{
+            "id": 501,
+            "status": 2,
+            "createdAt": "2026-11-19T08:20:00Z",
+            "requestedBy": {"username": "ryan"},
+            "media": {"mediaType": "movie", "tmdbId": 438631, "status": 3},
+        }],
+    }]
+    details = {
+        ("movie", "438631"): {"title": "Dune", "releaseDate": "2021-09-15", "posterPath": "/dune.jpg"},
+    }
+    arr_responses = {
+        f"{TEST_RADARR_URL}/api/v3/queue": {
+            "records": [{
+                "movieId": 1,
+                "movie": {"tmdbId": 438631},
+                "size": 1000,
+                "sizeleft": 400,
+                "timeleft": "00:02:00",
+                "status": "downloading",
+            }]
+        },
+        f"{TEST_RADARR_URL}/api/v3/movie": [{"id": 1, "tmdbId": 438631, "hasFile": False}],
+    }
+
+    # Empty message_ids short-circuits before any HTTP calls
+    empty_client = FakeHttpClient(messages, webhooks, seerr_pages, details, arr_responses=arr_responses)
+    empty_res = scs.sync_seerr_cards(dry_run=False, http_client=empty_client, message_ids=set())
+    assert empty_res == {
+        "scanned": 0,
+        "candidates": 0,
+        "updated": 0,
+        "skipped": 0,
+        "errors": 0,
+        "changes": [],
+        "tracked_states": {},
+    }
+    assert empty_client.get_calls == []
+    assert empty_client.patch_calls == []
+
+    # Targeted message_ids filters strictly to msg-new-active and ignores msg-old-unreleased
+    client = FakeHttpClient(messages, webhooks, seerr_pages, details, arr_responses=arr_responses)
+    res = scs.sync_seerr_cards(dry_run=False, http_client=client, message_ids={"msg-new-active"})
+    assert res["scanned"] == 2
+    assert res["candidates"] == 1
+    assert res["updated"] == 1
+    assert res["tracked_states"] == {
+        "msg-new-active": {
+            "status": "Processing",
+            "has_active_queue": True,
+            "has_progress": True,
+            "updated": True,
+        }
+    }
+    assert len(client.patch_calls) == 1
+    assert client.patch_calls[0][0].endswith("/messages/msg-new-active")
+
+
+def test_sync_seerr_cards_tracked_states_unmatched_unchanged_and_patch_error(monkeypatch):
+    monkeypatch.setenv("SEERR_BASE_URL", TEST_SEERR_URL)
+    monkeypatch.setenv("SEERR_API_KEY", TEST_SEERR_KEY)
+    monkeypatch.setenv("RADARR_BASE_URL", TEST_RADARR_URL)
+    monkeypatch.setenv("RADARR_API_KEY", TEST_RADARR_KEY)
+    monkeypatch.delenv("SONARR_BASE_URL", raising=False)
+    monkeypatch.delenv("SONARR_API_KEY", raising=False)
+    monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs.time, "sleep", lambda _sec: None)
+
+    unchanged_dl = (
+        "✅ Searching\n"
+        "⏳ Downloading ▓▓▓▓▓▓░░░░ 60% (2m)\n"
+        "⬜ Importing\n"
+        "⬜ Available on Plex"
+    )
+
+    messages = [
+        # Unchanged active download -> skipped, must remain in tracked_states with has_active_queue=True
+        {
+            "id": "msg-unchanged-dl",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-11-19T08:10:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Arrival (2016)",
+                    status="Processing",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/arrival.jpg",
+                    progress=unchanged_dl,
+                )
+            ],
+        },
+        # Unmatched card (race condition) -> skipped, must remain in tracked_states with initial status
+        {
+            "id": "msg-unmatched",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-11-19T08:15:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Unknown Film (2026)",
+                    status="Pending Approval",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/unknown.jpg",
+                )
+            ],
+        },
+        # Changed card, but PATCH returns HTTP 500 -> errors += 1, tracked_states updated=False
+        {
+            "id": "msg-patch-err",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-11-19T08:20:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Interstellar (2014)",
+                    status="Processing",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/interstellar.jpg",
+                )
+            ],
+        },
+    ]
+    webhooks = [{"id": scs.DEFAULT_WEBHOOK_ID, "token": "wh-secret"}]
+    seerr_pages = [{
+        "pageInfo": {"pages": 1},
+        "results": [
+            {
+                "id": 601,
+                "status": 2,
+                "createdAt": "2026-11-19T08:10:00Z",
+                "requestedBy": {"username": "ryan"},
+                "media": {"mediaType": "movie", "tmdbId": 329865, "status": 3},
+            },
+            {
+                "id": 602,
+                "status": 5,
+                "createdAt": "2026-11-19T08:20:00Z",
+                "requestedBy": {"username": "ryan"},
+                "media": {"mediaType": "movie", "tmdbId": 157336, "status": 5},
+            },
+        ],
+    }]
+    details = {
+        ("movie", "329865"): {"title": "Arrival", "releaseDate": "2016-11-11", "posterPath": "/arrival.jpg"},
+        ("movie", "157336"): {"title": "Interstellar", "releaseDate": "2014-11-05", "posterPath": "/interstellar.jpg"},
+    }
+    arr_responses = {
+        f"{TEST_RADARR_URL}/api/v3/queue": {
+            "records": [{
+                "movieId": 1,
+                "movie": {"tmdbId": 329865},
+                "size": 1000,
+                "sizeleft": 400,
+                "timeleft": "00:02:00",
+                "status": "downloading",
+            }]
+        },
+        f"{TEST_RADARR_URL}/api/v3/movie": [{"id": 1, "tmdbId": 329865, "hasFile": False}],
+    }
+
+    client = FakeHttpClient(
+        messages,
+        webhooks,
+        seerr_pages,
+        details,
+        patch_status=500,
+        arr_responses=arr_responses,
+    )
+    res = scs.sync_seerr_cards(dry_run=False, http_client=client)
+
+    assert res["skipped"] == 2
+    assert res["errors"] == 1
+    assert res["updated"] == 0
+    assert res["tracked_states"] == {
+        "msg-unchanged-dl": {
+            "status": "Processing",
+            "has_active_queue": True,
+            "has_progress": True,
+            "updated": False,
+        },
+        "msg-unmatched": {
+            "status": "Pending Approval",
+            "has_active_queue": False,
+            "has_progress": False,
+            "updated": False,
+        },
+        "msg-patch-err": {
+            "status": "Available",
+            "has_active_queue": False,
+            "has_progress": False,
+            "updated": False,
+        },
+    }
+
+    # No candidates at all still includes tracked_states={}
+    no_cand_client = FakeHttpClient([], webhooks, seerr_pages, details)
+    no_cand_res = scs.sync_seerr_cards(dry_run=True, http_client=no_cand_client)
+    assert no_cand_res["tracked_states"] == {}

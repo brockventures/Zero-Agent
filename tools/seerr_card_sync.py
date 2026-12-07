@@ -550,7 +550,7 @@ def _build_downloading_line(downloading_items: list[dict[str, Any]], is_tv: bool
     return f"⏳ Downloading {render_progress_bar(ratio)} {pct}%{suffix}"
 
 
-def compute_media_progress(
+def _compute_media_progress_with_queue(
     media_type: str,
     req: dict[str, Any],
     detail: dict[str, Any] | None,
@@ -560,11 +560,11 @@ def compute_media_progress(
     radarr_movies: list[dict[str, Any]] | None = None,
     sonarr_queue: list[dict[str, Any]] | None = None,
     sonarr_series: list[dict[str, Any]] | None = None,
-) -> str | None:
-    """Compute a compact 4-stage progress checklist (and TV episode/season bars) for active cards."""
+) -> tuple[str | None, bool]:
+    """Compute progress checklist text and whether Radarr/Sonarr currently have active queue items."""
     norm_status = (new_status or "").strip().lower()
     if norm_status in TERMINAL_STATUSES or norm_status not in SYNCABLE_STATUSES:
-        return None
+        return None, False
 
     m_type = (media_type or "").strip().lower()
     if m_type == "series":
@@ -694,6 +694,7 @@ def compute_media_progress(
         all_imported = all_seasons_present and total_episodes > 0 and downloaded_episodes >= total_episodes
 
     downloading_items, importing_items = _classify_queue_items(queue_items)
+    has_active_queue = bool(downloading_items or importing_items)
 
     # Stage 1: Searching
     if norm_status == "pending approval":
@@ -740,7 +741,33 @@ def compute_media_progress(
                 f"Seasons: {render_progress_bar(s_ratio)} {completed_seasons}/{total_seasons} complete"
             )
 
-    return "\n".join(lines)
+    return "\n".join(lines), has_active_queue
+
+
+def compute_media_progress(
+    media_type: str,
+    req: dict[str, Any],
+    detail: dict[str, Any] | None,
+    new_status: str,
+    requested_seasons: set[int] | None = None,
+    radarr_queue: list[dict[str, Any]] | None = None,
+    radarr_movies: list[dict[str, Any]] | None = None,
+    sonarr_queue: list[dict[str, Any]] | None = None,
+    sonarr_series: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """Compute a compact 4-stage progress checklist (and TV episode/season bars) for active cards."""
+    progress_text, _ = _compute_media_progress_with_queue(
+        media_type=media_type,
+        req=req,
+        detail=detail,
+        new_status=new_status,
+        requested_seasons=requested_seasons,
+        radarr_queue=radarr_queue,
+        radarr_movies=radarr_movies,
+        sonarr_queue=sonarr_queue,
+        sonarr_series=sonarr_series,
+    )
+    return progress_text
 
 
 def build_updated_embed(
@@ -1010,8 +1037,27 @@ def sync_seerr_cards(
     limit: int = 100,
     dry_run: bool = False,
     http_client: Any = None,
+    message_ids: set[str] | list[str] | None = None,
 ) -> dict[str, Any]:
     """Scan Discord webhook cards in #media-requests and sync live statuses from Seerr."""
+    target_id_set: set[str] | None = None
+    if message_ids is not None:
+        target_id_set = {
+            str(mid).strip()
+            for mid in message_ids
+            if mid is not None and str(mid).strip()
+        }
+        if not target_id_set:
+            return {
+                "scanned": 0,
+                "candidates": 0,
+                "updated": 0,
+                "skipped": 0,
+                "errors": 0,
+                "changes": [],
+                "tracked_states": {},
+            }
+
     own_session = http_client is None
     if own_session:
         http_client = requests.Session()
@@ -1036,6 +1082,8 @@ def sync_seerr_cards(
         candidate_items: list[dict[str, Any]] = []
         for msg in messages:
             if not isinstance(msg, dict) or not msg.get("webhook_id"):
+                continue
+            if target_id_set is not None and str(msg.get("id") or "") not in target_id_set:
                 continue
             embeds = msg.get("embeds") or []
             if not isinstance(embeds, list):
@@ -1063,6 +1111,7 @@ def sync_seerr_cards(
             "skipped": 0,
             "errors": 0,
             "changes": [],
+            "tracked_states": {},
         }
 
         if not candidate_items:
@@ -1107,6 +1156,14 @@ def sync_seerr_cards(
             card = item["card"]
             matched = match_card_to_request(card, enriched_candidates)
             if not matched:
+                msg_id = str(item["message"].get("id") or "")
+                if msg_id:
+                    summary["tracked_states"][msg_id] = {
+                        "status": card["current_status"],
+                        "has_active_queue": False,
+                        "has_progress": bool(card.get("current_progress")),
+                        "updated": False,
+                    }
                 summary["skipped"] += 1
                 continue
 
@@ -1164,7 +1221,7 @@ def sync_seerr_cards(
             new_color = entry["new_color"]
             footer_suffix = entry["footer_suffix"]
 
-            progress_text = compute_media_progress(
+            progress_text, has_active_queue = _compute_media_progress_with_queue(
                 media_type=card["media_type"],
                 req=req,
                 detail=detail,
@@ -1175,6 +1232,16 @@ def sync_seerr_cards(
                 sonarr_queue=sonarr_queue,
                 sonarr_series=sonarr_series,
             )
+
+            msg_id = str(msg.get("id") or "")
+            state_entry: dict[str, Any] = {
+                "status": new_status,
+                "has_active_queue": has_active_queue,
+                "has_progress": bool(progress_text),
+                "updated": False,
+            }
+            if msg_id:
+                summary["tracked_states"][msg_id] = state_entry
 
             status_changed = new_status.strip().lower() != card["current_status"].strip().lower()
             norm_new_progress = (progress_text or "").strip()
@@ -1219,6 +1286,7 @@ def sync_seerr_cards(
                     summary["errors"] += 1
                     continue
 
+            state_entry["updated"] = True
             summary["updated"] += 1
             summary["changes"].append({
                 "message_id": str(msg.get("id") or ""),
