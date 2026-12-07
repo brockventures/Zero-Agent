@@ -616,9 +616,9 @@ def test_poll_plex_recently_added_bootstrap_debounce_grouping_and_dedup(tmp_path
     # - Seerr-covered episode in show 777 season 1 (addedAt=1060) -> skipped
     # - single weekly episode for show 888 season 2 ep 4 (addedAt=1070) -> posted
     # - multi-episode drop for show 999 season 1 ep 1 & 2 (addedAt=1075, 1080) -> grouped into 1 card
-    # - undebounced episode added at 1150 (only 50s old < 120s) -> NOT posted, watermark stays <= 1080
+    # - undebounced episode for show 889 added at 1150 (only 50s old < 120s) -> NOT posted, watermark stays <= 1080
     client.recently_added = [
-        {"ratingKey": "3001", "type": "episode", "grandparentRatingKey": "888", "grandparentTitle": "Andor", "parentIndex": 2, "index": 5, "title": "New Undebounced", "addedAt": 1150},
+        {"ratingKey": "3001", "type": "episode", "grandparentRatingKey": "889", "grandparentTitle": "Silo", "parentIndex": 2, "index": 1, "title": "New Undebounced", "addedAt": 1150},
         {"ratingKey": "2002", "type": "episode", "grandparentRatingKey": "999", "grandparentTitle": "Fallout", "parentRatingKey": "990", "parentIndex": 1, "index": 2, "title": "The Target", "addedAt": 1080},
         {"ratingKey": "2001", "type": "episode", "grandparentRatingKey": "999", "grandparentTitle": "Fallout", "parentRatingKey": "990", "parentIndex": 1, "index": 1, "title": "The End", "addedAt": 1075},
         {"ratingKey": "1004", "type": "episode", "grandparentRatingKey": "888", "grandparentTitle": "Andor", "parentIndex": 2, "index": 4, "title": "Ever Been to Ghorman?", "summary": "Cassian goes undercover.", "addedAt": 1070},
@@ -658,7 +658,7 @@ def test_poll_plex_recently_added_bootstrap_debounce_grouping_and_dedup(tmp_path
     )
     assert res2["posted"] == 1
     assert res2["watermark_ts"] == 1150.0
-    assert client.post_calls[0][1]["embeds"][0]["title"] == "Andor - New Undebounced (S2 · E5)"
+    assert client.post_calls[0][1]["embeds"][0]["title"] == "Silo - New Undebounced (S2 · E1)"
 
     # Verify /library/recentlyAdded sent Accept: application/json header
     recent_calls = [c for c in client.get_calls if c[0].endswith("/library/recentlyAdded")]
@@ -718,3 +718,148 @@ def test_poll_plex_recently_added_default_session_and_fail_soft(
     )
     assert noop_res["action"] == "noop"
     assert noop_res["reason"] == "plex_unconfigured"
+
+
+def test_poll_plex_recently_added_group_wide_debounce_trickle(tmp_path: Path):
+    state_path = tmp_path / "state.json"
+    nap.save_state(
+        {
+            "cards": {},
+            "plex_recent_watermark_ts": 1000.0,
+            "published_rating_keys": [],
+            "published_show_seasons": [],
+        },
+        state_path,
+    )
+
+    # Poll 1 at T=1200: Ep 1 arrived 180s ago (1020, >120s), Ep 2 arrived 30s ago (1170, <120s)
+    client = FakeHttpClient(
+        recently_added=[
+            {
+                "ratingKey": "5002",
+                "type": "episode",
+                "grandparentRatingKey": "500",
+                "grandparentTitle": "Slow Horses",
+                "parentRatingKey": "501",
+                "parentIndex": 4,
+                "index": 2,
+                "title": "A Stranger Comes to Town",
+                "addedAt": 1170,
+            },
+            {
+                "ratingKey": "5001",
+                "type": "episode",
+                "grandparentRatingKey": "500",
+                "grandparentTitle": "Slow Horses",
+                "parentRatingKey": "501",
+                "parentIndex": 4,
+                "index": 1,
+                "title": "Identity Theft",
+                "addedAt": 1020,
+            },
+        ]
+    )
+
+    res1 = nap.poll_plex_recently_added(
+        client,
+        TEST_DISCORD_TOKEN,
+        state_path=state_path,
+        debounce_seconds=120.0,
+        now_ts=1200.0,
+        plex_config=(TEST_PLEX_URL, TEST_PLEX_TOKEN),
+    )
+    assert res1["action"] == "polled"
+    assert res1["posted"] == 0
+    assert res1["has_undebounced"] is True
+    assert res1["watermark_ts"] <= 1020.0
+    assert res1["watermark_ts"] == 1000.0
+    assert not client.post_calls
+
+    # Poll 2 at T+150s (1350): both Ep 1 (330s old) and Ep 2 (180s old) are >120s -> 1 combined card
+    res2 = nap.poll_plex_recently_added(
+        client,
+        TEST_DISCORD_TOKEN,
+        state_path=state_path,
+        debounce_seconds=120.0,
+        now_ts=1350.0,
+        plex_config=(TEST_PLEX_URL, TEST_PLEX_TOKEN),
+    )
+    assert res2["action"] == "polled"
+    assert res2["posted"] == 1
+    assert res2["has_undebounced"] is False
+    assert res2["watermark_ts"] == 1170.0
+    assert len(client.post_calls) == 1
+    embed = client.post_calls[0][1]["embeds"][0]
+    assert embed["title"] == "Slow Horses - Season 4 (E1-E2)"
+    assert embed["description"] == "• E1: Identity Theft\n• E2: A Stranger Comes to Town"
+
+    # Unrelated debounced movie added AFTER Ep 1 must not advance watermark past Ep 1 while Ep 2 is debouncing
+    state_path2 = tmp_path / "state2.json"
+    nap.save_state(
+        {
+            "cards": {},
+            "plex_recent_watermark_ts": 1000.0,
+            "published_rating_keys": [],
+            "published_show_seasons": [],
+        },
+        state_path2,
+    )
+    client2 = FakeHttpClient(
+        recently_added=[
+            {
+                "ratingKey": "6002",
+                "type": "episode",
+                "grandparentRatingKey": "600",
+                "grandparentTitle": "The Pitt",
+                "parentRatingKey": "601",
+                "parentIndex": 1,
+                "index": 2,
+                "title": "8:00 A.M.",
+                "addedAt": 1170,
+            },
+            {
+                "ratingKey": "6999",
+                "type": "movie",
+                "title": "Anora",
+                "year": 2024,
+                "addedAt": 1050,
+            },
+            {
+                "ratingKey": "6001",
+                "type": "episode",
+                "grandparentRatingKey": "600",
+                "grandparentTitle": "The Pitt",
+                "parentRatingKey": "601",
+                "parentIndex": 1,
+                "index": 1,
+                "title": "7:00 A.M.",
+                "addedAt": 1020,
+            },
+        ]
+    )
+
+    m_res1 = nap.poll_plex_recently_added(
+        client2,
+        TEST_DISCORD_TOKEN,
+        state_path=state_path2,
+        debounce_seconds=120.0,
+        now_ts=1200.0,
+        plex_config=(TEST_PLEX_URL, TEST_PLEX_TOKEN),
+    )
+    assert m_res1["posted"] == 1
+    assert m_res1["watermark_ts"] == pytest.approx(1019.999)
+    assert client2.post_calls[0][1]["embeds"][0]["title"] == "Anora (2024)"
+
+    client2.post_calls.clear()
+    m_res2 = nap.poll_plex_recently_added(
+        client2,
+        TEST_DISCORD_TOKEN,
+        state_path=state_path2,
+        debounce_seconds=120.0,
+        now_ts=1350.0,
+        plex_config=(TEST_PLEX_URL, TEST_PLEX_TOKEN),
+    )
+    assert m_res2["posted"] == 1
+    assert m_res2["skipped"] == 1
+    assert m_res2["watermark_ts"] == 1170.0
+    assert client2.post_calls[0][1]["embeds"][0]["title"] == "The Pitt - Season 1 (E1-E2)"

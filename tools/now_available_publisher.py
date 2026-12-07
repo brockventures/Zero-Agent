@@ -1072,6 +1072,16 @@ def _public_poster_from_plex(item: dict[str, Any]) -> str | None:
     return None
 
 
+def _episode_group_key(item: dict[str, Any]) -> tuple[str, int | None]:
+    """Return canonical (show_ident, season_num) grouping key for a Plex episode."""
+    show_rk = str(item.get("grandparentRatingKey") or "").strip()
+    season_num = _to_int(item.get("parentIndex"))
+    show_ident = show_rk or _normalize_title(
+        str(item.get("grandparentTitle") or item.get("parentTitle") or "")
+    )
+    return (show_ident, season_num)
+
+
 def poll_plex_recently_added(
     http_client: Any = None,
     discord_token: str | None = None,
@@ -1142,31 +1152,24 @@ def poll_plex_recently_added(
         items = [m for m in metadata if isinstance(m, dict)] if isinstance(metadata, list) else []
 
         old_watermark = float(watermark)
-        eligible_items: list[dict[str, Any]] = []
+        published_keys = set(state.get("published_rating_keys") or [])
+        cards = state.get("cards") or {}
+
+        candidate_items: list[
+            tuple[dict[str, Any], float, str, str, tuple[str, int | None] | None]
+        ] = []
+        deferred_group_keys: set[tuple[str, int | None]] = set()
         has_undebounced = False
-        max_eligible_added_at = old_watermark
+        min_deferred_added_at: float | None = None
+        skipped = 0
 
         for item in items:
             added_at = _to_float(item.get("addedAt"), default=-1.0)
             if added_at <= old_watermark:
                 continue
-            if (current_ts - added_at) < float(debounce_seconds):
-                has_undebounced = True
-                continue
-            eligible_items.append(item)
-            max_eligible_added_at = max(max_eligible_added_at, added_at)
 
-        published_keys = set(state.get("published_rating_keys") or [])
-        cards = state.get("cards") or {}
-
-        movie_posts: list[dict[str, Any]] = []
-        episode_groups: dict[tuple[str, int | None], dict[str, Any]] = {}
-        skipped = 0
-
-        for item in eligible_items:
             item_type = str(item.get("type") or "").strip().lower()
             rating_key = str(item.get("ratingKey") or "").strip()
-            added_at = _to_float(item.get("addedAt"), default=old_watermark)
 
             if rating_key and rating_key in published_keys:
                 skipped += 1
@@ -1174,13 +1177,52 @@ def poll_plex_recently_added(
 
             if item_type == "movie":
                 tmdb_ids, _tvdb_ids = _extract_plex_external_ids(item)
-                already_card = any(f"movie:{tid}" in cards for tid in tmdb_ids)
-                if already_card:
+                if any(f"movie:{tid}" in cards for tid in tmdb_ids):
                     _add_published_rating_key(state, rating_key)
                     published_keys.add(rating_key)
                     skipped += 1
                     continue
+                group_key = None
+            elif item_type == "episode":
+                show_rk = str(item.get("grandparentRatingKey") or "").strip()
+                season_num = _to_int(item.get("parentIndex"))
+                if _is_episode_covered_by_seerr(state, show_rk, season_num):
+                    _add_published_rating_key(state, rating_key)
+                    published_keys.add(rating_key)
+                    skipped += 1
+                    continue
+                group_key = _episode_group_key(item)
+            else:
+                skipped += 1
+                continue
 
+            if (current_ts - added_at) < float(debounce_seconds):
+                has_undebounced = True
+                if min_deferred_added_at is None or added_at < min_deferred_added_at:
+                    min_deferred_added_at = added_at
+                if group_key is not None:
+                    deferred_group_keys.add(group_key)
+                continue
+
+            candidate_items.append((item, added_at, item_type, rating_key, group_key))
+
+        eligible_items: list[dict[str, Any]] = []
+        max_eligible_added_at = old_watermark
+        movie_posts: list[dict[str, Any]] = []
+        episode_groups: dict[tuple[str, int | None], dict[str, Any]] = {}
+
+        for item, added_at, item_type, rating_key, group_key in candidate_items:
+            if group_key is not None and group_key in deferred_group_keys:
+                # Hold the whole (show, season) group while any episode is still debouncing.
+                has_undebounced = True
+                if min_deferred_added_at is None or added_at < min_deferred_added_at:
+                    min_deferred_added_at = added_at
+                continue
+
+            eligible_items.append(item)
+            max_eligible_added_at = max(max_eligible_added_at, added_at)
+
+            if item_type == "movie":
                 title = str(item.get("title") or "").strip()
                 year = _to_int(item.get("year"))
                 display_title = f"{title} ({year})" if (title and year) else title
@@ -1193,18 +1235,7 @@ def poll_plex_recently_added(
                     "added_at": added_at,
                 })
             elif item_type == "episode":
-                show_rk = str(item.get("grandparentRatingKey") or "").strip()
-                season_num = _to_int(item.get("parentIndex"))
-                if _is_episode_covered_by_seerr(state, show_rk, season_num):
-                    _add_published_rating_key(state, rating_key)
-                    published_keys.add(rating_key)
-                    skipped += 1
-                    continue
-
-                show_ident = show_rk or _normalize_title(
-                    str(item.get("grandparentTitle") or item.get("parentTitle") or "")
-                )
-                group_key = (show_ident, season_num)
+                assert group_key is not None
                 group = episode_groups.setdefault(
                     group_key,
                     {"episodes": [], "max_added_at": added_at, "min_added_at": added_at},
@@ -1212,8 +1243,6 @@ def poll_plex_recently_added(
                 group["episodes"].append(item)
                 group["max_added_at"] = max(group["max_added_at"], added_at)
                 group["min_added_at"] = min(group["min_added_at"], added_at)
-            else:
-                skipped += 1
 
         pending_posts: list[dict[str, Any]] = list(movie_posts)
         for group in episode_groups.values():
@@ -1289,6 +1318,10 @@ def poll_plex_recently_added(
             new_watermark = max(old_watermark, current_ts - float(debounce_seconds))
         else:
             new_watermark = old_watermark
+
+        if min_deferred_added_at is not None:
+            # Do not advance watermark past the earliest deferred item so held group episodes retry.
+            new_watermark = max(old_watermark, min(new_watermark, min_deferred_added_at - 0.001))
 
         if min_failed_added_at is not None:
             # Do not advance watermark past the earliest failed item so it retries next poll.
