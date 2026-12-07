@@ -1,33 +1,31 @@
-#!/usr/bin/env python3
 """
 Comprehensive test suite for bridge_formatting.py
 """
 
 import sys
 import unittest
-from unittest.mock import patch, MagicMock
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 WORKSPACE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(WORKSPACE))
 
 from tools.bridge_formatting import (
-    format_command_preview,
-    convert_markdown_tables,
-    format_for_discord,
-    extract_agent_response,
     AgyStreamParser,
     chunk_text,
-    convert_markdown_to_mobile_html,
-    scrub_credentials,
     clean_discord_latex,
-    generate_concise_thread_title,
-    strip_reaction_gifs,
-    is_internal_cli_leak,
-    strip_internal_cli_chatter,
+    convert_markdown_tables,
     dedup_repetitive_patterns,
-    parse_agy_error,
+    extract_agent_response,
     format_agy_error_message,
+    format_command_preview,
+    format_for_discord,
+    generate_concise_thread_title,
+    is_internal_cli_leak,
+    parse_agy_error,
+    scrub_credentials,
+    strip_internal_cli_chatter,
+    strip_reaction_gifs,
 )
 
 
@@ -266,6 +264,8 @@ class TestBridgeFormatting(unittest.TestCase):
             '{"event":"result","result":{"conversation_id":"c-task-wait","status":"DONE","response":"Final substantive result."}}\n'
         )
         res = extract_agent_response(raw_stream)
+        self.assertEqual(res, "Final substantive result.")
+
     def test_is_internal_cli_leak(self):
         leaks = [
             "No tools called. Waiting for task to complete.",
@@ -756,7 +756,6 @@ class TestBridgeFormatting(unittest.TestCase):
         self.assertNotIn("xdbacom", cleaned5)
 
     def test_ensure_handoff_mentions_direct_bot(self):
-        from tools.handoff import format_envelope, ensure_handoff_mentions
         text = (
             "Here is the proposal:\n"
             "```handoff\n"
@@ -990,7 +989,11 @@ class TestBridgeFormatting(unittest.TestCase):
         self.assertIn("<@1468012353206354197>", out)
 
     def test_scrub_ephemeral_directives(self):
-        from tools.bridge_formatting import scrub_ephemeral_directives, format_steering_prompt
+        from tools.bridge_formatting import (
+            format_steering_prompt,
+            scrub_ephemeral_directives,
+        )
+
 
         # Banana Watcher prompt should be scrubbed to empty
         bw_prompt = (
@@ -1264,7 +1267,10 @@ class TestBridgeFormatting(unittest.TestCase):
 
     def test_strip_markdown_for_push_preview(self):
         """Verify strip_markdown_for_push_preview strips headers, horizontal rules, bold, and backticks from initial push preview."""
-        from tools.bridge_formatting import strip_markdown_for_push_preview
+        from tools.bridge_formatting import (
+            resolve_snowflakes_for_push_preview,
+            strip_markdown_for_push_preview,
+        )
 
         chunk = (
             "---\n\n"
@@ -1279,6 +1285,107 @@ class TestBridgeFormatting(unittest.TestCase):
         self.assertNotIn("###", preview)
         self.assertNotIn("**", preview)
         self.assertNotIn("`", preview)
+
+        # Backward-compatible calls with no guild/bot/maps fall back cleanly
+        fallback_chunk = "Ping <@111>, <@!222>, <@&333> in <#444>."
+        fallback_preview = strip_markdown_for_push_preview(fallback_chunk)
+        self.assertEqual(fallback_preview, "Ping @user, @user, @role in #channel.")
+        self.assertNotEqual(fallback_preview, fallback_chunk)
+
+        # Explicit maps support int and numeric str keys and strip duplicate leading #/@
+        mapped = resolve_snowflakes_for_push_preview(
+            "Check <#101> and <#102> with <@201>, <@!202>, and <@&301>.",
+            channel_names={101: "zero_ops", "102": "#lounge"},
+            user_names={201: "Ryan", "202": "@foo_bar"},
+            role_names={"301": "@team-eng"},
+        )
+        self.assertEqual(
+            mapped,
+            "Check #zero_ops and #lounge with @Ryan, @foo_bar, and @team-eng.",
+        )
+
+        # Dynamic guild + bot lookup (thread fallback, display_name vs name, role lookup, MagicMock safety)
+        thread_obj = MagicMock()
+        thread_obj.name = "forge-build-thread"
+        guild_chan = MagicMock()
+        guild_chan.name = "zero-ops"
+        bot_chan = MagicMock()
+        bot_chan.name = "cross-guild-alerts"
+        member_obj = MagicMock()
+        member_obj.display_name = "Zero Lead"
+        member_obj.name = "zero_lead"
+        bot_user = MagicMock()
+        bot_user.display_name = ""  # empty display_name falls back to .name
+        bot_user.name = "Amos"
+        role_obj = MagicMock()
+        role_obj.name = "Admins"
+
+        guild = MagicMock()
+        guild.get_channel_or_thread.side_effect = lambda cid: thread_obj if cid == 1001 else None
+        guild.get_channel.side_effect = lambda cid: guild_chan if cid == 1002 else None
+        guild.get_member.side_effect = lambda uid: member_obj if uid == 2001 else None
+        guild.get_role.side_effect = lambda rid: role_obj if rid == 3001 else None
+
+        bot = MagicMock()
+        bot.get_channel.side_effect = lambda cid: bot_chan if cid == 1003 else None
+        bot.get_user.side_effect = lambda uid: bot_user if uid == 2002 else None
+
+        live_text = (
+            "Threads <#1001>, <#1002>, <#1003>, <#9999>; "
+            "users <@2001>, <@!2002>, <@9999>; role <@&3001>, <@&9999>."
+        )
+        live_resolved = resolve_snowflakes_for_push_preview(live_text, guild=guild, bot=bot)
+        self.assertEqual(
+            live_resolved,
+            "Threads #forge-build-thread, #zero-ops, #cross-guild-alerts, #channel; "
+            "users @Zero Lead, @Amos, @user; role @Admins, @role.",
+        )
+
+        # Unconfigured MagicMock objects and raising getters must never leak "<MagicMock ...>" or raise
+        broken_guild = MagicMock()
+        broken_guild.get_channel_or_thread.side_effect = RuntimeError("cache offline")
+        broken_guild.get_channel.return_value = MagicMock()  # .name is a MagicMock, not str
+        broken_guild.get_member.return_value = MagicMock()   # .display_name / .name are MagicMocks
+        broken_guild.get_role.side_effect = ValueError("bad id")
+        broken_bot = MagicMock()
+        broken_bot.get_channel.return_value = None
+        broken_bot.get_user.return_value = MagicMock()
+        safe_fallback = resolve_snowflakes_for_push_preview(
+            "See <#11> <@22> <@&33>",
+            guild=broken_guild,
+            bot=broken_bot,
+        )
+        self.assertEqual(safe_fallback, "See #channel @user @role")
+        self.assertNotIn("MagicMock", safe_fallback)
+
+        # Markdown-wrapped snowflakes unwrap before resolution, underscores in resolved names stay intact,
+        # GIF lines and fenced code blocks (and tail beyond preview_chars) stay untouched.
+        gif_url = "https://tenor.com/view/test-reaction-12345"
+        msg = (
+            "**<#1002>** update for `<@2001>` and *<@&3001>*:\n"
+            f"[GIF]({gif_url})\n"
+            "```text\n"
+            "Keep raw <#1002> and <@2001> inside code fence\n"
+            "```"
+        )
+        full_preview = strip_markdown_for_push_preview(msg, guild=guild, bot=bot)
+        self.assertTrue(full_preview.startswith("#zero-ops update for @Zero Lead and @Admins:"))
+        self.assertIn(f"[GIF]({gif_url})", full_preview)
+        self.assertIn("Keep raw <#1002> and <@2001> inside code fence", full_preview)
+
+        # Underscores and asterisks inside resolved names are not mangled by markdown rules
+        special_preview = strip_markdown_for_push_preview(
+            "**<#55>** pinged `<@66>`",
+            channel_names={55: "zero_ops_v2"},
+            user_names={66: "foo_bar_baz"},
+        )
+        self.assertEqual(special_preview, "#zero_ops_v2 pinged @foo_bar_baz")
+
+        # Pure snowflake message without markdown still differs from original for initial preview POST
+        pure_snowflake = "Deployed to <#1002> by <@2001>."
+        pure_preview = strip_markdown_for_push_preview(pure_snowflake, guild=guild, bot=bot)
+        self.assertNotEqual(pure_preview, pure_snowflake)
+        self.assertEqual(pure_preview, "Deployed to #zero-ops by @Zero Lead.")
 
     def test_forge_worker_model_default_and_fallback(self):
         """Verify forge.py uses Hydrogen High -> Neon Medium -> Neon High ladder and falls back when a model is rejected."""
@@ -1340,6 +1447,7 @@ class TestBridgeFormatting(unittest.TestCase):
         import subprocess
         import tempfile
         from pathlib import Path
+
         from tools.forge import (
             _ensure_worktree_ui_node_modules,
             _record_worktree_base_head,
@@ -1468,6 +1576,7 @@ class TestBridgeTurnHoldRace(unittest.IsolatedAsyncioTestCase):
     async def test_result_event_does_not_hold_stream_on_unflushed_tool_output_pending(self):
         """Verify result event with substantive response and tasks=0 finishes cleanly even if transcript says tool_output_pending."""
         from unittest.mock import AsyncMock
+
         from tools.bridge_engine import TurnCoordinator
         from tools.bridge_stream import AgyStreamParser
 

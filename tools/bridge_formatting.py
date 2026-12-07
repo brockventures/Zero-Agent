@@ -1451,15 +1451,128 @@ _PUSH_PREVIEW_STRIP_RULES: tuple[tuple[re.Pattern, str], ...] = (
 )
 _PUSH_PREVIEW_GIF_RE = re.compile(r"^\s*\[GIF\]\(https?://[^\s)]+\)\s*$", re.IGNORECASE)
 _PUSH_PREVIEW_HR_RE = re.compile(r"^\s*(?:-{3,}|\*{3,}|_{3,})\s*$")
+_PUSH_PREVIEW_SNOWFLAKE_RE = re.compile(r"<#(\d+)>|<@&(\d+)>|<@!?(\d+)>")
 
 
-def strip_markdown_for_push_preview(text: str, preview_chars: int = 280) -> str:
+def _clean_resolved_name(val: object, prefix: str) -> str | None:
+    """Validate a resolved Discord entity name is a non-empty string and strip any leading prefix."""
+    if not isinstance(val, str):
+        return None
+    cleaned = val.strip().lstrip(prefix).strip()
+    return cleaned or None
+
+
+def _lookup_snowflake_name(mapping: dict | None, snowflake_id: int, prefix: str) -> str | None:
+    """Look up a snowflake ID in an explicit int/str-keyed name map."""
+    if not mapping:
+        return None
+    for key in (snowflake_id, str(snowflake_id)):
+        try:
+            val = mapping.get(key) if hasattr(mapping, "get") else mapping[key]
+        except Exception:  # noqa: BLE001
+            val = None
+        cleaned = _clean_resolved_name(val, prefix)
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _resolve_from_discord_cache(
+    obj: object,
+    method_name: str,
+    snowflake_id: int,
+    attrs: tuple[str, ...],
+    prefix: str,
+) -> str | None:
+    """Safely query a Discord guild/bot cache method and extract the first valid string attribute."""
+    if obj is None:
+        return None
+    try:
+        getter = getattr(obj, method_name, None)
+        if not callable(getter):
+            return None
+        target = getter(snowflake_id)
+    except Exception:  # noqa: BLE001
+        return None
+    if target is None:
+        return None
+    for attr in attrs:
+        try:
+            val = getattr(target, attr, None)
+        except Exception:  # noqa: BLE001
+            val = None
+        cleaned = _clean_resolved_name(val, prefix)
+        if cleaned:
+            return cleaned
+    return None
+
+
+def resolve_snowflakes_for_push_preview(
+    text: str,
+    *,
+    guild=None,
+    bot=None,
+    channel_names: dict[int, str] | None = None,
+    user_names: dict[int, str] | None = None,
+    role_names: dict[int, str] | None = None,
+) -> str:
     """
-    Strip Markdown formatting tokens (**, *, __, ~~, `, ###, and [label](<url>)) from the
+    Resolve Discord channel (<#id>), user (<@id> / <@!id>), and role (<@&id>)
+    snowflakes to human-readable plain text (#channel-name, @DisplayName, @RoleName)
+    using explicit name maps and optional live guild/bot caches, falling back cleanly
+    to '#channel', '@user', or '@role' when an ID cannot be resolved.
+    """
+    if not text or "<" not in text:
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        chan_raw, role_raw, user_raw = match.group(1), match.group(2), match.group(3)
+        if chan_raw is not None:
+            cid = int(chan_raw)
+            name = (
+                _lookup_snowflake_name(channel_names, cid, "#")
+                or _resolve_from_discord_cache(guild, "get_channel_or_thread", cid, ("name",), "#")
+                or _resolve_from_discord_cache(guild, "get_channel", cid, ("name",), "#")
+                or _resolve_from_discord_cache(bot, "get_channel", cid, ("name",), "#")
+            )
+            return f"#{name}" if name else "#channel"
+
+        if role_raw is not None:
+            rid = int(role_raw)
+            name = (
+                _lookup_snowflake_name(role_names, rid, "@")
+                or _resolve_from_discord_cache(guild, "get_role", rid, ("name",), "@")
+            )
+            return f"@{name}" if name else "@role"
+
+        uid = int(user_raw)
+        name = (
+            _lookup_snowflake_name(user_names, uid, "@")
+            or _resolve_from_discord_cache(guild, "get_member", uid, ("display_name", "name"), "@")
+            or _resolve_from_discord_cache(bot, "get_user", uid, ("display_name", "name"), "@")
+        )
+        return f"@{name}" if name else "@user"
+
+    return _PUSH_PREVIEW_SNOWFLAKE_RE.sub(_replace, text)
+
+
+def strip_markdown_for_push_preview(
+    text: str,
+    preview_chars: int = 280,
+    *,
+    guild=None,
+    bot=None,
+    channel_names: dict[int, str] | None = None,
+    user_names: dict[int, str] | None = None,
+    role_names: dict[int, str] | None = None,
+) -> str:
+    """
+    Strip Markdown formatting tokens (**, *, __, ~~, `, ###, and [label](<url>)) and
+    resolve Discord snowflakes (<#id>, <@id>, <@!id>, <@&id>) to plain text from the
     opening lines of a Discord message (covering at least `preview_chars` characters) so
     Discord's initial POST payload produces a clean plain-text Android FCM push notification
     before the rich Markdown version is edited in place.
-    Preserves Discord mentions (<@...>, <#...>), [GIF](url) embeds, and fenced code blocks.
+    Preserves [GIF](url) embeds and fenced code blocks.
     """
     if not text or not text.strip():
         return text
@@ -1498,6 +1611,15 @@ def strip_markdown_for_push_preview(text: str, preview_chars: int = 280) -> str:
         s = line
         for pat, repl in _PUSH_PREVIEW_STRIP_RULES:
             s = pat.sub(repl, s)
+
+        s = resolve_snowflakes_for_push_preview(
+            s,
+            guild=guild,
+            bot=bot,
+            channel_names=channel_names,
+            user_names=user_names,
+            role_names=role_names,
+        )
 
         cleaned_head.append(s)
 
