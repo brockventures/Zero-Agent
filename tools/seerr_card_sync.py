@@ -1251,6 +1251,45 @@ def _save_404_cache(path: str | Path | None, data: dict[str, float]) -> None:
         logger.warning("Failed writing Seerr 404 cache %s: %s", cache_path, exc)
 
 
+_SEERR_MISSING_TMDB_MESSAGES = (
+    "unable to retrieve series",
+    "unable to retrieve movie",
+)
+
+
+def _is_seerr_missing_response(resp: Any) -> bool:
+    """Return True if Seerr response indicates a missing upstream TMDB entry."""
+    if resp is None:
+        return False
+    status_code = getattr(resp, "status_code", None)
+    if status_code == 404:
+        return True
+    if status_code != 500:
+        return False
+
+    candidates: list[str] = []
+    json_fn = getattr(resp, "json", None)
+    if callable(json_fn):
+        try:
+            payload = json_fn()
+            if isinstance(payload, dict):
+                msg = payload.get("message")
+                if isinstance(msg, str):
+                    candidates.append(msg)
+        except (ValueError, TypeError, RuntimeError, AttributeError):
+            pass
+
+    text = getattr(resp, "text", None)
+    if isinstance(text, str) and text:
+        candidates.append(text)
+
+    for candidate in candidates:
+        lowered = candidate.lower()
+        if any(marker in lowered for marker in _SEERR_MISSING_TMDB_MESSAGES):
+            return True
+    return False
+
+
 def _fetch_seerr_detail_memoized(
     http_client: Any,
     seerr_base_url: str,
@@ -1278,17 +1317,24 @@ def _fetch_seerr_detail_memoized(
         neg_cache.pop(neg_key, None)
 
     is_404 = False
+    missing_status: int | None = None
     try:
         resp = http_client.get(
             f"{seerr_base_url}/api/v1/{media_type}/{tmdb_id}",
             headers={"X-Api-Key": seerr_api_key},
             timeout=HTTP_TIMEOUT,
         )
-        if getattr(resp, "status_code", None) == 404:
+        if _is_seerr_missing_response(resp):
             is_404 = True
+            missing_status = getattr(resp, "status_code", None)
         resp.raise_for_status()
         if is_404:
-            logger.info("Seerr detail %s/%s returned 404; caching negative entry", media_type, tmdb_id)
+            logger.info(
+                "Seerr detail %s/%s returned missing-TMDB %s; caching negative entry",
+                media_type,
+                tmdb_id,
+                missing_status if missing_status is not None else 404,
+            )
             neg_cache[neg_key] = time.time()
             _save_404_cache(resolved_neg_path, neg_cache)
             cache[key] = None
@@ -1297,10 +1343,16 @@ def _fetch_seerr_detail_memoized(
         cache[key] = detail if isinstance(detail, dict) else None
     except (requests.RequestException, RuntimeError, ValueError, TypeError) as exc:
         exc_resp = getattr(exc, "response", None)
-        if getattr(exc_resp, "status_code", None) == 404:
+        if _is_seerr_missing_response(exc_resp):
             is_404 = True
+            missing_status = getattr(exc_resp, "status_code", None)
         if is_404:
-            logger.info("Seerr detail %s/%s returned 404; caching negative entry", media_type, tmdb_id)
+            logger.info(
+                "Seerr detail %s/%s returned missing-TMDB %s; caching negative entry",
+                media_type,
+                tmdb_id,
+                missing_status if missing_status is not None else 404,
+            )
             neg_cache[neg_key] = time.time()
             _save_404_cache(resolved_neg_path, neg_cache)
         else:

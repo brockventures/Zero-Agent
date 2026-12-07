@@ -2806,6 +2806,54 @@ def test_seerr_404_negative_cache_in_sync_seerr_cards(tmp_path, monkeypatch):
     assert not any(u.endswith("/api/v1/movie/777666") for u, _ in client2.get_calls)
 
 
+def test_seerr_500_unable_to_retrieve_cached_while_generic_500_not_cached(tmp_path, monkeypatch):
+    import requests
+
+    cache_file = tmp_path / "seerr_500_cache.json"
+    monkeypatch.setenv("SEERR_404_CACHE_PATH", str(cache_file))
+    monkeypatch.setattr(scs.time, "time", lambda: 1_800_000_000.0)
+
+    calls: list[str] = []
+
+    def _make_response(status_code: int, body: bytes) -> requests.Response:
+        resp = requests.Response()
+        resp.status_code = status_code
+        resp._content = body
+        return resp
+
+    class Seerr500HttpClient:
+        def get(self, url: str, headers: dict[str, str] | None = None, timeout: int = 15):
+            calls.append(url)
+            if url.endswith("/tv/111001"):
+                resp = _make_response(500, b'{"message": "Unable to retrieve series."}')
+                raise requests.HTTPError("500 Internal Server Error", response=resp)
+            if url.endswith("/movie/111002"):
+                # Direct FakeResponse (raise_for_status raises RuntimeError without .response)
+                return FakeResponse({"message": "unable to retrieve movie."}, status_code=500)
+            if url.endswith("/tv/111003"):
+                resp = _make_response(500, b'{"message": "Internal database error"}')
+                raise requests.HTTPError("500 Internal Server Error", response=resp)
+            return FakeResponse({"id": 1}, status_code=200)
+
+    client = Seerr500HttpClient()
+    assert scs._fetch_seerr_detail_memoized(client, TEST_SEERR_URL, TEST_SEERR_KEY, "tv", 111001, {}) is None
+    assert scs._fetch_seerr_detail_memoized(client, TEST_SEERR_URL, TEST_SEERR_KEY, "movie", 111002, {}) is None
+    assert scs._fetch_seerr_detail_memoized(client, TEST_SEERR_URL, TEST_SEERR_KEY, "tv", 111003, {}) is None
+    assert len(calls) == 3
+
+    persisted = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert "tv:111001" in persisted
+    assert "movie:111002" in persisted
+    assert "tv:111003" not in persisted
+
+    # Second run (fresh in-memory cache): missing-TMDB 500s are skipped, generic 500 is retried
+    calls.clear()
+    assert scs._fetch_seerr_detail_memoized(client, TEST_SEERR_URL, TEST_SEERR_KEY, "tv", 111001, {}) is None
+    assert scs._fetch_seerr_detail_memoized(client, TEST_SEERR_URL, TEST_SEERR_KEY, "movie", 111002, {}) is None
+    assert scs._fetch_seerr_detail_memoized(client, TEST_SEERR_URL, TEST_SEERR_KEY, "tv", 111003, {}) is None
+    assert calls == [f"{TEST_SEERR_URL}/api/v1/tv/111003"]
+
+
 def test_get_plex_config_and_fetch_plex_audiobooks(tmp_path, monkeypatch):
     monkeypatch.delenv("PLEX_BASE_URL", raising=False)
     monkeypatch.delenv("PLEX_TOKEN", raising=False)
