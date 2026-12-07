@@ -1,1 +1,1 @@
-/workspace/agents.md
+agents.md
