@@ -45,7 +45,6 @@ ACCENT_COLOR_INTERRUPTED: int = 0xF7768E
 MAX_RENDERED_STEPS: int = 12
 MAX_V2_COMPONENTS: int = 40
 MAX_V2_CONTENT_CHARS: int = 3800
-MAX_STEP_DIVIDERS_THRESHOLD: int = 8
 
 _INTERNAL_ENVELOPE_PREFIXES: tuple[str, ...] = (
     "[FORGE",
@@ -662,9 +661,9 @@ def _format_step_line(
         return f"❌ **{title}** · *{dur}*"
 
     if status == "skipped":
-        return f"⏭️ ~~{title}~~"
+        return f"-# ⏭️ ~~{title}~~"
 
-    return f"○ {title}"
+    return f"-# ○ {title}"
 
 
 def _count_v2_components(view: discord.ui.LayoutView) -> int:
@@ -830,7 +829,6 @@ def build_checklist_layout_view(
         action_max: int,
         step_max: int,
         max_steps: int,
-        allow_dividers: bool,
     ) -> discord.ui.LayoutView:
         children: list[discord.ui.Item[Any]] = []
 
@@ -850,26 +848,17 @@ def build_checklist_layout_view(
             else:
                 children.append(discord.ui.TextDisplay(content="-# Waiting for steps..."))
         else:
-            include_step_dividers = (
-                allow_dividers and 1 < len(visible_steps) <= MAX_STEP_DIVIDERS_THRESHOLD
-            )
-            for idx, step in enumerate(visible_steps):
-                children.append(
-                    discord.ui.TextDisplay(
-                        content=_format_step_line(
-                            step,
-                            step_title_max=step_max,
-                            fallback_now=ts,
-                            pause_spinners=pause_spinners,
-                        )
-                    )
+            step_lines = [
+                _format_step_line(
+                    step,
+                    step_title_max=step_max,
+                    fallback_now=ts,
+                    pause_spinners=pause_spinners,
                 )
-                if include_step_dividers and idx < len(visible_steps) - 1:
-                    children.append(
-                        discord.ui.Separator(
-                            visible=True, spacing=discord.SeparatorSpacing.small
-                        )
-                    )
+                for step in visible_steps
+            ]
+            if step_lines:
+                children.append(discord.ui.TextDisplay(content="\n".join(step_lines)))
 
             overflow = len(tracker.steps) - len(visible_steps)
             if overflow > 0:
@@ -902,12 +891,9 @@ def build_checklist_layout_view(
                 if tracker.finalized_at is not None
                 else int(ts)
             )
-            footer = (
-                f"-# {state_label}{progress_part} · "
-                f"Finished <t:{finish_epoch}:t> · Duration {total_dur}"
-            )
+            footer = f"-# {state_label}{progress_part} · {total_dur} · <t:{finish_epoch}:t>"
         else:
-            footer = f"-# {state_label}{progress_part} · Elapsed {total_dur}"
+            footer = f"-# {state_label}{progress_part} · {total_dur}"
         children.append(discord.ui.TextDisplay(content=footer))
 
         container = discord.ui.Container(*children, accent_color=accent_color)
@@ -924,18 +910,13 @@ def build_checklist_layout_view(
     step_cap = min(MAX_RENDERED_STEPS, len(tracker.steps)) if tracker.steps else 0
     budgets = ((120, 180), (90, 110), (60, 50), (40, 30))
 
-    for action_max, step_max in budgets:
-        view = _assemble_view(action_max, step_max, step_cap, allow_dividers=True)
-        if _fits_v2_limits(view):
-            return view
-
     for max_steps in range(step_cap, -1, -1):
         for action_max, step_max in budgets:
-            view = _assemble_view(action_max, step_max, max_steps, allow_dividers=False)
+            view = _assemble_view(action_max, step_max, max_steps)
             if _fits_v2_limits(view):
                 return view
 
-    return _assemble_view(40, 30, 0, allow_dividers=False)
+    return _assemble_view(40, 30, 0)
 
 
 def build_interrupted_checklist_view(

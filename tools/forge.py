@@ -6924,7 +6924,7 @@ _CHECKLIST_FOOTER_RE = re.compile(
 _CHECKLIST_HEADERLESS_FOOTER_RE = re.compile(
     r"^-#\s+(In Progress|Completed|Partially Completed|Failed|Timed Out|Interrupted|Continued in Thread|Updating Plan|Retrying)"
     r"(?:\s*·\s*\d+/\d+)?"
-    r"\s*·\s*(?:Finished\s+<t:\d+:t>\s+·\s+Duration\b|Started\s+<t:\d+:[Rt]>|<t:\d+:t>)",
+    r"\s*·\s*(?:Finished\s+<t:\d+:t>\s+·\s+Duration\b|Started\s+<t:\d+:[Rt]>|<t:\d+:t>|(?:Elapsed\s+)?\d+[hms](?:\s+\d+[ms])*(?:\s*·\s*<t:\d+:t>)?\s*$)",
     re.MULTILINE,
 )
 _CHECKLIST_BODY_INDICATORS: tuple[str, ...] = (

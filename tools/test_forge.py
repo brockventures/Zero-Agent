@@ -9791,6 +9791,34 @@ def test_is_stale_forge_checklist_card_headerless_variants():
         assert forge_mod.is_stale_forge_checklist_card(_msg(expired_iso, "🔄 **Step 1**", footer), cutoff, now) is False
         assert forge_mod.is_stale_forge_checklist_card(_msg(orphan_iso, "🔄 **Step 1**", footer), cutoff, now) is True
 
+    # Compact terminal headerless cards (single-step and multi-step, with muted pending/skipped lines)
+    for footer, body in (
+        ("-# Completed · 12s · <t:1700000000:t>", "✅ Solo step · *12s*"),
+        (
+            "-# Completed · 3/3 · 23s · <t:1700000000:t>",
+            "✅ Step 1 · *5s*\n✅ Step 2 · *10s*\n✅ Step 3 · *8s*",
+        ),
+        (
+            "-# Partially Completed · 1/2 · 1m 5s · <t:1700000000:t>",
+            "✅ Step 1 · *1m 5s*\n-# ○ Step 2\n-# ⏭️ ~~Step 3~~",
+        ),
+        ("-# Failed · 1/2 · 45s · <t:1700000000:t>", "✅ Step 1 · *10s*\n❌ **Step 2** · *35s*"),
+    ):
+        assert forge_mod.is_stale_forge_checklist_card(_msg(expired_iso, body, footer), cutoff, now) is True
+        assert forge_mod.is_stale_forge_checklist_card(_msg(fresh_iso, body, footer), cutoff, now) is False
+
+    # Compact & legacy Elapsed active headerless cards only sweep after 2h
+    for footer in (
+        "-# In Progress · 1/3 · 16s",
+        "-# In Progress · 16s",
+        "-# Updating Plan · 1/2 · 1m 2s",
+        "-# Retrying · 5s",
+        "-# In Progress · 1/3 · Elapsed 16s",
+    ):
+        body = "✅ Step 1 · *10s*\n🔄 **Step 2** · *6s*\n-# ○ Step 3"
+        assert forge_mod.is_stale_forge_checklist_card(_msg(expired_iso, body, footer), cutoff, now) is False
+        assert forge_mod.is_stale_forge_checklist_card(_msg(orphan_iso, body, footer), cutoff, now) is True
+
     # Non-checklist V2 card with prose footer (no Discord timestamp token) stays False
     assert (
         forge_mod.is_stale_forge_checklist_card(
