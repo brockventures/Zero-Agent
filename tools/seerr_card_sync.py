@@ -46,6 +46,7 @@ DEFAULT_CHANNEL_ID = 1453427860793463000
 DEFAULT_WEBHOOK_ID = "1453553876241350687"
 DISCORD_API_BASE = "https://discord.com/api/v10"
 PT = ZoneInfo("America/Los_Angeles")
+STALE_SEARCH_AGE_SECONDS = 600.0
 
 SYNCABLE_STATUSES = frozenset({
     "processing",
@@ -1038,6 +1039,7 @@ def sync_seerr_cards(
     dry_run: bool = False,
     http_client: Any = None,
     message_ids: set[str] | list[str] | None = None,
+    strip_stale_search: bool = True,
 ) -> dict[str, Any]:
     """Scan Discord webhook cards in #media-requests and sync live statuses from Seerr."""
     target_id_set: set[str] | None = None
@@ -1232,6 +1234,16 @@ def sync_seerr_cards(
                 sonarr_queue=sonarr_queue,
                 sonarr_series=sonarr_series,
             )
+
+            if (
+                strip_stale_search
+                and progress_text is not None
+                and not has_active_queue
+                and new_status.strip().lower() != "partially available"
+            ):
+                msg_ts = _parse_iso_ts(card.get("message_ts"))
+                if msg_ts is not None and (time.time() - msg_ts) > STALE_SEARCH_AGE_SECONDS:
+                    progress_text = None
 
             msg_id = str(msg.get("id") or "")
             state_entry: dict[str, Any] = {

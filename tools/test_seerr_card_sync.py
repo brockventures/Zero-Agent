@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import sys
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -425,6 +425,11 @@ def test_sync_seerr_cards_dry_run_and_live_patch(monkeypatch):
 
     sleep_calls: list[float] = []
     monkeypatch.setattr(scs.time, "sleep", lambda sec: sleep_calls.append(sec))
+    monkeypatch.setattr(
+        scs.time,
+        "time",
+        lambda: datetime(2026, 11, 19, 8, 25, tzinfo=UTC).timestamp(),
+    )
 
     initial_searching_progress = (
         "⏳ Searching\n"
@@ -1017,6 +1022,11 @@ def test_sync_fail_soft_on_arr_errors_and_only_queries_needed_arr(monkeypatch):
     monkeypatch.setenv("SONARR_API_KEY", TEST_SONARR_KEY)
     monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
     monkeypatch.setattr(scs.time, "sleep", lambda _sec: None)
+    monkeypatch.setattr(
+        scs.time,
+        "time",
+        lambda: datetime(2026, 11, 19, 8, 5, tzinfo=UTC).timestamp(),
+    )
 
     messages = [
         {
@@ -1302,3 +1312,388 @@ def test_sync_seerr_cards_tracked_states_unmatched_unchanged_and_patch_error(mon
     no_cand_client = FakeHttpClient([], webhooks, seerr_pages, details)
     no_cand_res = scs.sync_seerr_cards(dry_run=True, http_client=no_cand_client)
     assert no_cand_res["tracked_states"] == {}
+
+
+def test_sync_stale_search_stripping_lifecycle(monkeypatch):
+    monkeypatch.setenv("SEERR_BASE_URL", TEST_SEERR_URL)
+    monkeypatch.setenv("SEERR_API_KEY", TEST_SEERR_KEY)
+    monkeypatch.setenv("RADARR_BASE_URL", TEST_RADARR_URL)
+    monkeypatch.setenv("RADARR_API_KEY", TEST_RADARR_KEY)
+    monkeypatch.setenv("SONARR_BASE_URL", TEST_SONARR_URL)
+    monkeypatch.setenv("SONARR_API_KEY", TEST_SONARR_KEY)
+    monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs.time, "sleep", lambda _sec: None)
+
+    now_dt = datetime(2026, 12, 6, 12, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(scs.time, "time", lambda: now_dt.timestamp())
+
+    searching_progress = (
+        "⏳ Searching\n"
+        "⬜ Downloading\n"
+        "⬜ Importing\n"
+        "⬜ Available on Plex"
+    )
+    partial_tv_progress = (
+        "✅ Searching\n"
+        "⬜ Downloading\n"
+        "⬜ Importing\n"
+        "⬜ Available on Plex\n"
+        "Episodes: ▓▓▓▓▓░░░░░ 5/10 (50%)"
+    )
+
+    messages = [
+        # 1. Fresh searching-only card (exactly 10m = 600s old) -> renders Progress block
+        {
+            "id": "msg-fresh-search",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-12-06T11:50:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Fresh Film (2026)",
+                    status="Processing",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/fresh.jpg",
+                )
+            ],
+        },
+        # 2. Stale searching-only card (> 10m old, no queue) with existing Progress -> stripped
+        {
+            "id": "msg-stale-search",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-12-06T11:49:59Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Sleepy Film (2026)",
+                    status="Processing",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/sleepy.jpg",
+                    progress=searching_progress,
+                )
+            ],
+        },
+        # 3. Older unreleased movie already without Progress -> stays plain without PATCH
+        {
+            "id": "msg-unreleased-plain",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-11-10T08:00:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Clayface (2026)",
+                    status="Processing",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/clayface.jpg",
+                )
+            ],
+        },
+        # 4. Older movie (> 10m old) WITH active Radarr download -> keeps Progress block
+        {
+            "id": "msg-old-active-dl",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-12-05T10:00:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Dune (2021)",
+                    status="Processing",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/dune.jpg",
+                )
+            ],
+        },
+        # 5. Older TV card (> 10m old) WITH active Sonarr import -> keeps Progress block
+        {
+            "id": "msg-old-tv-imp",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-12-05T09:00:00Z",
+            "embeds": [
+                _make_embed(
+                    "Series Request Automatically Approved: Severance (2022)",
+                    status="Processing",
+                    requested_by="ryan",
+                    seasons="2",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/sev.jpg",
+                )
+            ],
+        },
+        # 6. Partially Available TV card (> 10m old, no queue) -> continues showing Progress
+        {
+            "id": "msg-old-partial-tv",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-12-01T08:00:00Z",
+            "embeds": [
+                _make_embed(
+                    "Series Request Automatically Approved: Andor (2022)",
+                    status="Partially Available",
+                    requested_by="ryan",
+                    seasons="1",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/andor.jpg",
+                    progress=partial_tv_progress,
+                )
+            ],
+        },
+    ]
+
+    webhooks = [{"id": scs.DEFAULT_WEBHOOK_ID, "token": "wh-secret"}]
+    seerr_pages = [{
+        "pageInfo": {"pages": 1},
+        "results": [
+            {
+                "id": 701,
+                "status": 2,
+                "createdAt": "2026-12-06T11:50:00Z",
+                "requestedBy": {"username": "ryan"},
+                "media": {"mediaType": "movie", "tmdbId": 1001, "status": 3},
+            },
+            {
+                "id": 702,
+                "status": 2,
+                "createdAt": "2026-12-06T11:49:59Z",
+                "requestedBy": {"username": "ryan"},
+                "media": {"mediaType": "movie", "tmdbId": 1002, "status": 3},
+            },
+            {
+                "id": 703,
+                "status": 2,
+                "createdAt": "2026-11-10T08:00:00Z",
+                "requestedBy": {"username": "ryan"},
+                "media": {"mediaType": "movie", "tmdbId": 1003, "status": 3},
+            },
+            {
+                "id": 704,
+                "status": 2,
+                "createdAt": "2026-12-05T10:00:00Z",
+                "requestedBy": {"username": "ryan"},
+                "media": {"mediaType": "movie", "tmdbId": 438631, "status": 3},
+            },
+            {
+                "id": 705,
+                "status": 2,
+                "createdAt": "2026-12-05T09:00:00Z",
+                "requestedBy": {"username": "ryan"},
+                "seasons": [{"seasonNumber": 2, "status": 2}],
+                "media": {"mediaType": "tv", "tmdbId": 95396, "tvdbId": 371980, "status": 3},
+            },
+            {
+                "id": 706,
+                "status": 2,
+                "createdAt": "2026-12-01T08:00:00Z",
+                "requestedBy": {"username": "ryan"},
+                "seasons": [{"seasonNumber": 1, "status": 4}],
+                "media": {"mediaType": "tv", "tmdbId": 83867, "tvdbId": 393189, "status": 4},
+            },
+        ],
+    }]
+    details = {
+        ("movie", "1001"): {"title": "Fresh Film", "releaseDate": "2026-01-01", "posterPath": "/fresh.jpg"},
+        ("movie", "1002"): {"title": "Sleepy Film", "releaseDate": "2026-01-01", "posterPath": "/sleepy.jpg"},
+        ("movie", "1003"): {"title": "Clayface", "releaseDate": "2026-09-11", "posterPath": "/clayface.jpg"},
+        ("movie", "438631"): {"title": "Dune", "releaseDate": "2021-09-15", "posterPath": "/dune.jpg"},
+        ("tv", "95396"): {"name": "Severance", "firstAirDate": "2022-02-18", "posterPath": "/sev.jpg"},
+        ("tv", "83867"): {
+            "name": "Andor",
+            "firstAirDate": "2022-09-21",
+            "posterPath": "/andor.jpg",
+            "mediaInfo": {"seasons": [{"seasonNumber": 1, "status": 4}]},
+        },
+    }
+    arr_responses = {
+        f"{TEST_RADARR_URL}/api/v3/queue": {
+            "records": [{
+                "movieId": 1,
+                "movie": {"tmdbId": 438631},
+                "size": 1000,
+                "sizeleft": 250,
+                "timeleft": "00:03:00",
+                "status": "downloading",
+                "trackedDownloadState": "downloading",
+            }]
+        },
+        f"{TEST_RADARR_URL}/api/v3/movie": [{"id": 1, "tmdbId": 438631, "hasFile": False}],
+        f"{TEST_SONARR_URL}/api/v3/queue": {
+            "records": [{
+                "seriesId": 77,
+                "series": {"tvdbId": 371980, "tmdbId": 95396},
+                "episode": {"seasonNumber": 2, "episodeNumber": 1},
+                "size": 1000,
+                "sizeleft": 0,
+                "status": "completed",
+                "trackedDownloadState": "importing",
+            }]
+        },
+        f"{TEST_SONARR_URL}/api/v3/series": [
+            {
+                "id": 77,
+                "tvdbId": 371980,
+                "tmdbId": 95396,
+                "seasons": [
+                    {"seasonNumber": 2, "statistics": {"episodeFileCount": 0, "episodeCount": 10, "totalEpisodeCount": 10}},
+                ],
+            },
+            {
+                "id": 88,
+                "tvdbId": 393189,
+                "tmdbId": 83867,
+                "seasons": [
+                    {"seasonNumber": 1, "statistics": {"episodeFileCount": 5, "episodeCount": 10, "totalEpisodeCount": 10}},
+                ],
+            },
+        ],
+    }
+
+    client = FakeHttpClient(messages, webhooks, seerr_pages, details, arr_responses=arr_responses)
+    res = scs.sync_seerr_cards(dry_run=False, http_client=client)
+
+    assert res["errors"] == 0
+    assert res["updated"] == 4
+    assert res["skipped"] == 2
+    assert res["tracked_states"] == {
+        "msg-fresh-search": {
+            "status": "Processing",
+            "has_active_queue": False,
+            "has_progress": True,
+            "updated": True,
+        },
+        "msg-stale-search": {
+            "status": "Processing",
+            "has_active_queue": False,
+            "has_progress": False,
+            "updated": True,
+        },
+        "msg-unreleased-plain": {
+            "status": "Processing",
+            "has_active_queue": False,
+            "has_progress": False,
+            "updated": False,
+        },
+        "msg-old-active-dl": {
+            "status": "Processing",
+            "has_active_queue": True,
+            "has_progress": True,
+            "updated": True,
+        },
+        "msg-old-tv-imp": {
+            "status": "Processing",
+            "has_active_queue": True,
+            "has_progress": True,
+            "updated": True,
+        },
+        "msg-old-partial-tv": {
+            "status": "Partially Available",
+            "has_active_queue": False,
+            "has_progress": True,
+            "updated": False,
+        },
+    }
+
+    patched_by_id = {url.rsplit("/", 1)[-1]: body["embeds"][0] for url, body in client.patch_calls}
+    assert set(patched_by_id) == {
+        "msg-fresh-search",
+        "msg-stale-search",
+        "msg-old-active-dl",
+        "msg-old-tv-imp",
+    }
+
+    fresh_fields = {f["name"]: f["value"] for f in patched_by_id["msg-fresh-search"]["fields"]}
+    assert fresh_fields["Progress"] == searching_progress
+
+    stale_fields = {f["name"].lower(): f["value"] for f in patched_by_id["msg-stale-search"]["fields"]}
+    assert "progress" not in stale_fields
+    assert stale_fields["request status"] == "Processing"
+
+    dl_fields = {f["name"]: f["value"] for f in patched_by_id["msg-old-active-dl"]["fields"]}
+    assert "⏳ Downloading" in dl_fields["Progress"]
+
+    imp_fields = {f["name"]: f["value"] for f in patched_by_id["msg-old-tv-imp"]["fields"]}
+    assert "⏳ Importing" in imp_fields["Progress"]
+
+    # When Partially Available TV becomes Available, Progress is stripped as terminal
+    seerr_pages[0]["results"][5]["seasons"][0]["status"] = 5
+    seerr_pages[0]["results"][5]["media"]["status"] = 5
+    details[("tv", "83867")]["mediaInfo"]["seasons"][0]["status"] = 5
+    avail_client = FakeHttpClient([messages[5]], webhooks, seerr_pages, details, arr_responses=arr_responses)
+    avail_res = scs.sync_seerr_cards(dry_run=False, http_client=avail_client)
+    assert avail_res["updated"] == 1
+    assert avail_res["tracked_states"]["msg-old-partial-tv"]["has_progress"] is False
+    avail_fields = {f["name"].lower() for f in avail_client.patch_calls[0][1]["embeds"][0]["fields"]}
+    assert "progress" not in avail_fields
+
+
+def test_sync_stale_search_disabled_or_missing_timestamp(monkeypatch):
+    monkeypatch.setenv("SEERR_BASE_URL", TEST_SEERR_URL)
+    monkeypatch.setenv("SEERR_API_KEY", TEST_SEERR_KEY)
+    monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs, "get_arr_config", lambda _svc: None)
+    monkeypatch.setattr(scs.time, "sleep", lambda _sec: None)
+    monkeypatch.setattr(
+        scs.time,
+        "time",
+        lambda: datetime(2026, 12, 6, 12, 0, 0, tzinfo=UTC).timestamp(),
+    )
+
+    messages = [
+        # Stale timestamp, but strip_stale_search=False should keep Progress
+        {
+            "id": "msg-old-no-strip",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-12-01T00:00:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Solaris (1972)",
+                    status="Processing",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/solaris.jpg",
+                )
+            ],
+        },
+        # Empty timestamp (legacy test format) -> keeps Progress even with strip_stale_search=True
+        {
+            "id": "msg-no-ts",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Arrival (2016)",
+                    status="Processing",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/arrival.jpg",
+                )
+            ],
+        },
+    ]
+    webhooks = [{"id": scs.DEFAULT_WEBHOOK_ID, "token": "wh-secret"}]
+    seerr_pages = [{
+        "pageInfo": {"pages": 1},
+        "results": [
+            {
+                "id": 801,
+                "status": 2,
+                "createdAt": "2026-12-01T00:00:00Z",
+                "requestedBy": {"username": "ryan"},
+                "media": {"mediaType": "movie", "tmdbId": 593, "status": 3},
+            },
+            {
+                "id": 802,
+                "status": 2,
+                "createdAt": "2026-12-06T11:55:00Z",
+                "requestedBy": {"username": "ryan"},
+                "media": {"mediaType": "movie", "tmdbId": 329865, "status": 3},
+            },
+        ],
+    }]
+    details = {
+        ("movie", "593"): {"title": "Solaris", "releaseDate": "1972-03-20", "posterPath": "/solaris.jpg"},
+        ("movie", "329865"): {"title": "Arrival", "releaseDate": "2016-11-11", "posterPath": "/arrival.jpg"},
+    }
+
+    # With strip_stale_search=True: old card gets no Progress (no PATCH), missing-ts card gets Progress
+    default_client = FakeHttpClient(messages, webhooks, seerr_pages, details)
+    default_res = scs.sync_seerr_cards(dry_run=False, http_client=default_client)
+    assert default_res["updated"] == 1
+    assert default_res["tracked_states"]["msg-old-no-strip"]["has_progress"] is False
+    assert default_res["tracked_states"]["msg-no-ts"]["has_progress"] is True
+
+    # With strip_stale_search=False: both cards render Progress
+    keep_client = FakeHttpClient(messages, webhooks, seerr_pages, details)
+    keep_res = scs.sync_seerr_cards(dry_run=False, http_client=keep_client, strip_stale_search=False)
+    assert keep_res["updated"] == 2
+    assert keep_res["tracked_states"]["msg-old-no-strip"]["has_progress"] is True
+    assert keep_res["tracked_states"]["msg-no-ts"]["has_progress"] is True
