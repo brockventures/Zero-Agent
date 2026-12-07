@@ -532,7 +532,7 @@ def _resolve_job_author(meta: Any) -> str:
     else:
         record = {}
 
-    for key in ("created_by", "spec_author"):
+    for key in ("created_by", "spec_author", "agent", "author"):
         author = _normalize_spec_author(record.get(key))
         if author:
             return author
@@ -540,6 +540,8 @@ def _resolve_job_author(meta: Any) -> str:
     raw_ch = record.get("channel")
     if raw_ch in (None, ""):
         raw_ch = record.get("channel_id")
+    if raw_ch in (None, ""):
+        raw_ch = record.get("origin_channel_id")
     norm_ch = str(raw_ch or "").strip().lstrip("<").rstrip(">").lstrip("#").strip().lower()
     if norm_ch in ("baseball", str(BASEBALL_CHANNEL_ID)):
         return "ivy"
@@ -6458,7 +6460,7 @@ def render_job_widget_v2_payload(
     if not meta:
         return _wrap_v2_container(
             [
-                _v2_header_component(f"## ⚠️ Job {task_id} not found", avatar_url),
+                _v2_header_component(f"### ⚠️ Job {task_id} not found", avatar_url),
                 _v2_separator(),
                 _v2_text("-# No detached job metadata found."),
             ],
@@ -6490,6 +6492,7 @@ def render_job_widget_v2_payload(
             or os.getenv("DISCORD_CHANNEL_ID", "").strip() == str(BASEBALL_CHANNEL_ID)
         )
         repo_name = "Ivy-Agent" if is_ivy_origin else "Zero-Agent"
+    repo_name = repo_name.replace("`", "")
 
     start_time = float(meta["start_time"]) if meta.get("start_time") else ts
     start_epoch = int(start_time)
@@ -6505,12 +6508,19 @@ def render_job_widget_v2_payload(
         dur_str = "0s"
 
     summary_url = _v2_normalize_http_url(meta.get("summary_url")) or _v2_normalize_http_url(meta.get("result_url"))
+    latest_line = ""
     if status == "completed":
         outcome_summary = _extract_job_outcome_summary(meta) or "Finished cleanly."
         recent_out = ""
     else:
         outcome_summary = ""
         tail_lines = _extract_job_log_tail(meta.get("log_file"))
+        for candidate in reversed(tail_lines):
+            s = candidate.strip()
+            if not s or _BARE_BRACE_RE.fullmatch(s) or _JSON_NULL_FRAG_RE.match(s) or _KEY_NULL_FRAG_RE.match(s):
+                continue
+            latest_line = s
+            break
         recent_out = "\n".join(tail_lines)
         if len(recent_out) > 360:
             recent_out = recent_out[:357].rstrip() + "..."
@@ -6526,21 +6536,23 @@ def render_job_widget_v2_payload(
                 else int(ts)
             )
         )
-        footer_text = f"-# Finished <t:{finish_epoch}:t> · Duration {dur_str} · Auto-clears in 1h"
+        footer_text = f"-# {origin_ref} · {repo_name} · Done <t:{finish_epoch}:t> · Clears in 1h"
     else:
-        footer_text = f"-# Started <t:{start_epoch}:t> · Elapsed {dur_str}"
+        footer_text = f"-# {origin_ref} · {repo_name} · Started <t:{start_epoch}:t>"
 
     raw_summary = meta.get("summary") or meta.get("description")
 
-    def _assemble_payload(title_max: int, desc_max: int, summary_max: int) -> dict:
+    def _assemble_payload(title_max: int, desc_max: int, summary_max: int, live_max: int, err_max: int) -> dict:
         safe_title = _v2_truncate_text(meta.get("name") or "Background Task", title_max)
+        if is_terminal:
+            subtitle = f"-# {state_label} · {dur_str}"
+            if status == "completed" and summary_url:
+                subtitle += f" · [View Summary](<{summary_url}>)"
+        else:
+            subtitle = f"-# {state_label}"
+        header_text = f"### {safe_title}\n{subtitle}"
 
         if status == "completed":
-            subtitle = f"-# ✅ Background Job · {state_label} · `{repo_name}` · {origin_ref}"
-            if summary_url:
-                subtitle += f" · [View Summary](<{summary_url}>)"
-            header_text = f"## {safe_title}\n{subtitle}"
-
             summary_body = outcome_summary
             if len(summary_body) > summary_max:
                 summary_body = summary_body[: max(1, summary_max - 3)].rstrip() + "..."
@@ -6548,55 +6560,75 @@ def render_job_widget_v2_payload(
             children: list[dict] = [
                 _v2_header_component(header_text, avatar_url),
                 _v2_separator(),
-                _v2_text(summary_body),
+                _v2_text(f"✅ {summary_body}"),
                 _v2_separator(),
                 _v2_text(footer_text),
             ]
             return _wrap_v2_container(children, accent_color)
 
-        header_text = f"## {safe_title}\n-# Background Job · {state_label} · `{repo_name}` · {origin_ref}"
-        short_summary = _v2_truncate_text(raw_summary, desc_max) if raw_summary else ""
+        if not is_terminal:
+            short_summary = _v2_truncate_text(raw_summary, desc_max) if raw_summary else ""
+            if short_summary:
+                top_line = f"🔄 **{short_summary}**"
+            elif status == "starting":
+                top_line = "🔄 **Starting…**"
+            elif status == "running":
+                top_line = "🔄 **Running…**"
+            else:
+                top_line = f"🔄 **{state_label}…**"
 
-        if status == "starting":
-            step_text = f"🔄 {short_summary}" if short_summary else "🔄 Starting background job..."
-        elif status == "running":
-            step_text = f"🔄 {short_summary}" if short_summary else "🔄 Running in background"
-        elif status == "failed":
+            if latest_line:
+                live_snip = _v2_truncate_text(latest_line.replace("`", ""), live_max)
+                sub_line = f"-# ⚡ {live_snip} · <t:{start_epoch}:R>"
+            else:
+                sub_line = f"-# started <t:{start_epoch}:R>"
+
+            children = [
+                _v2_header_component(header_text, avatar_url),
+                _v2_separator(),
+                _v2_text(f"{top_line}\n{sub_line}"),
+                _v2_separator(),
+                _v2_text(footer_text),
+            ]
+            return _wrap_v2_container(children, accent_color)
+
+        if status == "failed":
             exit_code = meta.get("exit_code")
             if exit_code is not None and str(exit_code).strip() != "":
-                step_text = f"❌ Failed (exit code {exit_code})"
+                step_line = f"❌ **Failed** (exit code {exit_code})"
             else:
-                step_text = "❌ Failed"
+                step_line = "❌ **Failed**"
         elif status == "timed_out":
-            step_text = "❌ Timed out"
+            step_line = "❌ **Timed out**"
         elif status == "unknown_exit":
-            step_text = "❌ Interrupted"
+            step_line = "❌ **Interrupted**"
         elif status == "cancelled":
-            step_text = "🛑 Cancelled"
+            step_line = "🛑 **Cancelled**"
         else:
-            step_text = f"🔄 {short_summary}" if short_summary else f"🔄 {state_label}"
+            step_line = f"❌ **{state_label}**"
+
+        if status in ("failed", "timed_out", "unknown_exit"):
+            err_source = recent_out or str(meta.get("error") or "").strip()
+            if err_source:
+                err_line = _extract_concise_error_line(err_source)
+                if err_line:
+                    err_snip = _v2_truncate_text(err_line.replace("`", ""), err_max)
+                    step_line += f"\n-# ⚠️ {err_snip}"
 
         children = [
             _v2_header_component(header_text, avatar_url),
             _v2_separator(),
-            _v2_text(step_text),
+            _v2_text(step_line),
+            _v2_separator(),
+            _v2_text(footer_text),
         ]
-
-        if recent_out:
-            children.append(_v2_separator())
-            children.append(_v2_text("**Recent Output:**\n```text\n" + recent_out + "\n```"))
-        elif status in ("starting", "running"):
-            children.append(_v2_text("-# Initializing process output..."))
-
-        children.append(_v2_separator())
-        children.append(_v2_text(footer_text))
         return _wrap_v2_container(children, accent_color)
 
-    for title_max, cmd_max, summary_max in ((120, 180, 260), (90, 120, 200), (60, 70, 140)):
-        payload = _assemble_payload(title_max, cmd_max, summary_max)
+    for limits in ((120, 180, 260, 120, 110), (90, 120, 200, 90, 80), (60, 70, 140, 60, 55)):
+        payload = _assemble_payload(*limits)
         if _total_v2_text_chars(payload["components"]) <= FORGE_V2_MAX_CONTENT_CHARS:
             return payload
-    return _assemble_payload(40, 40, 100)
+    return _assemble_payload(40, 40, 100, 40, 40)
 
 
 def post_or_update_job_widget(

@@ -10046,7 +10046,7 @@ def test_widget_v2_active_footers_use_static_clock_timestamps(tmp_path):
 
     job_payload = forge_mod.render_job_widget_v2_payload(job_id, db_path=db_p, now=now)
     job_footer = job_payload["components"][0]["components"][-1]["content"]
-    assert job_footer == f"-# Started <t:{start_epoch}:t> · Elapsed 45s"
+    assert job_footer == f"-# <#{forge_mod.ZERO_CHAT_CHANNEL_ID}> · Zero-Agent · Started <t:{start_epoch}:t>"
 
     # Checklist stale-card detector still recognizes static :t> active footers (build and job cards)
     assert forge_mod.is_stale_forge_checklist_card(
@@ -10100,7 +10100,7 @@ def test_widget_v2_active_footers_use_static_clock_timestamps(tmp_path):
     done_build_footer = forge_mod.render_build_widget_v2_payload(build_id, db_path=db_p, now=now)["components"][0]["components"][-1]["content"]
     assert done_build_footer.startswith(f"-# <#12345> · Zero-Agent · Done <t:{int(now)}:t>")
     done_job_footer = forge_mod.render_job_widget_v2_payload(job_id, db_path=db_p, now=now)["components"][0]["components"][-1]["content"]
-    assert done_job_footer.startswith(f"-# Finished <t:{int(now)}:t>")
+    assert done_job_footer == f"-# <#{forge_mod.ZERO_CHAT_CHANNEL_ID}> · Zero-Agent · Done <t:{int(now)}:t> · Clears in 1h"
 
 
 def test_push_with_rebase_retry_paths_and_guards(tmp_path, monkeypatch):

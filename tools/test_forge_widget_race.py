@@ -498,15 +498,14 @@ def test_render_job_widget_v2_payload_lifecycle_and_log_filtering(tmp_path: Path
     assert c_active["components"][0]["type"] == 9
     active_texts = [c["content"] for c in c_active["components"] if c["type"] == 10]
     active_header = c_active["components"][0]["components"][0]["content"]
-    assert active_header == (
-        f"## Detached Verification Sweep\n"
-        f"-# Background Job · Running · `Zero-Agent` · <#{forge_mod.ZERO_OPS_CHANNEL_ID}>"
-    )
-    assert any("🔄 Running in background" == t for t in active_texts)
+    assert active_header == "### Detached Verification Sweep\n-# Running"
+    assert len([c for c in c_active["components"] if c["type"] == 14]) == 2
+    assert active_texts[0] == f"🔄 **Running…**\n-# ⚡ 2 passed in 0.5s · <t:{int(now - 25.0)}:R>"
     assert not any("pytest tools/test_forge_widget_race.py -q" in t for t in active_texts)
-    assert not any(":R>" in t for t in active_texts)
-    assert any("2 passed in 0.5s" in t and "--- [Detached Runner]" not in t for t in active_texts)
-    assert active_texts[-1] == f"-# Started <t:{int(now - 25.0)}:t> · Elapsed 25s"
+    assert not any("**Recent Output:**" in t or "```text" in t for t in active_texts)
+    assert "--- [Detached Runner]" not in "\n".join(active_texts)
+    assert active_texts[-1] == f"-# <#{forge_mod.ZERO_OPS_CHANNEL_ID}> · Zero-Agent · Started <t:{int(now - 25.0)}:t>"
+    assert ":R>" not in active_texts[-1]
 
     meta["status"] = "completed"
     meta["end_time"] = now
@@ -516,12 +515,12 @@ def test_render_job_widget_v2_payload_lifecycle_and_log_filtering(tmp_path: Path
     c_done = done_payload["components"][0]
     assert c_done["accent_color"] == forge_mod.FORGE_V2_COLOR_COMPLETED
     done_texts = [c["content"] for c in c_done["components"] if c["type"] == 10]
-    assert f"-# ✅ Background Job · Completed · `Zero-Agent` · <#{forge_mod.ZERO_OPS_CHANNEL_ID}>" in done_texts[0]
+    assert done_texts[0] == "### Detached Verification Sweep\n-# Completed · 25s"
     assert not any("pytest tools/test_forge_widget_race.py -q" in t for t in done_texts)
     assert not any("· *25s*" in t for t in done_texts)
     assert not any("**Recent Output:**" in t for t in done_texts)
-    assert any("Running suite...\n2 passed in 0.5s" == t for t in done_texts)
-    assert done_texts[-1] == f"-# Finished <t:{int(now)}:t> · Duration 25s · Auto-clears in 1h"
+    assert done_texts[1] == "✅ Running suite...\n2 passed in 0.5s"
+    assert done_texts[-1] == f"-# <#{forge_mod.ZERO_OPS_CHANNEL_ID}> · Zero-Agent · Done <t:{int(now)}:t> · Clears in 1h"
     assert ":R>" not in done_texts[-1]
     assert forge_mod._count_v2_components(done_payload["components"]) <= 40
 
@@ -841,7 +840,11 @@ def test_render_job_widget_v2_terminal_finish_epoch_fallbacks_and_active_preserv
     monkeypatch.setattr(forge_mod, "TASKS_DIR", tmp_path / "tasks")
     now = 1_760_003_000.0
 
-    # Active starting job preserves Started <t:...:t>
+    # Missing job fallback uses ### heading
+    missing_payload = forge_mod.render_job_widget_v2_payload("dt-does-not-exist", db_path=db_path, now=now)
+    assert _extract_v2_header_text(missing_payload) == "### ⚠️ Job dt-does-not-exist not found"
+
+    # Active starting job preserves Started <t:...:t> and strips backticks from repo_name
     starting_id = "dt-starting-1"
     forge_mod._write_job_meta(
         starting_id,
@@ -850,7 +853,7 @@ def test_render_job_widget_v2_terminal_finish_epoch_fallbacks_and_active_preserv
             "name": "Boot Job",
             "command": "echo boot",
             "channel": "zero-ops",
-            "cwd": "/workspace",
+            "cwd": "/tmp/my`repo",
             "status": "starting",
             "start_time": now - 5.0,
         },
@@ -858,11 +861,12 @@ def test_render_job_widget_v2_terminal_finish_epoch_fallbacks_and_active_preserv
     )
     starting_payload = forge_mod.render_job_widget_v2_payload(starting_id, db_path=db_path, now=now)
     starting_texts = [c["content"] for c in starting_payload["components"][0]["components"] if c["type"] == 10]
-    assert starting_texts[0] == f"## Boot Job\n-# Background Job · Starting · `Zero-Agent` · <#{forge_mod.ZERO_OPS_CHANNEL_ID}>"
-    assert starting_texts[1] == "🔄 Starting background job..."
+    assert starting_texts[0] == "### Boot Job\n-# Starting"
+    assert starting_texts[1] == f"🔄 **Starting…**\n-# started <t:{int(now - 5.0)}:R>"
     assert not any("echo boot" in t for t in starting_texts)
-    assert not any(":R>" in t for t in starting_texts)
-    assert starting_texts[-1] == f"-# Started <t:{int(now - 5.0)}:t> · Elapsed 5s"
+    assert not any("`" in t for t in starting_texts)
+    assert starting_texts[-1] == f"-# <#{forge_mod.ZERO_OPS_CHANNEL_ID}> · myrepo · Started <t:{int(now - 5.0)}:t>"
+    assert ":R>" not in starting_texts[-1]
 
     # Terminal failed job without end_time falls back to start_time + max(0.0, duration_seconds)
     no_end_id = "dt-failed-no-end"
@@ -882,7 +886,7 @@ def test_render_job_widget_v2_terminal_finish_epoch_fallbacks_and_active_preserv
     )
     no_end_payload = forge_mod.render_job_widget_v2_payload(no_end_id, db_path=db_path, now=now)
     no_end_footer = no_end_payload["components"][0]["components"][-1]["content"]
-    assert no_end_footer == f"-# Finished <t:{int(now - 65.0)}:t> · Duration 35s · Auto-clears in 1h"
+    assert no_end_footer == f"-# <#{forge_mod.ZERO_OPS_CHANNEL_ID}> · Zero-Agent · Done <t:{int(now - 65.0)}:t> · Clears in 1h"
     assert ":R>" not in no_end_footer
 
     # Terminal cancelled job without end_time or duration_seconds falls back to ts
@@ -902,7 +906,7 @@ def test_render_job_widget_v2_terminal_finish_epoch_fallbacks_and_active_preserv
     )
     fallback_payload = forge_mod.render_job_widget_v2_payload(fallback_ts_id, db_path=db_path, now=now)
     fallback_footer = fallback_payload["components"][0]["components"][-1]["content"]
-    assert fallback_footer == f"-# Finished <t:{int(now)}:t> · Duration 12s · Auto-clears in 1h"
+    assert fallback_footer == f"-# <#{forge_mod.ZERO_OPS_CHANNEL_ID}> · Zero-Agent · Done <t:{int(now)}:t> · Clears in 1h"
     assert ":R>" not in fallback_footer
 
 
@@ -1036,11 +1040,11 @@ def test_render_job_widget_v2_completed_clean_card_vs_failed_trace_and_links(
     done_payload = forge_mod.render_job_widget_v2_payload(comp_id, db_path=db_path, now=now)
     done_texts = [c["content"] for c in done_payload["components"][0]["components"] if c["type"] == 10]
     assert done_texts[0] == (
-        "## Hearth Daily Theme\n"
-        "-# ✅ Background Job · Completed · `Zero-Agent` · <#1544955535722545253> · [View Summary](<https://example.com/reports/daily-theme>)"
+        "### Hearth Daily Theme\n"
+        "-# Completed · 2m 56s · [View Summary](<https://example.com/reports/daily-theme>)"
     )
-    assert done_texts[1] == "Alpine Slate · 2026-12-06\nSynced dashboard theme"
-    assert done_texts[2] == f"-# Finished <t:{int(now)}:t> · Duration 2m 56s · Auto-clears in 1h"
+    assert done_texts[1] == "✅ Alpine Slate · 2026-12-06\nSynced dashboard theme"
+    assert done_texts[2] == f"-# <#1544955535722545253> · Zero-Agent · Done <t:{int(now)}:t> · Clears in 1h"
     assert not any("very_long_cli_command.py" in t for t in done_texts)
     assert not any("**Recent Output:**" in t for t in done_texts)
     assert not any("· *2m 56s*" in t for t in done_texts)
@@ -1064,14 +1068,14 @@ def test_render_job_widget_v2_completed_clean_card_vs_failed_trace_and_links(
     )
     empty_payload = forge_mod.render_job_widget_v2_payload(empty_id, db_path=db_path, now=now)
     empty_texts = [c["content"] for c in empty_payload["components"][0]["components"] if c["type"] == 10]
-    assert empty_texts[1] == "Finished cleanly."
+    assert empty_texts[1] == "✅ Finished cleanly."
 
-    # Failed job hides raw command, surfaces clean status + Recent Output trace, without duplicate inline duration
+    # Failed job hides raw command, surfaces compact status + concise error line, without raw code block
     fail_id = "dt-polished-fail"
     fail_dir = tasks_dir / fail_id
     fail_dir.mkdir(parents=True, exist_ok=True)
     fail_log = fail_dir / "run.log"
-    fail_log.write_text("Traceback (most recent call last):\nRuntimeError: boom\n", encoding="utf-8")
+    fail_log.write_text("Traceback (most recent call last):\nRuntimeError: `boom`\n", encoding="utf-8")
     forge_mod._write_job_meta(
         fail_id,
         {
@@ -1089,13 +1093,13 @@ def test_render_job_widget_v2_completed_clean_card_vs_failed_trace_and_links(
         db_path=db_path,
     )
     fail_payload = forge_mod.render_job_widget_v2_payload(fail_id, db_path=db_path, now=now)
+    assert len([c for c in fail_payload["components"][0]["components"] if c["type"] == 14]) == 2
     fail_texts = [c["content"] for c in fail_payload["components"][0]["components"] if c["type"] == 10]
-    assert fail_texts[0] == "## Broken Job\n-# Background Job · Failed · `Zero-Agent` · <#1544955535722545253>"
-    assert fail_texts[1] == "❌ Failed"
+    assert fail_texts[0] == "### Broken Job\n-# Failed · 42s"
+    assert fail_texts[1] == "❌ **Failed**\n-# ⚠️ RuntimeError: boom"
     assert not any("broken.py" in t for t in fail_texts)
-    assert "· *42s*" not in fail_texts[1]
-    assert "**Recent Output:**\n```text\nTraceback (most recent call last):\nRuntimeError: boom\n```" == fail_texts[2]
-    assert fail_texts[3] == f"-# Finished <t:{int(now)}:t> · Duration 42s · Auto-clears in 1h"
+    assert not any("**Recent Output:**" in t or "```text" in t for t in fail_texts)
+    assert fail_texts[2] == f"-# <#1544955535722545253> · Zero-Agent · Done <t:{int(now)}:t> · Clears in 1h"
 
 
 def test_resolve_job_author_and_start_job_created_by(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1247,20 +1251,21 @@ def test_render_job_widget_v2_status_variants_and_stale_checklist_card(
     )
     run_payload = forge_mod.render_job_widget_v2_payload(run_id, db_path=db_path, now=now)
     run_texts = [c["content"] for c in run_payload["components"][0]["components"] if c["type"] == 10]
-    assert run_texts[1] == "🔄 Syncing nightly warehouse tables"
+    assert run_texts[0] == "### Sync Job\n-# Running"
+    assert run_texts[1].startswith("🔄 **Syncing nightly warehouse tables**\n-# ⚡ Line 5: ")
+    assert run_texts[1].endswith(f" · <t:{int(now - 15.0)}:R>")
     assert not any("secret_cmd.sh" in t for t in run_texts)
-    recent_block = run_texts[2].split("**Recent Output:**\n```text\n", 1)[1].rsplit("\n```", 1)[0]
-    assert len(recent_block) <= 360
-    assert run_texts[-1] == f"-# Started <t:{int(now - 15.0)}:t> · Elapsed 15s"
+    assert not any("**Recent Output:**" in t or "```text" in t for t in run_texts)
+    assert run_texts[-1] == f"-# <#{forge_mod.ZERO_OPS_CHANNEL_ID}> · Zero-Agent · Started <t:{int(now - 15.0)}:t>"
 
     # Failed with exit_code=0, exit_code=2, timed_out, unknown_exit, cancelled
     for idx, (st, extra, expected_step) in enumerate(
         [
-            ("failed", {"exit_code": 0}, "❌ Failed (exit code 0)"),
-            ("failed", {"exit_code": 2}, "❌ Failed (exit code 2)"),
-            ("timed_out", {}, "❌ Timed out"),
-            ("unknown_exit", {}, "❌ Interrupted"),
-            ("cancelled", {}, "🛑 Cancelled"),
+            ("failed", {"exit_code": 0}, "❌ **Failed** (exit code 0)"),
+            ("failed", {"exit_code": 2}, "❌ **Failed** (exit code 2)"),
+            ("timed_out", {}, "❌ **Timed out**"),
+            ("unknown_exit", {}, "❌ **Interrupted**"),
+            ("cancelled", {}, "🛑 **Cancelled**"),
         ]
     ):
         jid = f"dt-var-{idx}"
