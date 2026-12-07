@@ -1100,14 +1100,115 @@ def _resolve_agent_avatar_url(
 
 _PUSH_PREVIEW_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _PUSH_PREVIEW_PREFIX_RE = re.compile(r"^\s*(?:-#|#+)\s*")
-_PUSH_PREVIEW_MD_TOKEN_RE = re.compile(r"\*\*|\*|__|~~|`|#")
+_PUSH_PREVIEW_MD_TOKEN_RE = re.compile(r"\*\*|\*|__|~~|`|(?<!<)#")
 
 
-def _strip_push_preview_markdown(text: str) -> str:
-    """Strip common Discord markdown formatting while keeping readable text."""
+def _build_forge_push_preview_maps(
+    *,
+    forge_channel_id: int | None = None,
+    channel_names: dict[int, str] | None = None,
+    user_names: dict[int, str] | None = None,
+) -> tuple[dict[int, str], dict[int, str]]:
+    """Assemble known channel and bot user name maps for FORGE push-preview snowflake resolution."""
+    ch_map: dict[int, str] = {
+        FORGE_CHANNEL_ID: "forge",
+        ZERO_CHAT_CHANNEL_ID: "zero-chat",
+        ZERO_OPS_CHANNEL_ID: "zero-ops",
+        BASEBALL_CHANNEL_ID: "baseball",
+    }
+    if forge_channel_id is not None and int(forge_channel_id) == FORGE_CHANNEL_ID:
+        ch_map[int(forge_channel_id)] = "forge"
+    try:
+        from tools.outbox import KNOWN_CHANNELS
+    except Exception:
+        try:
+            from outbox import KNOWN_CHANNELS
+        except Exception:
+            KNOWN_CHANNELS = {}
+    for ch_name, ch_id in KNOWN_CHANNELS.items():
+        try:
+            ch_map.setdefault(int(ch_id), str(ch_name))
+        except Exception:
+            continue
+    if channel_names:
+        ch_map.update(channel_names)
+
+    usr_map: dict[int, str] = {}
+    for agent_key, label in (("zero", "Zero"), ("ivy", "Ivy")):
+        try:
+            uid = _get_agent_discord_user_id(agent_key)
+            if uid:
+                usr_map[int(uid)] = label
+        except Exception:
+            pass
+    try:
+        from tools.bridge_state import VULCAN_USER_ID
+
+        usr_map.setdefault(int(VULCAN_USER_ID), "Vulcan")
+    except Exception:
+        pass
+    if user_names:
+        usr_map.update(user_names)
+
+    return ch_map, usr_map
+
+
+def _resolve_forge_push_preview_snowflakes(
+    text: str,
+    *,
+    forge_channel_id: int | None = None,
+    guild: Any = None,
+    bot: Any = None,
+    channel_names: dict[int, str] | None = None,
+    user_names: dict[int, str] | None = None,
+    role_names: dict[int, str] | None = None,
+) -> str:
+    """Resolve `<#id>`, `<@id>`, and `<@&id>` snowflakes inside FORGE plain-text push previews."""
+    if not text or "<" not in text:
+        return text
+    ch_map, usr_map = _build_forge_push_preview_maps(
+        forge_channel_id=forge_channel_id,
+        channel_names=channel_names,
+        user_names=user_names,
+    )
+    try:
+        from tools.bridge_formatting import resolve_snowflakes_for_push_preview
+    except ImportError:
+        from bridge_formatting import resolve_snowflakes_for_push_preview
+    return resolve_snowflakes_for_push_preview(
+        text,
+        guild=guild,
+        bot=bot,
+        channel_names=ch_map,
+        user_names=usr_map,
+        role_names=role_names,
+    )
+
+
+def _strip_push_preview_markdown(
+    text: str,
+    *,
+    forge_channel_id: int | None = None,
+    guild: Any = None,
+    bot: Any = None,
+    channel_names: dict[int, str] | None = None,
+    user_names: dict[int, str] | None = None,
+    role_names: dict[int, str] | None = None,
+) -> str:
+    """Strip common Discord markdown formatting and resolve snowflakes for readable push previews."""
     cleaned = _PUSH_PREVIEW_MD_LINK_RE.sub(r"\1", str(text or ""))
     cleaned = _PUSH_PREVIEW_PREFIX_RE.sub("", cleaned)
     cleaned = _PUSH_PREVIEW_MD_TOKEN_RE.sub("", cleaned)
+    if "<" in cleaned:
+        cleaned = _resolve_forge_push_preview_snowflakes(
+            cleaned,
+            forge_channel_id=forge_channel_id,
+            guild=guild,
+            bot=bot,
+            channel_names=channel_names,
+            user_names=user_names,
+            role_names=role_names,
+        )
     return " ".join(cleaned.split())
 
 
@@ -1144,7 +1245,17 @@ def _iter_v2_text_displays(components: Any) -> list[str]:
     return texts
 
 
-def _extract_v2_push_preview(payload: dict, max_chars: int = 120) -> str:
+def _extract_v2_push_preview(
+    payload: dict,
+    max_chars: int = 120,
+    *,
+    forge_channel_id: int | None = None,
+    guild: Any = None,
+    bot: Any = None,
+    channel_names: dict[int, str] | None = None,
+    user_names: dict[int, str] | None = None,
+    role_names: dict[int, str] | None = None,
+) -> str:
     """Extract a concise plain-text notification preview from a Components V2 payload."""
     if not isinstance(payload, dict):
         return ""
@@ -1152,16 +1263,43 @@ def _extract_v2_push_preview(payload: dict, max_chars: int = 120) -> str:
         for raw_line in text.splitlines():
             if not raw_line.strip():
                 continue
-            cleaned = _strip_push_preview_markdown(raw_line)
+            cleaned = _strip_push_preview_markdown(
+                raw_line,
+                forge_channel_id=forge_channel_id,
+                guild=guild,
+                bot=bot,
+                channel_names=channel_names,
+                user_names=user_names,
+                role_names=role_names,
+            )
             if cleaned:
                 return _truncate_push_preview(cleaned, max_chars=max_chars)
     return ""
 
 
-def _build_forge_card_push_preview(prefix: str, title: str, max_chars: int = 120) -> str:
+def _build_forge_card_push_preview(
+    prefix: str,
+    title: str,
+    max_chars: int = 120,
+    *,
+    forge_channel_id: int | None = None,
+    guild: Any = None,
+    bot: Any = None,
+    channel_names: dict[int, str] | None = None,
+    user_names: dict[int, str] | None = None,
+    role_names: dict[int, str] | None = None,
+) -> str:
     """Build a single-line plain-text push preview like `FORGE Build: <title>`."""
-    clean_prefix = _strip_push_preview_markdown(prefix)
-    clean_title = _strip_push_preview_markdown(title)
+    strip_kw: dict[str, Any] = {
+        "forge_channel_id": forge_channel_id,
+        "guild": guild,
+        "bot": bot,
+        "channel_names": channel_names,
+        "user_names": user_names,
+        "role_names": role_names,
+    }
+    clean_prefix = _strip_push_preview_markdown(prefix, **strip_kw)
+    clean_title = _strip_push_preview_markdown(title, **strip_kw)
     if clean_prefix and clean_title:
         combined = f"{clean_prefix}: {clean_title}"
     else:
@@ -1187,6 +1325,10 @@ def _post_forge_channel_message(
     token: Optional[str],
     db_path: Path | str = FORGE_DB_PATH,
     preview_text: Optional[str] = None,
+    *,
+    channel_names: dict[int, str] | None = None,
+    user_names: dict[int, str] | None = None,
+    role_names: dict[int, str] | None = None,
 ) -> Optional[int]:
     """Post a message/embed/V2 card to #forge using Vulcan's webhook profile (with bot token fallback).
 
@@ -1194,7 +1336,22 @@ def _post_forge_channel_message(
     that message in-place via PATCH so mobile clients render a readable notification body.
     """
     send_payload, is_v2 = _sanitize_forge_payload(payload)
-    preview = ((preview_text or "").strip() or _extract_v2_push_preview(send_payload)) if is_v2 else ""
+    preview = ""
+    if is_v2:
+        raw_preview = (preview_text or "").strip() or _extract_v2_push_preview(
+            send_payload,
+            forge_channel_id=forge_channel_id,
+            channel_names=channel_names,
+            user_names=user_names,
+            role_names=role_names,
+        )
+        preview = _resolve_forge_push_preview_snowflakes(
+            raw_preview,
+            forge_channel_id=forge_channel_id,
+            channel_names=channel_names,
+            user_names=user_names,
+            role_names=role_names,
+        )
 
     def _send_via_transport(
         *,
@@ -6429,9 +6586,16 @@ def post_or_update_job_widget(
                 if patch_code != 404:
                     return int(msg_id)
 
+            job_ch_names: dict[int, str] | None = None
+            raw_job_cid = meta.get("channel_id")
+            raw_job_cname = str(meta.get("channel") or "").strip().lstrip("#")
+            if raw_job_cid is not None and str(raw_job_cid).isdigit() and raw_job_cname:
+                job_ch_names = {int(raw_job_cid): raw_job_cname}
             job_preview = _build_forge_card_push_preview(
                 "Background Job",
                 str(meta.get("name") or "").strip() or "Background Task",
+                forge_channel_id=forge_channel_id,
+                channel_names=job_ch_names,
             )
             new_msg_id = _post_forge_channel_message(
                 payload=payload,

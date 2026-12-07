@@ -523,13 +523,31 @@ async def _send_with_push_preview(
     try:
         from tools.bridge_formatting import strip_markdown_for_push_preview
     except Exception:
-        def strip_markdown_for_push_preview(t: str, preview_chars: int = 280) -> str:
+        def strip_markdown_for_push_preview(t: str, preview_chars: int = 280, **kwargs) -> str:
             return t
 
     if is_banana_stand is None:
         is_banana_stand = _is_banana_stand_channel(channel)
 
-    initial_payload = strip_markdown_for_push_preview(content) if not is_banana_stand else content
+    guild = getattr(channel, "guild", None)
+    client_obj = None
+    try:
+        state = getattr(channel, "_state", None)
+        get_client = getattr(state, "_get_client", None)
+        if callable(get_client) and not inspect.iscoroutinefunction(get_client):
+            maybe_client = get_client()
+            if inspect.iscoroutine(maybe_client):
+                maybe_client.close()
+            else:
+                client_obj = maybe_client
+    except Exception:
+        client_obj = None
+
+    initial_payload = (
+        strip_markdown_for_push_preview(content, guild=guild, bot=client_obj)
+        if not is_banana_stand
+        else content
+    )
     if not initial_payload or not initial_payload.strip():
         initial_payload = content
 

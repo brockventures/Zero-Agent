@@ -9,6 +9,7 @@ timing and completion state, and renders a live-updating Components V2 `LayoutVi
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -21,7 +22,10 @@ from typing import Any
 import aiohttp
 import discord
 
-from tools.bridge_formatting import generate_concise_thread_title
+from tools.bridge_formatting import (
+    generate_concise_thread_title,
+    resolve_snowflakes_for_push_preview,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -688,30 +692,108 @@ def _clone_steps(steps: list[ChecklistStep] | None) -> list[ChecklistStep]:
 
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _PUSH_PREVIEW_MD_TOKENS_RE = re.compile(r"\*\*|\*|~~|`|#")
+_PUSH_PREVIEW_MD_TOKENS_KEEP_CHANNEL_RE = re.compile(r"\*\*|\*|~~|`|(?<!<)#")
 
 
-def _strip_plain_text_markdown(text: str) -> str:
+def _extract_target_guild_and_client(target: Any) -> tuple[Any, Any]:
+    """Safely extract Discord `(guild, client)` from a message, channel, or thread target."""
+    if target is None:
+        return None, None
+    target_ch = getattr(target, "channel", target)
+    guild = getattr(target_ch, "guild", None) or getattr(target, "guild", None)
+    client_obj = None
+    try:
+        state = getattr(target_ch, "_state", None)
+        get_client = getattr(state, "_get_client", None)
+        if callable(get_client) and not inspect.iscoroutinefunction(get_client):
+            maybe_client = get_client()
+            if inspect.iscoroutine(maybe_client):
+                maybe_client.close()
+            else:
+                client_obj = maybe_client
+    except Exception:  # noqa: BLE001
+        client_obj = None
+    return guild, client_obj
+
+
+def _strip_plain_text_markdown(
+    text: str,
+    *,
+    guild: Any = None,
+    bot: Any = None,
+    channel_names: dict[int, str] | None = None,
+    user_names: dict[int, str] | None = None,
+    role_names: dict[int, str] | None = None,
+    resolve_snowflakes: bool = False,
+) -> str:
     """Strip common Discord markdown tokens, links, and mentions for plain-text previews."""
+    has_context = resolve_snowflakes or any(
+        ctx is not None
+        for ctx in (guild, bot, channel_names, user_names, role_names)
+    )
+    if has_context:
+        cleaned = _MARKDOWN_LINK_RE.sub(r"\1", str(text or ""))
+        cleaned = _PUSH_PREVIEW_MD_TOKENS_KEEP_CHANNEL_RE.sub("", cleaned)
+        cleaned = resolve_snowflakes_for_push_preview(
+            cleaned,
+            guild=guild,
+            bot=bot,
+            channel_names=channel_names,
+            user_names=user_names,
+            role_names=role_names,
+        )
+        return " ".join(cleaned.split())
+
     cleaned = _DISCORD_MENTION_RE.sub(" ", str(text or ""))
     cleaned = _MARKDOWN_LINK_RE.sub(r"\1", cleaned)
     cleaned = _PUSH_PREVIEW_MD_TOKENS_RE.sub("", cleaned)
     return " ".join(cleaned.split())
 
 
-def build_checklist_push_preview(tracker: ChecklistTracker, title: str = "") -> str:
+def build_checklist_push_preview(
+    tracker: ChecklistTracker,
+    title: str = "",
+    *,
+    target: Any = None,
+    guild: Any = None,
+    bot: Any = None,
+    channel_names: dict[int, str] | None = None,
+    user_names: dict[int, str] | None = None,
+    role_names: dict[int, str] | None = None,
+) -> str:
     """Build a concise plain-text notification preview (<=120 chars) for a checklist card."""
+    if target is not None and (guild is None or bot is None):
+        target_guild, target_client = _extract_target_guild_and_client(target)
+        if guild is None:
+            guild = target_guild
+        if bot is None:
+            bot = target_client
+
+    has_context = any(
+        ctx is not None
+        for ctx in (target, guild, bot, channel_names, user_names, role_names)
+    )
+    strip_kw: dict[str, Any] = {
+        "guild": guild,
+        "bot": bot,
+        "channel_names": channel_names,
+        "user_names": user_names,
+        "role_names": role_names,
+        "resolve_snowflakes": has_context,
+    }
+
     if tracker.steps:
         raw_focus = next(
             (s.title for s in tracker.steps if s.status == "in_progress"),
             tracker.steps[0].title,
         )
-        focus = _strip_plain_text_markdown(raw_focus)
+        focus = _strip_plain_text_markdown(raw_focus, **strip_kw)
         if not focus and isinstance(title, str) and title.strip():
-            focus = _strip_plain_text_markdown(sanitize_checklist_title(title))
+            focus = _strip_plain_text_markdown(sanitize_checklist_title(title), **strip_kw)
     else:
         if not isinstance(title, str) or not title.strip():
             return ""
-        focus = _strip_plain_text_markdown(sanitize_checklist_title(title))
+        focus = _strip_plain_text_markdown(sanitize_checklist_title(title), **strip_kw)
 
     if not focus:
         return ""
@@ -1086,7 +1168,7 @@ class ChecklistCardController:
             preview_text
             if preview_text is not None
             else (
-                build_checklist_push_preview(self.tracker, self.title)
+                build_checklist_push_preview(self.tracker, self.title, target=target)
                 if self.push_preview_enabled
                 else ""
             )
@@ -1148,7 +1230,9 @@ class ChecklistCardController:
                     avatar_url=self.avatar_url,
                 )
                 preview_text = (
-                    build_checklist_push_preview(self.tracker, self.title)
+                    build_checklist_push_preview(
+                        self.tracker, self.title, target=target
+                    )
                     if self.push_preview_enabled
                     else ""
                 )

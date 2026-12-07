@@ -6,6 +6,7 @@ and granular milestone timing (TurnTimer) across both persistent daemons and dyn
 """
 
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -1547,8 +1548,24 @@ async def deliver_turn_output(
             from tools.bridge_formatting import strip_markdown_for_push_preview
 
             async def _reply_or_send(dest, text_chunk: str, view_obj=None, clean_push_preview: bool = True):
+                target_ch = getattr(dest, "channel", dest)
+                guild = getattr(target_ch, "guild", None) or getattr(dest, "guild", None)
+                client_obj = bot
+                if client_obj is None:
+                    try:
+                        state = getattr(target_ch, "_state", None)
+                        get_client = getattr(state, "_get_client", None)
+                        if callable(get_client) and not inspect.iscoroutinefunction(get_client):
+                            maybe_client = get_client()
+                            if inspect.iscoroutine(maybe_client):
+                                maybe_client.close()
+                            else:
+                                client_obj = maybe_client
+                    except Exception:
+                        client_obj = None
+
                 initial_payload = (
-                    strip_markdown_for_push_preview(text_chunk)
+                    strip_markdown_for_push_preview(text_chunk, guild=guild, bot=client_obj)
                     if clean_push_preview and not is_banana_stand
                     else text_chunk
                 )
