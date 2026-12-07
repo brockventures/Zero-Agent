@@ -718,7 +718,7 @@ def test_readable_pt_range_and_slim_decision_card_variants() -> None:
 
 def test_base_prompt_includes_brevity_invariant() -> None:
     base_md = (REPO_ROOT / "prompts" / "brief" / "base.md").read_text(encoding="utf-8")
-    assert "5. **Brevity & Plain English:**" in base_md
+    assert "**Brevity & Plain English:**" in base_md
     assert "1–3 short plain-English sentences" in base_md
     assert "mobile-scannable" in base_md
 
@@ -1515,5 +1515,225 @@ def test_write_proposal_atomic_and_scan_superseding_lifecycle(tmp_path: Path) ->
     assert res3["staged"] == 1
     assert res3["superseded"] == 0
     assert len(dismissed_cards) == 1
+
+
+class _FakeGmailArchiveApi:
+    def __init__(self) -> None:
+        self.archived: list[str] = []
+
+    def archive_thread(self, thread_id: str) -> dict[str, Any]:
+        self.archived.append(thread_id)
+        return {"id": thread_id, "labelIds": []}
+
+
+def test_gmail_archive_decision_card_copy_variants() -> None:
+    title_multi, body_multi = _build_decision_card_copy(
+        proposal_id="prop-gmail-archive_threads-20261207-075011-108aaf35",
+        action="gmail.archive_threads",
+        normalized_args={
+            "thread_ids": [
+                "1a250b30f4013775",
+                "1a250a0aab100252",
+                "1a24ffbeb9f57410",
+                "1a247432b7e3eb95",
+                "1a236888df177891",
+            ]
+        },
+        reason="Approve archives 5 inbox threads: newsletters and notifications.",
+        expires_ts=_ts_pt(2026, 12, 14, 7, 50),
+        urgent=False,
+        tz_name="America/Los_Angeles",
+    )
+    assert title_multi == "Archive 5 Inbox Threads"
+    assert body_multi.splitlines() == [
+        "**Why:** Approve archives 5 inbox threads: newsletters and notifications.",
+        "",
+        "**Approve Action:** Archive 5 inbox threads (removes INBOX label; stays in All Mail)",
+    ]
+    assert "Update Calendar" not in title_multi
+    assert "Calendar Event" not in body_multi
+    assert "1a250b30f4013775" not in body_multi
+    assert "prop-gmail-archive_threads" not in body_multi
+
+    title_one_urgent, body_one_urgent = _build_decision_card_copy(
+        proposal_id="prop-gmail-archive_threads-20261207-080000-11223344",
+        action="gmail.archive_threads",
+        normalized_args={"thread_ids": ["1a250b30f4013775"]},
+        reason="Single marketing thread.",
+        expires_ts=_ts_pt(2026, 12, 14, 8, 0),
+        urgent=True,
+        tz_name="America/Los_Angeles",
+    )
+    assert title_one_urgent == "Archive 1 Inbox Thread"
+    assert body_one_urgent.splitlines() == [
+        "**[URGENT]**",
+        "**Why:** Single marketing thread.",
+        "",
+        "**Approve Action:** Archive 1 inbox thread (removes INBOX label; stays in All Mail)",
+    ]
+
+    title_single, body_single = _build_decision_card_copy(
+        proposal_id="prop-gmail-archive_thread-20261207-080500-aabbccdd",
+        action="gmail.archive_thread",
+        normalized_args={"thread_id": "1a250b30f4013775"},
+        reason="Promo already handled.",
+        expires_ts=_ts_pt(2026, 12, 14, 8, 5),
+        urgent=False,
+        tz_name="America/Los_Angeles",
+    )
+    assert title_single == "Archive Inbox Thread"
+    assert body_single.splitlines() == [
+        "**Why:** Promo already handled.",
+        "",
+        "**Approve Action:** Archive 1 inbox thread (removes INBOX label; stays in All Mail)",
+    ]
+    assert "Update Calendar" not in title_single
+    assert "1a250b30f4013775" not in body_single
+
+
+def test_gmail_archive_proposal_underscore_ids_stage_and_execute(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path, dry_run=False)
+    now_ts = _ts_pt(2026, 12, 7, 8, 30)
+
+    batch_proposal = {
+        "id": "prop-gmail-archive_threads-20261207-075011-108aaf35",
+        "action": "gmail.archive_threads",
+        "args": {
+            "thread_ids": [
+                "1a250b30f4013775",
+                "1a250a0aab100252",
+                "1a24ffbeb9f57410",
+                "1a247432b7e3eb95",
+                "1a236888df177891",
+            ]
+        },
+        "reason": "Approve archives 5 inbox threads.",
+        "expires_at": "2026-12-14T07:50:11-08:00",
+        "from_session": "timer/morning-inbox-sweep",
+        "urgent": False,
+    }
+    single_proposal = {
+        "id": "prop-gmail-archive_thread-20261207-080000-deadbeef",
+        "action": "gmail.archive_thread",
+        "args": {"thread_id": "1a250b30f4019999"},
+        "reason": "Archive single thread.",
+        "expires_at": "2026-12-14T08:00:00-08:00",
+        "from_session": "intake/gmail/1a250b30f4019999",
+        "urgent": False,
+    }
+    write_proposal_atomic(cfg.proposals_pending_dir, batch_proposal)
+    write_proposal_atomic(cfg.proposals_pending_dir, single_proposal)
+
+    staged_calls: list[dict[str, Any]] = []
+    api = _FakeGmailArchiveApi()
+    gate = BriefApprovalGate(
+        cfg,
+        stage_card_fn=lambda **kw: staged_calls.append(kw)
+        or {"ok": True, "decision_id": f"dec-{kw['payload']['proposal_id']}"},
+        api_client=api,
+        now_fn=lambda: now_ts,
+    )
+
+    scan_res = gate.scan_pending_proposals(now=now_ts)
+    assert scan_res["errors"] == []
+    assert scan_res["staged"] == 2
+    assert set(scan_res["staged_ids"]) == {
+        "prop-gmail-archive_threads-20261207-075011-108aaf35",
+        "prop-gmail-archive_thread-20261207-080000-deadbeef",
+    }
+    by_pid = {call["payload"]["proposal_id"]: call for call in staged_calls}
+    assert by_pid["prop-gmail-archive_threads-20261207-075011-108aaf35"]["title"] == "Archive 5 Inbox Threads"
+    assert by_pid["prop-gmail-archive_thread-20261207-080000-deadbeef"]["title"] == "Archive Inbox Thread"
+
+    batch_res = gate.approve_proposal("prop-gmail-archive_threads-20261207-075011-108aaf35", now=now_ts + 5)
+    assert batch_res["ok"] is True
+    assert batch_res["status"] == "executed"
+    assert batch_res["receipt"]["archived_count"] == 5
+    assert batch_res["receipt"]["removed_labels"] == ["INBOX"]
+
+    single_res = gate.approve_proposal("prop-gmail-archive_thread-20261207-080000-deadbeef", now=now_ts + 10)
+    assert single_res["ok"] is True
+    assert single_res["status"] == "executed"
+    assert single_res["receipt"]["archived"] is True
+    assert len(api.archived) == 6
+    assert (cfg.proposals_archive_dir / "prop-gmail-archive_threads-20261207-075011-108aaf35.executed.json").is_file()
+    assert (cfg.proposals_archive_dir / "prop-gmail-archive_thread-20261207-080000-deadbeef.executed.json").is_file()
+
+
+def test_daemon_script_invocation_does_not_shadow_stdlib_queue_and_logs_gate_errors(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import subprocess
+
+    from tools.brief.daemon import BriefDaemonRunner, BriefDeliveryGate
+
+    # 1. Running daemon.py directly as a script path puts tools/brief on sys.path[0].
+    #    Importing daemon & _default_stage_card -> tools.forge must NOT shadow stdlib queue.
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "from pathlib import Path; "
+                f"repo = Path({str(REPO_ROOT)!r}); "
+                "sys.path.insert(0, str(repo / 'tools' / 'brief')); "
+                "import daemon; "
+                "from tools.brief.gate import _sanitize_brief_sys_path; "
+                "_sanitize_brief_sys_path(); "
+                "from tools.forge import stage_decision; "
+                "import queue; "
+                "assert hasattr(queue, 'LifoQueue'); "
+                "print('OK')"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert probe.returncode == 0, f"stderr={probe.stderr!r} stdout={probe.stdout!r}"
+    assert "OK" in probe.stdout
+
+    # 2. Gate staging errors roll back gate.db AND log warnings in both gate.py and daemon.py
+    cfg = _make_config(tmp_path, dry_run=True)
+    cfg.runtime_mode = "gate"
+    now_ts = _ts_pt(2026, 12, 7, 9, 0)
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        {
+            "id": "prop-gmail-archive_threads-20261207-090000-errtest1",
+            "action": "gmail.archive_threads",
+            "args": {"thread_ids": ["thr-err-1"]},
+            "reason": "Error logging test.",
+            "expires_at": "2026-12-14T09:00:00-08:00",
+            "from_session": "timer/morning-inbox-sweep",
+            "urgent": False,
+        },
+    )
+
+    gate = BriefApprovalGate(
+        cfg,
+        stage_card_fn=lambda **_kw: {"ok": False, "error": "forced stage failure"},
+        now_fn=lambda: now_ts,
+    )
+    runner = BriefDaemonRunner(
+        cfg,
+        mode="gate",
+        delivery_gate=BriefDeliveryGate(cfg, post_fn=lambda _ch, _msg: True, now_fn=lambda: now_ts),
+        approval_gate=gate,
+        watchdog_fn=lambda _c, _q, **_kw: {"healthy": True},
+        now_fn=lambda: now_ts,
+    )
+    with caplog.at_level(logging.WARNING):
+        tick_res = runner.run_tick(now=now_ts)
+
+    assert tick_res["gate"]["staged"] == 0
+    assert len(tick_res["gate"]["errors"]) == 1
+    assert "forced stage failure" in tick_res["gate"]["errors"][0]
+    assert gate.gate_store.get_proposal("prop-gmail-archive_threads-20261207-090000-errtest1") is None
+    assert any("forced stage failure" in rec.message for rec in caplog.records)
 
 

@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -867,6 +868,32 @@ class BriefGateStore:
             return int(cur.rowcount)
 
 
+def _sanitize_brief_sys_path() -> None:
+    """Prevent tools/brief/queue.py from shadowing stdlib queue when staging via tools.forge."""
+    brief_dir = Path(__file__).resolve().parent
+    repo_root = str(brief_dir.parents[1])
+    cleaned: list[str] = []
+    for entry in sys.path:
+        try:
+            if Path(entry or ".").resolve() == brief_dir:
+                continue
+        except OSError:
+            pass
+        cleaned.append(entry)
+    sys.path[:] = cleaned
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
+    loaded_queue = sys.modules.get("queue")
+    if loaded_queue is not None:
+        q_file = getattr(loaded_queue, "__file__", "") or ""
+        try:
+            if q_file and Path(q_file).resolve().parent == brief_dir:
+                del sys.modules["queue"]
+        except OSError:
+            pass
+
+
 def _default_stage_card(
     *,
     category: str,
@@ -879,6 +906,7 @@ def _default_stage_card(
     is_private: bool,
     post_to_discord: bool,
 ) -> dict[str, Any]:
+    _sanitize_brief_sys_path()
     from tools.forge import stage_decision
 
     return stage_decision(
@@ -1048,6 +1076,40 @@ def _build_decision_card_copy(
         lines.append(
             f'**Approve Action:** Create Gmail draft to {to_str} with subject "{subject_text}" '
             "(saves to Drafts; does not send)"
+        )
+        return title, "\n".join(lines)
+
+    if action == "gmail.archive_threads":
+        raw_tids = normalized_args.get("thread_ids")
+        count = (
+            len(raw_tids)
+            if isinstance(raw_tids, Sequence) and not isinstance(raw_tids, (str, bytes, bytearray))
+            else 0
+        )
+        noun_title = "Thread" if count == 1 else "Threads"
+        noun_body = "thread" if count == 1 else "threads"
+        title = f"Archive {count} Inbox {noun_title}"
+        lines = []
+        if urgent:
+            lines.append("**[URGENT]**")
+        lines.append(f"**Why:** {reason}")
+        lines.append("")
+        lines.append(
+            f"**Approve Action:** Archive {count} inbox {noun_body} "
+            "(removes INBOX label; stays in All Mail)"
+        )
+        return title, "\n".join(lines)
+
+    if action == "gmail.archive_thread":
+        title = "Archive Inbox Thread"
+        lines = []
+        if urgent:
+            lines.append("**[URGENT]**")
+        lines.append(f"**Why:** {reason}")
+        lines.append("")
+        lines.append(
+            "**Approve Action:** Archive 1 inbox thread "
+            "(removes INBOX label; stays in All Mail)"
         )
         return title, "\n".join(lines)
 
@@ -1696,8 +1758,24 @@ class BriefApprovalGate:
                     post_to_discord=not bool(self.config.dry_run),
                 )
             except Exception as exc:  # noqa: BLE001 - staging failure must not abort scan loop
+                logger.warning(
+                    "Failed to stage Decision Card for proposal %s: %s",
+                    proposal_id,
+                    exc,
+                )
                 self.gate_store.delete_unstaged(proposal_id)
                 summary["errors"].append(f"{proposal_id}: {exc}")
+                continue
+
+            if isinstance(stage_res, Mapping) and stage_res.get("ok") is False:
+                err_detail = str(stage_res.get("error") or "stage_card_fn returned ok=False")
+                logger.warning(
+                    "Decision Card staging rejected for proposal %s: %s",
+                    proposal_id,
+                    err_detail,
+                )
+                self.gate_store.delete_unstaged(proposal_id)
+                summary["errors"].append(f"{proposal_id}: {err_detail}")
                 continue
 
             decision_id = (

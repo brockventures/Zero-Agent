@@ -1889,3 +1889,218 @@ def test_brief_fyi_bridge_draft_and_calendar_enqueue(
         count = conn.execute("SELECT COUNT(*) FROM events WHERE source = 'discord'").fetchone()[0]
     assert count == 3
 
+
+def test_end_to_end_gmail_archive_threads_daemon_gate_staging_and_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify gate-mode daemon stages gmail.archive_threads/thread cards, renders Discord buttons, and executes."""
+    from tools.brief import gate as gate_mod
+
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir(parents=True, exist_ok=True)
+    write_token_path = secrets_dir / "brief_write_token.json"
+    write_token_path.write_text(
+        json.dumps(
+            {
+                "client_id": "test-client-id.apps.googleusercontent.com",
+                "client_secret": "test-write-secret-value",
+                "refresh_token": "write-archive-batch-refresh",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "scope": WRITE_OAUTH_SCOPES,
+            }
+        ),
+        encoding="utf-8",
+    )
+    write_token_path.chmod(0o600)
+
+    cfg = _write_gate_config(tmp_path, dry_run=False, write_token_path=write_token_path)
+    assert cfg.config_path is not None
+    cfg.config_path.write_text(
+        cfg.config_path.read_text(encoding="utf-8") + '\n[runtime]\nmode = "gate"\n',
+        encoding="utf-8",
+    )
+    cfg = BriefConfig.load(
+        config_path=cfg.config_path,
+        state_dir=cfg.state_dir,
+        memory_dir=cfg.memory_dir,
+    )
+    forge_db = tmp_path / "forge.db"
+    forge.init_forge_db(forge_db)
+
+    now_dt = datetime.now(PT_TZ).replace(hour=9, minute=0, second=0, microsecond=0)
+    now_ts = now_dt.timestamp()
+    exp_iso = (now_dt + timedelta(days=7)).isoformat()
+
+    batch_pid = "prop-gmail-archive_threads-20261207-075011-108aaf35"
+    single_pid = "prop-gmail-archive_thread-20261207-080000-cafebabe"
+    thread_ids = [
+        "1a250b30f4013775",
+        "1a250a0aab100252",
+        "1a24ffbeb9f57410",
+        "1a247432b7e3eb95",
+        "1a236888df177891",
+    ]
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        {
+            "id": batch_pid,
+            "action": "gmail.archive_threads",
+            "args": {"thread_ids": thread_ids},
+            "reason": "Approve archives 5 inbox threads: newsletters and promos.",
+            "expires_at": exp_iso,
+            "from_session": "timer/morning-inbox-sweep",
+            "urgent": False,
+        },
+    )
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        {
+            "id": single_pid,
+            "action": "gmail.archive_thread",
+            "args": {"thread_id": "1a250b30f4019999"},
+            "reason": "Archive handled notification.",
+            "expires_at": exp_iso,
+            "from_session": "intake/gmail/1a250b30f4019999",
+            "urgent": False,
+        },
+    )
+
+    discord_posts: list[dict[str, Any]] = []
+
+    class _MockDiscordResp:
+        status_code = 200
+
+        def __init__(self, msg_id: str) -> None:
+            self._msg_id = msg_id
+
+        def json(self) -> dict[str, Any]:
+            return {"id": self._msg_id}
+
+    def _fake_requests_post(url: str, **kwargs: Any) -> _MockDiscordResp:
+        discord_posts.append({"url": url, **kwargs})
+        return _MockDiscordResp(str(900000 + len(discord_posts)))
+
+    monkeypatch.setattr(forge, "FORGE_DB_PATH", forge_db)
+    monkeypatch.setattr(forge.requests, "post", _fake_requests_post)
+    monkeypatch.setattr(
+        forge,
+        "_get_discord_token",
+        lambda **_kw: "fake-discord-bot-token",
+    )
+    # Exercise real _default_stage_card even when tools/brief sits on sys.path
+    monkeypatch.setattr(
+        gate_mod,
+        "_default_stage_card",
+        lambda **kw: (
+            gate_mod._sanitize_brief_sys_path(),
+            forge.stage_decision(
+                category=kw["category"],
+                title=kw["title"],
+                summary=kw["summary"],
+                handler_type=kw["handler_type"],
+                payload=kw["payload"],
+                channel_id=kw["channel_id"],
+                ttl_seconds=kw["ttl_seconds"],
+                is_private=kw["is_private"],
+                db_path=forge_db,
+                post_to_discord=kw["post_to_discord"],
+            ),
+        )[1],
+    )
+
+    gmail_http_calls: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(self._payload).encode("utf-8")
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+        raw_body = req.data.decode("utf-8") if req.data else ""
+        gmail_http_calls.append({"method": req.get_method(), "url": req.full_url, "body": raw_body, "timeout": timeout})
+        if req.full_url == "https://oauth2.googleapis.com/token":
+            return _FakeResp(
+                {
+                    "access_token": "ya29.write-archive-batch",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                    "scope": WRITE_OAUTH_SCOPES,
+                }
+            )
+        if req.full_url.startswith("https://gmail.googleapis.com/gmail/v1/users/me/threads/") and req.full_url.endswith("/modify"):
+            assert json.loads(raw_body) == {"removeLabelIds": ["INBOX"]}
+            tid = req.full_url.split("/threads/")[1].split("/modify")[0]
+            return _FakeResp({"id": tid, "labelIds": []})
+        raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    gate = BriefApprovalGate(cfg, now_fn=lambda: now_ts)
+    runner = BriefDaemonRunner(
+        cfg,
+        mode="gate",
+        delivery_gate=BriefDeliveryGate(cfg, post_fn=lambda _ch, _msg: True, now_fn=lambda: now_ts),
+        approval_gate=gate,
+        watchdog_fn=lambda _c, _q, **_kw: {"healthy": True},
+        now_fn=lambda: now_ts,
+    )
+
+    tick = runner.run_tick(now=now_ts)
+    assert tick["gate"]["staged"] == 2
+    assert tick["gate"]["errors"] == []
+    assert len(discord_posts) == 2
+
+    # Verify Discord Decision Card embeds & Approve/Edit/Dismiss buttons
+    by_embed_title = {
+        post["json"]["embeds"][0]["title"]: post["json"]
+        for post in discord_posts
+    }
+    assert "🛡️ Archive 5 Inbox Threads" in by_embed_title
+    assert "🛡️ Archive Inbox Thread" in by_embed_title
+
+    batch_card = by_embed_title["🛡️ Archive 5 Inbox Threads"]
+    assert "**Why:** Approve archives 5 inbox threads: newsletters and promos." in batch_card["embeds"][0]["description"]
+    assert "**Approve Action:** Archive 5 inbox threads (removes INBOX label; stays in All Mail)" in batch_card["embeds"][0]["description"]
+    btn_labels = [btn["label"] for btn in batch_card["components"][0]["components"]]
+    assert btn_labels == ["Approve", "Edit", "Dismiss"]
+
+    single_card = by_embed_title["🛡️ Archive Inbox Thread"]
+    assert "**Approve Action:** Archive 1 inbox thread (removes INBOX label; stays in All Mail)" in single_card["embeds"][0]["description"]
+
+    dec_batch = gate.gate_store.get_proposal(batch_pid)["decision_id"]
+    dec_single = gate.gate_store.get_proposal(single_pid)["decision_id"]
+    assert dec_batch and dec_single
+
+    # Execute batch archive via FORGE decision approval
+    exec_res = forge.execute_decision(dec_batch, db_path=forge_db)
+    assert exec_res["ok"] is True
+    assert exec_res["status"] == "approved"
+    assert gate.gate_store.get_proposal(batch_pid)["status"] == "executed"
+    assert (cfg.proposals_archive_dir / f"{batch_pid}.executed.json").is_file()
+
+    modify_urls = [c["url"] for c in gmail_http_calls if c["url"].endswith("/modify")]
+    assert len(modify_urls) == 5
+    for tid in thread_ids:
+        assert any(f"/threads/{tid}/modify" in u for u in modify_urls)
+
+    # Dismiss single archive via FORGE decision dismissal
+    dismiss_res = forge.dismiss_decision(dec_single, db_path=forge_db)
+    assert dismiss_res["ok"] is True
+    assert dismiss_res["status"] == "dismissed"
+    assert gate.gate_store.get_proposal(single_pid)["status"] == "dismissed"
+    assert (cfg.proposals_archive_dir / f"{single_pid}.dismissed.json").is_file()
+
+    # Gate-mode receipts spooled atomically
+    receipts = list(cfg.receipts_pending_dir.glob("*.json"))
+    assert len(receipts) == 2
+
+

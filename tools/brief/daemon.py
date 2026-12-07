@@ -22,7 +22,20 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+_BRIEF_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _BRIEF_DIR.parents[1]
+
+
+def _is_same_dir(entry: str, target_dir: Path) -> bool:
+    try:
+        return Path(entry or ".").resolve() == target_dir
+    except OSError:
+        return False
+
+
+# Strip tools/brief from sys.path so tools/brief/queue.py never shadows stdlib queue
+# when daemon.py is invoked as a script path (python3 .../tools/brief/daemon.py).
+sys.path[:] = [p for p in sys.path if not _is_same_dir(p, _BRIEF_DIR)]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
@@ -1775,6 +1788,13 @@ class BriefDaemonRunner:
                 else:
                     existing.extend(value)
 
+    @staticmethod
+    def _log_gate_scan_errors(scan_res: Mapping[str, Any] | None) -> None:
+        if not isinstance(scan_res, Mapping):
+            return
+        for scan_err in scan_res.get("errors") or ():
+            logger.warning("BRIEF approval gate scan error: %s", scan_err)
+
     def _resolve_outcome_event(self, outcome: Mapping[str, Any]) -> dict[str, Any]:
         ev_id = outcome.get("event_id")
         event_dict: dict[str, Any] = {
@@ -2023,6 +2043,7 @@ class BriefDaemonRunner:
         try:
             expired_ids = self.approval_gate.expire_stale_proposals(now=now_ts)
             scan_res = self.approval_gate.scan_pending_proposals(now=now_ts)
+            self._log_gate_scan_errors(scan_res)
             self._merge_gate_scan_results(gate_scan_accum, scan_res)
             summary["gate"] = {
                 **gate_scan_accum,
@@ -2172,6 +2193,7 @@ class BriefDaemonRunner:
 
                     try:
                         immediate_scan = self.approval_gate.scan_pending_proposals(now=now_ts)
+                        self._log_gate_scan_errors(immediate_scan)
                         self._merge_gate_scan_results(gate_scan_accum, immediate_scan)
                     except Exception as exc:
                         logger.exception("BriefApprovalGate.scan_pending_proposals failed")
@@ -2191,6 +2213,7 @@ class BriefDaemonRunner:
             try:
                 expired_ids = self.approval_gate.expire_stale_proposals(now=now_ts)
                 scan_res = self.approval_gate.scan_pending_proposals(now=now_ts)
+                self._log_gate_scan_errors(scan_res)
                 self._merge_gate_scan_results(gate_scan_accum, scan_res)
                 touch_heartbeat(self.config.heartbeats_dir, "gate", now=now_ts)
                 summary["gate"] = {
