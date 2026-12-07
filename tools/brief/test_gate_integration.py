@@ -882,8 +882,8 @@ def test_brief_edit_and_dismiss_modals_integration(
                 "action": "calendar.create",
                 "args": {
                     "summary": summary_title,
-                    "start": "2026-12-03T09:00:00-08:00",
-                    "end": "2026-12-03T09:45:00-08:00",
+                    "start": f"{_day(2).isoformat()}T09:00:00-08:00",
+                    "end": f"{_day(2).isoformat()}T09:45:00-08:00",
                     "location": "Downtown Clinic",
                     "description": "Routine checkup",
                     "attendees": ["clinic@example.org"],
@@ -919,8 +919,8 @@ def test_brief_edit_and_dismiss_modals_integration(
     assert by_pid["prop-modal-edit"]["payload"]["args"] == {
         "calendar_id": "primary",
         "summary": "Dentist Visit",
-        "start": "2026-12-03T09:00:00-08:00",
-        "end": "2026-12-03T09:45:00-08:00",
+        "start": f"{_day(2).isoformat()}T09:00:00-08:00",
+        "end": f"{_day(2).isoformat()}T09:45:00-08:00",
         "location": "Downtown Clinic",
         "description": "Routine checkup",
         "attendees": ["clinic@example.org"],
@@ -945,8 +945,8 @@ def test_brief_edit_and_dismiss_modals_integration(
             "args": {
                 "calendar_id": "primary",
                 "summary": "Dentist Visit (Rescheduled)",
-                "start": "2026-12-03T10:30:00-08:00",
-                "end": "2026-12-03T11:15:00-08:00",
+                "start": f"{_day(2).isoformat()}T10:30:00-08:00",
+                "end": f"{_day(2).isoformat()}T11:15:00-08:00",
                 "location": "Midtown Clinic",
                 "attendees": ["clinic@example.org"],
             }
@@ -1003,8 +1003,8 @@ def test_brief_edit_and_dismiss_modals_integration(
             "action": "calendar.create",
             "args": {
                 "summary": "School Pickup",
-                "start": "2026-12-04T15:00:00-08:00",
-                "end": "2026-12-04T15:30:00-08:00",
+                "start": f"{_day(3).isoformat()}T15:00:00-08:00",
+                "end": f"{_day(3).isoformat()}T15:30:00-08:00",
             },
             "reason": "Calendar sync.",
             "expires_at": f"{_day(3).isoformat()}T18:00:00-08:00",
@@ -1019,8 +1019,8 @@ def test_brief_edit_and_dismiss_modals_integration(
             "action": "calendar.create",
             "args": {
                 "summary": "Early Morning Sync",
-                "start": "2026-12-04T07:30:00-08:00",
-                "end": "2026-12-04T08:00:00-08:00",
+                "start": f"{_day(3).isoformat()}T07:30:00-08:00",
+                "end": f"{_day(3).isoformat()}T08:00:00-08:00",
             },
             "reason": "Proposed early check-in.",
             "expires_at": f"{_day(3).isoformat()}T18:00:00-08:00",
@@ -1059,11 +1059,11 @@ def test_brief_edit_and_dismiss_modals_integration(
         assert isinstance(opened_edit_modal, live_forge.BriefProposalEditModal)
         assert opened_edit_modal.summary_input.default == "School Pickup"
 
-        # non-BRIEF edit opens ForgeDecisionEditModal
+        # non-BRIEF edit opens PlainEnglishRevisionModal (not BriefProposalEditModal)
         inter_shell_edit = _make_interaction(f"forge_edit:{dec_shell}")
         await bridge.on_button_interaction(inter_shell_edit)
         inter_shell_edit.response.send_modal.assert_awaited_once()
-        assert isinstance(inter_shell_edit.response.send_modal.call_args[0][0], live_forge.ForgeDecisionEditModal)
+        assert isinstance(inter_shell_edit.response.send_modal.call_args[0][0], live_forge.PlainEnglishRevisionModal)
 
         # brief_proposal dismiss executes instant 1-tap silent dismiss (Option B) without BriefProposalDismissModal
         inter_brief_dismiss = _make_interaction(f"forge_dismiss:{dec_brief_dismiss}")
@@ -1091,8 +1091,8 @@ def test_brief_edit_and_dismiss_modals_integration(
         # Submit BriefProposalEditModal with readable PT time
         opened_edit_modal.db_path = forge_db
         opened_edit_modal.summary_input._value = "School Pickup (Updated)"
-        opened_edit_modal.start_input._value = "2026-12-04 3:30 PM"
-        opened_edit_modal.end_input._value = "2026-12-04 16:00"
+        opened_edit_modal.start_input._value = f"{_day(3).isoformat()} 3:30 PM"
+        opened_edit_modal.end_input._value = f"{_day(3).isoformat()} 16:00"
         opened_edit_modal.location_input._value = "North Gate"
         opened_edit_modal.description_input._value = "Early release"
         submit_edit_inter = _make_interaction("modal_submit")
@@ -1475,4 +1475,417 @@ def test_end_to_end_gmail_create_draft_forge_approve_edited_tamper_and_split_oau
             action="gmail.create_draft",
             fallback_oauth_path=shared_fallback,
         )
+
+
+def test_parse_brief_fyi_custom_id() -> None:
+    from tools.bridge_handlers import parse_brief_fyi_custom_id
+
+    assert parse_brief_fyi_custom_id("brief_fyi:archive:thr_123-abc") == ("archive", "thr_123-abc")
+    assert parse_brief_fyi_custom_id("brief_fyi:draft:19a8b7c6d5e4") == ("draft", "19a8b7c6d5e4")
+    assert parse_brief_fyi_custom_id("brief_fyi:calendar:A") == ("calendar", "A")
+    assert parse_brief_fyi_custom_id("brief_fyi:calendar:" + ("x" * 80)) == ("calendar", "x" * 80)
+
+    for bad in (
+        "",
+        None,
+        123,
+        "choice:archive:thr_123",
+        "brief_fyi:send:thr_123",
+        "brief_fyi:archive:",
+        "brief_fyi:archive:thr/123",
+        "brief_fyi:archive:thr:123",
+        "brief_fyi:archive:thr 123",
+        "brief_fyi:calendar:" + ("x" * 81),
+    ):
+        assert parse_brief_fyi_custom_id(bad) is None  # type: ignore[arg-type]
+
+
+def _make_brief_fyi_view(bridge_mod: Any, thread_id: str) -> Any:
+    view = bridge_mod.discord.ui.View()
+    view.add_item(
+        bridge_mod.discord.ui.Button(
+            label="Open in Gmail",
+            style=bridge_mod.discord.ButtonStyle.link,
+            url=f"https://mail.google.com/mail/u/0/#all/{thread_id}",
+        )
+    )
+    view.add_item(
+        bridge_mod.discord.ui.Button(
+            label="Archive",
+            style=bridge_mod.discord.ButtonStyle.secondary,
+            custom_id=f"brief_fyi:archive:{thread_id}",
+        )
+    )
+    view.add_item(
+        bridge_mod.discord.ui.Button(
+            label="Draft Reply",
+            style=bridge_mod.discord.ButtonStyle.secondary,
+            custom_id=f"brief_fyi:draft:{thread_id}",
+        )
+    )
+    view.add_item(
+        bridge_mod.discord.ui.Button(
+            label="Check Calendar",
+            style=bridge_mod.discord.ButtonStyle.secondary,
+            custom_id=f"brief_fyi:calendar:{thread_id}",
+        )
+    )
+    return view
+
+
+def _make_brief_fyi_interaction(
+    bridge_mod: Any,
+    *,
+    custom_id: str,
+    user_id: int,
+    message: Any,
+    interaction_id: int | None = None,
+) -> Any:
+    from unittest.mock import AsyncMock, MagicMock
+
+    inter = MagicMock()
+    inter.id = interaction_id
+    inter.type = bridge_mod.discord.InteractionType.component
+    inter.data = {"custom_id": custom_id}
+    inter.user = MagicMock(id=user_id)
+    inter.response = MagicMock()
+    inter.response.is_done = MagicMock(return_value=False)
+    inter.response.defer = AsyncMock()
+    inter.response.send_message = AsyncMock()
+    inter.edit_original_response = AsyncMock()
+    inter.followup = MagicMock()
+    inter.followup.send = AsyncMock()
+    inter.message = message
+    return inter
+
+
+def test_brief_fyi_bridge_archive_success_and_missing_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import io
+    import urllib.error
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from tools import bridge, bridge_handlers
+    from tools.brief.actions import CALENDAR_WRITE_SCOPE, GMAIL_COMPOSE_SCOPE
+
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir(parents=True, exist_ok=True)
+    write_token_path = secrets_dir / "brief_write_token.json"
+    write_token_path.write_text(
+        json.dumps(
+            {
+                "client_id": "test-client-id.apps.googleusercontent.com",
+                "client_secret": "test-write-secret",
+                "refresh_token": "write-archive-refresh",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "scope": WRITE_OAUTH_SCOPES,
+            }
+        ),
+        encoding="utf-8",
+    )
+    write_token_path.chmod(0o600)
+
+    cfg = _write_gate_config(tmp_path, dry_run=False, write_token_path=write_token_path)
+    monkeypatch.setattr(bridge_handlers, "BRIEF_CONFIG_PATH", cfg.config_path)
+    monkeypatch.setattr(bridge_handlers, "BRIEF_STATE_DIR", cfg.state_dir)
+    monkeypatch.setattr(bridge_handlers, "BRIEF_MEMORY_DIR", cfg.memory_dir)
+    monkeypatch.setattr(bridge_handlers, "BRIEF_SECRETS_PATH", None)
+
+    thread_id = "thr-archive-101"
+    view = _make_brief_fyi_view(bridge, thread_id)
+    monkeypatch.setattr(bridge.discord.ui.View, "from_message", classmethod(lambda _cls, _msg: view))
+
+    msg = MagicMock()
+    msg.edit = AsyncMock()
+    msg.embeds = [SimpleNamespace(title="School Newsletter", description="Permission slip due Friday.")]
+    msg.content = ""
+
+    # 1. Non-owner click is rejected ephemerally before reaching BRIEF handler
+    non_owner_inter = _make_brief_fyi_interaction(
+        bridge,
+        custom_id=f"brief_fyi:archive:{thread_id}",
+        user_id=bridge.OWNER_USER_ID + 999,
+        message=msg,
+        interaction_id=1001,
+    )
+    asyncio.run(bridge.on_button_interaction(non_owner_inter))
+    non_owner_inter.response.send_message.assert_awaited_once()
+    assert non_owner_inter.response.send_message.await_args.kwargs["ephemeral"] is True
+    assert "Unauthorized" in non_owner_inter.response.send_message.await_args.args[0]
+
+    # 2. Owner click with valid gmail.modify token archives thread and disables only Archive button
+    http_calls: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(self._payload).encode("utf-8")
+
+    token_scope_mode = {"mode": "valid"}
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+        raw_body = req.data.decode("utf-8") if req.data else ""
+        http_calls.append({"method": req.get_method(), "url": req.full_url, "body": raw_body, "timeout": timeout})
+        if req.full_url == "https://oauth2.googleapis.com/token":
+            if token_scope_mode["mode"] == "valid":
+                return _FakeResp(
+                    {
+                        "access_token": "ya29.archive-ok",
+                        "expires_in": 3600,
+                        "token_type": "Bearer",
+                        "scope": WRITE_OAUTH_SCOPES,
+                    }
+                )
+            if token_scope_mode["mode"] == "missing_scope_in_token":
+                return _FakeResp(
+                    {
+                        "access_token": "ya29.no-modify",
+                        "expires_in": 3600,
+                        "token_type": "Bearer",
+                        "scope": f"{CALENDAR_WRITE_SCOPE} {GMAIL_COMPOSE_SCOPE}",
+                    }
+                )
+            return _FakeResp(
+                {
+                    "access_token": "ya29.omitted-scope",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                }
+            )
+        if req.full_url == f"https://gmail.googleapis.com/gmail/v1/users/me/threads/{thread_id}/modify":
+            if token_scope_mode["mode"] == "gmail_403":
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    403,
+                    "Forbidden",
+                    hdrs=None,  # type: ignore[arg-type]
+                    fp=io.BytesIO(b'{"error":{"code":403}}'),
+                )
+            assert json.loads(raw_body) == {"removeLabelIds": ["INBOX"]}
+            return _FakeResp({"id": thread_id, "labelIds": []})
+        raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    owner_inter = _make_brief_fyi_interaction(
+        bridge,
+        custom_id=f"brief_fyi:archive:{thread_id}",
+        user_id=bridge.OWNER_USER_ID,
+        message=msg,
+        interaction_id=1002,
+    )
+    asyncio.run(bridge.on_button_interaction(owner_inter))
+
+    owner_inter.response.defer.assert_awaited_once_with()
+    owner_inter.edit_original_response.assert_awaited_once()
+    msg.edit.assert_not_awaited()
+    owner_inter.followup.send.assert_awaited_once_with("Archived Gmail thread.", ephemeral=True)
+
+    children = view.children
+    assert children[0].disabled is False
+    assert children[0].url == f"https://mail.google.com/mail/u/0/#all/{thread_id}"
+    assert children[1].custom_id == f"brief_fyi:archive:{thread_id}"
+    assert children[1].disabled is True
+    assert children[1].label == "Archived"
+    assert children[2].custom_id == f"brief_fyi:draft:{thread_id}"
+    assert children[2].disabled is False
+    assert children[3].custom_id == f"brief_fyi:calendar:{thread_id}"
+    assert children[3].disabled is False
+
+    modify_posts = [c for c in http_calls if c["url"].endswith(f"/threads/{thread_id}/modify")]
+    assert len(modify_posts) == 1
+
+    # 3. Missing gmail.modify scope (both token scope check and HTTP 403) keeps Archive enabled
+    for mode in ("missing_scope_in_token", "gmail_403"):
+        token_scope_mode["mode"] = mode
+        fresh_view = _make_brief_fyi_view(bridge, thread_id)
+        monkeypatch.setattr(
+            bridge.discord.ui.View,
+            "from_message",
+            classmethod(lambda _cls, _msg, v=fresh_view: v),
+        )
+        err_inter = _make_brief_fyi_interaction(
+            bridge,
+            custom_id=f"brief_fyi:archive:{thread_id}",
+            user_id=bridge.OWNER_USER_ID,
+            message=msg,
+            interaction_id=1003,
+        )
+        asyncio.run(bridge.on_button_interaction(err_inter))
+        err_inter.edit_original_response.assert_not_awaited()
+        assert fresh_view.children[1].disabled is False
+        assert fresh_view.children[1].label == "Archive"
+        err_inter.followup.send.assert_awaited_once()
+        err_text = err_inter.followup.send.await_args.args[0]
+        assert err_inter.followup.send.await_args.kwargs["ephemeral"] is True
+        assert "gmail.modify" in err_text
+        assert "re-auth" in err_text.lower()
+
+    # 4. edit_original_response failure falls back to message.edit, and even total edit failure sends confirmation
+    token_scope_mode["mode"] = "valid"
+    fallback_view = _make_brief_fyi_view(bridge, thread_id)
+    monkeypatch.setattr(
+        bridge.discord.ui.View,
+        "from_message",
+        classmethod(lambda _cls, _msg: fallback_view),
+    )
+    fallback_msg = MagicMock()
+    fallback_msg.edit = AsyncMock(side_effect=RuntimeError("403 webhook message"))
+    fallback_inter = _make_brief_fyi_interaction(
+        bridge,
+        custom_id=f"brief_fyi:archive:{thread_id}",
+        user_id=bridge.OWNER_USER_ID,
+        message=fallback_msg,
+        interaction_id=1004,
+    )
+    fallback_inter.edit_original_response = AsyncMock(side_effect=RuntimeError("webhook expired"))
+    asyncio.run(bridge.on_button_interaction(fallback_inter))
+    fallback_msg.edit.assert_awaited_once()
+    fallback_inter.followup.send.assert_awaited_once_with("Archived Gmail thread.", ephemeral=True)
+
+
+def test_brief_fyi_bridge_draft_and_calendar_enqueue(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from tools import bridge, bridge_handlers
+
+    cfg = _write_gate_config(tmp_path, dry_run=True)
+    monkeypatch.setattr(bridge_handlers, "BRIEF_CONFIG_PATH", cfg.config_path)
+    monkeypatch.setattr(bridge_handlers, "BRIEF_STATE_DIR", cfg.state_dir)
+    monkeypatch.setattr(bridge_handlers, "BRIEF_MEMORY_DIR", cfg.memory_dir)
+    monkeypatch.setattr(bridge_handlers, "BRIEF_SECRETS_PATH", None)
+
+    thread_id = "thr-triage-202"
+    msg = MagicMock()
+    msg.edit = AsyncMock()
+    msg.embeds = [
+        SimpleNamespace(
+            title="Konstella: Spring Field Trip",
+            description="Can you chaperone next Thursday afternoon at 1:30 PM?",
+        )
+    ]
+    msg.content = ""
+
+    # 1. Draft Reply button enqueues trusted event with relay-check instructions
+    draft_view = _make_brief_fyi_view(bridge, thread_id)
+    monkeypatch.setattr(
+        bridge.discord.ui.View,
+        "from_message",
+        classmethod(lambda _cls, _msg: draft_view),
+    )
+    draft_inter = _make_brief_fyi_interaction(
+        bridge,
+        custom_id=f"brief_fyi:draft:{thread_id}",
+        user_id=bridge.OWNER_USER_ID,
+        message=msg,
+        interaction_id=2001,
+    )
+    asyncio.run(bridge.on_button_interaction(draft_inter))
+
+    draft_inter.response.defer.assert_awaited_once_with()
+    draft_inter.edit_original_response.assert_awaited_once()
+    assert draft_view.children[0].disabled is False
+    assert draft_view.children[1].disabled is False
+    assert draft_view.children[2].disabled is True
+    assert draft_view.children[2].label == "Draft Requested"
+    assert draft_view.children[3].disabled is False
+    draft_inter.followup.send.assert_awaited_once()
+    assert draft_inter.followup.send.await_args.kwargs["ephemeral"] is True
+
+    # 2. Check Calendar button enqueues trusted event with calendar-check instructions
+    cal_view = _make_brief_fyi_view(bridge, thread_id)
+    monkeypatch.setattr(
+        bridge.discord.ui.View,
+        "from_message",
+        classmethod(lambda _cls, _msg: cal_view),
+    )
+    cal_inter = _make_brief_fyi_interaction(
+        bridge,
+        custom_id=f"brief_fyi:calendar:{thread_id}",
+        user_id=bridge.OWNER_USER_ID,
+        message=msg,
+        interaction_id=None,  # also verifies unique external_id fallback when interaction.id is absent
+    )
+    asyncio.run(bridge.on_button_interaction(cal_inter))
+
+    cal_inter.response.defer.assert_awaited_once_with()
+    cal_inter.edit_original_response.assert_awaited_once()
+    assert cal_view.children[2].disabled is False
+    assert cal_view.children[3].disabled is True
+    assert cal_view.children[3].label == "Checking Calendar"
+    cal_inter.followup.send.assert_awaited_once()
+    assert cal_inter.followup.send.await_args.kwargs["ephemeral"] is True
+
+    # Second click without interaction.id must still insert a distinct event (no dedup collision)
+    cal_inter_2 = _make_brief_fyi_interaction(
+        bridge,
+        custom_id=f"brief_fyi:calendar:{thread_id}",
+        user_id=bridge.OWNER_USER_ID,
+        message=msg,
+        interaction_id=None,
+    )
+    asyncio.run(bridge.on_button_interaction(cal_inter_2))
+
+    with sqlite3.connect(cfg.db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM events WHERE source = 'discord' ORDER BY id ASC"
+            ).fetchall()
+        ]
+    assert len(rows) == 3
+    for row in rows:
+        assert row["key"] == "brief"
+        assert row["target_tag"] == "intake/discord/brief"
+        assert row["trusted"] == 1
+        assert row["sender"] == "owner@example.com"
+        assert thread_id in row["body"]
+        assert "Konstella: Spring Field Trip" in row["body"]
+
+    draft_body = rows[0]["body"]
+    assert "From" in draft_body
+    assert "Reply-To" in draft_body
+    assert "List-Id" in draft_body
+    assert "gmail.create_draft" in draft_body
+    assert "Konstella" in draft_body
+
+    cal_body = rows[1]["body"]
+    assert "calendar" in cal_body.lower()
+    assert "#brief" in cal_body
+    assert "availability" in cal_body.lower()
+    assert rows[1]["external_id"] != rows[2]["external_id"]
+
+    # 3. Kill switch aborts without enqueueing
+    set_kill_switch(cfg, True, reason="test-pause")
+    ks_inter = _make_brief_fyi_interaction(
+        bridge,
+        custom_id=f"brief_fyi:draft:{thread_id}",
+        user_id=bridge.OWNER_USER_ID,
+        message=msg,
+        interaction_id=2002,
+    )
+    asyncio.run(bridge.on_button_interaction(ks_inter))
+    ks_inter.followup.send.assert_awaited_once()
+    assert "kill switch" in ks_inter.followup.send.await_args.args[0].lower()
+    with sqlite3.connect(cfg.db_path) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM events WHERE source = 'discord'").fetchone()[0]
+    assert count == 3
 

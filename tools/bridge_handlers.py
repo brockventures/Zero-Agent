@@ -18,6 +18,7 @@ import re
 import signal
 import sqlite3
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 import discord
@@ -1717,6 +1718,34 @@ def _lookup_referenced_brief_proposal(ref_msg_id: Any, db_path: Path) -> dict[st
                 conn.close()
 
 
+def _enqueue_trusted_brief_queue_event(
+    cfg: Any,
+    *,
+    body: str,
+    external_id: str,
+    received_at: float | None = None,
+    fallback_sender: str = "Owner",
+) -> int | None:
+    """Initialize BriefQueue with allowlisted senders and enqueue a trusted `#brief` event."""
+    from tools.brief.queue import BriefQueue
+
+    queue = BriefQueue(
+        cfg.db_path,
+        allowlisted_senders=cfg.allowlisted_emails,
+    )
+    queue.init_db()
+    sender = cfg.allowlisted_emails[0] if cfg.allowlisted_emails else fallback_sender
+    return queue.enqueue_event(
+        source="discord",
+        key="brief",
+        target_tag="intake/discord/brief",
+        external_id=external_id,
+        sender=sender,
+        body=body,
+        received_at=received_at,
+    )
+
+
 def _enqueue_brief_discord_message(
     *,
     ch_id: int,
@@ -1736,7 +1765,6 @@ def _enqueue_brief_discord_message(
         return False
 
     from tools.brief.config import BriefConfig, is_kill_switch_active
-    from tools.brief.queue import BriefQueue
 
     cfg = BriefConfig.load(
         config_path=cfg_path,
@@ -1772,22 +1800,300 @@ def _enqueue_brief_discord_message(
                 ]
             )
 
-    queue = BriefQueue(
-        cfg.db_path,
-        allowlisted_senders=cfg.allowlisted_emails,
-    )
-    queue.init_db()
-    sender = cfg.allowlisted_emails[0] if cfg.allowlisted_emails else author_name
-    queue.enqueue_event(
-        source="discord",
-        key="brief",
-        target_tag="intake/discord/brief",
-        external_id=external_id,
-        sender=sender,
+    _enqueue_trusted_brief_queue_event(
+        cfg,
         body="\n".join(body_lines),
+        external_id=external_id,
         received_at=received_at,
+        fallback_sender=author_name,
     )
     return True
+
+
+_BRIEF_FYI_ACTIONS = frozenset({"archive", "draft", "calendar"})
+_BRIEF_FYI_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+
+
+def parse_brief_fyi_custom_id(raw_cid: str) -> tuple[str, str] | None:
+    """Parse `brief_fyi:<action>:<thread_id>` into `(action, thread_id)`, or None if invalid."""
+    if not isinstance(raw_cid, str):
+        return None
+    parts = raw_cid.split(":")
+    if len(parts) != 3:
+        return None
+    prefix, action, thread_id = parts
+    if prefix != "brief_fyi" or action not in _BRIEF_FYI_ACTIONS:
+        return None
+    if not _BRIEF_FYI_THREAD_ID_RE.fullmatch(thread_id):
+        return None
+    return action, thread_id
+
+
+def _disable_clicked_brief_button(
+    message: Any,
+    target_cid: str,
+    new_label: str,
+) -> discord.ui.View | None:
+    """Disable and relabel only the clicked `custom_id` button, keeping Link and sibling buttons enabled."""
+    if message is None:
+        return None
+    view = discord.ui.View.from_message(message)
+    matched = False
+    for child in getattr(view, "children", ()):
+        if getattr(child, "custom_id", None) == target_cid:
+            child.disabled = True
+            child.label = new_label
+            matched = True
+    return view if matched else None
+
+
+def _extract_brief_card_context(message: Any) -> str:
+    """Extract BRIEF card embed title/description or message content, capped at 1200 characters."""
+    if message is None:
+        return ""
+    parts: list[str] = []
+    embeds = getattr(message, "embeds", None) or ()
+    if embeds:
+        embed = embeds[0]
+        if isinstance(embed, dict):
+            title = embed.get("title")
+            desc = embed.get("description")
+        else:
+            title = getattr(embed, "title", None)
+            desc = getattr(embed, "description", None)
+        if isinstance(title, str) and title.strip():
+            parts.append(title.strip())
+        if isinstance(desc, str) and desc.strip():
+            parts.append(desc.strip())
+    if not parts:
+        raw_content = getattr(message, "content", None)
+        if isinstance(raw_content, str) and raw_content.strip():
+            parts.append(raw_content.strip())
+    combined = "\n".join(parts).strip()
+    return combined[:1200]
+
+
+async def _defer_brief_interaction(interaction: Any) -> None:
+    """Defer an interaction non-ephemerally if not already acknowledged."""
+    try:
+        resp = getattr(interaction, "response", None)
+        if resp is None:
+            return
+        is_done = resp.is_done()
+        if asyncio.iscoroutine(is_done):
+            is_done = await is_done
+        if not is_done:
+            await resp.defer()
+    except Exception:
+        pass
+
+
+async def _send_brief_followup(interaction: Any, content: str) -> None:
+    """Send ephemeral user feedback via interaction followup (with response fallback)."""
+    try:
+        followup = getattr(interaction, "followup", None)
+        send_fn = getattr(followup, "send", None) if followup is not None else None
+        if callable(send_fn):
+            await send_fn(content, ephemeral=True)
+            return
+        resp = getattr(interaction, "response", None)
+        send_msg = getattr(resp, "send_message", None) if resp is not None else None
+        if callable(send_msg):
+            await send_msg(content, ephemeral=True)
+    except Exception:
+        pass
+
+
+async def _apply_brief_button_disabled_state(
+    interaction: Any,
+    target_cid: str,
+    new_label: str,
+) -> bool:
+    """Disable only the clicked button on the BRIEF card via edit_original_response or message.edit."""
+    message = getattr(interaction, "message", None)
+    if message is None:
+        return False
+    try:
+        view = _disable_clicked_brief_button(message, target_cid, new_label)
+    except Exception:
+        return False
+    if view is None:
+        return False
+    try:
+        edit_orig = getattr(interaction, "edit_original_response", None)
+        if callable(edit_orig):
+            await edit_orig(view=view)
+            return True
+    except Exception:
+        pass
+    try:
+        msg_edit = getattr(message, "edit", None)
+        if callable(msg_edit):
+            await msg_edit(view=view)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_missing_gmail_modify_error(err_msg: str) -> bool:
+    low = str(err_msg or "").lower()
+    return (
+        "gmail.modify" in low
+        or "missing required scope" in low
+        or "http 403" in low
+    )
+
+
+async def handle_brief_fyi_button_interaction(
+    interaction: discord.Interaction,
+    bot: discord.Client | None = None,
+    *,
+    brief_config_path: Path | str | None = None,
+    brief_state_dir: Path | str | None = None,
+    brief_memory_dir: Path | str | None = None,
+    brief_secrets_path: Any = _UNSET,
+) -> dict[str, Any]:
+    """Handle owner-gated `brief_fyi:<action>:<thread_id>` button clicks on Gmail FYI cards."""
+    del bot
+    raw_cid = str((getattr(interaction, "data", None) or {}).get("custom_id") or "")
+    parsed = parse_brief_fyi_custom_id(raw_cid)
+    await _defer_brief_interaction(interaction)
+    if parsed is None:
+        await _send_brief_followup(interaction, "⚠️ Invalid BRIEF triage button payload.")
+        return {"ok": False, "error": "invalid_custom_id"}
+
+    action, thread_id = parsed
+
+    cfg_path = Path(brief_config_path) if brief_config_path is not None else BRIEF_CONFIG_PATH
+    state_dir = Path(brief_state_dir) if brief_state_dir is not None else BRIEF_STATE_DIR
+    memory_dir = Path(brief_memory_dir) if brief_memory_dir is not None else BRIEF_MEMORY_DIR
+    raw_secrets = BRIEF_SECRETS_PATH if brief_secrets_path is _UNSET else brief_secrets_path
+    secrets_path = Path(raw_secrets) if raw_secrets is not None else None
+
+    if not cfg_path.is_file():
+        await _send_brief_followup(
+            interaction,
+            "⚠️ BRIEF is not configured (missing config file).",
+        )
+        return {"ok": False, "action": action, "thread_id": thread_id, "error": "missing_config"}
+
+    from tools.brief.actions import execute_action
+    from tools.brief.config import BriefConfig, is_kill_switch_active
+
+    cfg = await asyncio.to_thread(
+        BriefConfig.load,
+        config_path=cfg_path,
+        state_dir=state_dir,
+        memory_dir=memory_dir,
+        secrets_path=secrets_path,
+    )
+    if is_kill_switch_active(cfg):
+        await _send_brief_followup(
+            interaction,
+            "⏸️ BRIEF is currently paused by the kill switch.",
+        )
+        return {"ok": False, "action": action, "thread_id": thread_id, "error": "kill_switch_active"}
+
+    if action == "archive":
+        try:
+            result = await asyncio.to_thread(
+                execute_action,
+                "gmail.archive_thread",
+                {"thread_id": thread_id},
+                cfg,
+            )
+        except Exception as exc:
+            err_str = str(exc)
+            if _is_missing_gmail_modify_error(err_str):
+                await _send_brief_followup(
+                    interaction,
+                    f"⚠️ Cannot archive Gmail thread `{thread_id}`: BRIEF's gate write OAuth token needs re-auth with `gmail.modify` permission. Finish the gate token re-auth and try Archive again.",
+                )
+            else:
+                await _send_brief_followup(
+                    interaction,
+                    f"⚠️ Failed to archive Gmail thread `{thread_id}`: {err_str}",
+                )
+            return {"ok": False, "action": action, "thread_id": thread_id, "error": err_str}
+
+        await _apply_brief_button_disabled_state(interaction, raw_cid, "Archived")
+        await _send_brief_followup(interaction, "Archived Gmail thread.")
+        return {
+            "ok": True,
+            "action": action,
+            "thread_id": thread_id,
+            "result": result,
+        }
+
+    card_ctx = _extract_brief_card_context(getattr(interaction, "message", None))
+    raw_inter_id = getattr(interaction, "id", None)
+    inter_id_str = (
+        str(raw_inter_id).strip()
+        if isinstance(raw_inter_id, (int, str)) and str(raw_inter_id).strip()
+        else ""
+    )
+    external_id = (
+        f"brief_fyi:{action}:{thread_id}:{inter_id_str}"
+        if inter_id_str
+        else f"brief_fyi:{action}:{thread_id}:{int(time.time() * 1000)}:{uuid.uuid4().hex[:6]}"
+    )
+
+    if action == "draft":
+        body_lines = [
+            "Author: Ryan (via BRIEF Draft Reply button)",
+            "",
+            f"Action requested: Draft a reply to Gmail thread `{thread_id}`.",
+            "",
+            "Instructions for BRIEF:",
+            f"- Inspect the `From`, `Reply-To`, `Sender`, `List-Id`, `List-Post`, and relay headers on Gmail thread `{thread_id}` before proposing `gmail.create_draft`.",
+            "- Check whether replying would address an individual sender or hit a group broadcast relay (such as Konstella or a mailing list).",
+            "- If replying targets the individual sender safely, propose a `gmail.create_draft` to that individual sender with the appropriate `thread_id`, `subject`, and `body`.",
+            "- If replying would hit a group broadcast relay like Konstella (or a no-reply address), warn Ryan in `#brief` instead of proposing a broadcast reply.",
+        ]
+        new_label = "Draft Requested"
+        confirm_msg = f"📝 Requested a reply draft for thread `{thread_id}` — BRIEF will inspect sender/relay headers before proposing a draft in #brief."
+    else:
+        body_lines = [
+            "Author: Ryan (via BRIEF Check Calendar button)",
+            "",
+            f"Action requested: Check Ryan's calendars for Gmail thread `{thread_id}`.",
+            "",
+            "Instructions for BRIEF:",
+            f"- Review Gmail thread `{thread_id}` and the card summary below for specific dates, times, or fuzzy scheduling windows.",
+            "- Check Ryan's calendars around those dates/windows and report availability and any conflicts concisely in `#brief`.",
+        ]
+        new_label = "Checking Calendar"
+        confirm_msg = f"📅 Checking your calendars for thread `{thread_id}` — BRIEF will post availability and conflicts in #brief."
+
+    if card_ctx:
+        body_lines.extend(["", "[BRIEF CARD CONTEXT]", card_ctx])
+
+    try:
+        event_id = await asyncio.to_thread(
+            _enqueue_trusted_brief_queue_event,
+            cfg,
+            body="\n".join(body_lines),
+            external_id=external_id,
+            received_at=time.time(),
+            fallback_sender="Owner",
+        )
+    except Exception as exc:
+        await _send_brief_followup(
+            interaction,
+            f"⚠️ Failed to queue BRIEF `{action}` request for `{thread_id}`: {exc}",
+        )
+        return {"ok": False, "action": action, "thread_id": thread_id, "error": str(exc)}
+
+    await _apply_brief_button_disabled_state(interaction, raw_cid, new_label)
+    await _send_brief_followup(interaction, confirm_msg)
+    return {
+        "ok": True,
+        "action": action,
+        "thread_id": thread_id,
+        "event_id": event_id,
+        "external_id": external_id,
+    }
 
 
 async def _maybe_route_brief_channel_message(
