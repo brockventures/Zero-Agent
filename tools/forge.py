@@ -16208,16 +16208,16 @@ def _build_plan_revision_wake_prompt(
     return prompt
 
 
-def _apply_plan_edit_decision_in_db(
+def _transition_decision_to_edited_approved(
     decision_id: str,
-    step_changes: list[dict],
-    extra_notes: str,
-    wake_prompt: str,
+    *,
+    receipt_text: str,
+    payload_updater: Callable[[dict], dict],
+    wake_prompt_builder: Callable[[sqlite3.Row, dict], str],
     db_path: Path | str,
 ) -> dict:
-    """Atomically transition a pending forge_enqueue Decision Card to edited_approved."""
+    """Atomically transition a pending Decision Card to edited_approved."""
     now = time.time()
-    receipt = "Recompiling edited plan & launching straight into #forge..."
     with get_db_connection(db_path) as conn:
         row = conn.execute("SELECT * FROM forge_decisions WHERE id = ?", (decision_id,)).fetchone()
         if not row:
@@ -16228,16 +16228,16 @@ def _apply_plan_edit_decision_in_db(
                 payload_obj = {}
         except Exception:
             payload_obj = {}
-        payload_obj["edited_steps"] = step_changes
-        if extra_notes:
-            payload_obj["extra_notes"] = extra_notes
+
+        wake_prompt = wake_prompt_builder(row, dict(payload_obj))
+        updated_payload = payload_updater(dict(payload_obj))
 
         cur = conn.execute(
             "UPDATE forge_decisions "
             "SET status = 'edited_approved', resolved_at = ?, receipt_text = ?, "
             "payload_json = ?, wake_prompt = ? "
             "WHERE id = ? AND status = 'pending'",
-            (now, receipt, json.dumps(payload_obj), wake_prompt[:4000], decision_id),
+            (now, receipt_text, json.dumps(updated_payload), wake_prompt[:4000], decision_id),
         )
         updated_row = conn.execute("SELECT * FROM forge_decisions WHERE id = ?", (decision_id,)).fetchone()
         if cur.rowcount == 0:
@@ -16256,9 +16256,54 @@ def _apply_plan_edit_decision_in_db(
             "decision_id": decision_id,
             "status": "edited_approved",
             "channel_id": int(updated_row["channel_id"]),
+            "wake_prompt": wake_prompt,
             "formatted_embed": render_decision_card_embed(updated_row),
             "formatted_card": format_decision_card_text(updated_row),
         }
+
+
+def _apply_plan_edit_decision_in_db(
+    decision_id: str,
+    step_changes: list[dict],
+    extra_notes: str,
+    wake_prompt: str,
+    db_path: Path | str,
+) -> dict:
+    """Atomically transition a pending forge_enqueue Decision Card to edited_approved."""
+
+    def _update_payload(payload_obj: dict) -> dict:
+        payload_obj["edited_steps"] = step_changes
+        if extra_notes:
+            payload_obj["extra_notes"] = extra_notes
+        return payload_obj
+
+    return _transition_decision_to_edited_approved(
+        decision_id,
+        receipt_text="Recompiling edited plan & launching straight into #forge...",
+        payload_updater=_update_payload,
+        wake_prompt_builder=lambda _row, _payload: wake_prompt,
+        db_path=db_path,
+    )
+
+
+async def _dispatch_modal_wake(
+    on_wake_callback: Optional[Callable[[str, int, str], Awaitable[Any]]],
+    wake_prompt: str,
+    channel_id: Optional[int],
+    db_res: dict,
+    interaction: discord.Interaction,
+    decision_id: str,
+) -> None:
+    """Invoke the optional async/sync wake callback targeting the decision card's channel."""
+    target_channel_id = (
+        int(channel_id)
+        if channel_id is not None
+        else int(db_res.get("channel_id") or getattr(interaction, "channel_id", None) or ZERO_CHAT_CHANNEL_ID)
+    )
+    if on_wake_callback is not None:
+        cb_res = on_wake_callback(wake_prompt, target_channel_id, decision_id)
+        if inspect.isawaitable(cb_res):
+            await cb_res
 
 
 class ForgePlanEditModal(discord.ui.Modal):
@@ -16478,15 +16523,14 @@ class ForgePlanEditModal(discord.ui.Modal):
             return
 
         await _finalize_decision_card_message(interaction.message, db_res)
-        target_channel_id = (
-            int(self.channel_id)
-            if self.channel_id is not None
-            else int(db_res.get("channel_id") or getattr(interaction, "channel_id", None) or ZERO_CHAT_CHANNEL_ID)
+        await _dispatch_modal_wake(
+            self.on_wake_callback,
+            wake_prompt,
+            self.channel_id,
+            db_res,
+            interaction,
+            self.decision_id,
         )
-        if self.on_wake_callback is not None:
-            cb_res = self.on_wake_callback(wake_prompt, target_channel_id, self.decision_id)
-            if inspect.isawaitable(cb_res):
-                await cb_res
 
 
 _DATE_ONLY_MODAL_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -16769,6 +16813,323 @@ class BriefProposalDismissModal(discord.ui.Modal):
                 f"⚠️ Could not dismiss BRIEF proposal: {res.get('error', 'unknown error')}",
                 ephemeral=True,
             )
+
+
+def _format_email_address_default(value: Any, max_len: int = 300) -> str:
+    """Normalize an email address field (str or list[str]) for Discord TextInput pre-fill."""
+    if isinstance(value, (list, tuple)):
+        joined = ", ".join(str(v).strip() for v in value if str(v).strip())
+    else:
+        joined = str(value or "").strip()
+    return joined[:max_len]
+
+
+class SendMailEditModal(discord.ui.Modal):
+    """Plain-English Discord Modal for editing outbound email Decision Cards before sending."""
+
+    def __init__(self, decision_id: str, current_payload: dict, db_path: Path | str = FORGE_DB_PATH):
+        super().__init__(title="Edit Outbound Email")
+        self.decision_id = decision_id
+        self.db_path = db_path
+        self._current_payload = dict(current_payload or {})
+
+        to_default = _format_email_address_default(self._current_payload.get("to"), max_len=300)
+        cc_default = _format_email_address_default(self._current_payload.get("cc"), max_len=300)
+        subject_default = str(self._current_payload.get("subject") or "").strip()[:300]
+        raw_body = self._current_payload.get("body")
+        if raw_body is None:
+            raw_body = self._current_payload.get("text")
+        body_default = str(raw_body or "")[:4000]
+
+        self.to_input = discord.ui.TextInput(
+            label="To",
+            style=discord.TextStyle.short,
+            default=to_default,
+            required=True,
+            max_length=300,
+        )
+        self.cc_input = discord.ui.TextInput(
+            label="CC (Optional)",
+            style=discord.TextStyle.short,
+            default=cc_default,
+            required=False,
+            max_length=300,
+        )
+        self.subject_input = discord.ui.TextInput(
+            label="Subject",
+            style=discord.TextStyle.short,
+            default=subject_default,
+            required=True,
+            max_length=300,
+        )
+        self.body_input = discord.ui.TextInput(
+            label="Body",
+            style=discord.TextStyle.paragraph,
+            default=body_default,
+            required=True,
+            max_length=4000,
+        )
+        for field in (self.to_input, self.cc_input, self.subject_input, self.body_input):
+            self.add_item(field)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if int(interaction.user.id) != OWNER_USER_ID:
+            await interaction.response.send_message(
+                "⛔ Only the system owner may edit and approve FORGE Decision Cards.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer()
+
+        to_val = (self.to_input.value or "").strip()
+        cc_val = (self.cc_input.value or "").strip()
+        subject_val = (self.subject_input.value or "").strip()
+        body_val = (self.body_input.value or "").strip()
+
+        if not to_val or not subject_val or not body_val:
+            await interaction.followup.send(
+                "⚠️ To, Subject, and Body are required before sending.",
+                ephemeral=True,
+            )
+            return
+
+        override_payload = dict(self._current_payload)
+        override_payload["to"] = to_val
+        if cc_val:
+            override_payload["cc"] = cc_val
+        else:
+            override_payload.pop("cc", None)
+        override_payload["subject"] = subject_val
+        override_payload["body"] = body_val
+        if "text" in override_payload:
+            override_payload["text"] = body_val
+
+        await _disable_decision_card_buttons(interaction.message)
+        res = await asyncio.to_thread(
+            execute_decision,
+            self.decision_id,
+            user_id=interaction.user.id,
+            override_payload=override_payload,
+            db_path=self.db_path,
+        )
+        await _finalize_decision_card_message(interaction.message, res)
+        if not res.get("ok"):
+            await interaction.followup.send(
+                f"⚠️ Could not send edited email: {res.get('error', 'unknown error')}",
+                ephemeral=True,
+            )
+
+
+def _build_general_revision_wake_prompt(
+    decision_id: str,
+    *,
+    title: str,
+    summary: str,
+    handler_type: str,
+    current_payload: dict,
+    requested_changes: str,
+) -> str:
+    """Build the [DECISION CARD EDIT LAUNCH] wake prompt for general non-plan Decision Cards."""
+    clean_title = str(title or "").strip() or "Staged Action"
+    clean_summary = str(summary or "").strip()
+    clean_handler = str(handler_type or "").strip() or "unknown"
+    clean_changes = str(requested_changes or "").strip()
+
+    try:
+        serialized_payload = json.dumps(current_payload or {}, indent=2, default=str)
+    except Exception:
+        serialized_payload = str(current_payload or {})
+
+    header_lines = [
+        f"[DECISION CARD EDIT LAUNCH] Decision `{decision_id}` was edited and approved by Ryan.",
+        f"Card Title: {clean_title}",
+        f"Handler Type: {clean_handler}",
+    ]
+    if clean_summary:
+        header_lines.append(f"Original Summary: {clean_summary[:600]}")
+
+    footer_lines = [
+        "",
+        f"Requested Changes (Plain English):\n{clean_changes[:2000]}",
+        "",
+        "Mandatory Next Actions (Direct Validation & Execution — NO second approval gate):",
+        "1. Apply Ryan's plain-English requested changes to the staged action parameters above.",
+        "2. Validate the revised command, file edits, or parameters for safety and correctness.",
+        "3. Execute the revised action directly right now and report the result cleanly (do NOT stage a second Decision Card for this edit).",
+    ]
+
+    overhead = sum(len(line) + 1 for line in header_lines + footer_lines) + 32
+    payload_budget = max(250, min(3000, 3900 - overhead))
+    if len(serialized_payload) > payload_budget:
+        serialized_payload = serialized_payload[: payload_budget - 3].rstrip() + "..."
+
+    lines = [
+        *header_lines,
+        "",
+        f"Original Payload:\n```json\n{serialized_payload}\n```",
+        *footer_lines,
+    ]
+    prompt = "\n".join(lines).strip()
+    if len(prompt) > 3900:
+        prompt = prompt[:3897].rstrip() + "..."
+    return prompt
+
+
+def _apply_general_edit_decision_in_db(
+    decision_id: str,
+    *,
+    requested_changes: str,
+    title: str,
+    summary: str,
+    handler_type: str,
+    current_payload: dict,
+    db_path: Path | str,
+) -> dict:
+    """Atomically transition a pending general Decision Card to edited_approved."""
+
+    def _build_wake(row: sqlite3.Row, payload_obj: dict) -> str:
+        return _build_general_revision_wake_prompt(
+            decision_id,
+            title=title or str(row["title"] or "").strip(),
+            summary=summary or str(row["summary"] or "").strip(),
+            handler_type=handler_type or str(row["handler_type"] or "").strip(),
+            current_payload=current_payload or payload_obj,
+            requested_changes=requested_changes,
+        )
+
+    def _update_payload(payload_obj: dict) -> dict:
+        payload_obj["requested_changes"] = requested_changes
+        return payload_obj
+
+    return _transition_decision_to_edited_approved(
+        decision_id,
+        receipt_text="Applying plain-English edits & executing...",
+        payload_updater=_update_payload,
+        wake_prompt_builder=_build_wake,
+        db_path=db_path,
+    )
+
+
+class PlainEnglishRevisionModal(discord.ui.Modal):
+    """Plain-English Discord Modal for revising general non-plan Decision Cards."""
+
+    def __init__(
+        self,
+        decision_id: str,
+        current_payload: dict,
+        *,
+        handler_type: str = "",
+        db_path: Path | str = FORGE_DB_PATH,
+        on_wake_callback: Optional[Callable[[str, int, str], Awaitable[Any]]] = None,
+        channel_id: Optional[int] = None,
+        title: str = "",
+        summary: str = "",
+    ):
+        super().__init__(title="Revise Staged Action")
+        self.decision_id = decision_id
+        self.current_payload = dict(current_payload or {})
+        self.handler_type = str(handler_type or "").strip()
+        self.db_path = db_path
+        self.on_wake_callback = on_wake_callback
+        self.channel_id = channel_id
+        self.card_title = str(title or "").strip()
+        self.card_summary = str(summary or "").strip()
+
+        self.changes_input = discord.ui.TextInput(
+            label="Requested Changes (Plain English)",
+            style=discord.TextStyle.paragraph,
+            required=True,
+            max_length=2000,
+            placeholder="Describe what to change before running this action",
+        )
+        self.add_item(self.changes_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if int(interaction.user.id) != OWNER_USER_ID:
+            await interaction.response.send_message(
+                "⛔ Only the system owner may edit and approve FORGE Decision Cards.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer()
+
+        requested_changes = (self.changes_input.value or "").strip()
+        if not requested_changes:
+            await interaction.followup.send(
+                "⚠️ Please describe your requested changes before submitting.",
+                ephemeral=True,
+            )
+            return
+
+        db_res = await asyncio.to_thread(
+            _apply_general_edit_decision_in_db,
+            self.decision_id,
+            requested_changes=requested_changes,
+            title=self.card_title,
+            summary=self.card_summary,
+            handler_type=self.handler_type,
+            current_payload=self.current_payload,
+            db_path=self.db_path,
+        )
+        if not db_res.get("ok"):
+            if db_res.get("already_resolved"):
+                await _finalize_decision_card_message(interaction.message, db_res)
+            else:
+                await _disable_decision_card_buttons(interaction.message)
+            await interaction.followup.send(
+                f"⚠️ {db_res.get('error', 'Could not apply requested changes.')}",
+                ephemeral=True,
+            )
+            return
+
+        await _finalize_decision_card_message(interaction.message, db_res)
+        await _dispatch_modal_wake(
+            self.on_wake_callback,
+            db_res["wake_prompt"],
+            self.channel_id,
+            db_res,
+            interaction,
+            self.decision_id,
+        )
+
+
+def build_decision_edit_modal(
+    decision_id: str,
+    handler_type: str,
+    current_payload: dict,
+    *,
+    db_path: Path | str = FORGE_DB_PATH,
+    on_wake_callback: Optional[Callable[[str, int, str], Awaitable[Any]]] = None,
+    channel_id: Optional[int] = None,
+    title: str = "",
+    summary: str = "",
+) -> discord.ui.Modal:
+    """Route a Decision Card Edit click to the appropriate plain-English Discord Modal."""
+    normalized_handler = str(handler_type or "").strip().lower()
+    if normalized_handler == "brief_proposal":
+        return BriefProposalEditModal(decision_id, current_payload, db_path=db_path)
+    if normalized_handler == "forge_enqueue":
+        return ForgePlanEditModal(
+            decision_id,
+            current_payload,
+            db_path=db_path,
+            on_wake_callback=on_wake_callback,
+            channel_id=channel_id,
+            title=title,
+            summary=summary,
+        )
+    if normalized_handler == "send_mail":
+        return SendMailEditModal(decision_id, current_payload, db_path=db_path)
+    return PlainEnglishRevisionModal(
+        decision_id,
+        current_payload,
+        handler_type=normalized_handler,
+        db_path=db_path,
+        on_wake_callback=on_wake_callback,
+        channel_id=channel_id,
+        title=title,
+        summary=summary,
+    )
 
 
 # ---------------------------------------------------------------------------

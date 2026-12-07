@@ -17,11 +17,17 @@ import discord
 
 from tools.forge import (
     OWNER_USER_ID,
+    BriefProposalEditModal,
+    ForgeDecisionEditModal,
     ForgePlanEditModal,
+    PlainEnglishRevisionModal,
+    SendMailEditModal,
+    _build_general_revision_wake_prompt,
     _build_plan_revision_wake_prompt,
     _format_modal_label,
     _load_plan_chunks_from_payload,
     _summarize_chunk_for_edit_modal,
+    build_decision_edit_modal,
     evaluate_plan_approval_gate,
     get_db_connection,
     init_forge_db,
@@ -395,3 +401,323 @@ def test_evaluate_plan_approval_gate_db_verified_edit_bypass(tmp_path: Path) -> 
         )
         assert needs_bad is True, f"Expected {bad_id} not to bypass gate"
         assert reasons_bad
+
+
+def test_send_mail_edit_modal_prefill_and_constraints() -> None:
+    modal_list = SendMailEditModal(
+        "dec-mail-1",
+        {
+            "to": ["alice@example.com", "bob@example.com"],
+            "cc": ["carol@example.com", "dave@example.com"],
+            "subject": "Quarterly Review",
+            "text": "Fallback text body",
+            "attachments": ["/tmp/report.pdf"],
+            "thread_id": "thr-123",
+        },
+    )
+    assert modal_list.title == "Edit Outbound Email"
+    assert len(modal_list.title) <= 45
+    assert len(modal_list.children) == 4
+    assert all(isinstance(c, discord.ui.TextInput) and len(c.label) <= 45 for c in modal_list.children)
+    assert modal_list.to_input.default == "alice@example.com, bob@example.com"
+    assert modal_list.cc_input.default == "carol@example.com, dave@example.com"
+    assert modal_list.cc_input.required is False
+    assert modal_list.subject_input.default == "Quarterly Review"
+    assert modal_list.body_input.default == "Fallback text body"
+
+    modal_long = SendMailEditModal(
+        "dec-mail-long",
+        {
+            "to": "a" * 500,
+            "cc": "c" * 500,
+            "subject": "s" * 500,
+            "body": "b" * 4500,
+        },
+    )
+    assert len(modal_long.to_input.default or "") == 300
+    assert len(modal_long.cc_input.default or "") == 300
+    assert len(modal_long.subject_input.default or "") == 300
+    assert len(modal_long.body_input.default or "") == 4000
+
+
+def test_send_mail_edit_modal_submit_and_error_handling(tmp_path: Path) -> None:
+    db_file = tmp_path / "forge_test.db"
+    init_forge_db(db_file)
+    payload = {
+        "to": "alice@example.com",
+        "cc": "oldcc@example.com",
+        "subject": "Initial Subject",
+        "body": "Initial body",
+        "text": "Initial body",
+        "attachments": ["/tmp/spec.pdf"],
+        "reply_to": "reply@example.com",
+        "in_reply_to": "<msg1@example.com>",
+        "thread_id": "thr-999",
+    }
+
+    # Non-owner is rejected before deferring or executing
+    modal_unauth = SendMailEditModal("dec-mail-unauth", payload, db_path=db_file)
+    unauth_interaction = _make_interaction(user_id=999999999)
+    with patch("tools.forge.execute_decision") as mock_exec:
+        asyncio.run(modal_unauth.on_submit(unauth_interaction))
+    unauth_interaction.response.send_message.assert_awaited_once()
+    assert "Only the system owner" in unauth_interaction.response.send_message.call_args.args[0]
+    mock_exec.assert_not_called()
+
+    # Empty required field returns ephemeral warning without executing
+    modal_empty = SendMailEditModal("dec-mail-empty", payload, db_path=db_file)
+    modal_empty.subject_input._value = "   "
+    empty_interaction = _make_interaction()
+    with patch("tools.forge.execute_decision") as mock_exec:
+        asyncio.run(modal_empty.on_submit(empty_interaction))
+    empty_interaction.followup.send.assert_awaited_once()
+    assert "required" in empty_interaction.followup.send.call_args.args[0].lower()
+    mock_exec.assert_not_called()
+
+    # Valid submit merges onto current_payload, syncs 'text', drops cleared 'cc', preserves metadata
+    modal_ok = SendMailEditModal("dec-mail-ok", payload, db_path=db_file)
+    modal_ok.to_input._value = "bob@example.com"
+    modal_ok.cc_input._value = "  "
+    modal_ok.subject_input._value = "Updated Subject"
+    modal_ok.body_input._value = "Updated body content."
+    ok_interaction = _make_interaction()
+
+    with (
+        patch(
+            "tools.forge.execute_decision",
+            return_value={"ok": True, "formatted_embed": {"title": "✅ Email Sent"}},
+        ) as mock_exec,
+        patch("tools.forge._disable_decision_card_buttons", new=AsyncMock()) as mock_disable,
+        patch("tools.forge._finalize_decision_card_message", new=AsyncMock()) as mock_finalize,
+    ):
+        asyncio.run(modal_ok.on_submit(ok_interaction))
+
+    mock_disable.assert_awaited_once()
+    mock_finalize.assert_awaited_once()
+    mock_exec.assert_called_once()
+    override = mock_exec.call_args.kwargs["override_payload"]
+    assert override["to"] == "bob@example.com"
+    assert "cc" not in override
+    assert override["subject"] == "Updated Subject"
+    assert override["body"] == "Updated body content."
+    assert override["text"] == "Updated body content."
+    assert override["attachments"] == ["/tmp/spec.pdf"]
+    assert override["reply_to"] == "reply@example.com"
+    assert override["in_reply_to"] == "<msg1@example.com>"
+    assert override["thread_id"] == "thr-999"
+    ok_interaction.followup.send.assert_not_called()
+
+    # Failed execution sends ephemeral error followup
+    modal_fail = SendMailEditModal("dec-mail-fail", payload, db_path=db_file)
+    fail_interaction = _make_interaction()
+    with (
+        patch("tools.forge.execute_decision", return_value={"ok": False, "error": "SMTP timeout"}),
+        patch("tools.forge._disable_decision_card_buttons", new=AsyncMock()),
+        patch("tools.forge._finalize_decision_card_message", new=AsyncMock()),
+    ):
+        asyncio.run(modal_fail.on_submit(fail_interaction))
+    fail_interaction.followup.send.assert_awaited_once()
+    assert "SMTP timeout" in fail_interaction.followup.send.call_args.args[0]
+
+
+def test_plain_english_revision_modal_submit_and_guards(tmp_path: Path) -> None:
+    db_file = tmp_path / "forge_test.db"
+    init_forge_db(db_file)
+    payload = {"service": "plex", "action": "restart", "host": "host1"}
+    staged = stage_decision(
+        category="ops",
+        title="Restart Plex Container",
+        summary="Restart plex service on Host 1",
+        handler_type="docker_compose",
+        payload=payload,
+        channel_id=1542081375287640084,
+        db_path=db_file,
+    )
+    dec_id = staged["decision_id"]
+
+    # Non-owner rejected
+    wake_cb = AsyncMock()
+    modal_unauth = PlainEnglishRevisionModal(
+        dec_id,
+        payload,
+        handler_type="docker_compose",
+        db_path=db_file,
+        on_wake_callback=wake_cb,
+        title="Restart Plex Container",
+        summary="Restart plex service on Host 1",
+    )
+    assert modal_unauth.title == "Revise Staged Action"
+    assert len(modal_unauth.children) == 1
+    assert modal_unauth.changes_input.label == "Requested Changes (Plain English)"
+    assert len(modal_unauth.changes_input.label) <= 45
+    assert len(modal_unauth.changes_input.placeholder or "") <= 100
+
+    unauth_interaction = _make_interaction(user_id=999999999)
+    asyncio.run(modal_unauth.on_submit(unauth_interaction))
+    unauth_interaction.response.send_message.assert_awaited_once()
+    wake_cb.assert_not_called()
+
+    # Whitespace-only input rejected ephemerally before touching DB
+    modal_blank = PlainEnglishRevisionModal(
+        dec_id,
+        payload,
+        handler_type="docker_compose",
+        db_path=db_file,
+        on_wake_callback=wake_cb,
+    )
+    modal_blank.changes_input._value = "   \n  "
+    blank_interaction = _make_interaction()
+    asyncio.run(modal_blank.on_submit(blank_interaction))
+    blank_interaction.followup.send.assert_awaited_once()
+    assert "requested changes" in blank_interaction.followup.send.call_args.args[0].lower()
+    wake_cb.assert_not_called()
+    with get_db_connection(db_file) as conn:
+        row = conn.execute("SELECT status FROM forge_decisions WHERE id = ?", (dec_id,)).fetchone()
+        assert row["status"] == "pending"
+
+    # Valid submission updates DB atomically, finalizes message, and wakes agent
+    modal_ok = PlainEnglishRevisionModal(
+        dec_id,
+        payload,
+        handler_type="docker_compose",
+        db_path=db_file,
+        on_wake_callback=wake_cb,
+        title="Restart Plex Container",
+        summary="Restart plex service on Host 1",
+    )
+    modal_ok.changes_input._value = "Run docker compose pull plex first, then up -d."
+    ok_interaction = _make_interaction(user_id=OWNER_USER_ID, channel_id=1542081375287640084)
+
+    with patch("tools.forge._finalize_decision_card_message", new=AsyncMock()) as mock_finalize:
+        asyncio.run(modal_ok.on_submit(ok_interaction))
+
+    mock_finalize.assert_awaited_once()
+    fin_res = mock_finalize.call_args.args[1]
+    assert fin_res["status"] == "edited_approved"
+    assert "Approved & Executed (Edited)" in fin_res["formatted_embed"]["footer"]["text"]
+    assert "Approved & Executed (Edited)" in fin_res["formatted_card"]
+
+    wake_cb.assert_awaited_once()
+    wake_prompt, target_cid, cb_dec_id = wake_cb.call_args.args
+    assert cb_dec_id == dec_id
+    assert target_cid == 1542081375287640084
+    assert "[DECISION CARD EDIT LAUNCH]" in wake_prompt
+    assert "Restart Plex Container" in wake_prompt
+    assert "docker_compose" in wake_prompt
+    assert "Run docker compose pull plex first, then up -d." in wake_prompt
+    assert "NO second approval gate" in wake_prompt
+
+    with get_db_connection(db_file) as conn:
+        row = conn.execute("SELECT * FROM forge_decisions WHERE id = ?", (dec_id,)).fetchone()
+        assert row["status"] == "edited_approved"
+        assert row["resolved_at"] is not None
+        assert row["receipt_text"] == "Applying plain-English edits & executing..."
+        stored = json.loads(row["payload_json"])
+        assert stored["requested_changes"] == "Run docker compose pull plex first, then up -d."
+        assert "[DECISION CARD EDIT LAUNCH]" in (row["wake_prompt"] or "")
+
+    # Submitting again after already resolved must suppress wake callback
+    wake_cb_second = AsyncMock()
+    modal_race = PlainEnglishRevisionModal(
+        dec_id,
+        payload,
+        handler_type="docker_compose",
+        db_path=db_file,
+        on_wake_callback=wake_cb_second,
+    )
+    modal_race.changes_input._value = "Another change"
+    race_interaction = _make_interaction()
+    with patch("tools.forge._finalize_decision_card_message", new=AsyncMock()) as mock_finalize_race:
+        asyncio.run(modal_race.on_submit(race_interaction))
+
+    wake_cb_second.assert_not_called()
+    mock_finalize_race.assert_awaited_once()
+    race_interaction.followup.send.assert_awaited_once()
+    assert "already been resolved" in race_interaction.followup.send.call_args.args[0]
+
+
+def test_general_revision_wake_prompt_truncates_huge_payload() -> None:
+    huge_payload = {"command": "echo " + ("x" * 6000)}
+    prompt = _build_general_revision_wake_prompt(
+        "dec-huge",
+        title="Large Shell Command",
+        summary="Run big payload",
+        handler_type="shell",
+        current_payload=huge_payload,
+        requested_changes="Only print the first 10 characters.",
+    )
+    assert len(prompt) <= 3900
+    assert "[DECISION CARD EDIT LAUNCH]" in prompt
+    assert "Only print the first 10 characters." in prompt
+    payload_section = prompt.split("```json\n", 1)[1].split("\n```", 1)[0]
+    assert len(payload_section) <= 3000
+
+
+def test_build_decision_edit_modal_routing(tmp_path: Path) -> None:
+    plan_file = _write_plan_file(tmp_path, _make_chunks(2))
+    wake_cb = AsyncMock()
+
+    brief_modal = build_decision_edit_modal(
+        "dec-brief",
+        " BRIEF_PROPOSAL ",
+        {
+            "action": "calendar.create",
+            "args": {
+                "summary": "Dentist",
+                "start": "2026-12-10T10:00:00-08:00",
+                "end": "2026-12-10T11:00:00-08:00",
+            },
+        },
+        db_path=tmp_path / "f.db",
+        on_wake_callback=wake_cb,
+        channel_id=1542081375287640084,
+        title="Ignored Title",
+        summary="Ignored Summary",
+    )
+    assert isinstance(brief_modal, BriefProposalEditModal)
+
+    plan_modal = build_decision_edit_modal(
+        "dec-plan",
+        "forge_enqueue",
+        {"plan_file": str(plan_file)},
+        db_path=tmp_path / "f.db",
+        on_wake_callback=wake_cb,
+        channel_id=1542081375287640084,
+        title="Build Title",
+        summary="Build Summary",
+    )
+    assert isinstance(plan_modal, ForgePlanEditModal)
+    assert plan_modal.on_wake_callback is wake_cb
+    assert plan_modal.channel_id == 1542081375287640084
+
+    mail_modal = build_decision_edit_modal(
+        "dec-mail",
+        "SEND_MAIL",
+        {"to": "user@example.com", "subject": "Hi", "body": "Hello"},
+        db_path=tmp_path / "f.db",
+        on_wake_callback=wake_cb,
+        channel_id=1542081375287640084,
+    )
+    assert isinstance(mail_modal, SendMailEditModal)
+
+    for handler in ("shell", "shell_cmd", "docker_compose", "gh_merge", "bridge_reload", "file_delete", "custom"):
+        rev_modal = build_decision_edit_modal(
+            f"dec-{handler}",
+            handler,
+            {"command": "ls -la"},
+            db_path=tmp_path / "f.db",
+            on_wake_callback=wake_cb,
+            channel_id=1542081375287640084,
+            title="Op Title",
+            summary="Op Summary",
+        )
+        assert isinstance(rev_modal, PlainEnglishRevisionModal)
+        assert rev_modal.handler_type == handler
+        assert rev_modal.on_wake_callback is wake_cb
+        assert rev_modal.channel_id == 1542081375287640084
+        assert rev_modal.card_title == "Op Title"
+        assert rev_modal.card_summary == "Op Summary"
+
+    # Backward compatibility check for ForgeDecisionEditModal
+    legacy_modal = ForgeDecisionEditModal("dec-legacy", {"command": "echo ok"}, db_path=tmp_path / "f.db")
+    assert legacy_modal.title == "Edit Staged Action"
