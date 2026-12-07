@@ -1279,6 +1279,341 @@ class TestBridgeStream(unittest.TestCase):
         self.assertTrue(bg_parser.has_pending_background_task)
         self.assertEqual(bg_parser.get_final_response(), "")
 
+    def test_substantive_reply_preserved_on_late_bg_completion_no_reply(self):
+        """Verify substantive pre-wakeup reply is preserved when late background task completion wakes with [NO_REPLY]."""
+        substantive = "Host 2 CPU load is 0.42 and all 8 containers are healthy."
+
+        # (a1) Explicit background-task completion system_message -> wakeup [NO_REPLY] via step_update
+        parser_step = AgyStreamParser(conv_id="conv-late-wakeup-step")
+        parser_step.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {"result": "Tool is running as a background task with task ID task-701."},
+            },
+        })
+        parser_step.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 2,
+                "text_delta": substantive,
+                "state": "DONE",
+            },
+        })
+        parser_step.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "system_message",
+                "step_index": 3,
+                "content": "Background task task-701 finished with result: exit code 0",
+            },
+        })
+        # Contract: immediately after reset_pre_completion_draft, last_substantive_response and get_final_response() are empty
+        self.assertEqual(parser_step.last_substantive_response, "")
+        self.assertEqual(parser_step.get_final_response(), "")
+
+        parser_step.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 4,
+                "text_delta": "[NO_REPLY]",
+                "state": "DONE",
+            },
+        })
+        self.assertTrue(parser_step.is_explicit_silence)
+        self.assertEqual(parser_step.get_final_response(), substantive)
+
+        # (a2) Explicit background-task completion -> wakeup [NO_REPLY] via trailing result event only
+        parser_res = AgyStreamParser(conv_id="conv-late-wakeup-result")
+        parser_res.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {"result": "Tool is running as a background task with task ID task-702."},
+            },
+        })
+        parser_res.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 2,
+                "text_delta": substantive,
+                "state": "DONE",
+            },
+        })
+        # Intermediate reset (as performed by TurnCoordinator on premature result) before completion system_message
+        parser_res.reset_pre_completion_draft()
+        self.assertEqual(parser_res.last_substantive_response, "")
+        self.assertEqual(parser_res.get_final_response(), "")
+        parser_res.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "system_message",
+                "step_index": 3,
+                "content": "Background task task-702 finished with result: exit code 0",
+            },
+        })
+        parser_res.process_event({
+            "event": "result",
+            "result": {"conversation_id": "conv-late-wakeup-result", "response": "[NO_REPLY]"},
+        })
+        self.assertEqual(parser_res.get_final_response(), substantive)
+
+        # (b) Metadata-only system_message(state="DONE") -> [NO_REPLY] via step_update and via result event
+        for shape in ("step_update", "result"):
+            with self.subTest(shape=shape):
+                parser_meta = AgyStreamParser(conv_id=f"conv-meta-{shape}")
+                parser_meta.process_event({
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "agent_response",
+                        "step_index": 10,
+                        "text_delta": substantive,
+                        "state": "DONE",
+                    },
+                })
+                parser_meta.process_event({
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "system_message",
+                        "step_index": 11,
+                        "state": "DONE",
+                        "content": "",
+                    },
+                })
+                self.assertTrue(parser_meta._discard_prior_on_replacement)
+                if shape == "step_update":
+                    parser_meta.process_event({
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "agent_response",
+                            "step_index": 12,
+                            "text_delta": "[NO_REPLY]",
+                            "state": "DONE",
+                        },
+                    })
+                else:
+                    parser_meta.process_event({
+                        "event": "result",
+                        "result": {"response": "[NO_REPLY]"},
+                    })
+                self.assertEqual(parser_meta.get_final_response(), substantive)
+
+    def test_interim_wait_narration_still_discarded_on_late_no_reply(self):
+        """Verify genuine interim wait narration is still discarded (returning [NO_REPLY]) on late wakeup [NO_REPLY]."""
+        wait_phrases = (
+            "Running check now...",
+            "Running the Home Assistant Kasa diagnostic check now.",
+            "Started the cluster health sweep and standing by.",
+            "Checking the logs right now, stand by.",
+        )
+        for phrase in wait_phrases:
+            with self.subTest(phrase=phrase, path="bg_completion"):
+                parser = AgyStreamParser(conv_id="conv-wait-discard-bg")
+                parser.process_event({
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "tool",
+                        "tool_name": "run_command",
+                        "tool_info": {"result": "Tool is running as a background task with task ID task-801."},
+                    },
+                })
+                parser.process_event({
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "agent_response",
+                        "step_index": 2,
+                        "text_delta": phrase,
+                        "state": "DONE",
+                    },
+                })
+                parser.process_event({
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "system_message",
+                        "step_index": 3,
+                        "content": "Background task task-801 finished with result: exit code 0",
+                    },
+                })
+                parser.process_event({
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "agent_response",
+                        "step_index": 4,
+                        "text_delta": "[NO_REPLY]",
+                        "state": "DONE",
+                    },
+                })
+                self.assertEqual(parser.get_final_response(), "[NO_REPLY]")
+
+            with self.subTest(phrase=phrase, path="metadata_done_result"):
+                parser_meta = AgyStreamParser(conv_id="conv-wait-discard-meta")
+                parser_meta.process_event({
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "agent_response",
+                        "step_index": 10,
+                        "text_delta": phrase,
+                        "state": "DONE",
+                    },
+                })
+                parser_meta.process_event({
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "system_message",
+                        "step_index": 11,
+                        "state": "DONE",
+                        "content": "",
+                    },
+                })
+                parser_meta.process_event({
+                    "event": "result",
+                    "result": {"response": "[NO_REPLY]"},
+                })
+                self.assertEqual(parser_meta.get_final_response(), "[NO_REPLY]")
+
+        # Real substantive replies mentioning "running" or "checking" must NOT be misclassified as wait narration
+        substantive_running = "Yes, Plex is running normally on Host 1 (version 1.41.0, 2 active streams)."
+        p_real = AgyStreamParser(conv_id="conv-real-running")
+        p_real.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 1,
+                "text_delta": substantive_running,
+                "state": "DONE",
+            },
+        })
+        p_real.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "system_message",
+                "step_index": 2,
+                "content": "Background task task-802 finished with result: exit code 0",
+            },
+        })
+        p_real.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 3,
+                "text_delta": "[NO_REPLY]",
+                "state": "DONE",
+            },
+        })
+        self.assertEqual(p_real.get_final_response(), substantive_running)
+
+    def test_substantive_reply_replaced_when_wakeup_produces_new_substantive_reply(self):
+        """Verify a new substantive post-wakeup reply replaces the pre-wakeup reply cleanly."""
+        prior_reply = "Initial summary: 7 of 8 nodes responded."
+        replacement_reply = "Final summary: all 8 nodes responded and passed health checks."
+
+        # 1. Explicit background-task completion path
+        parser = AgyStreamParser(conv_id="conv-replace-bg")
+        parser.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {"result": "Tool is running as a background task with task ID task-901."},
+            },
+        })
+        parser.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 2,
+                "text_delta": prior_reply,
+                "state": "DONE",
+            },
+        })
+        parser.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "system_message",
+                "step_index": 3,
+                "content": "Background task task-901 finished with result: exit code 0",
+            },
+        })
+        parser.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 4,
+                "text_delta": replacement_reply,
+                "state": "DONE",
+            },
+        })
+        self.assertEqual(parser.get_final_response(), replacement_reply)
+
+        # 2. Metadata-only system_message(state="DONE") path
+        parser_meta = AgyStreamParser(conv_id="conv-replace-meta")
+        parser_meta.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 10,
+                "text_delta": prior_reply,
+                "state": "DONE",
+            },
+        })
+        parser_meta.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "system_message",
+                "step_index": 11,
+                "state": "DONE",
+            },
+        })
+        parser_meta.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 12,
+                "text_delta": replacement_reply,
+                "state": "DONE",
+            },
+        })
+        self.assertEqual(parser_meta.get_final_response(), replacement_reply)
+
+        # 3. Tool call after pre-wakeup stash clears the preserved fallback
+        parser_tool = AgyStreamParser(conv_id="conv-replace-tool-clear")
+        parser_tool.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 1,
+                "text_delta": prior_reply,
+                "state": "DONE",
+            },
+        })
+        parser_tool.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "system_message",
+                "step_index": 2,
+                "content": "Background task task-902 finished with result: exit code 0",
+            },
+        })
+        parser_tool.process_event({
+            "event": "step_update",
+            "step_update": {"step_type": "tool", "tool_name": "read_file"},
+        })
+        parser_tool.process_event({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 3,
+                "text_delta": "[NO_REPLY]",
+                "state": "DONE",
+            },
+        })
+        self.assertEqual(parser_tool.get_final_response(), "[NO_REPLY]")
+
 
 class TestBridgeStreamEngineIntegration(unittest.IsolatedAsyncioTestCase):
     """Integration unit tests for TurnCoordinator and bridge_runner stream interruption recovery."""
