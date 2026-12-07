@@ -3622,4 +3622,236 @@ def test_daemon_run_timers_morning_inbox_sweep_and_category(
     ) == ("Inbox", BRIEF_EMBED_COLORS["Inbox"])
 
 
+def test_extract_brief_next_step_buttons_parsing_dedupe_cap_and_truncation() -> None:
+    from tools.brief.daemon import extract_brief_next_step_buttons
+
+    # 1. Trailing multi-line/case-insensitive [CHOICES: ...] stripped cleanly with no trailing blank lines.
+    raw = (
+        "**Morning Inbox Sweep**\n"
+        "5 newsletters ready to archive.\n\n"
+        "[choices:\n"
+        "  Archive all 5 |\n"
+        "  Keep #3,   archive rest |\n"
+        "  |\n"
+        "  keep #3, archive rest |\n"
+        "  Draft reply |\n"
+        "  Dismiss\n"
+        "]\n\n"
+    )
+    display_text, labels = extract_brief_next_step_buttons(raw)
+    assert display_text == "**Morning Inbox Sweep**\n5 newsletters ready to archive."
+    assert labels == ["Archive all 5", "Keep #3, archive rest", "Draft reply", "Dismiss"]
+
+    # 2. Capped at 5 buttons and each label truncated to <= 80 chars.
+    long_choice = "X" * 95
+    capped_text, capped_labels = extract_brief_next_step_buttons(
+        f"Summary\n[CHOICES: {long_choice} | Two | Three | Four | Five | Six | Seven]"
+    )
+    assert capped_text == "Summary"
+    assert len(capped_labels) == 5
+    assert capped_labels[0] == "X" * 80
+    assert len(capped_labels[0]) == 80
+    assert capped_labels[1:] == ["Two", "Three", "Four", "Five"]
+
+    # 3. Empty choices still strip raw marker cleanly and yield [].
+    empty_display, empty_labels = extract_brief_next_step_buttons("Quick note.\n\n[CHOICES:  |   ]")
+    assert empty_display == "Quick note."
+    assert empty_labels == []
+
+    # 4. Non-trailing [CHOICES: ...] in body is untouched; plain text returns as-is.
+    mid_text = "Quoted [CHOICES: Keep me] in body.\nFinal line."
+    assert extract_brief_next_step_buttons(mid_text) == (mid_text, [])
+    assert extract_brief_next_step_buttons("Plain update") == ("Plain update", [])
+
+
+def test_build_brief_next_step_components_rows_gmail_link_and_fallback() -> None:
+    import re
+
+    from tools.brief.daemon import (
+        build_brief_discord_embed,
+        build_brief_fyi_components,
+        build_brief_next_step_components,
+    )
+
+    cid_re = re.compile(r"^brief_next:(\d+):([0-9a-f]{8})$")
+
+    # 1. Non-Gmail contextual choices produce a single ActionRow of secondary buttons.
+    rows_digest = build_brief_next_step_components(
+        ["Archive all 5", "Keep #3, archive rest", "Dismiss"],
+        tag="timer/morning-inbox-sweep",
+        event={"source": "timer", "type": "morning_inbox_sweep"},
+    )
+    assert len(rows_digest) == 1
+    assert rows_digest[0]["type"] == 1
+    btns_digest = rows_digest[0]["components"]
+    assert [b["label"] for b in btns_digest] == ["Archive all 5", "Keep #3, archive rest", "Dismiss"]
+    for idx, btn in enumerate(btns_digest):
+        assert btn["type"] == 2
+        assert btn["style"] == 2
+        m = cid_re.fullmatch(btn["custom_id"])
+        assert m is not None
+        assert int(m.group(1)) == idx
+        assert len(btn["custom_id"]) <= 100
+
+    # 2. Gmail item with <= 4 choices places Open in Gmail at front of Row 1.
+    tid = "18f123456789abcd"
+    rows_gmail_4 = build_brief_next_step_components(
+        ["Archive", "Draft reply", "Remind Friday", "Dismiss"],
+        tag=f"intake/gmail/{tid}",
+        event={"source": "gmail", "key": tid},
+    )
+    assert len(rows_gmail_4) == 1
+    assert [b["label"] for b in rows_gmail_4[0]["components"]] == [
+        "Open in Gmail",
+        "Archive",
+        "Draft reply",
+        "Remind Friday",
+        "Dismiss",
+    ]
+    assert rows_gmail_4[0]["components"][0]["style"] == 5
+    assert rows_gmail_4[0]["components"][0]["url"] == f"https://mail.google.com/mail/u/0/#all/{tid}"
+
+    # 3. Gmail item with 5 choices places Open in Gmail on Row 2.
+    rows_gmail_5 = build_brief_next_step_components(
+        ["One", "Two", "Three", "Four", "Five"],
+        tag="intake/gmail/all",
+        event={"source": "gmail", "thread_id": tid},
+    )
+    assert len(rows_gmail_5) == 2
+    assert [b["label"] for b in rows_gmail_5[0]["components"]] == ["One", "Two", "Three", "Four", "Five"]
+    assert len(rows_gmail_5[1]["components"]) == 1
+    assert rows_gmail_5[1]["components"][0]["label"] == "Open in Gmail"
+    assert rows_gmail_5[1]["components"][0]["style"] == 5
+
+    # 4. Empty choices fall back seamlessly to build_brief_fyi_components.
+    formatted_gmail = "**School Update**\nEarly dismissal Friday at 1:30pm."
+    fallback = build_brief_next_step_components(
+        [],
+        tag=f"intake/gmail/{tid}",
+        event={"source": "gmail", "key": tid},
+        formatted_text=formatted_gmail,
+        kind="inform",
+    )
+    expected_fyi = build_brief_fyi_components(
+        formatted_gmail,
+        tag=f"intake/gmail/{tid}",
+        event={"source": "gmail", "key": tid},
+        kind="inform",
+    )
+    assert fallback == expected_fyi
+
+    # 5. Direct embed builder also never leaks trailing [CHOICES: ...].
+    direct_embed = build_brief_discord_embed(
+        "**Triage Note**\nBody details.\n\n[CHOICES: Reply | Dismiss]",
+        tag="intake/discord/brief",
+    )
+    assert "[CHOICES:" not in direct_embed["title"]
+    assert "[CHOICES:" not in direct_embed["description"]
+    assert direct_embed["description"] == "Body details."
+
+
+def test_delivery_gate_next_step_buttons_live_and_deferred_flush(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clear_webhook_cache()
+    monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "next-step-test-token")
+
+    posted: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(self._payload).encode("utf-8")
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+        del timeout
+        if req.get_method() == "GET":
+            return _FakeResp([{"id": "wh-next", "type": 1, "name": "BRIEF", "token": "tok-next"}])
+        posted.append(
+            {
+                "url": req.full_url,
+                "body": json.loads(req.data.decode("utf-8")),
+            }
+        )
+        return _FakeResp({"id": "msg-next"})
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    try:
+        cfg = _make_cfg(tmp_path / "next_step_live", dry_run=False, max_proactive=10)
+        gate = BriefDeliveryGate(cfg)
+        day_ts = _pt_ts(2026, 12, 7, 10, 0)
+        night_ts = _pt_ts(2026, 12, 7, 23, 30)
+        morning_ts = _pt_ts(2026, 12, 8, 7, 15)
+
+        # 1. Live delivery strips [CHOICES: ...] from embed & result['content'] and attaches brief_next: buttons.
+        res_live = gate.deliver(
+            "**Morning Inbox Sweep**\nFound 5 newsletters to clean up.\n\n"
+            "[CHOICES: Archive all 5 | Keep #3, archive rest | Draft reply | Dismiss]",
+            tag="timer/morning-inbox-sweep",
+            event={"id": 10, "source": "timer", "type": "morning_inbox_sweep"},
+            now=day_ts,
+        )
+        assert res_live["delivered"] is True
+        assert "[CHOICES:" not in res_live["content"]
+        assert len(posted) == 1
+        assert posted[0]["url"].endswith("?wait=true&with_components=true")
+        live_embed = posted[0]["body"]["embeds"][0]
+        assert "[CHOICES:" not in live_embed["title"]
+        assert "[CHOICES:" not in live_embed["description"]
+        assert live_embed["description"] == "Found 5 newsletters to clean up."
+        live_btns = posted[0]["body"]["components"][0]["components"]
+        assert [b["label"] for b in live_btns] == [
+            "Archive all 5",
+            "Keep #3, archive rest",
+            "Draft reply",
+            "Dismiss",
+        ]
+        assert all(b["custom_id"].startswith("brief_next:") for b in live_btns)
+
+        # 2. Quiet-hours deferral preserves [CHOICES: ...] on disk and renders buttons on flush_deferred.
+        tid_def = "18fdeadbeef12345"
+        res_def = gate.deliver(
+            "**School Field Trip**\nPermission slip due Friday.\n\n"
+            "[CHOICES: Add reminder | Draft reply to teacher | Archive]",
+            tag="intake/gmail/all",
+            event={"id": 11, "source": "gmail", "key": tid_def, "external_id": "msg-next-1"},
+            now=night_ts,
+        )
+        assert res_def["status"] == "deferred_quiet_hours"
+        deferred_items = json.loads(deferred_deliveries_path(cfg).read_text(encoding="utf-8"))["items"]
+        assert "[CHOICES:" in deferred_items[0]["content"]
+
+        flush_res = gate.flush_deferred(now=morning_ts)
+        assert flush_res["flushed"] == 1
+        assert len(posted) == 2
+        assert posted[1]["url"].endswith("?wait=true&with_components=true")
+        flush_embed = posted[1]["body"]["embeds"][0]
+        assert "[CHOICES:" not in flush_embed["title"]
+        assert "[CHOICES:" not in flush_embed["description"]
+        assert flush_embed["description"] == "Permission slip due Friday."
+        flush_btns = posted[1]["body"]["components"][0]["components"]
+        assert [b["label"] for b in flush_btns] == [
+            "Open in Gmail",
+            "Add reminder",
+            "Draft reply to teacher",
+            "Archive",
+        ]
+        assert flush_btns[0]["style"] == 5
+        assert all(b["custom_id"].startswith("brief_next:") for b in flush_btns[1:])
+    finally:
+        clear_webhook_cache()
+
+
+
 

@@ -122,6 +122,12 @@ _BACKTICK_TIME_INNER_RE = re.compile(
 _BACKTICK_OR_FENCE_RE = re.compile(r"```[\s\S]*?```|(?<!`)`([^`\n]+)`(?!`)")
 _MD_HEADING_LINE_RE = re.compile(r"^#{1,3}\s+(.+?)\s*$")
 _STANDALONE_BOLD_LINE_RE = re.compile(r"^\*\*([^*]+(?:\*(?!\*)[^*]+)*)\*\*$")
+_BRIEF_CHOICES_TRAILING_RE = re.compile(
+    r"\[\s*CHOICES\s*:\s*([^\]]*)\]\s*$",
+    re.IGNORECASE,
+)
+_MAX_BRIEF_NEXT_STEP_BUTTONS = 5
+_MAX_DISCORD_BUTTON_LABEL_CHARS = 80
 _DELIVERY_SIGNAL_RE = re.compile(
     r"(?<![-\w])(?:"
     r"shipping|shipped|delivery|delivered|out for delivery|amazon|ups|fedex|usps|dhl|ontrac"
@@ -361,6 +367,13 @@ def _format_discord_message(response_text: str, max_chars: int = _MAX_DISCORD_CH
     wrapped = _wrap_urls_in_angles(cleaned)
     if len(wrapped) <= max_chars:
         return wrapped
+    choices_match = _BRIEF_CHOICES_TRAILING_RE.search(wrapped)
+    if choices_match is not None:
+        body = wrapped[: choices_match.start()].rstrip()
+        choices_suffix = wrapped[choices_match.start() :].strip()
+        if len(body) > max_chars:
+            body = body[: max_chars - 3].rstrip() + "..."
+        return f"{body}\n\n{choices_suffix}" if body else choices_suffix
     return wrapped[: max_chars - 3].rstrip() + "..."
 
 
@@ -487,15 +500,16 @@ def build_brief_discord_embed(
 ) -> dict[str, Any]:
     """Build a category color-coded Discord embed card without a footer."""
     del tz_name, now
+    display_text, _ = extract_brief_next_step_buttons(str(formatted_text or ""))
     category_label, color = classify_brief_category(
-        formatted_text,
+        display_text,
         tag=tag,
         event=event,
         kind=kind,
         urgent=urgent,
     )
 
-    raw_text = str(formatted_text or "").strip()
+    raw_text = display_text.strip()
     lines = raw_text.splitlines()
     first_idx: int | None = None
     for idx, line in enumerate(lines):
@@ -656,6 +670,93 @@ def build_brief_fyi_components(
         )
 
     return [{"type": 1, "components": buttons}]
+
+
+def _normalize_brief_next_step_labels(raw_labels: Sequence[str]) -> list[str]:
+    """Trim, collapse whitespace, truncate to 80 chars, deduplicate, and cap at 5 choices."""
+    labels: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_labels:
+        cleaned = " ".join(str(raw or "").split())
+        if not cleaned:
+            continue
+        if len(cleaned) > _MAX_DISCORD_BUTTON_LABEL_CHARS:
+            cleaned = cleaned[:_MAX_DISCORD_BUTTON_LABEL_CHARS].rstrip()
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        labels.append(cleaned)
+        if len(labels) >= _MAX_BRIEF_NEXT_STEP_BUTTONS:
+            break
+    return labels
+
+
+def extract_brief_next_step_buttons(text: str) -> tuple[str, list[str]]:
+    """Extract and strip a trailing `[CHOICES: ...]` marker from BRIEF response text."""
+    raw = str(text or "")
+    match = _BRIEF_CHOICES_TRAILING_RE.search(raw)
+    if match is None:
+        return raw, []
+    display_text = raw[: match.start()].rstrip()
+    labels = _normalize_brief_next_step_labels(match.group(1).split("|"))
+    return display_text, labels
+
+
+def build_brief_next_step_components(
+    labels: Sequence[str],
+    *,
+    tag: str = "",
+    event: Mapping[str, Any] | None = None,
+    formatted_text: str = "",
+    kind: str = "",
+) -> list[dict[str, Any]]:
+    """Build contextual `brief_next:` ActionRows, preserving Gmail link access and FYI fallback."""
+    normalized_labels = _normalize_brief_next_step_labels(labels)
+    if not normalized_labels:
+        return build_brief_fyi_components(
+            formatted_text,
+            tag=tag,
+            event=event,
+            kind=kind,
+        )
+
+    nonce = uuid.uuid4().hex[:8]
+    choice_buttons: list[dict[str, Any]] = [
+        {
+            "type": 2,
+            "style": 2,
+            "label": label,
+            "custom_id": f"brief_next:{idx}:{nonce}",
+        }
+        for idx, label in enumerate(normalized_labels)
+    ]
+
+    ev = event or {}
+    source = str(ev.get("source") or "").strip().lower()
+    clean_tag = str(tag or "").strip().lower()
+    thread_id = (
+        extract_gmail_thread_id(tag=tag, event=ev)
+        if (source == "gmail" or clean_tag.startswith("intake/gmail/"))
+        else None
+    )
+    if not thread_id:
+        return [{"type": 1, "components": choice_buttons}]
+
+    gmail_button: dict[str, Any] = {
+        "type": 2,
+        "style": 5,
+        "label": "Open in Gmail",
+        "url": f"https://mail.google.com/mail/u/0/#all/{thread_id}",
+    }
+    if len(choice_buttons) <= 4:
+        return [{"type": 1, "components": [gmail_button, *choice_buttons]}]
+    return [
+        {"type": 1, "components": choice_buttons},
+        {"type": 1, "components": [gmail_button]},
+    ]
 
 
 def _is_response_urgent(
@@ -1042,8 +1143,9 @@ class BriefDeliveryGate:
                     "budget_limit": limit,
                 }
 
+            display_text, next_step_labels = extract_brief_next_step_buttons(formatted)
             embed = build_brief_discord_embed(
-                formatted,
+                display_text,
                 tag=tag,
                 event=event,
                 kind=kind,
@@ -1051,14 +1153,15 @@ class BriefDeliveryGate:
                 tz_name=self.config.timezone,
                 now=now_ts,
             )
-            components = build_brief_fyi_components(
-                formatted,
+            components = build_brief_next_step_components(
+                next_step_labels,
                 tag=tag,
                 event=event,
+                formatted_text=display_text,
                 kind=kind,
             )
             sent = self._dispatch_discord(
-                formatted,
+                display_text,
                 embeds=[embed],
                 components=components or None,
             )
@@ -1088,7 +1191,7 @@ class BriefDeliveryGate:
                 "quiet_hours": quiet,
                 "budget_used": new_used,
                 "budget_limit": limit,
-                "content": formatted,
+                "content": display_text,
             }
             if record_overnight_bypass:
                 result["overnight_bypasses_used"] = overnight_used + 1
@@ -1132,6 +1235,7 @@ class BriefDeliveryGate:
                 )
                 if not content:
                     continue
+                display_text, next_step_labels = extract_brief_next_step_buttons(content)
 
                 deferred_event: dict[str, Any] = {
                     "id": item.get("event_id"),
@@ -1144,7 +1248,7 @@ class BriefDeliveryGate:
                 item_tag = str(item.get("tag") or "")
                 item_kind = str(item.get("kind") or "")
                 embed = build_brief_discord_embed(
-                    content,
+                    display_text,
                     tag=item_tag,
                     event=deferred_event,
                     kind=item_kind,
@@ -1152,14 +1256,15 @@ class BriefDeliveryGate:
                     tz_name=self.config.timezone,
                     now=now_ts,
                 )
-                components = build_brief_fyi_components(
-                    content,
+                components = build_brief_next_step_components(
+                    next_step_labels,
                     tag=item_tag,
                     event=deferred_event,
+                    formatted_text=display_text,
                     kind=item_kind,
                 )
                 if not self._dispatch_discord(
-                    content,
+                    display_text,
                     embeds=[embed],
                     components=components or None,
                 ):
@@ -1277,13 +1382,14 @@ def drain_outbox_spool(
         try:
             if kind == "alert":
                 formatted = _format_discord_message(text)
-                if not formatted:
+                display_text, _ = extract_brief_next_step_buttons(formatted)
+                if not display_text:
                     summary["skipped"] += 1
                     _archive_spool_file(entry, archive_dir)
                     summary["archived"] += 1
                     continue
                 alert_embed = build_brief_discord_embed(
-                    formatted,
+                    display_text,
                     tag=tag or "internal/alert",
                     event=event,
                     kind="alert",
@@ -1291,7 +1397,7 @@ def drain_outbox_spool(
                     tz_name=delivery_gate.config.timezone,
                     now=now,
                 )
-                if not delivery_gate._dispatch_discord(formatted, embeds=[alert_embed]):
+                if not delivery_gate._dispatch_discord(display_text, embeds=[alert_embed]):
                     summary["errors"].append(f"{entry.name}: alert dispatch failed")
                     continue
                 summary["delivered"] += 1
