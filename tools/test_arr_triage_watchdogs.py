@@ -725,3 +725,360 @@ def test_arr_non_upgrade_season_pack_deduplicates_download_id(temp_env, monkeypa
         assert "auto_purged_and_blocklisted" in log_content
 
 
+def test_is_legitimate_title_match():
+    """Verify title-variant matching handles dropped prefixes, NFKD folding, and rejects unrelated titles."""
+    assert aqw._is_legitimate_title_match(
+        "The.Colour.of.Magic.S01.1080p.BluRay.x264-GROUP",
+        "Terry Pratchett's The Colour of Magic",
+    )
+    assert aqw._is_legitimate_title_match(
+        "Terry.Pratchetts.The.Colour.of.Magic.S01.1080p.BluRay",
+        "The Colour of Magic",
+    )
+    assert aqw._is_legitimate_title_match(
+        "The.Colour.of.Magic.2008.1080p.BluRay.x264-GROUP",
+        "Terry Pratchett's The Colour of Magic",
+    )
+    assert aqw._is_legitimate_title_match("Élite.S01E01.1080p.NF.WEB-DL", "Elite")
+
+    # Unrelated / too-short / partial-word titles must return False
+    assert not aqw._is_legitimate_title_match(
+        "JPod.2008.S01E07.1080p.AMZN.WEB-DL",
+        "Six Feet Under",
+    )
+    assert not aqw._is_legitimate_title_match("The.Body.S01.1080p.NF.WEB-DL", "The Bodyguard")
+    assert not aqw._is_legitimate_title_match("You.S01E01.1080p.WEB-DL", "You're the Worst")
+    assert not aqw._is_legitimate_title_match("The.Colour.of.Magic.S01.1080p", "")
+
+
+def test_arr_id_mismatch_legitimate_title_variant_auto_manual_import(temp_env, monkeypatch):
+    """Tier 1: Legitimate prefix-dropped title match triggers ManualImport via downloadId-only preview without purging."""
+    _, audit_file = temp_env
+
+    monkeypatch.setattr(aqw, "_get_api_keys", lambda: ("sonarr_mock_key", "radarr_mock_key"))
+    monkeypatch.setattr(aqw, "fetch_health", lambda app, port, key: [])
+    monkeypatch.setattr(aqw, "_auto_remediate_media_management", lambda app, port, key: (False, ""))
+    monkeypatch.setattr(aqw, "_ssh_cmd", lambda cmd, timeout=15: (1, "", ""))
+
+    title = "The.Colour.of.Magic.S01.1080p.BluRay.x264-GROUP"
+    mismatch_msg = [
+        "Found matching series via grab history, but release was matched to series by ID. Automatic import is not possible. See the FAQ for details."
+    ]
+    queue_mock = [
+        {
+            "id": 9101,
+            "downloadId": "SABnzbd_nzo_magic_s01",
+            "seriesId": 412,
+            "episodeId": 8801,
+            "title": title,
+            "status": "completed",
+            "trackedDownloadStatus": "warning",
+            "trackedDownloadState": "importBlocked",
+            "statusMessages": [{"title": title, "messages": mismatch_msg}],
+            "series": {
+                "id": 412,
+                "title": "Terry Pratchett's The Colour of Magic",
+                "path": "/data/media/tv/Terry Pratchett's The Colour of Magic",
+            },
+        },
+        {
+            "id": 9102,
+            "downloadId": "SABnzbd_nzo_magic_s01",
+            "seriesId": 412,
+            "episodeId": 8802,
+            "title": title,
+            "status": "completed",
+            "trackedDownloadStatus": "warning",
+            "trackedDownloadState": "importBlocked",
+            "statusMessages": [{"title": title, "messages": mismatch_msg}],
+            "series": {
+                "id": 412,
+                "title": "Terry Pratchett's The Colour of Magic",
+                "path": "/data/media/tv/Terry Pratchett's The Colour of Magic",
+            },
+        },
+    ]
+    monkeypatch.setattr(aqw, "fetch_queue", lambda app, port, key: queue_mock if app == "Sonarr" else [])
+
+    remove_mock = MagicMock(return_value=True)
+    search_mock = MagicMock(return_value=True)
+    monkeypatch.setattr(aqw, "remove_queue_item", remove_mock)
+    monkeypatch.setattr(aqw, "trigger_replacement_search", search_mock)
+
+    preview_calls = []
+    command_calls = []
+    manualimport_preview = [
+        {
+            "path": "/data/usenet/complete/The.Colour.of.Magic.S01/part1.mkv",
+            "quality": {"quality": {"id": 7, "name": "Bluray-1080p"}},
+            "languages": [{"id": 1, "name": "English"}],
+            "releaseGroup": "GROUP",
+            "downloadId": "SABnzbd_nzo_magic_s01",
+            "series": {"id": 412, "title": "Terry Pratchett's The Colour of Magic"},
+            "episodes": [{"id": 8801}],
+            "rejections": [
+                {
+                    "reason": "Found matching series via grab history, but release was matched to series by ID. Automatic import is not possible.",
+                    "type": "permanent",
+                }
+            ],
+        },
+        {
+            "path": "/data/usenet/complete/The.Colour.of.Magic.S01/part2.mkv",
+            "quality": {"quality": {"id": 7, "name": "Bluray-1080p"}},
+            "languages": [{"id": 1, "name": "English"}],
+            "releaseGroup": "GROUP",
+            "downloadId": "SABnzbd_nzo_magic_s01",
+            "series": None,
+            "episodes": [{"id": 8802}],
+            "rejections": [{"reason": "Unknown Series", "type": "permanent"}],
+        },
+    ]
+
+    def mock_urlopen(req, timeout=15):
+        url = req.full_url if hasattr(req, "full_url") else req.get_full_url()
+        method = req.get_method() if hasattr(req, "get_method") else "GET"
+        if method == "GET" and "/api/v3/manualimport" in url:
+            preview_calls.append(url)
+            return MockResponse(json.dumps(manualimport_preview).encode())
+        if method == "POST" and "/api/v3/command" in url:
+            payload = json.loads(req.data.decode("utf-8"))
+            command_calls.append(payload)
+            return MockResponse(json.dumps({"id": 555, "name": "ManualImport"}).encode())
+        raise AssertionError(f"Unexpected HTTP call: {method} {url}")
+
+    monkeypatch.setattr(aqw.urllib.request, "urlopen", mock_urlopen)
+
+    has_activity, summary, items = aqw.run_watchdog(auto_fix=True, force_dispatch=True)
+
+    assert not remove_mock.called
+    assert not search_mock.called
+    assert len(preview_calls) == 1
+    assert "downloadId=SABnzbd_nzo_magic_s01" in preview_calls[0]
+    assert "filterExistingFiles=false" in preview_calls[0]
+    assert "seriesId=" not in preview_calls[0]
+    assert "movieId=" not in preview_calls[0]
+
+    assert len(command_calls) == 1
+    cmd = command_calls[0]
+    assert cmd["name"] == "ManualImport"
+    assert cmd["importMode"] == "auto"
+    assert len(cmd["files"]) == 2
+    assert cmd["files"][0]["seriesId"] == 412
+    assert cmd["files"][0]["episodeIds"] == [8801]
+    assert cmd["files"][1]["seriesId"] == 412
+    assert cmd["files"][1]["episodeIds"] == [8802]
+
+    assert not has_activity
+    assert summary == ""
+    assert any("Triggered ManualImport for 2 file(s)" in it.get("reason", "") for it in items)
+
+    assert audit_file.exists()
+    with open(audit_file) as f:
+        log_content = f.read()
+        assert "queue_id_mismatch_import" in log_content
+        assert "auto_manual_import" in log_content
+
+
+def test_arr_id_mismatch_radarr_legitimate_title_variant_auto_manual_import(temp_env, monkeypatch):
+    """Tier 1: Radarr legitimate title-variant grab triggers ManualImport via downloadId-only preview."""
+    _, audit_file = temp_env
+
+    monkeypatch.setattr(aqw, "_get_api_keys", lambda: ("sonarr_mock_key", "radarr_mock_key"))
+    monkeypatch.setattr(aqw, "fetch_health", lambda app, port, key: [])
+    monkeypatch.setattr(aqw, "_auto_remediate_media_management", lambda app, port, key: (False, ""))
+    monkeypatch.setattr(aqw, "_ssh_cmd", lambda cmd, timeout=15: (1, "", ""))
+
+    title = "The.Colour.of.Magic.2008.1080p.BluRay.x264-GROUP"
+    queue_mock = [
+        {
+            "id": 9201,
+            "downloadId": "SABnzbd_nzo_magic_movie",
+            "movieId": 77,
+            "title": title,
+            "status": "completed",
+            "trackedDownloadStatus": "warning",
+            "statusMessages": [
+                {
+                    "title": title,
+                    "messages": [
+                        "Found matching movie via grab history, but release was matched to movie by ID. Automatic import is not possible."
+                    ],
+                }
+            ],
+            "movie": {"id": 77, "title": "Terry Pratchett's The Colour of Magic", "path": "/data/media/movies/Magic"},
+        }
+    ]
+    monkeypatch.setattr(aqw, "fetch_queue", lambda app, port, key: queue_mock if app == "Radarr" else [])
+    remove_mock = MagicMock(return_value=True)
+    monkeypatch.setattr(aqw, "remove_queue_item", remove_mock)
+
+    preview_calls = []
+    command_calls = []
+
+    def mock_urlopen(req, timeout=15):
+        url = req.full_url if hasattr(req, "full_url") else req.get_full_url()
+        method = req.get_method() if hasattr(req, "get_method") else "GET"
+        if method == "GET" and "/api/v3/manualimport" in url:
+            preview_calls.append(url)
+            return MockResponse(
+                json.dumps(
+                    [
+                        {
+                            "path": "/data/usenet/complete/Magic/magic.mkv",
+                            "quality": {"quality": {"id": 7, "name": "Bluray-1080p"}},
+                            "languages": [{"id": 1, "name": "English"}],
+                            "releaseGroup": "GROUP",
+                            "downloadId": "SABnzbd_nzo_magic_movie",
+                            "movie": {"id": 77},
+                            "rejections": [],
+                        }
+                    ]
+                ).encode()
+            )
+        if method == "POST" and "/api/v3/command" in url:
+            command_calls.append(json.loads(req.data.decode("utf-8")))
+            return MockResponse(json.dumps({"id": 556}).encode())
+        raise AssertionError(f"Unexpected HTTP call: {method} {url}")
+
+    monkeypatch.setattr(aqw.urllib.request, "urlopen", mock_urlopen)
+
+    has_activity, summary, items = aqw.run_watchdog(auto_fix=True, force_dispatch=True)
+
+    assert not remove_mock.called
+    assert len(preview_calls) == 1
+    assert "movieId=" not in preview_calls[0]
+    assert len(command_calls) == 1
+    assert command_calls[0]["files"][0]["movieId"] == 77
+    assert not has_activity
+    assert summary == ""
+
+
+def test_arr_id_mismatch_unrelated_poison_grab_with_title_still_purges(temp_env, monkeypatch):
+    """Tier 1: Unrelated poison grab still purges/blocklists and triggers replacement search even when target title is present."""
+    _, audit_file = temp_env
+
+    monkeypatch.setattr(aqw, "_get_api_keys", lambda: ("sonarr_mock_key", "radarr_mock_key"))
+    monkeypatch.setattr(aqw, "fetch_health", lambda app, port, key: [])
+    monkeypatch.setattr(aqw, "_auto_remediate_media_management", lambda app, port, key: (False, ""))
+    monkeypatch.setattr(aqw, "_ssh_cmd", lambda cmd, timeout=15: (1, "", ""))
+
+    queue_mock = [
+        {
+            "id": 9301,
+            "downloadId": "mock-poison-jpod",
+            "seriesId": 345,
+            "episodeId": 32874,
+            "title": "JPod.2008.S01E07.1080p.AMZN.WEB-DL",
+            "status": "completed",
+            "trackedDownloadStatus": "warning",
+            "statusMessages": [
+                {
+                    "title": "JPod.2008.S01E07.1080p.AMZN.WEB-DL",
+                    "messages": [
+                        "Found matching series via grab history, but release was matched to series by ID. Automatic import is not possible."
+                    ],
+                }
+            ],
+            "series": {"id": 345, "title": "Six Feet Under", "path": "/data/media/tv/Six Feet Under (2001)"},
+        }
+    ]
+    monkeypatch.setattr(aqw, "fetch_queue", lambda app, port, key: queue_mock if app == "Sonarr" else [])
+
+    remove_mock = MagicMock(return_value=True)
+    search_mock = MagicMock(return_value=True)
+    manual_import_mock = MagicMock()
+    monkeypatch.setattr(aqw, "remove_queue_item", remove_mock)
+    monkeypatch.setattr(aqw, "trigger_replacement_search", search_mock)
+    monkeypatch.setattr(aqw, "_auto_manual_import_download", manual_import_mock)
+
+    has_activity, summary, items = aqw.run_watchdog(auto_fix=True, force_dispatch=True)
+
+    assert not manual_import_mock.called
+    assert remove_mock.call_count == 1
+    assert search_mock.call_count == 1
+    assert search_mock.call_args[1]["episode_ids"] == [32874]
+    assert not has_activity
+    assert summary == ""
+
+
+def test_arr_id_mismatch_legitimate_title_hard_rejection_escalates_without_purge(temp_env, monkeypatch):
+    """Tier 3: Legitimate title match with hard rejections escalates to findings without purging or forcing ManualImport."""
+    _, audit_file = temp_env
+
+    monkeypatch.setattr(aqw, "_get_api_keys", lambda: ("sonarr_mock_key", "radarr_mock_key"))
+    monkeypatch.setattr(aqw, "fetch_health", lambda app, port, key: [])
+    monkeypatch.setattr(aqw, "_auto_remediate_media_management", lambda app, port, key: (False, ""))
+    monkeypatch.setattr(aqw, "_ssh_cmd", lambda cmd, timeout=15: (1, "", ""))
+
+    title = "The.Colour.of.Magic.S01.1080p.BluRay.x264-GROUP"
+    queue_mock = [
+        {
+            "id": 9401,
+            "downloadId": "SABnzbd_nzo_magic_rejected",
+            "seriesId": 412,
+            "episodeId": 8801,
+            "title": title,
+            "status": "completed",
+            "trackedDownloadStatus": "warning",
+            "statusMessages": [
+                {
+                    "title": title,
+                    "messages": [
+                        "Found matching series via grab history, but release was matched to series by ID. Automatic import is not possible."
+                    ],
+                }
+            ],
+            "series": {
+                "id": 412,
+                "title": "Terry Pratchett's The Colour of Magic",
+                "path": "/data/media/tv/Terry Pratchett's The Colour of Magic",
+            },
+        }
+    ]
+    monkeypatch.setattr(aqw, "fetch_queue", lambda app, port, key: queue_mock if app == "Sonarr" else [])
+
+    remove_mock = MagicMock(return_value=True)
+    search_mock = MagicMock(return_value=True)
+    monkeypatch.setattr(aqw, "remove_queue_item", remove_mock)
+    monkeypatch.setattr(aqw, "trigger_replacement_search", search_mock)
+
+    command_calls = []
+
+    def mock_urlopen(req, timeout=15):
+        url = req.full_url if hasattr(req, "full_url") else req.get_full_url()
+        method = req.get_method() if hasattr(req, "get_method") else "GET"
+        if method == "GET" and "/api/v3/manualimport" in url:
+            return MockResponse(
+                json.dumps(
+                    [
+                        {
+                            "path": "/data/usenet/complete/The.Colour.of.Magic.S01/part1.mkv",
+                            "quality": {"quality": {"id": 7, "name": "Bluray-1080p"}},
+                            "series": {"id": 412},
+                            "episodes": [{"id": 8801}],
+                            "rejections": [
+                                {"reason": "Episode wasn't requested", "type": "permanent"}
+                            ],
+                        }
+                    ]
+                ).encode()
+            )
+        if method == "POST" and "/api/v3/command" in url:
+            command_calls.append(url)
+            return MockResponse(b"{}")
+        raise AssertionError(f"Unexpected HTTP call: {method} {url}")
+
+    monkeypatch.setattr(aqw.urllib.request, "urlopen", mock_urlopen)
+
+    has_activity, summary, items = aqw.run_watchdog(auto_fix=True, force_dispatch=True)
+
+    assert not remove_mock.called
+    assert not search_mock.called
+    assert not command_calls
+    assert has_activity
+    assert "Arr Queue Warnings Detected" in summary
+    assert title in summary
+
+
+

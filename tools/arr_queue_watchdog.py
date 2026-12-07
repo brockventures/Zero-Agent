@@ -24,6 +24,7 @@ import shlex
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -284,6 +285,166 @@ ID_MISMATCH_PATTERNS = [
 ]
 ID_MISMATCH_RE = re.compile("|".join(ID_MISMATCH_PATTERNS), re.IGNORECASE | re.DOTALL)
 
+BENIGN_MANUAL_IMPORT_REJECTION_RE = re.compile(
+    r"matched to (?:series|movie) by id|unknown (?:series|movie)",
+    re.IGNORECASE,
+)
+
+_TITLE_STOPWORDS = frozenset(
+    {"the", "a", "an", "of", "and", "or", "in", "on", "at", "to", "for", "by", "with"}
+)
+_RELEASE_SPLIT_RE = re.compile(
+    r"[.\s_-]+(?:"
+    r"S\d{1,2}(?:E\d{1,2})?"
+    r"|2160p|1080p|720p|480p|576p|4k|uhd"
+    r"|web[-.\s_]?dl|webdl|webrip|bluray|blu[-.\s_]?ray|bdrip|brrip|hdtv|sdtv|dvdrip|remux"
+    r"|x264|x265|h\.?264|h\.?265|hevc|av1"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_title_tokens(title: str, strip_release_tokens: bool = False) -> list[str]:
+    """Fold Unicode to ASCII and return normalized lowercase alphanumeric tokens."""
+    text = unicodedata.normalize("NFKD", title or "").encode("ascii", "ignore").decode("ascii")
+    if strip_release_tokens:
+        text = _RELEASE_SPLIT_RE.split(text, maxsplit=1)[0]
+    text = text.replace("&", " and ")
+    text = re.sub(r"['\u2018\u2019`]", "", text)
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", text.lower()) if tok]
+    if strip_release_tokens and len(tokens) > 1 and re.fullmatch(r"(?:19|20)\d{2}", tokens[-1]):
+        tokens.pop()
+    return tokens
+
+
+def _is_legitimate_title_match(release_title: str, target_title: str) -> bool:
+    """Return True when a release's base title matches target_title (e.g. dropped prefix variants)."""
+    base_tokens = _normalize_title_tokens(release_title, strip_release_tokens=True)
+    target_tokens = _normalize_title_tokens(target_title, strip_release_tokens=False)
+    if not base_tokens or not target_tokens:
+        return False
+
+    base_compact = "".join(base_tokens)
+    target_compact = "".join(target_tokens)
+    if base_compact == target_compact:
+        return True
+
+    def _meets_min_specificity(tokens: list[str], compact: str) -> bool:
+        meaningful = [t for t in tokens if t not in _TITLE_STOPWORDS]
+        return len(meaningful) >= 2 or len(compact) >= 6
+
+    if not (_meets_min_specificity(base_tokens, base_compact) and _meets_min_specificity(target_tokens, target_compact)):
+        return False
+
+    base_phrase = " ".join(base_tokens)
+    target_phrase = " ".join(target_tokens)
+    if f" {base_phrase} " in f" {target_phrase} " or f" {target_phrase} " in f" {base_phrase} ":
+        return True
+
+    base_set = set(base_tokens)
+    target_set = set(target_tokens)
+    return base_set.issubset(target_set) or target_set.issubset(base_set)
+
+
+def _is_benign_manual_import_rejection(rejection) -> tuple[bool, str]:
+    """Return (is_benign, reason_text) for a manualimport entry rejection."""
+    if isinstance(rejection, dict):
+        reason = str(rejection.get("reason") or rejection.get("message") or "").strip()
+    else:
+        reason = str(rejection or "").strip()
+    if not reason:
+        return False, "unspecified rejection"
+    return bool(BENIGN_MANUAL_IMPORT_REJECTION_RE.search(reason)), reason
+
+
+def _auto_manual_import_download(app_name: str, port: int, api_key: str, item: dict) -> tuple[bool, str]:
+    """Preview and trigger ManualImport for a verified title-variant grab using downloadId only."""
+    download_id = item.get("downloadId")
+    if not download_id:
+        return False, "missing downloadId"
+
+    preview_url = (
+        f"http://{HOST_1_IP}:{port}/api/v3/manualimport"
+        f"?downloadId={urllib.parse.quote(str(download_id))}&filterExistingFiles=false"
+    )
+    req_get = urllib.request.Request(preview_url, headers={"X-Api-Key": api_key})
+    try:
+        with urllib.request.urlopen(req_get, timeout=20) as resp:
+            entries = json.loads(resp.read().decode())
+    except Exception as e:
+        return False, f"manualimport preview failed: {e}"
+
+    if not isinstance(entries, list) or not entries:
+        return False, "manualimport preview returned no files"
+
+    files_payload: list[dict] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return False, "invalid manualimport entry"
+
+        for rej in entry.get("rejections") or []:
+            is_benign, reason = _is_benign_manual_import_rejection(rej)
+            if not is_benign:
+                return False, f"hard rejection: {reason}"
+
+        path = entry.get("path")
+        quality = entry.get("quality")
+        if not path or not quality:
+            return False, "missing path or quality in manualimport entry"
+
+        file_entry = {
+            "path": path,
+            "quality": quality,
+            "languages": entry.get("languages") or [],
+            "releaseGroup": entry.get("releaseGroup") or "",
+            "downloadId": entry.get("downloadId") or download_id,
+        }
+
+        if app_name == "Sonarr":
+            series_obj = entry.get("series")
+            series_id = series_obj.get("id") if isinstance(series_obj, dict) else None
+            if series_id is None:
+                series_id = item.get("seriesId")
+            episodes = entry.get("episodes") or []
+            episode_ids = [
+                ep.get("id") for ep in episodes if isinstance(ep, dict) and ep.get("id") is not None
+            ]
+            if series_id is None or not episode_ids:
+                return False, "missing seriesId or episodeIds in manualimport entry"
+            file_entry["seriesId"] = series_id
+            file_entry["episodeIds"] = episode_ids
+        else:
+            movie_obj = entry.get("movie")
+            movie_id = movie_obj.get("id") if isinstance(movie_obj, dict) else None
+            if movie_id is None:
+                movie_id = item.get("movieId")
+            if movie_id is None:
+                return False, "missing movieId in manualimport entry"
+            file_entry["movieId"] = movie_id
+
+        files_payload.append(file_entry)
+
+    cmd_url = f"http://{HOST_1_IP}:{port}/api/v3/command"
+    cmd_payload = {
+        "name": "ManualImport",
+        "files": files_payload,
+        "importMode": "auto",
+    }
+    req_post = urllib.request.Request(
+        cmd_url,
+        data=json.dumps(cmd_payload).encode("utf-8"),
+        headers={"X-Api-Key": api_key, "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req_post, timeout=25) as resp:
+            status_code = getattr(resp, "status", 200)
+            if status_code in (200, 201):
+                return True, f"Triggered ManualImport for {len(files_payload)} file(s)"
+            return False, f"unexpected ManualImport HTTP status {status_code}"
+    except Exception as e:
+        return False, f"ManualImport command failed: {e}"
+
 
 def _extract_release_show_prefix(title: str) -> str:
     """Extract normalized show prefix prior to Sxx / SxxExx token for sibling poison detection."""
@@ -468,7 +629,7 @@ def run_watchdog(auto_fix: bool = True, force_dispatch: bool = False) -> tuple[b
             if not is_warning:
                 continue
 
-            entity = item.get(entity_type, {})
+            entity = item.get(entity_type) or {}
             target_path = entity.get("path") or ""
             nas_path = target_path
             if target_path.startswith("/data/"):
@@ -538,80 +699,106 @@ def run_watchdog(auto_fix: bool = True, force_dispatch: bool = False) -> tuple[b
             # Tier 1 Auto-Remediation: Indexer ID-mismatch / wrong-series poison grabs blocked at import
             is_id_mismatch = bool(msg_texts and any(ID_MISMATCH_RE.search(m) for m in msg_texts))
             if not remediation_done and is_id_mismatch and auto_fix:
-                queue_item_id = item.get("id")
-                if queue_item_id and remove_queue_item(port, key, queue_item_id, remove_from_client=True, blocklist=True):
-                    remediation_done = True
-                    purged_queue_ids.add(queue_item_id)
-                    raw_download_id = item.get("downloadId")
-                    if raw_download_id:
-                        purged_download_ids.add(raw_download_id)
-                    same_dl_eps, same_dl_movies = _collect_same_download_siblings(
-                        queue, raw_download_id or "", purged_queue_ids
-                    )
-                    affected_ep_ids = list(same_dl_eps)
-                    if item.get("episodeId") and item["episodeId"] not in affected_ep_ids:
-                        affected_ep_ids.append(item["episodeId"])
-                    affected_movie_ids = list(same_dl_movies)
-                    if item.get("movieId") and item["movieId"] not in affected_movie_ids:
-                        affected_movie_ids.append(item["movieId"])
-                    sibling_count = 0
+                target_title = entity.get("title") or ""
+                if _is_legitimate_title_match(item_title, target_title):
+                    ok, import_reason = _auto_manual_import_download(app_name, port, key, item)
+                    if ok:
+                        remediation_done = True
+                        queue_item_id = item.get("id")
+                        if queue_item_id is not None:
+                            purged_queue_ids.add(queue_item_id)
+                        raw_download_id = item.get("downloadId")
+                        if raw_download_id:
+                            purged_download_ids.add(raw_download_id)
+                            _collect_same_download_siblings(queue, raw_download_id, purged_queue_ids)
+                        remediated.append({
+                            "app": app_name,
+                            "title": item_title,
+                            "path": "Download Queue",
+                            "reason": f"Legitimate title-variant ID match for '{target_title}'. {import_reason}."
+                        })
+                        _log_triage_action(
+                            app=app_name,
+                            category="queue_id_mismatch_import",
+                            action="auto_manual_import",
+                            details=f"Item: {item_title} | Target: {target_title} | {import_reason}",
+                            auto_remediated=True,
+                        )
+                else:
+                    queue_item_id = item.get("id")
+                    if queue_item_id and remove_queue_item(port, key, queue_item_id, remove_from_client=True, blocklist=True):
+                        remediation_done = True
+                        purged_queue_ids.add(queue_item_id)
+                        raw_download_id = item.get("downloadId")
+                        if raw_download_id:
+                            purged_download_ids.add(raw_download_id)
+                        same_dl_eps, same_dl_movies = _collect_same_download_siblings(
+                            queue, raw_download_id or "", purged_queue_ids
+                        )
+                        affected_ep_ids = list(same_dl_eps)
+                        if item.get("episodeId") and item["episodeId"] not in affected_ep_ids:
+                            affected_ep_ids.append(item["episodeId"])
+                        affected_movie_ids = list(same_dl_movies)
+                        if item.get("movieId") and item["movieId"] not in affected_movie_ids:
+                            affected_movie_ids.append(item["movieId"])
+                        sibling_count = 0
 
-                    # Also purge any queued sibling episodes for the same series sharing the mismatched show prefix
-                    bad_prefix = _extract_release_show_prefix(item_title)
-                    target_series_id = item.get("seriesId")
-                    if bad_prefix and target_series_id:
-                        for sib in queue:
-                            sib_id = sib.get("id")
-                            if not sib_id or sib_id in purged_queue_ids:
-                                continue
-                            if sib.get("seriesId") == target_series_id and _extract_release_show_prefix(sib.get("title", "")) == bad_prefix:
-                                if remove_queue_item(port, key, sib_id, remove_from_client=True, blocklist=True):
-                                    purged_queue_ids.add(sib_id)
-                                    sib_dl_id = sib.get("downloadId")
-                                    if sib_dl_id:
-                                        purged_download_ids.add(sib_dl_id)
-                                        sib_eps, sib_movies = _collect_same_download_siblings(
-                                            queue, sib_dl_id, purged_queue_ids
-                                        )
-                                        for ep in sib_eps:
-                                            if ep not in affected_ep_ids:
-                                                affected_ep_ids.append(ep)
-                                        for mv in sib_movies:
-                                            if mv not in affected_movie_ids:
-                                                affected_movie_ids.append(mv)
-                                    sibling_count += 1
-                                    if sib.get("episodeId") and sib["episodeId"] not in affected_ep_ids:
-                                        affected_ep_ids.append(sib["episodeId"])
+                        # Also purge any queued sibling episodes for the same series sharing the mismatched show prefix
+                        bad_prefix = _extract_release_show_prefix(item_title)
+                        target_series_id = item.get("seriesId")
+                        if bad_prefix and target_series_id:
+                            for sib in queue:
+                                sib_id = sib.get("id")
+                                if not sib_id or sib_id in purged_queue_ids:
+                                    continue
+                                if sib.get("seriesId") == target_series_id and _extract_release_show_prefix(sib.get("title", "")) == bad_prefix:
+                                    if remove_queue_item(port, key, sib_id, remove_from_client=True, blocklist=True):
+                                        purged_queue_ids.add(sib_id)
+                                        sib_dl_id = sib.get("downloadId")
+                                        if sib_dl_id:
+                                            purged_download_ids.add(sib_dl_id)
+                                            sib_eps, sib_movies = _collect_same_download_siblings(
+                                                queue, sib_dl_id, purged_queue_ids
+                                            )
+                                            for ep in sib_eps:
+                                                if ep not in affected_ep_ids:
+                                                    affected_ep_ids.append(ep)
+                                            for mv in sib_movies:
+                                                if mv not in affected_movie_ids:
+                                                    affected_movie_ids.append(mv)
+                                        sibling_count += 1
+                                        if sib.get("episodeId") and sib["episodeId"] not in affected_ep_ids:
+                                            affected_ep_ids.append(sib["episodeId"])
 
-                    re_searched = trigger_replacement_search(
-                        app_name,
-                        port,
-                        key,
-                        episode_ids=affected_ep_ids,
-                        movie_ids=affected_movie_ids,
-                    )
-                    sib_note = f" (+{sibling_count} poisoned sibling grab(s))" if sibling_count else ""
-                    search_note = " and triggered replacement search" if re_searched else ""
-                    remediated_entry = {
-                        "app": app_name,
-                        "title": item_title,
-                        "path": "Download Queue",
-                        "reason": (
-                            f"Indexer ID-mismatch poison grab blocked by {app_name}{sib_note}. "
-                            f"Auto-purged from download client, blocklisted{search_note}."
-                        ),
-                    }
-                    remediated.append(remediated_entry)
-                    _log_triage_action(
-                        app=app_name,
-                        category="queue_id_mismatch",
-                        action="auto_purged_blocklisted_and_researched",
-                        details=(
-                            f"Item: {item_title} (ID: {queue_item_id}){sib_note} | "
-                            f"Re-searched episodes={affected_ep_ids} movies={affected_movie_ids} (ok={re_searched})"
-                        ),
-                        auto_remediated=True,
-                    )
+                        re_searched = trigger_replacement_search(
+                            app_name,
+                            port,
+                            key,
+                            episode_ids=affected_ep_ids,
+                            movie_ids=affected_movie_ids,
+                        )
+                        sib_note = f" (+{sibling_count} poisoned sibling grab(s))" if sibling_count else ""
+                        search_note = " and triggered replacement search" if re_searched else ""
+                        remediated_entry = {
+                            "app": app_name,
+                            "title": item_title,
+                            "path": "Download Queue",
+                            "reason": (
+                                f"Indexer ID-mismatch poison grab blocked by {app_name}{sib_note}. "
+                                f"Auto-purged from download client, blocklisted{search_note}."
+                            ),
+                        }
+                        remediated.append(remediated_entry)
+                        _log_triage_action(
+                            app=app_name,
+                            category="queue_id_mismatch",
+                            action="auto_purged_blocklisted_and_researched",
+                            details=(
+                                f"Item: {item_title} (ID: {queue_item_id}){sib_note} | "
+                                f"Re-searched episodes={affected_ep_ids} movies={affected_movie_ids} (ok={re_searched})"
+                            ),
+                            auto_remediated=True,
+                        )
 
             if not remediation_done:
                 findings.append({
