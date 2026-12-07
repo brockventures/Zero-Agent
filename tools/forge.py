@@ -5817,7 +5817,7 @@ def render_build_widget_v2_payload(
         if not build:
             return _wrap_v2_container(
                 [
-                    _v2_header_component(f"## ⚠️ Build {build_id} not found", avatar_url),
+                    _v2_header_component(f"### ⚠️ Build {build_id} not found", avatar_url),
                     _v2_separator(),
                     _v2_text("-# No build record found in FORGE database."),
                 ],
@@ -5858,6 +5858,7 @@ def render_build_widget_v2_payload(
             or os.getenv("DISCORD_CHANNEL_ID", "").strip() == str(BASEBALL_CHANNEL_ID)
         )
         repo_name = "Ivy-Agent" if is_ivy_origin else "Zero-Agent"
+    repo_name = repo_name.replace("`", "")
 
     # Cap visible chunks to 8, summarizing earlier merged chunks when >8
     hidden_merged_count = 0
@@ -5879,6 +5880,7 @@ def render_build_widget_v2_payload(
             visible_chunks = [c for i, c in enumerate(chunks) if i in keep_set]
 
     start_epoch = int(float(build["created_at"]) if build["created_at"] is not None else ts)
+    build_dur_s = 0.0
     if b_status in TERMINAL_BUILD_STATUSES:
         chunk_starts = [float(c["started_at"]) for c in chunks if c["started_at"] is not None]
         chunk_ends = [float(c["completed_at"]) for c in chunks if c["completed_at"] is not None]
@@ -5893,16 +5895,15 @@ def render_build_widget_v2_payload(
             if chunk_ends
             else (int(float(build["updated_at"])) if build["updated_at"] is not None else int(ts))
         )
-        footer_text = f"-# Finished <t:{finish_epoch}:t> · Duration {_format_duration(build_dur_s)} · Auto-clears in 1h"
+        footer_text = f"-# {origin_ref} · {repo_name} · Done <t:{finish_epoch}:t> · Clears in 1h"
     else:
-        footer_text = f"-# Started <t:{start_epoch}:t>"
+        footer_text = f"-# {origin_ref} · {repo_name} · Started <t:{start_epoch}:t>"
 
     def _assemble_payload(title_max: int, chunk_max: int, live_max: int, err_max: int) -> dict:
         safe_title = _v2_truncate_text(build["title"] or f"Build {build_id}", title_max)
-        if total > 1:
-            header_text = f"## {safe_title}\n-# {state_label} · {merged_count} of {total} chunks · `{repo_name}` · {origin_ref}"
-        else:
-            header_text = f"## {safe_title}\n-# {state_label} · `{repo_name}` · {origin_ref}"
+        count_part = f" · {merged_count}/{total}" if total > 1 else ""
+        dur_part = f" · {_format_duration(build_dur_s)}" if b_status in TERMINAL_BUILD_STATUSES else ""
+        header_text = f"### {safe_title}\n-# {state_label}{count_part}{dur_part}"
         children: list[dict] = [
             _v2_header_component(header_text, avatar_url),
             _v2_separator(),
@@ -5915,8 +5916,7 @@ def render_build_widget_v2_payload(
                 chunk_word = "chunk" if hidden_merged_count == 1 else "chunks"
                 children.append(_v2_text(f"-# ✅ +{hidden_merged_count} earlier {chunk_word} merged"))
 
-            include_dividers = 1 < len(visible_chunks) <= FORGE_V2_MAX_VISIBLE_CHUNKS
-            for idx, c in enumerate(visible_chunks):
+            for c in visible_chunks:
                 c_status = str(c["status"] or "").strip().lower()
                 idx_num = int(c["chunk_index"]) + 1
                 c_title = _v2_truncate_text(c["title"] or f"Chunk {idx_num}", chunk_max)
@@ -5928,32 +5928,32 @@ def render_build_widget_v2_payload(
 
                 if c_status in ("merged", "completed"):
                     pr_suffix = f" · PR #{c['pr_number']}" if c["pr_number"] else ""
-                    compact_diff = _compact_diff_stat(c["diff_stat"])
-                    diff_suffix = f" · `{compact_diff}`" if compact_diff else ""
-                    step_line = f"✅ {idx_num}. {c_title} · *{c_dur_str}*{pr_suffix}{diff_suffix}"
+                    compact_diff = _compact_diff_stat(c["diff_stat"]).replace("`", "")
+                    diff_suffix = f" · {compact_diff}" if compact_diff else ""
+                    step_line = f"✅ {idx_num}. {c_title}\n-# {c_dur_str}{pr_suffix}{diff_suffix}"
                 elif c_status in ("running", "verifying"):
                     started_epoch = int(float(c["started_at"]) if c["started_at"] is not None else ts)
                     verb = "verifying" if c_status == "verifying" else "started"
-                    step_line = f"🔄 **{idx_num}. {c_title}**\n-# {verb} <t:{started_epoch}:R>"
                     live_st = (c["live_status"] if "live_status" in c.keys() and c["live_status"] else "").strip()
                     if c_status == "verifying" and not live_st.startswith("Running Maker-Checker"):
-                        v_cmd_short = _v2_truncate_text(c["verification_cmd"] or "auto-baseline", 50)
-                        step_line += f"\n-# 🧪 Running Maker-Checker gate (`{v_cmd_short}`)"
+                        v_cmd_short = _v2_truncate_text((c["verification_cmd"] or "auto-baseline").replace("`", ""), 50)
+                        step_detail = f"-# 🧪 Running Maker-Checker gate ({v_cmd_short}) · <t:{started_epoch}:R>"
                     elif live_st:
-                        step_line += f"\n-# ⚡ {_v2_truncate_text(live_st, live_max)}"
+                        step_detail = f"-# ⚡ {_v2_truncate_text(live_st, live_max)} · <t:{started_epoch}:R>"
+                    else:
+                        step_detail = f"-# {verb} <t:{started_epoch}:R>"
+                    step_line = f"🔄 **{idx_num}. {c_title}**\n{step_detail}"
                 elif c_status == "failed":
                     step_line = f"❌ **{idx_num}. {c_title}** · *{c_dur_str}*"
                     if c["last_error"]:
                         err_line = _extract_concise_error_line(c["last_error"])
                         if err_line:
-                            err_snip = _v2_truncate_text(err_line, err_max)
-                            step_line += f"\n-# ⚠️ `{err_snip}`"
+                            err_snip = _v2_truncate_text(err_line.replace("`", ""), err_max)
+                            step_line += f"\n-# ⚠️ {err_snip}"
                 else:
-                    step_line = f"○ {idx_num}. {c_title}"
+                    step_line = f"-# ○ {idx_num}. {c_title}"
 
                 children.append(_v2_text(step_line))
-                if include_dividers and idx < len(visible_chunks) - 1:
-                    children.append(_v2_separator())
 
             if tail_overflow > 0:
                 chunk_word = "chunk" if tail_overflow == 1 else "chunks"
@@ -6914,11 +6914,11 @@ def _extract_v2_text_displays(components: Any) -> list[str]:
 
 
 _CHECKLIST_HEADER_STATUS_RE = re.compile(
-    r"^-#\s+(?:✅\s+)?(?:Background Job\s+·\s+)?(Completed|Partially Completed|Failed|Timed Out|Continued in Thread|In Progress|Starting|Running|Cancelled|Interrupted)\b",
+    r"^-#\s+(?:✅\s+)?(?:Background Job\s+·\s+)?(Completed|Partially Completed|Failed|Timed Out|Continued in Thread|In Progress|Starting|Running|Queued|Awaiting Approval|Cancelled|Interrupted)\b",
     re.MULTILINE,
 )
 _CHECKLIST_FOOTER_RE = re.compile(
-    r"^-#\s+(?:Finished\s+<t:\d+:t>\s+·\s+Duration\b|Started\s+<t:\d+:[Rt]>(?:\s+·\s+Elapsed\b)?)",
+    r"^-#\s+(?:Finished\s+<t:\d+:t>\s+·\s+Duration\b|Started\s+<t:\d+:[Rt]>(?:\s+·\s+Elapsed\b)?|(?:<#\d+>|#\S+)\s+·\s+[^\n]+?\s+·\s+(?:Done\s+<t:\d+:t>|Started\s+<t:\d+:[Rt]>))",
     re.MULTILINE,
 )
 _CHECKLIST_HEADERLESS_FOOTER_RE = re.compile(
@@ -6969,7 +6969,7 @@ def is_stale_forge_checklist_card(msg: dict, cutoff: float, now: float) -> bool:
     if not text_blocks:
         return False
     joined = "\n".join(text_blocks)
-    if re.search(r"^##\s+\S", joined, re.MULTILINE):
+    if re.search(r"^#{2,3}\s+\S", joined, re.MULTILINE):
         status_match = _CHECKLIST_HEADER_STATUS_RE.search(joined)
         if not status_match or not _CHECKLIST_FOOTER_RE.search(joined):
             return False

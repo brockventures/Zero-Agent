@@ -9812,6 +9812,103 @@ def test_is_stale_forge_checklist_card_headerless_variants():
     )
 
 
+def test_is_stale_forge_checklist_card_compact_v2_build_cards(tmp_path):
+    """Verify is_stale_forge_checklist_card recognizes compact ### V2 build cards across terminal & active states."""
+    from datetime import datetime, timezone
+
+    db_p = tmp_path / "forge_stale_compact_v2.db"
+    forge_mod.init_forge_db(db_p)
+    now = 1700020000.0
+    cutoff = now - 3600.0
+    expired_iso = datetime.fromtimestamp(now - 3700.0, tz=timezone.utc).isoformat()
+    fresh_iso = datetime.fromtimestamp(now - 600.0, tz=timezone.utc).isoformat()
+    orphan_iso = datetime.fromtimestamp(now - 7300.0, tz=timezone.utc).isoformat()
+
+    def _as_msg(payload: dict, ts_iso: str) -> dict:
+        return {
+            "id": "6200000001",
+            "timestamp": ts_iso,
+            "author": {"bot": True},
+            "pinned": False,
+            "embeds": [],
+            "components": payload["components"],
+        }
+
+    # Terminal compact ### build cards (Completed, Failed) sweep after 1h cutoff, kept when fresh
+    for idx, (b_status, c_status) in enumerate((("completed", "merged"), ("failed", "failed"))):
+        bid = f"fg-compact-term-{idx}"
+        with forge_mod.get_db_connection(db_p) as conn:
+            conn.execute(
+                """
+                INSERT INTO forge_builds (id, title, objective, repo, tier, origin_channel_id, status, created_at, updated_at)
+                VALUES (?, ?, 'obj', '/workspace', 2, 12345, ?, ?, ?)
+                """,
+                (bid, f"Compact {b_status}", b_status, now - 100.0, now - 10.0),
+            )
+            conn.execute(
+                """
+                INSERT INTO forge_chunks (build_id, chunk_index, title, status, target_files_json, instructions, started_at, completed_at)
+                VALUES (?, 0, 'Chunk 1', ?, '["tools/forge.py"]', 'Do work', ?, ?)
+                """,
+                (bid, c_status, now - 90.0, now - 10.0),
+            )
+        payload = forge_mod.render_build_widget_v2_payload(
+            bid,
+            db_path=db_p,
+            avatar_url="https://cdn.discordapp.com/avatars/1/a.png",
+            now=now,
+        )
+        assert forge_mod.is_stale_forge_checklist_card(_as_msg(payload, expired_iso), cutoff, now) is True
+        assert forge_mod.is_stale_forge_checklist_card(_as_msg(payload, fresh_iso), cutoff, now) is False
+
+    # Active / orphaned compact ### build cards (Running, Queued, Awaiting Approval) sweep only after 2h
+    for idx, (b_status, c_status) in enumerate(
+        (("running", "running"), ("queued", "pending"), ("awaiting_approval", "pending"))
+    ):
+        bid = f"fg-compact-act-{idx}"
+        with forge_mod.get_db_connection(db_p) as conn:
+            conn.execute(
+                """
+                INSERT INTO forge_builds (id, title, objective, repo, tier, origin_channel_id, status, created_at, updated_at)
+                VALUES (?, ?, 'obj', '/workspace', 2, 12345, ?, ?, ?)
+                """,
+                (bid, f"Compact {b_status}", b_status, now - 100.0, now - 10.0),
+            )
+            conn.execute(
+                """
+                INSERT INTO forge_chunks (build_id, chunk_index, title, status, target_files_json, instructions, started_at)
+                VALUES (?, 0, 'Chunk 1', ?, '["tools/forge.py"]', 'Do work', ?)
+                """,
+                (bid, c_status, now - 50.0 if c_status == "running" else None),
+            )
+        payload = forge_mod.render_build_widget_v2_payload(bid, db_path=db_p, now=now)
+        assert forge_mod.is_stale_forge_checklist_card(_as_msg(payload, expired_iso), cutoff, now) is False
+        assert forge_mod.is_stale_forge_checklist_card(_as_msg(payload, orphan_iso), cutoff, now) is True
+
+    # Mid-line compact footer text without leading '-# ' anchor must NOT match
+    assert (
+        forge_mod.is_stale_forge_checklist_card(
+            _as_msg(
+                {
+                    "components": [
+                        {
+                            "type": 17,
+                            "components": [
+                                {"type": 10, "content": "### Summary Note\n-# Completed"},
+                                {"type": 10, "content": "Note: <#12345> · Zero-Agent · Done <t:1700000000:t>"},
+                            ],
+                        }
+                    ]
+                },
+                expired_iso,
+            ),
+            cutoff,
+            now,
+        )
+        is False
+    )
+
+
 def test_extract_concise_error_line_skips_hints_and_renders_in_widgets(tmp_path):
     """Verify _extract_concise_error_line skips hint/separator lines, prioritizes real errors, and drives widget error snippets."""
     assert forge_mod._extract_concise_error_line("") == ""
@@ -9917,7 +10014,7 @@ def test_widget_v2_active_footers_use_static_clock_timestamps(tmp_path):
 
     build_payload = forge_mod.render_build_widget_v2_payload(build_id, db_path=db_p, now=now)
     build_footer = build_payload["components"][0]["components"][-1]["content"]
-    assert build_footer == f"-# Started <t:{start_epoch}:t>"
+    assert build_footer == f"-# <#12345> · Zero-Agent · Started <t:{start_epoch}:t>"
 
     job_payload = forge_mod.render_job_widget_v2_payload(job_id, db_path=db_p, now=now)
     job_footer = job_payload["components"][0]["components"][-1]["content"]
@@ -9973,7 +10070,7 @@ def test_widget_v2_active_footers_use_static_clock_timestamps(tmp_path):
         )
 
     done_build_footer = forge_mod.render_build_widget_v2_payload(build_id, db_path=db_p, now=now)["components"][0]["components"][-1]["content"]
-    assert done_build_footer.startswith(f"-# Finished <t:{int(now)}:t>")
+    assert done_build_footer.startswith(f"-# <#12345> · Zero-Agent · Done <t:{int(now)}:t>")
     done_job_footer = forge_mod.render_job_widget_v2_payload(job_id, db_path=db_p, now=now)["components"][0]["components"][-1]["content"]
     assert done_job_footer.startswith(f"-# Finished <t:{int(now)}:t>")
 

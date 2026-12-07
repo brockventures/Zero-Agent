@@ -384,18 +384,23 @@ def test_render_build_widget_v2_payload_states_avatar_dividers_and_done_means_do
     assert header["type"] == 9
     assert header["accessory"] == {"type": 11, "media": {"url": avatar}}
     header_text = header["components"][0]["content"]
-    assert f"## Build {build_id}" in header_text
-    assert "Running · 1 of 3 chunks · `Zero-Agent`" in header_text
+    assert f"### Build {build_id}" in header_text
+    assert header_text == f"### Build {build_id}\n-# Running · 1/3"
+    assert "`" not in header_text
 
-    # Inter-step separators present between 3 visible chunks + top + bottom = 4 separators total
+    # Only 2 separators total (1 after header, 1 before footer; no inter-chunk dividers)
     separators = [c for c in children if c["type"] == 14]
-    assert len(separators) == 4
+    assert len(separators) == 2
 
     texts = [c["content"] for c in children if c["type"] == 10]
-    assert any("✅ 1. First Chunk · *30s* · PR #42 · `+10/-2`" in t for t in texts)
-    assert any("🔄 **2. Second Chunk**" in t and f"<t:{int(now - 30.0)}:R>" in t and "Editing forge.py" in t for t in texts)
-    assert any("○ 3. Third Chunk" in t for t in texts)
-    assert texts[-1] == f"-# Started <t:{int(now - 90.0)}:t>"
+    assert any(t == "✅ 1. First Chunk\n-# 30s · PR #42 · +10/-2" for t in texts)
+    assert any(
+        t == f"🔄 **2. Second Chunk**\n-# ⚡ Editing forge.py · <t:{int(now - 30.0)}:R>"
+        for t in texts
+    )
+    assert any(t == "-# ○ 3. Third Chunk" for t in texts)
+    assert texts[-1] == f"-# <#{forge_mod.ZERO_OPS_CHANNEL_ID}> · Zero-Agent · Started <t:{int(now - 90.0)}:t>"
+    assert "`" not in texts[-1]
 
     # Done-means-done guard: build marked completed while chunk 3 is still pending -> Partially Completed (0xE0AF68)
     with forge_mod.get_db_connection(db_path) as conn:
@@ -404,10 +409,9 @@ def test_render_build_widget_v2_payload_states_avatar_dividers_and_done_means_do
     partial_container = partial_payload["components"][0]
     assert partial_container["accent_color"] == forge_mod.FORGE_V2_COLOR_WARNING
     assert partial_container["components"][0]["type"] == 10  # no avatar_url -> TextDisplay
-    assert "Partially Completed · 1 of 3 chunks" in partial_container["components"][0]["content"]
+    assert "Partially Completed · 1/3 · 30s" in partial_container["components"][0]["content"]
     partial_footer = partial_container["components"][-1]["content"]
-    assert partial_footer.startswith(f"-# Finished <t:{int(now - 50.0)}:t> · Duration ")
-    assert partial_footer.endswith(" · Auto-clears in 1h")
+    assert partial_footer == f"-# <#{forge_mod.ZERO_OPS_CHANNEL_ID}> · Zero-Agent · Done <t:{int(now - 50.0)}:t> · Clears in 1h"
     assert ":R>" not in partial_footer
 
     # All chunks merged -> Completed (0x73DACA)
@@ -419,9 +423,9 @@ def test_render_build_widget_v2_payload_states_avatar_dividers_and_done_means_do
     done_payload = forge_mod.render_build_widget_v2_payload(build_id, db_path=db_path, now=now)
     done_container = done_payload["components"][0]
     assert done_container["accent_color"] == forge_mod.FORGE_V2_COLOR_COMPLETED
-    assert "Completed · 3 of 3 chunks" in done_container["components"][0]["content"]
+    assert "Completed · 3/3 · 1m 0s" in done_container["components"][0]["content"]
     done_footer = done_container["components"][-1]["content"]
-    assert done_footer == f"-# Finished <t:{int(now)}:t> · Duration 1m 0s · Auto-clears in 1h"
+    assert done_footer == f"-# <#{forge_mod.ZERO_OPS_CHANNEL_ID}> · Zero-Agent · Done <t:{int(now)}:t> · Clears in 1h"
     assert ":R>" not in done_footer
 
 
@@ -701,12 +705,19 @@ def test_render_build_widget_v2_single_chunk_hides_count_and_terminal_finish_fal
     running_payload = forge_mod.render_build_widget_v2_payload(single_id, db_path=db_path, now=now)
     running_header = _extract_v2_header_text(running_payload)
     assert "0 of 1 chunks" not in running_header
+    assert "0/1" not in running_header
     assert "chunks" not in running_header
     assert "·  ·" not in running_header
-    assert running_header == f"## Build {single_id}\n-# Running · `Zero-Agent` · <#{forge_mod.ZERO_OPS_CHANNEL_ID}>"
-    assert running_payload["components"][0]["components"][-1]["content"] == f"-# Started <t:{int(now - 45.0)}:t>"
+    assert running_header == f"### Build {single_id}\n-# Running"
+    running_children = running_payload["components"][0]["components"]
+    assert len([c for c in running_children if c["type"] == 14]) == 2
+    assert running_children[2]["content"] == f"🔄 **1. Only Chunk**\n-# started <t:{int(now - 40.0)}:R>"
+    assert (
+        running_children[-1]["content"]
+        == f"-# <#{forge_mod.ZERO_OPS_CHANNEL_ID}> · Zero-Agent · Started <t:{int(now - 45.0)}:t>"
+    )
 
-    # 1-chunk completed build omits '1 of 1 chunks' and renders static <t:...:t> finish timestamp
+    # 1-chunk completed build omits '1/1' and renders static <t:...:t> Done timestamp
     with forge_mod.get_db_connection(db_path) as conn:
         conn.execute("UPDATE forge_builds SET status = 'completed', updated_at = ? WHERE id = ?", (now - 2.0, single_id))
         conn.execute(
@@ -716,10 +727,14 @@ def test_render_build_widget_v2_single_chunk_hides_count_and_terminal_finish_fal
     completed_payload = forge_mod.render_build_widget_v2_payload(single_id, db_path=db_path, now=now)
     completed_header = _extract_v2_header_text(completed_payload)
     assert "1 of 1 chunks" not in completed_header
+    assert "1/1" not in completed_header
     assert "chunks" not in completed_header
-    assert completed_header == f"## Build {single_id}\n-# Completed · `Zero-Agent` · <#{forge_mod.ZERO_OPS_CHANNEL_ID}>"
+    assert completed_header == f"### Build {single_id}\n-# Completed · 30s"
     completed_footer = completed_payload["components"][0]["components"][-1]["content"]
-    assert completed_footer == f"-# Finished <t:{int(now - 10.0)}:t> · Duration 30s · Auto-clears in 1h"
+    assert (
+        completed_footer
+        == f"-# <#{forge_mod.ZERO_OPS_CHANNEL_ID}> · Zero-Agent · Done <t:{int(now - 10.0)}:t> · Clears in 1h"
+    )
     assert ":R>" not in completed_footer
 
     # Empty chunk_ends with updated_at -> uses updated_at for finish_epoch (e.g. cancelled build)
@@ -728,7 +743,10 @@ def test_render_build_widget_v2_single_chunk_hides_count_and_terminal_finish_fal
     _insert_test_chunk(db_path, cancelled_id, 0, "Pending Chunk", status="pending")
     cancelled_payload = forge_mod.render_build_widget_v2_payload(cancelled_id, db_path=db_path, now=now)
     cancelled_footer = cancelled_payload["components"][0]["components"][-1]["content"]
-    assert cancelled_footer == f"-# Finished <t:{int(now - 20.0)}:t> · Duration 1m 40s · Auto-clears in 1h"
+    assert (
+        cancelled_footer
+        == f"-# <#{forge_mod.ZERO_OPS_CHANNEL_ID}> · Zero-Agent · Done <t:{int(now - 20.0)}:t> · Clears in 1h"
+    )
     assert ":R>" not in cancelled_footer
 
     # Empty chunk_ends and updated_at is None -> falls back to now (ts)
@@ -764,10 +782,55 @@ def test_render_build_widget_v2_single_chunk_hides_count_and_terminal_finish_fal
     monkeypatch.setattr(forge_mod, "get_db_connection", lambda *_a, **_kw: contextlib.nullcontext(_FakeConn()))
     failed_payload = forge_mod.render_build_widget_v2_payload(failed_id, db_path=db_path, now=now)
     failed_header = _extract_v2_header_text(failed_payload)
-    assert failed_header == f"## Build {failed_id}\n-# Failed · `Zero-Agent` · <#{forge_mod.ZERO_OPS_CHANNEL_ID}>"
+    assert failed_header == f"### Build {failed_id}\n-# Failed · 55s"
     failed_footer = failed_payload["components"][0]["components"][-1]["content"]
-    assert failed_footer == f"-# Finished <t:{int(now)}:t> · Duration 55s · Auto-clears in 1h"
+    assert failed_footer == f"-# <#{forge_mod.ZERO_OPS_CHANNEL_ID}> · Zero-Agent · Done <t:{int(now)}:t> · Clears in 1h"
     assert ":R>" not in failed_footer
+
+
+def test_render_build_widget_v2_verifying_failed_and_missing_compact_no_backticks(tmp_path: Path) -> None:
+    db_path = tmp_path / "forge_v2_compact_variants.db"
+    forge_mod.init_forge_db(db_path)
+    now = 1_760_002_500.0
+
+    # Missing build fallback uses ### heading
+    missing_payload = forge_mod.render_build_widget_v2_payload("fg-does-not-exist", db_path=db_path, now=now)
+    assert _extract_v2_header_text(missing_payload) == "### ⚠️ Build fg-does-not-exist not found"
+
+    # Verifying + failed chunks strip backticks and keep verifying to strictly 2 lines
+    build_id = "fg-v2-verify-fail"
+    _insert_test_build(db_path, build_id, status="running", created_at=now - 80.0, updated_at=now)
+    _insert_test_chunk(
+        db_path,
+        build_id,
+        0,
+        "Verify Chunk",
+        status="verifying",
+        started_at=now - 25.0,
+        verification_cmd="pytest `tools/test_forge.py`",
+    )
+    _insert_test_chunk(
+        db_path,
+        build_id,
+        1,
+        "Broken Chunk",
+        status="failed",
+        started_at=now - 40.0,
+        completed_at=now - 30.0,
+        last_error="AssertionError: expected `foo` == `bar`",
+    )
+
+    payload = forge_mod.render_build_widget_v2_payload(build_id, db_path=db_path, now=now)
+    children = payload["components"][0]["components"]
+    assert len([c for c in children if c["type"] == 14]) == 2
+    texts = [c["content"] for c in children if c["type"] == 10]
+    assert texts[1] == (
+        f"🔄 **1. Verify Chunk**\n"
+        f"-# 🧪 Running Maker-Checker gate (pytest tools/test_forge.py) · <t:{int(now - 25.0)}:R>"
+    )
+    assert texts[1].count("\n") == 1
+    assert texts[2] == "❌ **2. Broken Chunk** · *10s*\n-# ⚠️ AssertionError: expected foo == bar"
+    assert all("`" not in t for t in texts)
 
 
 def test_render_job_widget_v2_terminal_finish_epoch_fallbacks_and_active_preservation(
