@@ -2192,3 +2192,251 @@ def test_sync_seerr_cards_calibre_failure_soft_fails_without_disrupting_seerr(mo
     assert res_empty["skipped"] == 1
     assert res_empty["changes"][0]["message_id"] == "msg-movie-1"
 
+
+def test_import_blocked_queue_classification_and_progress():
+    items = [
+        {"id": 1, "status": "completed", "trackedDownloadState": "importBlocked"},
+        {"id": 2, "status": "completed", "trackedDownloadState": " ImportBlocked "},
+        {"id": 3, "status": "completed", "trackedDownloadState": "importPending"},
+        {"id": 4, "status": "completed", "trackedDownloadState": "importing"},
+        {"id": 5, "status": "downloading", "trackedDownloadState": "downloading"},
+        {"id": 6, "status": "failed", "trackedDownloadState": "failed"},
+    ]
+    downloading, importing, import_blocked = scs._classify_queue_items_detailed(items)
+    assert [i["id"] for i in downloading] == [5]
+    assert [i["id"] for i in importing] == [3, 4]
+    assert [i["id"] for i in import_blocked] == [1, 2]
+
+    compat_dl, compat_imp = scs._classify_queue_items(items)
+    assert [i["id"] for i in compat_dl] == [5]
+    assert [i["id"] for i in compat_imp] == [3, 4]
+
+    # Movie (Radarr) importBlocked -> Stage 3 is '⚠️ Import Blocked', has_active_queue=True
+    movie_req = {"id": 10, "status": 2, "media": {"mediaType": "movie", "tmdbId": 693134}}
+    movie_detail = {"id": 693134, "title": "Dune: Part Two"}
+    movie_movies = [{"id": 10, "tmdbId": 693134, "hasFile": False}]
+    radarr_blocked_queue = [{
+        "movieId": 10,
+        "movie": {"tmdbId": 693134},
+        "size": 1000,
+        "sizeleft": 0,
+        "status": "completed",
+        "trackedDownloadState": "importBlocked",
+    }]
+
+    blocked_progress, blocked_active = scs._compute_media_progress_with_queue(
+        "movie",
+        movie_req,
+        movie_detail,
+        "Processing",
+        set(),
+        radarr_blocked_queue,
+        movie_movies,
+        [],
+        [],
+    )
+    assert blocked_active is True
+    assert blocked_progress == (
+        "✅ Searching\n"
+        "✅ Downloading\n"
+        "⚠️ Import Blocked\n"
+        "⬜ Available on Plex"
+    )
+    assert all(len(line) <= 30 for line in blocked_progress.splitlines())
+
+    # Movie (Radarr) importPending / importing still renders '⏳ Importing'
+    for state in ("importPending", "importing"):
+        radarr_imp_queue = [{
+            "movieId": 10,
+            "movie": {"tmdbId": 693134},
+            "size": 1000,
+            "sizeleft": 0,
+            "status": "completed",
+            "trackedDownloadState": state,
+        }]
+        imp_progress, imp_active = scs._compute_media_progress_with_queue(
+            "movie",
+            movie_req,
+            movie_detail,
+            "Processing",
+            set(),
+            radarr_imp_queue,
+            movie_movies,
+            [],
+            [],
+        )
+        assert imp_active is True
+        assert imp_progress == (
+            "✅ Searching\n"
+            "✅ Downloading\n"
+            "⏳ Importing\n"
+            "⬜ Available on Plex"
+        )
+
+    # Once all_imported=True, Stage 3 resolves to '✅ Importing'
+    done_progress, _ = scs._compute_media_progress_with_queue(
+        "movie",
+        movie_req,
+        movie_detail,
+        "Processing",
+        set(),
+        radarr_blocked_queue,
+        [{"id": 10, "tmdbId": 693134, "hasFile": True}],
+        [],
+        [],
+    )
+    assert done_progress == (
+        "✅ Searching\n"
+        "✅ Downloading\n"
+        "✅ Importing\n"
+        "⏳ Syncing to Plex"
+    )
+
+    # TV (Sonarr) importBlocked alone -> Stage 2 is '✅ Downloading', Stage 3 is '⚠️ Import Blocked'
+    tv_req = {"id": 20, "status": 2, "media": {"mediaType": "tv", "tmdbId": 95396, "tvdbId": 371980}}
+    tv_detail = {"id": 95396, "name": "The Colour of Magic", "mediaInfo": {"tvdbId": 371980}}
+    tv_series = [{
+        "id": 77,
+        "tvdbId": 371980,
+        "tmdbId": 95396,
+        "seasons": [
+            {"seasonNumber": 1, "statistics": {"episodeFileCount": 0, "episodeCount": 2, "totalEpisodeCount": 2}},
+        ],
+    }]
+    sonarr_blocked_only = [{
+        "seriesId": 77,
+        "series": {"tvdbId": 371980, "tmdbId": 95396},
+        "episode": {"seasonNumber": 1, "episodeNumber": 1},
+        "size": 1000,
+        "sizeleft": 0,
+        "status": "completed",
+        "trackedDownloadState": "importBlocked",
+    }]
+    tv_blocked_progress, tv_blocked_active = scs._compute_media_progress_with_queue(
+        "tv", tv_req, tv_detail, "Processing", {1}, [], [], sonarr_blocked_only, tv_series
+    )
+    assert tv_blocked_active is True
+    assert tv_blocked_progress == (
+        "✅ Searching\n"
+        "✅ Downloading\n"
+        "⚠️ Import Blocked\n"
+        "⬜ Available on Plex\n"
+        "Episodes: 0/2\n"
+        "░░░░░░░░░░ 0%"
+    )
+    assert all(len(line) <= 30 for line in tv_blocked_progress.splitlines())
+
+    # TV (Sonarr) importBlocked + active download -> Stage 2 renders bar, Stage 3 renders '⚠️ Import Blocked'
+    sonarr_mixed = sonarr_blocked_only + [{
+        "seriesId": 77,
+        "series": {"tvdbId": 371980, "tmdbId": 95396},
+        "episode": {"seasonNumber": 1, "episodeNumber": 2},
+        "size": 1000,
+        "sizeleft": 400,
+        "timeleft": "00:05:00",
+        "status": "downloading",
+        "trackedDownloadState": "downloading",
+    }]
+    tv_mixed_progress, tv_mixed_active = scs._compute_media_progress_with_queue(
+        "tv", tv_req, tv_detail, "Processing", {1}, [], [], sonarr_mixed, tv_series
+    )
+    assert tv_mixed_active is True
+    assert tv_mixed_progress == (
+        "✅ Searching\n"
+        "⏳ Downloading (5m)\n"
+        "▓▓▓▓▓▓░░░░ 60%\n"
+        "⚠️ Import Blocked\n"
+        "⬜ Available on Plex\n"
+        "Episodes: 0/2\n"
+        "░░░░░░░░░░ 0%"
+    )
+    assert all(len(line) <= 30 for line in tv_mixed_progress.splitlines())
+
+
+def test_sync_seerr_cards_surfaces_import_blocked_for_old_card(monkeypatch):
+    monkeypatch.setenv("SEERR_BASE_URL", TEST_SEERR_URL)
+    monkeypatch.setenv("SEERR_API_KEY", TEST_SEERR_KEY)
+    monkeypatch.setenv("SONARR_BASE_URL", TEST_SONARR_URL)
+    monkeypatch.setenv("SONARR_API_KEY", TEST_SONARR_KEY)
+    monkeypatch.delenv("RADARR_BASE_URL", raising=False)
+    monkeypatch.delenv("RADARR_API_KEY", raising=False)
+    monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs.time, "sleep", lambda _sec: None)
+    monkeypatch.setattr(
+        scs.time,
+        "time",
+        lambda: datetime(2026, 12, 6, 12, 0, 0, tzinfo=UTC).timestamp(),
+    )
+
+    messages = [{
+        "id": "msg-tv-blocked",
+        "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+        "timestamp": "2026-12-05T08:00:00Z",
+        "embeds": [
+            _make_embed(
+                "Series Request Automatically Approved: Terry Pratchett's The Colour of Magic (2008)",
+                status="Processing",
+                requested_by="ryan",
+                seasons="1",
+                poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/colour.jpg",
+            )
+        ],
+    }]
+    webhooks = [{"id": scs.DEFAULT_WEBHOOK_ID, "token": "wh-secret"}]
+    seerr_pages = [{
+        "pageInfo": {"pages": 1},
+        "results": [{
+            "id": 999,
+            "status": 2,
+            "createdAt": "2026-12-05T08:00:00Z",
+            "requestedBy": {"username": "ryan"},
+            "seasons": [{"seasonNumber": 1, "status": 2}],
+            "media": {"mediaType": "tv", "tmdbId": 12345, "tvdbId": 81548, "status": 3},
+        }],
+    }]
+    details = {
+        ("tv", "12345"): {
+            "name": "Terry Pratchett's The Colour of Magic",
+            "firstAirDate": "2008-03-23",
+            "posterPath": "/colour.jpg",
+        }
+    }
+    arr_responses = {
+        f"{TEST_SONARR_URL}/api/v3/queue": {
+            "records": [{
+                "seriesId": 55,
+                "series": {"tvdbId": 81548, "tmdbId": 12345},
+                "episode": {"seasonNumber": 1, "episodeNumber": 1},
+                "size": 1000,
+                "sizeleft": 0,
+                "status": "completed",
+                "trackedDownloadState": "importBlocked",
+            }]
+        },
+        f"{TEST_SONARR_URL}/api/v3/series": [{
+            "id": 55,
+            "tvdbId": 81548,
+            "tmdbId": 12345,
+            "seasons": [
+                {"seasonNumber": 1, "statistics": {"episodeFileCount": 0, "episodeCount": 2, "totalEpisodeCount": 2}},
+            ],
+        }],
+    }
+
+    client = FakeHttpClient(messages, webhooks, seerr_pages, details, arr_responses=arr_responses)
+    res = scs.sync_seerr_cards(dry_run=False, http_client=client)
+
+    assert res["errors"] == 0
+    assert res["updated"] == 1
+    assert res["tracked_states"]["msg-tv-blocked"] == {
+        "status": "Processing",
+        "has_active_queue": True,
+        "has_progress": True,
+        "updated": True,
+    }
+    assert len(client.patch_calls) == 1
+    patched_fields = {f["name"]: f["value"] for f in client.patch_calls[0][1]["embeds"][0]["fields"]}
+    assert "⚠️ Import Blocked" in patched_fields["Progress"]
+    assert "✅ Downloading" in patched_fields["Progress"]
+
+

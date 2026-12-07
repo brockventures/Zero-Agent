@@ -682,19 +682,30 @@ def _to_float(val: Any, default: float = 0.0) -> float:
     return out if math.isfinite(out) else default
 
 
+def _classify_queue_items_detailed(
+    items: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split Arr queue items into (downloading_or_queued, importing, import_blocked)."""
+    downloading: list[dict[str, Any]] = []
+    importing: list[dict[str, Any]] = []
+    import_blocked: list[dict[str, Any]] = []
+    for item in items:
+        tracked = str(item.get("trackedDownloadState") or "").strip().lower()
+        status = str(item.get("status") or "").strip().lower()
+        if tracked == "importblocked":
+            import_blocked.append(item)
+        elif tracked in ("importpending", "importing") or status == "completed":
+            importing.append(item)
+        elif tracked not in ("imported", "failed", "failedpending") and status != "failed":
+            downloading.append(item)
+    return downloading, importing, import_blocked
+
+
 def _classify_queue_items(
     items: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Split Arr queue items into (downloading_or_queued, importing)."""
-    downloading: list[dict[str, Any]] = []
-    importing: list[dict[str, Any]] = []
-    for item in items:
-        tracked = str(item.get("trackedDownloadState") or "").strip().lower()
-        status = str(item.get("status") or "").strip().lower()
-        if tracked in ("importpending", "importing") or status == "completed":
-            importing.append(item)
-        elif tracked not in ("imported", "failed", "failedpending") and status != "failed":
-            downloading.append(item)
+    downloading, importing, _import_blocked = _classify_queue_items_detailed(items)
     return downloading, importing
 
 
@@ -878,19 +889,25 @@ def _compute_media_progress_with_queue(
         )
         all_imported = all_seasons_present and total_episodes > 0 and downloaded_episodes >= total_episodes
 
-    downloading_items, importing_items = _classify_queue_items(queue_items)
-    has_active_queue = bool(downloading_items or importing_items)
+    downloading_items, importing_items, import_blocked_items = _classify_queue_items_detailed(queue_items)
+    has_active_queue = bool(downloading_items or importing_items or import_blocked_items)
 
     # Stage 1: Searching
     if norm_status == "pending approval":
         stage_1 = "⬜ Searching"
-    elif downloading_items or importing_items or has_any_files or norm_status == "partially available":
+    elif (
+        downloading_items
+        or importing_items
+        or import_blocked_items
+        or has_any_files
+        or norm_status == "partially available"
+    ):
         stage_1 = "✅ Searching"
     else:
         stage_1 = "⏳ Searching"
 
     # Stage 2: Downloading
-    if all_imported or (importing_items and not downloading_items):
+    if all_imported or ((importing_items or import_blocked_items) and not downloading_items):
         stage_2 = "✅ Downloading"
     elif downloading_items:
         stage_2 = _build_downloading_line(downloading_items, is_tv=(m_type == "tv"))
@@ -900,6 +917,8 @@ def _compute_media_progress_with_queue(
     # Stage 3: Importing
     if all_imported:
         stage_3 = "✅ Importing"
+    elif import_blocked_items:
+        stage_3 = "⚠️ Import Blocked"
     elif importing_items:
         stage_3 = "⏳ Importing"
     else:
