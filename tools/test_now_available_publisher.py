@@ -24,9 +24,17 @@ TEST_MACHINE_ID = "acad01ba6287f380e0d7fea9aa7aafc02c23a25e"
 
 
 class FakeResponse:
-    def __init__(self, payload: Any, status_code: int = 200):
+    def __init__(
+        self,
+        payload: Any,
+        status_code: int = 200,
+        content: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ):
         self._payload = payload
         self.status_code = status_code
+        self.content = content if content is not None else b""
+        self.headers = headers or {}
 
     def json(self) -> Any:
         return self._payload
@@ -45,6 +53,7 @@ class FakeHttpClient:
         sections: dict[str, list[dict[str, Any]]] | None = None,
         recently_added: list[dict[str, Any]] | None = None,
         webhooks: list[dict[str, Any]] | None = None,
+        thumbs: dict[str, tuple[bytes, int, dict[str, str] | None] | bytes] | None = None,
         post_status: int = 200,
         patch_status: int = 200,
         identity_status: int = 200,
@@ -58,6 +67,7 @@ class FakeHttpClient:
             if webhooks is not None
             else [{"id": nap.NOW_AVAILABLE_WEBHOOK_ID, "token": TEST_WEBHOOK_TOKEN}]
         )
+        self.thumbs = thumbs or {}
         self.post_status = post_status
         self.patch_status = patch_status
         self.identity_status = identity_status
@@ -65,7 +75,9 @@ class FakeHttpClient:
         self.next_msg_id = 9000
         self.get_calls: list[tuple[str, dict[str, str] | None, dict[str, Any] | None]] = []
         self.post_calls: list[tuple[str, dict[str, Any], dict[str, Any] | None]] = []
+        self.post_multipart_calls: list[tuple[str, dict[str, Any], Any, dict[str, str] | None]] = []
         self.patch_calls: list[tuple[str, dict[str, Any]]] = []
+        self.patch_multipart_calls: list[tuple[str, dict[str, Any], Any, dict[str, str] | None]] = []
         self.closed = False
 
     def get(
@@ -89,6 +101,12 @@ class FakeHttpClient:
             return FakeResponse({"MediaContainer": {"Metadata": self.recently_added}})
         if url.endswith("/webhooks"):
             return FakeResponse(self.webhooks)
+        for thumb_path, spec in self.thumbs.items():
+            if url.endswith(thumb_path):
+                if isinstance(spec, tuple):
+                    body_bytes, status_code, resp_headers = spec
+                    return FakeResponse({}, status_code=status_code, content=body_bytes, headers=resp_headers)
+                return FakeResponse({}, status_code=200, content=spec)
         return FakeResponse({}, status_code=404)
 
     def post(
@@ -97,9 +115,18 @@ class FakeHttpClient:
         headers: dict[str, str] | None = None,
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+        files: Any = None,
         timeout: int = 15,
     ) -> FakeResponse:
-        self.post_calls.append((url, json or {}, params))
+        parsed_body = (
+            json
+            if json is not None
+            else (globals()["json"].loads(data["payload_json"]) if data and "payload_json" in data else {})
+        )
+        self.post_calls.append((url, parsed_body, params))
+        if files is not None or data is not None:
+            self.post_multipart_calls.append((url, data or {}, files, headers))
         if self.post_status >= 400:
             return FakeResponse({}, status_code=self.post_status)
         self.next_msg_id += 1
@@ -110,9 +137,18 @@ class FakeHttpClient:
         url: str,
         headers: dict[str, str] | None = None,
         json: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+        files: Any = None,
         timeout: int = 15,
     ) -> FakeResponse:
-        self.patch_calls.append((url, json or {}))
+        parsed_body = (
+            json
+            if json is not None
+            else (globals()["json"].loads(data["payload_json"]) if data and "payload_json" in data else {})
+        )
+        self.patch_calls.append((url, parsed_body))
+        if files is not None or data is not None:
+            self.patch_multipart_calls.append((url, data or {}, files, headers))
         return FakeResponse({}, status_code=self.patch_status)
 
     def close(self) -> None:
@@ -267,9 +303,9 @@ def test_build_now_available_embed_formatting():
     assert embed["fields"] == [
         {"name": "Status", "value": "⏳ Downloading Seasons 2-3", "inline": False},
         {
-            "name": "View Details",
+            "name": "Plex",
             "value": (
-                f"[Plex Web](https://app.plex.tv/desktop#!/server/{TEST_MACHINE_ID}"
+                f"[Watch on Plex](https://app.plex.tv/desktop#!/server/{TEST_MACHINE_ID}"
                 "/details?key=%2Flibrary%2Fmetadata%2F101)"
             ),
             "inline": True,
@@ -644,7 +680,7 @@ def test_poll_plex_recently_added_bootstrap_debounce_grouping_and_dedup(tmp_path
     titles = [call[1]["embeds"][0]["title"] for call in client.post_calls]
     assert titles[0] == "Andor - Ever Been to Ghorman? (S2 · E4)"
     assert titles[1] == "Fallout - Season 1 (E1-E2)"
-    assert client.post_calls[1][1]["embeds"][0]["description"] == "• E1: The End\n• E2: The Target"
+    assert client.post_calls[1][1]["embeds"][0]["description"] == "- E1: The End\n- E2: The Target"
 
     # 3. Next poll at t=1300: undebounced episode (addedAt=1150) is now 150s old >= 120s -> posted!
     client.post_calls.clear()
@@ -660,10 +696,11 @@ def test_poll_plex_recently_added_bootstrap_debounce_grouping_and_dedup(tmp_path
     assert res2["watermark_ts"] == 1150.0
     assert client.post_calls[0][1]["embeds"][0]["title"] == "Silo - New Undebounced (S2 · E1)"
 
-    # Verify /library/recentlyAdded sent Accept: application/json header
+    # Verify /library/recentlyAdded sent Accept: application/json header and includeGuids=1
     recent_calls = [c for c in client.get_calls if c[0].endswith("/library/recentlyAdded")]
     assert recent_calls
     assert recent_calls[0][1] == {"Accept": "application/json", "X-Plex-Token": TEST_PLEX_TOKEN}
+    assert recent_calls[0][2] == {"includeGuids": 1}
 
 
 def test_poll_plex_recently_added_default_session_and_fail_soft(
@@ -791,7 +828,7 @@ def test_poll_plex_recently_added_group_wide_debounce_trickle(tmp_path: Path):
     assert len(client.post_calls) == 1
     embed = client.post_calls[0][1]["embeds"][0]
     assert embed["title"] == "Slow Horses - Season 4 (E1-E2)"
-    assert embed["description"] == "• E1: Identity Theft\n• E2: A Stranger Comes to Town"
+    assert embed["description"] == "- E1: Identity Theft\n- E2: A Stranger Comes to Town"
 
     # Unrelated debounced movie added AFTER Ep 1 must not advance watermark past Ep 1 while Ep 2 is debouncing
     state_path2 = tmp_path / "state2.json"
@@ -863,3 +900,567 @@ def test_poll_plex_recently_added_group_wide_debounce_trickle(tmp_path: Path):
     assert m_res2["skipped"] == 1
     assert m_res2["watermark_ts"] == 1170.0
     assert client2.post_calls[0][1]["embeds"][0]["title"] == "The Pitt - Season 1 (E1-E2)"
+
+
+
+def test_build_now_available_embed_richer_ui_and_episode_capping():
+    plex_url = nap.build_plex_web_url(TEST_MACHINE_ID, "909")
+    embed = nap.build_now_available_embed(
+        title="Project Hail Mary",
+        description="Ryland Grace wakes up alone.",
+        plex_web_url=plex_url,
+        requested_by="Ryan",
+        media_meta="Andy Weir • 16h",
+        action_label="Listen on Plex",
+    )
+    assert embed["fields"] == [
+        {"name": "Details", "value": "Andy Weir • 16h", "inline": True},
+        {"name": "Requested By", "value": "Ryan", "inline": True},
+        {"name": "Plex", "value": f"[Listen on Plex]({plex_url})", "inline": True},
+    ]
+
+    six_eps = [
+        {"ratingKey": str(i), "grandparentTitle": "The Bear", "parentIndex": 3, "index": i, "title": f"Ep {i}"}
+        for i in range(1, 7)
+    ]
+    t6, d6, _ = nap._format_recent_episode_group(six_eps)
+    assert t6 == "The Bear - Season 3 (E1-E6)"
+    assert d6 == "\n".join(f"- E{i}: Ep {i}" for i in range(1, 7))
+
+    eight_eps = [
+        {"ratingKey": str(i), "grandparentTitle": "The Bear", "parentIndex": 3, "index": i, "title": f"Ep {i}"}
+        for i in range(1, 9)
+    ]
+    t8, d8, _ = nap._format_recent_episode_group(eight_eps)
+    assert t8 == "The Bear - Season 3 (E1-E8)"
+    assert d8 == "\n".join([f"- E{i}: Ep {i}" for i in range(1, 6)] + ["...and 3 more episodes"])
+
+
+def test_poll_plex_recently_added_collapsed_season_and_audiobook(tmp_path: Path):
+    state_path = tmp_path / "state.json"
+    nap.save_state(
+        {
+            "cards": {},
+            "plex_recent_watermark_ts": 1000.0,
+            "published_rating_keys": [],
+            "published_show_seasons": ["777:1"],
+        },
+        state_path,
+    )
+
+    client = FakeHttpClient(
+        recently_added=[
+            {
+                "ratingKey": "7771",
+                "type": "season",
+                "parentRatingKey": "777",
+                "parentTitle": "Severance",
+                "index": 1,
+                "leafCount": 9,
+                "addedAt": 1020,
+            },
+            {
+                "ratingKey": "7772",
+                "type": "season",
+                "parentRatingKey": "777",
+                "parentTitle": "Severance",
+                "index": 2,
+                "leafCount": 10,
+                "summary": "Mark returns to Lumon.",
+                "addedAt": 1030,
+            },
+            {
+                "ratingKey": "401",
+                "type": "album",
+                "librarySectionID": "4",
+                "title": "Project Hail Mary",
+                "parentTitle": "Andy Weir",
+                "duration": 57600000,
+                "summary": "A lone astronaut must save Earth.",
+                "addedAt": 1040,
+            },
+            {
+                "ratingKey": "301",
+                "type": "album",
+                "librarySectionID": "2",
+                "librarySectionTitle": "Music",
+                "title": "Random Music Album",
+                "parentTitle": "Some Band",
+                "addedAt": 1050,
+            },
+        ]
+    )
+
+    res = nap.poll_plex_recently_added(
+        client,
+        TEST_DISCORD_TOKEN,
+        state_path=state_path,
+        debounce_seconds=120.0,
+        now_ts=1300.0,
+        plex_config=(TEST_PLEX_URL, TEST_PLEX_TOKEN),
+    )
+    assert res["posted"] == 2
+    assert res["skipped"] == 2  # season 777:1 (Seerr-covered) + music album 301
+    assert len(client.post_calls) == 2
+
+    season_embed = client.post_calls[0][1]["embeds"][0]
+    assert season_embed["title"] == "Severance - Season 2"
+    assert season_embed["description"] == "Mark returns to Lumon."
+    assert {"name": "Details", "value": "10 episodes", "inline": True} in season_embed["fields"]
+    assert {
+        "name": "Plex",
+        "value": f"[Watch on Plex]({nap.build_plex_web_url(TEST_MACHINE_ID, '7772')})",
+        "inline": True,
+    } in season_embed["fields"]
+
+    book_embed = client.post_calls[1][1]["embeds"][0]
+    assert book_embed["title"] == "Project Hail Mary"
+    assert {"name": "Details", "value": "Andy Weir • 16h", "inline": True} in book_embed["fields"]
+    assert {
+        "name": "Plex",
+        "value": f"[Listen on Plex]({nap.build_plex_web_url(TEST_MACHINE_ID, '401')})",
+        "inline": True,
+    } in book_embed["fields"]
+
+    saved = nap.load_state(state_path)
+    assert "7772" in saved["published_rating_keys"]
+    assert "401" in saved["published_rating_keys"]
+    assert "777:2" in saved["published_show_seasons"]
+
+    # Second poll deduplicates both season and audiobook
+    client.post_calls.clear()
+    res2 = nap.poll_plex_recently_added(
+        client,
+        TEST_DISCORD_TOKEN,
+        state_path=state_path,
+        debounce_seconds=120.0,
+        now_ts=1400.0,
+        plex_config=(TEST_PLEX_URL, TEST_PLEX_TOKEN),
+    )
+    assert res2["posted"] == 0
+    assert not client.post_calls
+
+
+def test_plex_thumb_fetch_and_multipart_webhook(tmp_path: Path):
+    thumb_bytes = b"\xff\xd8\xff\xe0fake-jpeg-bytes"
+    oversized_bytes = b"x" * (nap.MAX_PLEX_THUMB_BYTES + 1)
+
+    client = FakeHttpClient(
+        thumbs={
+            "/library/metadata/101/thumb/1": thumb_bytes,
+            "/library/metadata/102/thumb/1": (oversized_bytes, 200, {"Content-Length": str(len(oversized_bytes))}),
+            "/library/metadata/103/thumb/1": (b"err", 500, None),
+        },
+        recently_added=[
+            {
+                "ratingKey": "101",
+                "type": "movie",
+                "title": "Dune",
+                "year": 2021,
+                "duration": 9300000,
+                "audienceRating": 8.4,
+                "thumb": "/library/metadata/101/thumb/1",
+                "addedAt": 1050,
+            }
+        ],
+    )
+
+    assert (
+        nap._fetch_plex_thumb_bytes(
+            client,
+            TEST_PLEX_URL,
+            TEST_PLEX_TOKEN,
+            {"parentThumb": "/library/metadata/101/thumb/1"},
+        )
+        == thumb_bytes
+    )
+    assert (
+        nap._fetch_plex_thumb_bytes(
+            client,
+            TEST_PLEX_URL,
+            TEST_PLEX_TOKEN,
+            {"grandparentThumb": "/library/metadata/101/thumb/1"},
+        )
+        == thumb_bytes
+    )
+    assert (
+        nap._fetch_plex_thumb_bytes(
+            client,
+            TEST_PLEX_URL,
+            TEST_PLEX_TOKEN,
+            {"thumb": "/library/metadata/102/thumb/1"},
+        )
+        is None
+    )
+    assert (
+        nap._fetch_plex_thumb_bytes(
+            client,
+            TEST_PLEX_URL,
+            TEST_PLEX_TOKEN,
+            {"thumb": "/library/metadata/103/thumb/1"},
+        )
+        is None
+    )
+
+    # Patch multipart verification
+    ok, _ = nap._patch_webhook_message(
+        client,
+        nap.NOW_AVAILABLE_WEBHOOK_ID,
+        TEST_WEBHOOK_TOKEN,
+        "msg-55",
+        {"title": "Patched"},
+        attachment_bytes=thumb_bytes,
+    )
+    assert ok is True
+    assert len(client.patch_multipart_calls) == 1
+    patch_url, patch_data, patch_files, patch_headers = client.patch_multipart_calls[0]
+    assert patch_url.endswith("/messages/msg-55")
+    assert patch_headers is None
+    assert json.loads(patch_data["payload_json"])["embeds"][0]["thumbnail"] == {
+        "url": "attachment://poster.jpg"
+    }
+    assert patch_files["files[0]"] == ("poster.jpg", thumb_bytes, "image/jpeg")
+
+    # End-to-end poll_plex_recently_added uploads poster.jpg as multipart attachment
+    state_path = tmp_path / "state.json"
+    nap.save_state(
+        {
+            "cards": {},
+            "plex_recent_watermark_ts": 1000.0,
+            "published_rating_keys": [],
+            "published_show_seasons": [],
+        },
+        state_path,
+    )
+    res = nap.poll_plex_recently_added(
+        client,
+        TEST_DISCORD_TOKEN,
+        state_path=state_path,
+        debounce_seconds=120.0,
+        now_ts=1300.0,
+        plex_config=(TEST_PLEX_URL, TEST_PLEX_TOKEN),
+    )
+    assert res["posted"] == 1
+    assert len(client.post_multipart_calls) == 1
+    _, post_data, post_files, post_headers = client.post_multipart_calls[0]
+    assert post_headers is None
+    post_embed = json.loads(post_data["payload_json"])["embeds"][0]
+    assert post_embed["thumbnail"] == {"url": "attachment://poster.jpg"}
+    assert {"name": "Details", "value": "2h 35m • ⭐ 8.4", "inline": True} in post_embed["fields"]
+    assert post_files["files[0]"] == ("poster.jpg", thumb_bytes, "image/jpeg")
+
+
+def test_double_post_race_guard_both_directions(tmp_path: Path):
+    # Direction 1: Plex poller already posted movie ratingKey="501" -> Seerr must noop
+    state_path = tmp_path / "state1.json"
+    nap.save_state(
+        {
+            "cards": {},
+            "plex_recent_watermark_ts": 1000.0,
+            "published_rating_keys": ["501"],
+            "published_show_seasons": ["777:1"],
+        },
+        state_path,
+    )
+    client = FakeHttpClient(
+        sections={
+            "1": [
+                {
+                    "ratingKey": "501",
+                    "title": "Dune: Part Two",
+                    "year": 2024,
+                    "Guid": [{"id": "tmdb://693134"}],
+                }
+            ],
+            "3": [
+                {
+                    "ratingKey": "777",
+                    "title": "Severance",
+                    "year": 2022,
+                    "Guid": [{"id": "tmdb://95396"}],
+                }
+            ],
+        }
+    )
+
+    m_res = nap.publish_seerr_availability(
+        client,
+        TEST_DISCORD_TOKEN,
+        req={"id": 1, "type": "movie", "status": 5, "media": {"mediaType": "movie", "tmdbId": 693134, "status": 5}},
+        detail={"id": 693134, "title": "Dune: Part Two", "releaseDate": "2024-03-01"},
+        state_path=state_path,
+        plex_config=(TEST_PLEX_URL, TEST_PLEX_TOKEN),
+    )
+    assert m_res["action"] == "noop"
+    assert m_res["reason"] == "already_published"
+    assert not client.post_calls
+
+    # Direction 1b: Plex collapsed-season already recorded 777:1 -> Seerr TV with no card must noop
+    tv_res = nap.publish_seerr_availability(
+        client,
+        TEST_DISCORD_TOKEN,
+        req={
+            "id": 2,
+            "type": "tv",
+            "status": 5,
+            "media": {"mediaType": "tv", "tmdbId": 95396, "status": 5},
+            "seasons": [{"seasonNumber": 1, "status": 5}],
+        },
+        detail={"id": 95396, "name": "Severance", "firstAirDate": "2022-02-18"},
+        requested_seasons={1},
+        state_path=state_path,
+        plex_config=(TEST_PLEX_URL, TEST_PLEX_TOKEN),
+    )
+    assert tv_res["action"] == "noop"
+    assert tv_res["reason"] == "already_published"
+    assert not client.post_calls
+
+    # Direction 2: Seerr posted card keyed by movie:tvdb:88888 (or with rating_key="502") -> Plex poller skips
+    state_path2 = tmp_path / "state2.json"
+    nap.save_state(
+        {
+            "cards": {
+                "movie:tvdb:88888": {
+                    "media_type": "movie",
+                    "tmdb_id": None,
+                    "tvdb_id": 88888,
+                    "rating_key": "502",
+                    "message_id": "9100",
+                    "completed": True,
+                }
+            },
+            "plex_recent_watermark_ts": 1000.0,
+            "published_rating_keys": [],
+            "published_show_seasons": [],
+        },
+        state_path2,
+    )
+    client2 = FakeHttpClient(
+        recently_added=[
+            {
+                "ratingKey": "502",
+                "type": "movie",
+                "title": "Some TVDB Movie",
+                "year": 2025,
+                "addedAt": 1050,
+            },
+            {
+                "ratingKey": "503",
+                "type": "movie",
+                "title": "Same TVDB Guid Movie",
+                "year": 2025,
+                "Guid": [{"id": "tvdb://88888"}],
+                "addedAt": 1060,
+            },
+        ]
+    )
+    p_res = nap.poll_plex_recently_added(
+        client2,
+        TEST_DISCORD_TOKEN,
+        state_path=state_path2,
+        debounce_seconds=120.0,
+        now_ts=1300.0,
+        plex_config=(TEST_PLEX_URL, TEST_PLEX_TOKEN),
+    )
+    assert p_res["posted"] == 0
+    assert p_res["skipped"] == 2
+    assert not client2.post_calls
+
+
+def test_publish_tv_future_season_request_posts_fresh_card_and_metadata(tmp_path: Path):
+    state_path = tmp_path / "state.json"
+    nap.save_state(
+        {
+            "cards": {
+                "tv:95396": {
+                    "media_type": "tv",
+                    "tmdb_id": 95396,
+                    "tvdb_id": 371980,
+                    "title": "Severance",
+                    "year": 2022,
+                    "message_id": "8901",
+                    "rating_key": "777",
+                    "requested_seasons": [1],
+                    "ready_seasons": [1],
+                    "completed": True,
+                }
+            },
+            "plex_recent_watermark_ts": None,
+            "published_rating_keys": [],
+            "published_show_seasons": ["777:1"],
+        },
+        state_path,
+    )
+
+    client = FakeHttpClient(
+        sections={
+            "3": [
+                {
+                    "ratingKey": "777",
+                    "title": "Severance",
+                    "year": 2022,
+                    "Guid": [{"id": "tmdb://95396"}, {"id": "tvdb://371980"}],
+                }
+            ]
+        }
+    )
+
+    req_s2 = {
+        "id": 22,
+        "type": "tv",
+        "status": 2,
+        "requestedBy": {"displayName": "Ryan"},
+        "media": {"mediaType": "tv", "tmdbId": 95396, "tvdbId": 371980, "status": 4},
+        "seasons": [{"seasonNumber": 2, "status": 5}],
+    }
+    detail_s2 = {
+        "id": 95396,
+        "name": "Severance",
+        "firstAirDate": "2022-02-18",
+        "overview": "Mark returns for season 2.",
+        "posterPath": "/sev.jpg",
+        "voteAverage": 8.7,
+        "seasons": [{"seasonNumber": 2, "episodeCount": 10}],
+        "mediaInfo": {
+            "tvdbId": 371980,
+            "seasons": [{"seasonNumber": 1, "status": 5}, {"seasonNumber": 2, "status": 5}],
+        },
+    }
+
+    res = nap.publish_seerr_availability(
+        client,
+        TEST_DISCORD_TOKEN,
+        req_s2,
+        detail_s2,
+        requested_seasons={2},
+        state_path=state_path,
+        plex_config=(TEST_PLEX_URL, TEST_PLEX_TOKEN),
+    )
+    assert res["action"] == "posted"
+    assert res["message_id"] != "8901"
+    assert not client.patch_calls
+    assert len(client.post_calls) == 1
+
+    embed = client.post_calls[0][1]["embeds"][0]
+    assert embed["title"] == "Severance (2022) - Season 2"
+    assert {"name": "Details", "value": "10 episodes • ⭐ 8.7", "inline": True} in embed["fields"]
+    assert {"name": "Requested By", "value": "Ryan", "inline": True} in embed["fields"]
+    assert {
+        "name": "Plex",
+        "value": f"[Watch on Plex]({nap.build_plex_web_url(TEST_MACHINE_ID, '777')})",
+        "inline": True,
+    } in embed["fields"]
+
+    saved = nap.load_state(state_path)
+    assert saved["cards"]["tv:95396"]["message_id"] == res["message_id"]
+    assert saved["cards"]["tv:95396"]["requested_seasons"] == [2]
+    assert saved["cards"]["tv:95396"]["completed"] is True
+    assert {"777:1", "777:2"}.issubset(set(saved["published_show_seasons"]))
+
+
+def test_publish_book_availability_plex_and_calibre(tmp_path: Path):
+    state_path = tmp_path / "state.json"
+    thumb_bytes = b"\xff\xd8\xff\xe0audiobook-cover"
+    client = FakeHttpClient(
+        sections={
+            "4": [
+                {
+                    "ratingKey": "450",
+                    "title": "Dune Messiah",
+                    "parentTitle": "Frank Herbert",
+                    "duration": 32400000,
+                    "thumb": "/library/metadata/450/thumb/1",
+                    "summary": "Twelve years after Dune.",
+                }
+            ]
+        },
+        thumbs={"/library/metadata/450/thumb/1": thumb_bytes},
+        recently_added=[
+            {
+                "ratingKey": "450",
+                "type": "album",
+                "librarySectionID": "4",
+                "title": "Dune Messiah",
+                "parentTitle": "Frank Herbert",
+                "addedAt": 1050,
+            }
+        ],
+    )
+
+    # 1. Calibre ebook with cover_url and Calibre action label
+    cal_res = nap.publish_book_availability(
+        client,
+        TEST_DISCORD_TOKEN,
+        title="The Creative Act",
+        author="Rick Rubin",
+        requested_by="Laura",
+        cover_url="https://covers.example.com/creative.jpg",
+        action_url="https://calibre.example.com/book/42",
+        action_label="Calibre",
+        source="calibre",
+        state_path=state_path,
+        plex_config=(TEST_PLEX_URL, TEST_PLEX_TOKEN),
+    )
+    assert cal_res["action"] == "posted"
+    assert cal_res["media_key"] == "book:the creative act"
+    cal_embed = client.post_calls[0][1]["embeds"][0]
+    assert cal_embed["thumbnail"] == {"url": "https://covers.example.com/creative.jpg"}
+    assert {"name": "Details", "value": "Rick Rubin", "inline": True} in cal_embed["fields"]
+    assert {"name": "Requested By", "value": "Laura", "inline": True} in cal_embed["fields"]
+    assert {
+        "name": "Calibre",
+        "value": "[Calibre](https://calibre.example.com/book/42)",
+        "inline": True,
+    } in cal_embed["fields"]
+
+    # Dedup same Calibre book
+    cal_dup = nap.publish_book_availability(
+        client,
+        TEST_DISCORD_TOKEN,
+        title="The Creative Act!",
+        source="calibre",
+        state_path=state_path,
+        plex_config=(TEST_PLEX_URL, TEST_PLEX_TOKEN),
+    )
+    assert cal_dup["action"] == "noop"
+    assert cal_dup["reason"] == "already_published"
+
+    # 2. Plex audiobook resolves section 4 item + uploads thumb attachment
+    plex_res = nap.publish_book_availability(
+        client,
+        TEST_DISCORD_TOKEN,
+        title="Dune Messiah",
+        requested_by="Ryan",
+        source="plex",
+        state_path=state_path,
+        plex_config=(TEST_PLEX_URL, TEST_PLEX_TOKEN),
+    )
+    assert plex_res["action"] == "posted"
+    assert plex_res["rating_key"] == "450"
+    assert len(client.post_multipart_calls) == 1
+    book_payload = json.loads(client.post_multipart_calls[0][1]["payload_json"])
+    book_embed = book_payload["embeds"][0]
+    assert book_embed["thumbnail"] == {"url": "attachment://poster.jpg"}
+    assert {"name": "Details", "value": "Frank Herbert • 9h", "inline": True} in book_embed["fields"]
+    assert {
+        "name": "Plex",
+        "value": f"[Listen on Plex]({nap.build_plex_web_url(TEST_MACHINE_ID, '450')})",
+        "inline": True,
+    } in book_embed["fields"]
+
+    # 3. Plex recentlyAdded poller skips already-published book
+    state = nap.load_state(state_path)
+    state["plex_recent_watermark_ts"] = 1000.0
+    nap.save_state(state, state_path)
+    client.post_calls.clear()
+    poll_res = nap.poll_plex_recently_added(
+        client,
+        TEST_DISCORD_TOKEN,
+        state_path=state_path,
+        debounce_seconds=120.0,
+        now_ts=1300.0,
+        plex_config=(TEST_PLEX_URL, TEST_PLEX_TOKEN),
+    )
+    assert poll_res["posted"] == 0
+    assert poll_res["skipped"] == 1
+    assert not client.post_calls

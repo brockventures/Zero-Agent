@@ -8,6 +8,7 @@ debounce for weekly episodes and manual library additions.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -51,12 +52,17 @@ DISCORD_API_BASE = "https://discord.com/api/v10"
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w600_and_h900_bestv2"
 PT = ZoneInfo("America/Los_Angeles")
 HTTP_TIMEOUT = 15
+PLEX_THUMB_TIMEOUT = 10
+MAX_PLEX_THUMB_BYTES = 2 * 1024 * 1024
+AUDIOBOOK_SECTION_ID = "4"
 
 PLEX_SECTIONS = {
     "movie": "1",
     "tv": "3",
     "series": "3",
     "show": "3",
+    "audiobook": AUDIOBOOK_SECTION_ID,
+    "album": AUDIOBOOK_SECTION_ID,
 }
 
 _TMDB_GUID_RE = re.compile(r"(?:tmdb|themoviedb)://(\d+)", re.IGNORECASE)
@@ -274,8 +280,9 @@ def _extract_plex_external_ids(item: dict[str, Any]) -> tuple[set[str], set[str]
     tvdb_ids: set[str] = set()
 
     guid_strs: list[str] = []
-    if item.get("guid"):
-        guid_strs.append(str(item["guid"]))
+    for key in ("guid", "parentGuid", "grandparentGuid"):
+        if item.get(key):
+            guid_strs.append(str(item[key]))
     for entry in item.get("Guid") or []:
         if isinstance(entry, dict) and entry.get("id"):
             guid_strs.append(str(entry["id"]))
@@ -366,6 +373,158 @@ def find_plex_item(
     return None
 
 
+def _format_runtime_minutes(minutes: float | None) -> str | None:
+    if minutes is None or isinstance(minutes, bool):
+        return None
+    try:
+        total = round(float(minutes))
+    except (TypeError, ValueError):
+        return None
+    if total <= 0:
+        return None
+    hours, mins = divmod(total, 60)
+    if hours and mins:
+        return f"{hours}h {mins}m"
+    if hours:
+        return f"{hours}h"
+    return f"{mins}m"
+
+
+def _format_plex_duration(duration_ms: Any) -> str | None:
+    ms = _to_float(duration_ms, default=0.0)
+    if ms <= 0:
+        return None
+    minutes = max(1, round(ms / 60000.0))
+    return _format_runtime_minutes(minutes)
+
+
+def _format_rating(rating_val: Any) -> str | None:
+    val = _to_float(rating_val, default=0.0)
+    if val <= 0:
+        return None
+    return f"⭐ {val:.1f}"
+
+
+def _extract_requested_by(req: dict[str, Any]) -> str | None:
+    req_by = req.get("requestedBy")
+    if not isinstance(req_by, dict):
+        return None
+    for key in ("displayName", "plexUsername", "username", "jellyfinUsername"):
+        val = str(req_by.get(key) or "").strip()
+        if val:
+            return val
+    return None
+
+
+def _extract_seerr_movie_meta(
+    detail_dict: dict[str, Any],
+    plex_item: dict[str, Any] | None,
+) -> str | None:
+    parts: list[str] = []
+    runtime = _format_runtime_minutes(_to_float(detail_dict.get("runtime"), default=0.0))
+    if not runtime and isinstance(plex_item, dict):
+        runtime = _format_plex_duration(plex_item.get("duration"))
+    if runtime:
+        parts.append(runtime)
+
+    rating = _format_rating(detail_dict.get("voteAverage"))
+    if not rating and isinstance(plex_item, dict):
+        rating = _format_rating(plex_item.get("audienceRating") or plex_item.get("rating"))
+    if rating:
+        parts.append(rating)
+
+    return " • ".join(parts) if parts else None
+
+
+def _extract_seerr_tv_meta(
+    detail_dict: dict[str, Any],
+    sonarr_series: list[dict[str, Any]] | dict[str, Any] | None,
+    tmdb_id: int | None,
+    tvdb_id: int | None,
+    ready_seasons: list[int],
+    plex_item: dict[str, Any] | None,
+) -> str | None:
+    parts: list[str] = []
+    ready_set = set(ready_seasons)
+    ep_total = 0
+
+    matched_series = _match_sonarr_series(sonarr_series, tmdb_id=tmdb_id, tvdb_id=tvdb_id)
+    if matched_series and ready_set:
+        for s_entry in matched_series.get("seasons") or []:
+            if not isinstance(s_entry, dict):
+                continue
+            sn = _to_int(s_entry.get("seasonNumber"))
+            if sn in ready_set:
+                stats = s_entry.get("statistics") or {}
+                cnt = _to_int(stats.get("episodeFileCount")) or _to_int(stats.get("episodeCount")) or 0
+                if cnt > 0:
+                    ep_total += cnt
+
+    if ep_total <= 0 and ready_set:
+        for s_entry in detail_dict.get("seasons") or []:
+            if not isinstance(s_entry, dict):
+                continue
+            sn = _to_int(s_entry.get("seasonNumber"))
+            if sn in ready_set:
+                cnt = _to_int(s_entry.get("episodeCount")) or 0
+                if cnt > 0:
+                    ep_total += cnt
+
+    if ep_total > 0:
+        parts.append(f"{ep_total} episode{'s' if ep_total != 1 else ''}")
+
+    rating = _format_rating(detail_dict.get("voteAverage"))
+    if not rating and isinstance(plex_item, dict):
+        rating = _format_rating(plex_item.get("audienceRating") or plex_item.get("rating"))
+    if rating:
+        parts.append(rating)
+
+    return " • ".join(parts) if parts else None
+
+
+def _fetch_plex_thumb_bytes(
+    http_client: Any,
+    plex_url: str,
+    plex_token: str,
+    item: dict[str, Any],
+) -> bytes | None:
+    """Fetch cover art bytes from Plex thumb/parentThumb/grandparentThumb (max 2MB, timeout 10s)."""
+    if http_client is None or not plex_url or not plex_token or not isinstance(item, dict):
+        return None
+
+    thumb_path = ""
+    for key in ("thumb", "parentThumb", "grandparentThumb"):
+        raw = str(item.get(key) or "").strip()
+        if raw and not raw.startswith(("http://", "https://")):
+            thumb_path = raw
+            break
+    if not thumb_path:
+        return None
+
+    url = f"{plex_url.rstrip('/')}/{thumb_path.lstrip('/')}"
+    try:
+        resp = http_client.get(
+            url,
+            headers={"X-Plex-Token": plex_token},
+            timeout=PLEX_THUMB_TIMEOUT,
+        )
+        resp.raise_for_status()
+        headers = getattr(resp, "headers", None)
+        if isinstance(headers, dict) or hasattr(headers, "get"):
+            cl = _to_int(headers.get("Content-Length") or headers.get("content-length"))
+            if cl is not None and cl > MAX_PLEX_THUMB_BYTES:
+                return None
+        content = getattr(resp, "content", None)
+        if not isinstance(content, (bytes, bytearray)):
+            return None
+        if not content or len(content) > MAX_PLEX_THUMB_BYTES:
+            return None
+        return bytes(content)
+    except (requests.RequestException, RuntimeError, ValueError, TypeError, OSError) as exc:
+        logger.debug("Failed fetching Plex thumb %s: %s", thumb_path, exc)
+        return None
+
+
 def build_now_available_embed(
     title: str,
     description: str | None = None,
@@ -373,6 +532,11 @@ def build_now_available_embed(
     poster_url: str | None = None,
     status_note: str | None = None,
     now_pt: datetime | None = None,
+    requested_by: str | None = None,
+    media_meta: str | None = None,
+    action_label: str = "Watch on Plex",
+    link_field_name: str = "Plex",
+    footer_source: str = "Now Available on Plex",
 ) -> dict[str, Any]:
     """Build a Tautulli-style Plex #now-available Discord embed with PT footer."""
     embed: dict[str, Any] = {
@@ -395,9 +559,21 @@ def build_now_available_embed(
     if clean_status:
         fields.append({"name": "Status", "value": clean_status, "inline": False})
 
+    clean_meta = str(media_meta or "").strip()
+    if clean_meta:
+        fields.append({"name": "Details", "value": clean_meta, "inline": True})
+
+    clean_req_by = str(requested_by or "").strip()
+    if clean_req_by:
+        fields.append({"name": "Requested By", "value": clean_req_by, "inline": True})
+
     clean_url = str(plex_web_url or "").strip()
+    clean_action = str(action_label or "").strip() or "Watch on Plex"
+    clean_link_field = str(link_field_name or "").strip() or "Plex"
     if clean_url:
-        fields.append({"name": "View Details", "value": f"[Plex Web]({clean_url})", "inline": True})
+        fields.append(
+            {"name": clean_link_field, "value": f"[{clean_action}]({clean_url})", "inline": True}
+        )
 
     if fields:
         embed["fields"] = fields
@@ -410,7 +586,8 @@ def build_now_available_embed(
         dt_pt = now_pt.astimezone(PT)
 
     pt_str = dt_pt.strftime("%Y-%m-%d %I:%M %p PT")
-    embed["footer"] = {"text": f"Now Available on Plex • {pt_str}"}
+    clean_footer = str(footer_source or "").strip() or "Now Available on Plex"
+    embed["footer"] = {"text": f"{clean_footer} • {pt_str}"}
     return embed
 
 
@@ -460,19 +637,38 @@ def _post_webhook_message(
     webhook_id: str,
     webhook_token: str,
     embed: dict[str, Any],
+    attachment_bytes: bytes | None = None,
+    attachment_filename: str = "poster.jpg",
 ) -> str | None:
     try:
-        resp = http_client.post(
-            f"{DISCORD_API_BASE}/webhooks/{webhook_id}/{webhook_token}",
-            params={"wait": "true"},
-            headers={"Content-Type": "application/json"},
-            json={
+        url = f"{DISCORD_API_BASE}/webhooks/{webhook_id}/{webhook_token}"
+        if attachment_bytes:
+            embed_payload = copy.deepcopy(embed)
+            embed_payload["thumbnail"] = {"url": f"attachment://{attachment_filename}"}
+            payload_obj = {
                 "username": PLEX_WEBHOOK_USERNAME,
                 "avatar_url": PLEX_AVATAR_URL,
-                "embeds": [embed],
-            },
-            timeout=HTTP_TIMEOUT,
-        )
+                "embeds": [embed_payload],
+            }
+            resp = http_client.post(
+                url,
+                params={"wait": "true"},
+                data={"payload_json": json.dumps(payload_obj)},
+                files={"files[0]": (attachment_filename, attachment_bytes, "image/jpeg")},
+                timeout=HTTP_TIMEOUT,
+            )
+        else:
+            resp = http_client.post(
+                url,
+                params={"wait": "true"},
+                headers={"Content-Type": "application/json"},
+                json={
+                    "username": PLEX_WEBHOOK_USERNAME,
+                    "avatar_url": PLEX_AVATAR_URL,
+                    "embeds": [embed],
+                },
+                timeout=HTTP_TIMEOUT,
+            )
         resp.raise_for_status()
         payload = resp.json()
         if isinstance(payload, dict) and payload.get("id"):
@@ -489,14 +685,27 @@ def _patch_webhook_message(
     webhook_token: str,
     message_id: str,
     embed: dict[str, Any],
+    attachment_bytes: bytes | None = None,
+    attachment_filename: str = "poster.jpg",
 ) -> tuple[bool, str]:
     try:
-        resp = http_client.patch(
-            f"{DISCORD_API_BASE}/webhooks/{webhook_id}/{webhook_token}/messages/{message_id}",
-            headers={"Content-Type": "application/json"},
-            json={"embeds": [embed]},
-            timeout=HTTP_TIMEOUT,
-        )
+        url = f"{DISCORD_API_BASE}/webhooks/{webhook_id}/{webhook_token}/messages/{message_id}"
+        if attachment_bytes:
+            embed_payload = copy.deepcopy(embed)
+            embed_payload["thumbnail"] = {"url": f"attachment://{attachment_filename}"}
+            resp = http_client.patch(
+                url,
+                data={"payload_json": json.dumps({"embeds": [embed_payload]})},
+                files={"files[0]": (attachment_filename, attachment_bytes, "image/jpeg")},
+                timeout=HTTP_TIMEOUT,
+            )
+        else:
+            resp = http_client.patch(
+                url,
+                headers={"Content-Type": "application/json"},
+                json={"embeds": [embed]},
+                timeout=HTTP_TIMEOUT,
+            )
         if getattr(resp, "status_code", None) == 404:
             logger.warning("Webhook message %s returned 404 (deleted card)", message_id)
             return False, "webhook_message_404"
@@ -704,6 +913,8 @@ def publish_seerr_availability(
     existing_entry = cards.get(media_key) if isinstance(cards.get(media_key), dict) else None
     resolved_plex = plex_config if plex_config is not None else get_plex_config()
 
+    requested_by = _extract_requested_by(req)
+
     if media_type == "movie":
         req_status = _to_int(req.get("status"))
         media_status = _to_int(media.get("status")) or _to_int(detail_media_info.get("status"))
@@ -720,6 +931,7 @@ def publish_seerr_availability(
 
         rating_key: str | None = None
         machine_id: str | None = None
+        plex_item: dict[str, Any] | None = None
         if resolved_plex and http_client is not None:
             plex_url, plex_token = resolved_plex
             plex_item = find_plex_item(
@@ -734,18 +946,37 @@ def publish_seerr_availability(
             )
             if plex_item and plex_item.get("ratingKey"):
                 rating_key = str(plex_item["ratingKey"])
+                if rating_key in (state.get("published_rating_keys") or []):
+                    return {
+                        "action": "noop",
+                        "reason": "already_published",
+                        "media_key": media_key,
+                        "rating_key": rating_key,
+                    }
                 machine_id = fetch_plex_machine_id(http_client, plex_url, plex_token)
                 if not description and plex_item.get("summary"):
                     description = str(plex_item["summary"]).strip()
 
+        attachment_bytes: bytes | None = None
+        if not poster_url and plex_item and resolved_plex and http_client is not None:
+            poster_url = _public_poster_from_plex(plex_item)
+            if not poster_url:
+                attachment_bytes = _fetch_plex_thumb_bytes(
+                    http_client, resolved_plex[0], resolved_plex[1], plex_item
+                )
+
+        media_meta = _extract_seerr_movie_meta(detail_dict, plex_item)
         plex_web_url = build_plex_web_url(machine_id, rating_key)
         embed = build_now_available_embed(
             title=display_title,
             description=description,
             plex_web_url=plex_web_url,
-            poster_url=poster_url,
+            poster_url=poster_url or ("attachment://poster.jpg" if attachment_bytes else None),
             status_note=None,
             now_pt=now_pt,
+            requested_by=requested_by,
+            media_meta=media_meta,
+            action_label="Watch on Plex",
         )
 
         if dry_run:
@@ -760,13 +991,20 @@ def publish_seerr_availability(
         if not wh_token:
             return {"action": "error", "reason": "webhook_token_unavailable", "media_key": media_key}
 
-        msg_id = _post_webhook_message(http_client, webhook_id, wh_token, embed)
+        msg_id = _post_webhook_message(
+            http_client,
+            webhook_id,
+            wh_token,
+            embed,
+            attachment_bytes=attachment_bytes,
+        )
         if not msg_id:
             return {"action": "error", "reason": "webhook_post_failed", "media_key": media_key}
 
         cards[media_key] = {
             "media_type": "movie",
             "tmdb_id": tmdb_id,
+            "tvdb_id": tvdb_id,
             "title": title,
             "year": year,
             "message_id": msg_id,
@@ -821,8 +1059,25 @@ def publish_seerr_availability(
     if not ready_seasons and req_status != 5 and media_status != 5:
         return {"action": "noop", "reason": "no_seasons_ready", "media_key": media_key}
 
+    prev_req_seasons = (
+        {
+            int(s)
+            for s in (existing_entry.get("requested_seasons") or [])
+            if _to_int(s) is not None
+        }
+        if existing_entry
+        else set()
+    )
+    is_new_season_followup = bool(
+        existing_entry
+        and existing_entry.get("message_id")
+        and existing_entry.get("completed")
+        and (req_seasons - prev_req_seasons)
+    )
+    target_existing = None if is_new_season_followup else existing_entry
+
     all_ready = bool(req_seasons) and set(ready_seasons) >= req_seasons
-    if existing_entry is None and len(req_seasons) > 1:
+    if target_existing is None and len(req_seasons) > 1:
         earliest_season = min(req_seasons)
         if earliest_season not in ready_seasons and not all_ready:
             return {
@@ -836,19 +1091,19 @@ def publish_seerr_availability(
     remaining_seasons = sorted(req_seasons - set(ready_seasons))
     is_complete = len(remaining_seasons) == 0
 
-    if existing_entry and existing_entry.get("message_id"):
+    if target_existing and target_existing.get("message_id"):
         prev_ready = sorted(
             int(s)
-            for s in (existing_entry.get("ready_seasons") or [])
+            for s in (target_existing.get("ready_seasons") or [])
             if _to_int(s) is not None
         )
-        prev_completed = bool(existing_entry.get("completed"))
+        prev_completed = bool(target_existing.get("completed"))
         if ready_seasons == prev_ready and is_complete == prev_completed:
             return {
                 "action": "noop",
                 "reason": "unchanged",
                 "media_key": media_key,
-                "message_id": existing_entry.get("message_id"),
+                "message_id": target_existing.get("message_id"),
                 "ready_seasons": ready_seasons,
             }
 
@@ -866,6 +1121,7 @@ def publish_seerr_availability(
         else None
     )
     machine_id = None
+    plex_item = None
     if resolved_plex and http_client is not None:
         plex_url, plex_token = resolved_plex
         plex_item = find_plex_item(
@@ -885,18 +1141,48 @@ def publish_seerr_availability(
         if rating_key:
             machine_id = fetch_plex_machine_id(http_client, plex_url, plex_token)
 
+    if target_existing is None and rating_key and ready_seasons:
+        published_seasons = set(state.get("published_show_seasons") or [])
+        if all(f"{rating_key}:{sn}" in published_seasons for sn in ready_seasons):
+            return {
+                "action": "noop",
+                "reason": "already_published",
+                "media_key": media_key,
+                "rating_key": rating_key,
+                "ready_seasons": ready_seasons,
+            }
+
+    attachment_bytes = None
+    if not poster_url and plex_item and resolved_plex and http_client is not None:
+        poster_url = _public_poster_from_plex(plex_item)
+        if not poster_url:
+            attachment_bytes = _fetch_plex_thumb_bytes(
+                http_client, resolved_plex[0], resolved_plex[1], plex_item
+            )
+
+    media_meta = _extract_seerr_tv_meta(
+        detail_dict,
+        sonarr_series=sonarr_series,
+        tmdb_id=tmdb_id,
+        tvdb_id=tvdb_id,
+        ready_seasons=ready_seasons,
+        plex_item=plex_item,
+    )
     plex_web_url = build_plex_web_url(machine_id, rating_key)
     embed = build_now_available_embed(
         title=embed_title,
         description=description,
         plex_web_url=plex_web_url,
-        poster_url=poster_url,
+        poster_url=poster_url or ("attachment://poster.jpg" if attachment_bytes else None),
         status_note=status_note,
         now_pt=now_pt,
+        requested_by=requested_by,
+        media_meta=media_meta,
+        action_label="Watch on Plex",
     )
 
-    if existing_entry and existing_entry.get("message_id"):
-        msg_id = str(existing_entry["message_id"])
+    if target_existing and target_existing.get("message_id"):
+        msg_id = str(target_existing["message_id"])
         if dry_run:
             return {
                 "action": "would_patch",
@@ -910,7 +1196,14 @@ def publish_seerr_availability(
         if not wh_token:
             return {"action": "error", "reason": "webhook_token_unavailable", "media_key": media_key}
 
-        ok, patch_reason = _patch_webhook_message(http_client, webhook_id, wh_token, msg_id, embed)
+        ok, patch_reason = _patch_webhook_message(
+            http_client,
+            webhook_id,
+            wh_token,
+            msg_id,
+            embed,
+            attachment_bytes=attachment_bytes,
+        )
         if not ok:
             return {
                 "action": "error",
@@ -954,7 +1247,13 @@ def publish_seerr_availability(
     if not wh_token:
         return {"action": "error", "reason": "webhook_token_unavailable", "media_key": media_key}
 
-    msg_id = _post_webhook_message(http_client, webhook_id, wh_token, embed)
+    msg_id = _post_webhook_message(
+        http_client,
+        webhook_id,
+        wh_token,
+        embed,
+        attachment_bytes=attachment_bytes,
+    )
     if not msg_id:
         return {"action": "error", "reason": "webhook_post_failed", "media_key": media_key}
 
@@ -982,22 +1281,234 @@ def publish_seerr_availability(
     }
 
 
+def publish_book_availability(
+    http_client: Any,
+    discord_token: str | None,
+    title: str,
+    author: str | None = None,
+    requested_by: str | None = None,
+    description: str | None = None,
+    cover_url: str | None = None,
+    rating_key: str | int | None = None,
+    plex_item: dict[str, Any] | None = None,
+    action_url: str | None = None,
+    action_label: str | None = None,
+    source: str = "plex",
+    state_path: str | Path = DEFAULT_STATE_PATH,
+    channel_id: int | str = NOW_AVAILABLE_CHANNEL_ID,
+    webhook_id: str = NOW_AVAILABLE_WEBHOOK_ID,
+    dry_run: bool = False,
+    plex_config: tuple[str, str] | None = None,
+    now_pt: datetime | None = None,
+) -> dict[str, Any]:
+    """Publish a deduplicated #now-available card for a Shelfmark ebook or audiobook."""
+    clean_title = str(title or "").strip()
+    if not clean_title:
+        return {"action": "noop", "reason": "missing_title"}
+
+    clean_source = str(source or "plex").strip().lower() or "plex"
+    clean_author = str(author or "").strip()
+    clean_rk = str(rating_key or "").strip()
+    if not clean_rk and isinstance(plex_item, dict) and plex_item.get("ratingKey"):
+        clean_rk = str(plex_item["ratingKey"]).strip()
+
+    norm_title = _normalize_title(clean_title)
+    media_key = f"book:{norm_title}" if norm_title else f"book:rk:{clean_rk}"
+
+    state = load_state(state_path)
+    cards = state.setdefault("cards", {})
+    published_keys = set(state.get("published_rating_keys") or [])
+
+    existing = cards.get(media_key)
+    if isinstance(existing, dict) and existing.get("message_id"):
+        return {
+            "action": "noop",
+            "reason": "already_published",
+            "media_key": media_key,
+            "message_id": existing.get("message_id"),
+        }
+
+    if clean_rk and (
+        clean_rk in published_keys
+        or any(
+            isinstance(c, dict) and str(c.get("rating_key") or "") == clean_rk
+            for c in cards.values()
+        )
+    ):
+        return {
+            "action": "noop",
+            "reason": "already_published",
+            "media_key": media_key,
+            "rating_key": clean_rk,
+        }
+
+    resolved_plex = plex_config if plex_config is not None else get_plex_config()
+    resolved_plex_item = plex_item if isinstance(plex_item, dict) else None
+
+    if clean_source == "plex" and resolved_plex_item is None and not clean_rk and resolved_plex and http_client is not None:
+        resolved_plex_item = find_plex_item(
+            http_client,
+            resolved_plex[0],
+            resolved_plex[1],
+            "audiobook",
+            title=clean_title,
+        )
+        if resolved_plex_item and resolved_plex_item.get("ratingKey"):
+            clean_rk = str(resolved_plex_item["ratingKey"]).strip()
+            if clean_rk in published_keys:
+                return {
+                    "action": "noop",
+                    "reason": "already_published",
+                    "media_key": media_key,
+                    "rating_key": clean_rk,
+                }
+
+    resolved_url = str(action_url or "").strip() or None
+    if not resolved_url and clean_rk and resolved_plex and http_client is not None:
+        machine_id = fetch_plex_machine_id(http_client, resolved_plex[0], resolved_plex[1])
+        resolved_url = build_plex_web_url(machine_id, clean_rk)
+
+    if action_label:
+        resolved_action_label = str(action_label).strip()
+    elif clean_source == "calibre":
+        resolved_action_label = "Calibre"
+    else:
+        resolved_action_label = "Listen on Plex"
+
+    link_field_name = "Calibre" if clean_source == "calibre" else "Plex"
+    footer_source = "Now Available in Calibre" if clean_source == "calibre" else "Now Available on Plex"
+
+    resolved_poster = str(cover_url or "").strip() or None
+    attachment_bytes: bytes | None = None
+    if not resolved_poster and resolved_plex_item is not None:
+        resolved_poster = _public_poster_from_plex(resolved_plex_item)
+        if not resolved_poster and resolved_plex and http_client is not None:
+            attachment_bytes = _fetch_plex_thumb_bytes(
+                http_client, resolved_plex[0], resolved_plex[1], resolved_plex_item
+            )
+
+    clean_desc = str(description or "").strip()
+    if not clean_desc and resolved_plex_item and resolved_plex_item.get("summary"):
+        clean_desc = str(resolved_plex_item["summary"]).strip()
+
+    if not clean_author and resolved_plex_item and resolved_plex_item.get("parentTitle"):
+        clean_author = str(resolved_plex_item["parentTitle"]).strip()
+
+    dur_meta = (
+        _format_plex_duration(resolved_plex_item.get("duration"))
+        if resolved_plex_item
+        else None
+    )
+    meta_parts = [p for p in (clean_author, dur_meta) if p]
+    media_meta = " • ".join(meta_parts) if meta_parts else None
+
+    embed = build_now_available_embed(
+        title=clean_title,
+        description=clean_desc,
+        plex_web_url=resolved_url,
+        poster_url=resolved_poster or ("attachment://poster.jpg" if attachment_bytes else None),
+        now_pt=now_pt,
+        requested_by=requested_by,
+        media_meta=media_meta,
+        action_label=resolved_action_label,
+        link_field_name=link_field_name,
+        footer_source=footer_source,
+    )
+
+    if dry_run:
+        return {
+            "action": "would_post",
+            "media_key": media_key,
+            "rating_key": clean_rk or None,
+            "embed": embed,
+        }
+
+    wh_token = _resolve_webhook_token(http_client, discord_token, channel_id, webhook_id)
+    if not wh_token:
+        return {"action": "error", "reason": "webhook_token_unavailable", "media_key": media_key}
+
+    msg_id = _post_webhook_message(
+        http_client,
+        webhook_id,
+        wh_token,
+        embed,
+        attachment_bytes=attachment_bytes,
+    )
+    if not msg_id:
+        return {"action": "error", "reason": "webhook_post_failed", "media_key": media_key}
+
+    cards[media_key] = {
+        "media_type": "book",
+        "source": clean_source,
+        "title": clean_title,
+        "author": clean_author or None,
+        "message_id": msg_id,
+        "rating_key": clean_rk or None,
+        "completed": True,
+    }
+    if clean_rk:
+        _add_published_rating_key(state, clean_rk)
+    _persist_state_soft(state, state_path)
+    return {
+        "action": "posted",
+        "media_key": media_key,
+        "message_id": msg_id,
+        "rating_key": clean_rk or None,
+    }
+
+
+def _is_movie_covered_by_cards(
+    cards: dict[str, Any],
+    rating_key: str,
+    tmdb_ids: set[str],
+    tvdb_ids: set[str],
+) -> bool:
+    if any(f"movie:{tid}" in cards for tid in tmdb_ids):
+        return True
+    if any(f"movie:tvdb:{vid}" in cards for vid in tvdb_ids):
+        return True
+    for card in cards.values():
+        if not isinstance(card, dict):
+            continue
+        if rating_key and str(card.get("rating_key") or "") == rating_key:
+            return True
+        if card.get("media_type") != "movie":
+            continue
+        c_tmdb = str(card.get("tmdb_id") or "").strip()
+        c_tvdb = str(card.get("tvdb_id") or "").strip()
+        if (c_tmdb and c_tmdb in tmdb_ids) or (c_tvdb and c_tvdb in tvdb_ids):
+            return True
+    return False
+
+
 def _is_episode_covered_by_seerr(
     state: dict[str, Any],
     show_rk: str,
     season_num: int | None,
+    tmdb_ids: set[str] | None = None,
+    tvdb_ids: set[str] | None = None,
 ) -> bool:
-    if not show_rk or season_num is None:
+    if season_num is None:
         return False
 
-    pair_key = f"{show_rk}:{season_num}"
-    if pair_key in (state.get("published_show_seasons") or []):
-        return True
+    if show_rk:
+        pair_key = f"{show_rk}:{season_num}"
+        if pair_key in (state.get("published_show_seasons") or []):
+            return True
+
+    tmdb_set = tmdb_ids or set()
+    tvdb_set = tvdb_ids or set()
+    if not show_rk and not tmdb_set and not tvdb_set:
+        return False
 
     for card in (state.get("cards") or {}).values():
         if not isinstance(card, dict) or card.get("media_type") != "tv":
             continue
-        if str(card.get("rating_key") or "") != show_rk:
+        rk_match = bool(show_rk and str(card.get("rating_key") or "") == show_rk)
+        c_tmdb = str(card.get("tmdb_id") or "").strip()
+        c_tvdb = str(card.get("tvdb_id") or "").strip()
+        ext_match = bool((c_tmdb and c_tmdb in tmdb_set) or (c_tvdb and c_tvdb in tvdb_set))
+        if not rk_match and not ext_match:
             continue
         if season_num in (card.get("ready_seasons") or []):
             return True
@@ -1050,13 +1561,18 @@ def _format_recent_episode_group(episodes: list[dict[str, Any]]) -> tuple[str, s
         embed_title = f"{show_title} ({ep_range})"
 
     ep_lines: list[str] = []
-    for ep in ordered:
+    display_eps = ordered[:5] if len(ordered) > 6 else ordered
+    for ep in display_eps:
         ep_num = _to_int(ep.get("index"))
         ep_title = str(ep.get("title") or "").strip()
         if ep_num is not None and ep_title:
-            ep_lines.append(f"• E{ep_num}: {ep_title}")
+            ep_lines.append(f"- E{ep_num}: {ep_title}")
         elif ep_title:
-            ep_lines.append(f"• {ep_title}")
+            ep_lines.append(f"- {ep_title}")
+        elif ep_num is not None:
+            ep_lines.append(f"- E{ep_num}")
+    if len(ordered) > 6:
+        ep_lines.append(f"...and {len(ordered) - 5} more episodes")
     description = "\n".join(ep_lines) if ep_lines else str(first.get("summary") or "").strip()
     target_rk = str(
         first.get("parentRatingKey") or first.get("grandparentRatingKey") or first.get("ratingKey") or ""
@@ -1132,6 +1648,7 @@ def poll_plex_recently_added(
             resp = http_client.get(
                 f"{plex_url.rstrip('/')}/library/recentlyAdded",
                 headers=_plex_headers(plex_token),
+                params={"includeGuids": 1},
                 timeout=HTTP_TIMEOUT,
             )
             resp.raise_for_status()
@@ -1176,8 +1693,8 @@ def poll_plex_recently_added(
                 continue
 
             if item_type == "movie":
-                tmdb_ids, _tvdb_ids = _extract_plex_external_ids(item)
-                if any(f"movie:{tid}" in cards for tid in tmdb_ids):
+                tmdb_ids, tvdb_ids = _extract_plex_external_ids(item)
+                if _is_movie_covered_by_cards(cards, rating_key, tmdb_ids, tvdb_ids):
                     _add_published_rating_key(state, rating_key)
                     published_keys.add(rating_key)
                     skipped += 1
@@ -1186,12 +1703,46 @@ def poll_plex_recently_added(
             elif item_type == "episode":
                 show_rk = str(item.get("grandparentRatingKey") or "").strip()
                 season_num = _to_int(item.get("parentIndex"))
-                if _is_episode_covered_by_seerr(state, show_rk, season_num):
+                tmdb_ids, tvdb_ids = _extract_plex_external_ids(item)
+                if _is_episode_covered_by_seerr(
+                    state, show_rk, season_num, tmdb_ids=tmdb_ids, tvdb_ids=tvdb_ids
+                ):
                     _add_published_rating_key(state, rating_key)
                     published_keys.add(rating_key)
                     skipped += 1
                     continue
                 group_key = _episode_group_key(item)
+            elif item_type == "season":
+                show_rk = str(item.get("parentRatingKey") or "").strip()
+                season_num = _to_int(item.get("index"))
+                tmdb_ids, tvdb_ids = _extract_plex_external_ids(item)
+                if _is_episode_covered_by_seerr(
+                    state, show_rk, season_num, tmdb_ids=tmdb_ids, tvdb_ids=tvdb_ids
+                ):
+                    _add_published_rating_key(state, rating_key)
+                    published_keys.add(rating_key)
+                    skipped += 1
+                    continue
+                group_key = None
+            elif item_type == "album":
+                sec_id = str(item.get("librarySectionID") or "").strip()
+                sec_title = str(item.get("librarySectionTitle") or "").strip().lower()
+                if sec_id != AUDIOBOOK_SECTION_ID and "audiobook" not in sec_title:
+                    skipped += 1
+                    continue
+                norm_title = _normalize_title(str(item.get("title") or ""))
+                if (norm_title and f"book:{norm_title}" in cards) or (
+                    rating_key
+                    and any(
+                        isinstance(c, dict) and str(c.get("rating_key") or "") == rating_key
+                        for c in cards.values()
+                    )
+                ):
+                    _add_published_rating_key(state, rating_key)
+                    published_keys.add(rating_key)
+                    skipped += 1
+                    continue
+                group_key = None
             else:
                 skipped += 1
                 continue
@@ -1209,6 +1760,9 @@ def poll_plex_recently_added(
         eligible_items: list[dict[str, Any]] = []
         max_eligible_added_at = old_watermark
         movie_posts: list[dict[str, Any]] = []
+        season_posts: list[dict[str, Any]] = []
+        season_post_keys: set[tuple[str, int | None]] = set()
+        audiobook_posts: list[dict[str, Any]] = []
         episode_groups: dict[tuple[str, int | None], dict[str, Any]] = {}
 
         for item, added_at, item_type, rating_key, group_key in candidate_items:
@@ -1226,13 +1780,78 @@ def poll_plex_recently_added(
                 title = str(item.get("title") or "").strip()
                 year = _to_int(item.get("year"))
                 display_title = f"{title} ({year})" if (title and year) else title
+                dur = _format_plex_duration(item.get("duration"))
+                rating = _format_rating(item.get("audienceRating") or item.get("rating"))
+                media_meta = " • ".join(p for p in (dur, rating) if p) or None
                 movie_posts.append({
                     "title": display_title,
                     "description": str(item.get("summary") or "").strip(),
                     "poster_url": _public_poster_from_plex(item),
+                    "thumb_items": [item],
                     "target_rk": rating_key,
                     "rating_keys": [rating_key] if rating_key else [],
                     "added_at": added_at,
+                    "media_meta": media_meta,
+                    "action_label": "Watch on Plex",
+                    "show_season": None,
+                })
+            elif item_type == "season":
+                show_rk = str(item.get("parentRatingKey") or "").strip()
+                season_num = _to_int(item.get("index"))
+                show_title = str(
+                    item.get("parentTitle")
+                    or item.get("grandparentTitle")
+                    or item.get("title")
+                    or "Unknown Show"
+                ).strip()
+                if season_num is not None:
+                    embed_title = f"{show_title} - Season {season_num}"
+                else:
+                    raw_title = str(item.get("title") or "").strip()
+                    embed_title = (
+                        f"{show_title} - {raw_title}"
+                        if raw_title and raw_title != show_title
+                        else show_title
+                    )
+                leaf_count = _to_int(item.get("leafCount"))
+                ep_meta = (
+                    f"{leaf_count} episodes"
+                    if leaf_count is not None and leaf_count > 1
+                    else ("1 episode" if leaf_count == 1 else None)
+                )
+                rating = _format_rating(item.get("audienceRating") or item.get("rating"))
+                media_meta = " • ".join(p for p in (ep_meta, rating) if p) or None
+                show_ident = show_rk or _normalize_title(show_title)
+                season_post_keys.add((show_ident, season_num))
+                season_posts.append({
+                    "title": embed_title,
+                    "description": str(item.get("summary") or item.get("parentSummary") or "").strip(),
+                    "poster_url": _public_poster_from_plex(item),
+                    "thumb_items": [item],
+                    "target_rk": rating_key,
+                    "rating_keys": [rating_key] if rating_key else [],
+                    "added_at": added_at,
+                    "media_meta": media_meta,
+                    "action_label": "Watch on Plex",
+                    "show_season": (show_rk, season_num) if (show_rk and season_num is not None) else None,
+                    "group_ident": (show_ident, season_num),
+                })
+            elif item_type == "album":
+                title = str(item.get("title") or "").strip() or "Unknown Audiobook"
+                author = str(item.get("parentTitle") or "").strip()
+                dur = _format_plex_duration(item.get("duration"))
+                media_meta = " • ".join(p for p in (author, dur) if p) or None
+                audiobook_posts.append({
+                    "title": title,
+                    "description": str(item.get("summary") or "").strip(),
+                    "poster_url": _public_poster_from_plex(item),
+                    "thumb_items": [item],
+                    "target_rk": rating_key,
+                    "rating_keys": [rating_key] if rating_key else [],
+                    "added_at": added_at,
+                    "media_meta": media_meta,
+                    "action_label": "Listen on Plex",
+                    "show_season": None,
                 })
             elif item_type == "episode":
                 assert group_key is not None
@@ -1244,7 +1863,17 @@ def poll_plex_recently_added(
                 group["max_added_at"] = max(group["max_added_at"], added_at)
                 group["min_added_at"] = min(group["min_added_at"], added_at)
 
-        pending_posts: list[dict[str, Any]] = list(movie_posts)
+        # If a collapsed season item is already in this batch, absorb any matching episode keys without double-posting.
+        for sp in season_posts:
+            grp_ident = sp.pop("group_ident", None)
+            if grp_ident and grp_ident in episode_groups:
+                grp = episode_groups.pop(grp_ident)
+                for ep in grp["episodes"]:
+                    ep_rk = str(ep.get("ratingKey") or "").strip()
+                    if ep_rk and ep_rk not in sp["rating_keys"]:
+                        sp["rating_keys"].append(ep_rk)
+
+        pending_posts: list[dict[str, Any]] = list(movie_posts) + season_posts + audiobook_posts
         for group in episode_groups.values():
             eps = group["episodes"]
             embed_title, description, target_rk = _format_recent_episode_group(eps)
@@ -1252,15 +1881,25 @@ def poll_plex_recently_added(
                 (p for p in (_public_poster_from_plex(e) for e in eps) if p),
                 None,
             )
+            if len(eps) == 1:
+                dur = _format_plex_duration(eps[0].get("duration"))
+                rating = _format_rating(eps[0].get("audienceRating") or eps[0].get("rating"))
+                media_meta = " • ".join(p for p in (dur, rating) if p) or None
+            else:
+                media_meta = f"{len(eps)} episodes"
             pending_posts.append({
                 "title": embed_title,
                 "description": description,
                 "poster_url": poster_url,
+                "thumb_items": eps,
                 "target_rk": target_rk,
                 "rating_keys": [
                     str(e.get("ratingKey")) for e in eps if e.get("ratingKey") is not None
                 ],
                 "added_at": group["min_added_at"],
+                "media_meta": media_meta,
+                "action_label": "Watch on Plex",
+                "show_season": None,
             })
 
         pending_posts.sort(key=lambda p: p["added_at"])
@@ -1287,25 +1926,46 @@ def poll_plex_recently_added(
                 }
 
             for post_spec in pending_posts:
+                poster_url = post_spec["poster_url"]
+                attachment_bytes: bytes | None = None
+                if not poster_url:
+                    for src_item in post_spec.get("thumb_items") or []:
+                        attachment_bytes = _fetch_plex_thumb_bytes(
+                            http_client, plex_url, plex_token, src_item
+                        )
+                        if attachment_bytes:
+                            break
+
                 plex_web_url = build_plex_web_url(machine_id, post_spec["target_rk"])
                 embed = build_now_available_embed(
                     title=post_spec["title"],
                     description=post_spec["description"],
                     plex_web_url=plex_web_url,
-                    poster_url=post_spec["poster_url"],
+                    poster_url=poster_url or ("attachment://poster.jpg" if attachment_bytes else None),
                     status_note=None,
                     now_pt=now_pt,
+                    media_meta=post_spec.get("media_meta"),
+                    action_label=post_spec.get("action_label") or "Watch on Plex",
                 )
                 if dry_run:
                     posted += 1
                     continue
 
                 assert wh_token is not None
-                msg_id = _post_webhook_message(http_client, webhook_id, wh_token, embed)
+                msg_id = _post_webhook_message(
+                    http_client,
+                    webhook_id,
+                    wh_token,
+                    embed,
+                    attachment_bytes=attachment_bytes,
+                )
                 if msg_id:
                     posted += 1
                     for rk in post_spec["rating_keys"]:
                         _add_published_rating_key(state, rk)
+                    show_season = post_spec.get("show_season")
+                    if isinstance(show_season, tuple) and len(show_season) == 2:
+                        _add_published_show_season(state, show_season[0], show_season[1])
                 else:
                     errors += 1
                     failed_at = float(post_spec["added_at"])
