@@ -1861,7 +1861,8 @@ def test_daemon_run_timers_passes_calendar_client_and_evening_radar_idempotency(
 
     # 2. At 07:05 PT: morning_brief enqueues and receives calendar_watcher.client.
     morning_res = runner._run_timers(_pt_ts(2026, 11, 24, 7, 5))
-    assert list(morning_res.keys()) == ["morning_brief"]
+    assert morning_res["morning_brief"] is not None
+    assert morning_res["morning_inbox_sweep"] is None
     mb_ev_id = morning_res["morning_brief"]
     assert mb_ev_id is not None
     assert len(fake_client.calls) == 3  # 3 configured calendars scanned
@@ -3453,6 +3454,172 @@ def test_run_daemon_loop_between_tick_auto_reload_releases_lock_and_respects_max
         )
         is None
     )
+
+
+def test_daemon_run_timers_morning_inbox_sweep_and_category(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.brief.watchers import CALENDAR_API_BASE, GMAIL_API_BASE
+
+    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Offline timer test must not call urllib.request.urlopen")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_urlopen)
+
+    sweep_toml = tmp_path / "sweep_timers.toml"
+    sweep_toml.write_text(
+        "[timers]\n"
+        "enable_morning_inbox_sweep = true\n"
+        "morning_inbox_sweep_hour_pt = 7\n"
+        "morning_inbox_sweep_lookback_days = 5\n"
+        "morning_inbox_sweep_max_messages = 12\n"
+        "enable_evening_radar = false\n"
+        "enable_marketing_sweep = false\n"
+        "enable_dated_reminders = false\n"
+        "enable_weekly_digest = false\n"
+        "enable_birthday_reminder = false\n"
+        "enable_social_review = false\n"
+        "enable_core_friends_reminder = false\n",
+        encoding="utf-8",
+    )
+    cfg = BriefConfig.load(
+        config_path=sweep_toml,
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert cfg.enable_morning_inbox_sweep is True
+    assert cfg.morning_inbox_sweep_hour_pt == 7
+    assert cfg.morning_inbox_sweep_lookback_days == 5
+    assert cfg.morning_inbox_sweep_max_messages == 12
+
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+
+    list_calls: list[dict[str, Any]] = []
+
+    class _FakeGmailClient:
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            if url == f"{GMAIL_API_BASE}/users/me/messages":
+                list_calls.append(dict(params or {}))
+                return {"messages": [{"id": "msg-nl-1"}]}
+            if url.endswith("/msg-nl-1"):
+                return {
+                    "id": "msg-nl-1",
+                    "threadId": "18f0000000000099",
+                    "labelIds": ["INBOX", "CATEGORY_PROMOTIONS"],
+                    "snippet": "Weekly digest newsletter",
+                    "payload": {
+                        "headers": [
+                            {"name": "From", "value": "Daily News <news@example.org>"},
+                            {"name": "Subject", "value": "Morning Digest"},
+                        ]
+                    },
+                }
+            return {}
+
+    class _FakeCalClient:
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            del params
+            assert url.startswith(CALENDAR_API_BASE)
+            return {"items": []}
+
+    class _FakeGmailWatcher:
+        def __init__(self, client: Any) -> None:
+            self.client = client
+
+        def poll_once(self) -> dict[str, Any]:
+            return {"status": "ok", "enqueued": 0}
+
+    class _FakeCalWatcher:
+        def __init__(self, client: Any) -> None:
+            self.client = client
+
+        def poll_once(self) -> dict[str, Any]:
+            return {"status": "ok", "enqueued": 0}
+
+    runner = BriefDaemonRunner(
+        cfg,
+        queue=queue,
+        gmail_watcher=_FakeGmailWatcher(_FakeGmailClient()),  # type: ignore[arg-type]
+        calendar_watcher=_FakeCalWatcher(_FakeCalClient()),  # type: ignore[arg-type]
+        router=BriefRouter(cfg, queue=queue, harness=DryRunHarness()),
+        delivery_gate=BriefDeliveryGate(cfg, post_fn=lambda _ch, _msg: True),
+        watchdog_fn=lambda _c, _q, **_kw: {"healthy": True},
+    )
+
+    # 1. Before 07:00 PT: morning_inbox_sweep does not run.
+    early = runner._run_timers(_pt_ts(2026, 12, 7, 6, 59))
+    assert "morning_inbox_sweep" not in early
+    assert list_calls == []
+
+    # 2. At 07:05 PT: morning_inbox_sweep fires once with configured lookback & max_messages.
+    due = runner._run_timers(_pt_ts(2026, 12, 7, 7, 5))
+    ev_id = due["morning_inbox_sweep"]
+    assert ev_id is not None
+    assert runner._last_morning_inbox_sweep_date == "2026-12-07"
+    assert len(list_calls) == 1
+    assert list_calls[0]["q"] == "in:inbox -is:starred newer_than:5d"
+    assert list_calls[0]["maxResults"] == 12
+
+    with queue._tx() as conn:
+        row = conn.execute(
+            "SELECT target_tag, external_id, body FROM events WHERE id = ?",
+            (ev_id,),
+        ).fetchone()
+    assert row is not None
+    assert row["target_tag"] == "timer/morning-inbox-sweep"
+    assert row["external_id"] == "morning-inbox-sweep-2026-12-07"
+    payload = json.loads(row["body"])
+    assert payload["type"] == "morning_inbox_sweep"
+    assert payload["candidate_count"] == 1
+    assert payload["candidates"][0]["thread_id"] == "18f0000000000099"
+
+    # 3. Same-day subsequent tick is skipped in memory; simulated restart deduplicates in SQLite.
+    assert runner._run_timers(_pt_ts(2026, 12, 7, 8, 0)) == {}
+    assert len(list_calls) == 1
+    runner._last_morning_inbox_sweep_date = None
+    restart_res = runner._run_timers(_pt_ts(2026, 12, 7, 9, 0))
+    assert restart_res["morning_inbox_sweep"] is None
+    assert len(list_calls) == 2
+
+    # 4. Disabled flag prevents scheduling.
+    disabled_cfg = BriefConfig.load(
+        config_path=sweep_toml,
+        state_dir=tmp_path / "state_dis",
+        memory_dir=tmp_path / "memory_dis",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    disabled_cfg.enable_morning_inbox_sweep = False
+    disabled_queue = BriefQueue(disabled_cfg.db_path, allowlisted_senders=disabled_cfg.allowlisted_emails)
+    disabled_queue.init_db()
+    disabled_runner = BriefDaemonRunner(
+        disabled_cfg,
+        queue=disabled_queue,
+        gmail_watcher=_FakeGmailWatcher(_FakeGmailClient()),  # type: ignore[arg-type]
+        calendar_watcher=_FakeCalWatcher(_FakeCalClient()),  # type: ignore[arg-type]
+        router=BriefRouter(disabled_cfg, queue=disabled_queue, harness=DryRunHarness()),
+        delivery_gate=BriefDeliveryGate(disabled_cfg, post_fn=lambda _ch, _msg: True),
+        watchdog_fn=lambda _c, _q, **_kw: {"healthy": True},
+    )
+    disabled_res = disabled_runner._run_timers(_pt_ts(2026, 12, 8, 7, 5))
+    assert "morning_inbox_sweep" not in disabled_res
+    assert len(list_calls) == 2
+
+    # 5. Category classification maps morning_inbox_sweep to Inbox even with delivery/school keywords.
+    assert classify_brief_category(
+        "Morning Inbox Sweep: archive Amazon order receipt and school newsletter",
+        tag="timer/morning-inbox-sweep",
+    ) == ("Inbox", BRIEF_EMBED_COLORS["Inbox"])
+    assert classify_brief_category(
+        "Archive candidates",
+        event={"type": "morning_inbox_sweep"},
+    ) == ("Inbox", BRIEF_EMBED_COLORS["Inbox"])
+    assert classify_brief_category(
+        "Archive candidates",
+        event={"external_id": "morning-inbox-sweep-2026-12-07"},
+    ) == ("Inbox", BRIEF_EMBED_COLORS["Inbox"])
 
 
 

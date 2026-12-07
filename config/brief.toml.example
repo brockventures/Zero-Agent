@@ -29,6 +29,7 @@ timezone = "America/Los_Angeles"
 [filtering]
 automated_domain_allowlist = ["alerts.example.org"]
 blocked_domains = ["marketing.example.net"]
+always_summarize_newsletters = ["cloud chronicle"]
 
 [sessions]
 email_grain = "thread"
@@ -68,6 +69,12 @@ context_calendar_ids = []
 prep_lead_min_minutes = 45
 prep_lead_max_minutes = 60
 enable_prep_triggers = true
+
+[timers]
+enable_morning_inbox_sweep = true
+morning_inbox_sweep_hour_pt = 7
+morning_inbox_sweep_lookback_days = 7
+morning_inbox_sweep_max_messages = 30
 
 [memory]
 # Optional read-only shared memory directories (defaults to these paths when using the standard BRIEF memory_dir)

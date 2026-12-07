@@ -36,6 +36,7 @@ DEFAULT_MARKETING_PROTECTED_SENDERS: tuple[str, ...] = (
     "powerschool",
     "homeroom",
 )
+DEFAULT_ALWAYS_SUMMARIZE_NEWSLETTERS: tuple[str, ...] = ("cloud chronicle",)
 DEFAULT_PROMPTS_DIR = Path(__file__).resolve().parents[2] / "prompts" / "brief"
 VALID_RUNTIME_MODES = frozenset({"all", "reader", "gate"})
 _SAFE_SPOOL_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -168,16 +169,16 @@ def _parse_calendar_id_list(raw: Any) -> list[str]:
     return result
 
 
-def _parse_protected_senders(raw: Any) -> list[str]:
+def _parse_normalized_terms(raw: Any, default: tuple[str, ...] | list[str]) -> list[str]:
     if raw is None:
-        return list(DEFAULT_MARKETING_PROTECTED_SENDERS)
+        return list(default)
     items: list[str]
     if isinstance(raw, str):
         items = raw.split(",")
     elif isinstance(raw, (list, tuple, set)):
         items = [str(item) for item in raw]
     else:
-        return list(DEFAULT_MARKETING_PROTECTED_SENDERS)
+        return list(default)
 
     seen: set[str] = set()
     result: list[str] = []
@@ -187,6 +188,14 @@ def _parse_protected_senders(raw: Any) -> list[str]:
             seen.add(cleaned)
             result.append(cleaned)
     return result
+
+
+def _parse_protected_senders(raw: Any) -> list[str]:
+    return _parse_normalized_terms(raw, DEFAULT_MARKETING_PROTECTED_SENDERS)
+
+
+def _parse_always_summarize_newsletters(raw: Any) -> list[str]:
+    return _parse_normalized_terms(raw, DEFAULT_ALWAYS_SUMMARIZE_NEWSLETTERS)
 
 
 def _parse_path_list(raw: Any) -> list[Path]:
@@ -285,6 +294,9 @@ class BriefConfig:
     # [filtering]
     automated_domain_allowlist: list[str] = field(default_factory=list)
     blocked_domains: list[str] = field(default_factory=list)
+    always_summarize_newsletters: list[str] = field(
+        default_factory=lambda: list(DEFAULT_ALWAYS_SUMMARIZE_NEWSLETTERS)
+    )
 
     # [sessions]
     email_grain: str = "thread"
@@ -327,6 +339,10 @@ class BriefConfig:
     enable_prep_triggers: bool = True
 
     # [timers]
+    enable_morning_inbox_sweep: bool = True
+    morning_inbox_sweep_hour_pt: int = 7
+    morning_inbox_sweep_lookback_days: int = 7
+    morning_inbox_sweep_max_messages: int = 30
     enable_evening_radar: bool = True
     evening_radar_hour_pt: int = 18
     evening_radar_include_inbox: bool = True
@@ -402,6 +418,9 @@ class BriefConfig:
         self.imminent_event_minutes = max(0, int(self.imminent_event_minutes))
         self.automated_domain_allowlist = _merge_unique_domains(self.automated_domain_allowlist)
         self.blocked_domains = _merge_unique_domains(self.blocked_domains)
+        self.always_summarize_newsletters = _parse_always_summarize_newsletters(
+            self.always_summarize_newsletters
+        )
         self.task_open_stale_days = max(1, int(self.task_open_stale_days))
         self.task_blocked_stale_days = max(1, int(self.task_blocked_stale_days))
         self.task_staleness_backoff_days = _parse_backoff_days(self.task_staleness_backoff_days)
@@ -416,6 +435,14 @@ class BriefConfig:
             int(self.prep_lead_max_minutes),
         )
         self.enable_prep_triggers = bool(self.enable_prep_triggers)
+        self.enable_morning_inbox_sweep = bool(self.enable_morning_inbox_sweep)
+        self.morning_inbox_sweep_hour_pt = max(0, min(23, int(self.morning_inbox_sweep_hour_pt)))
+        self.morning_inbox_sweep_lookback_days = max(
+            1, int(self.morning_inbox_sweep_lookback_days)
+        )
+        self.morning_inbox_sweep_max_messages = max(
+            1, int(self.morning_inbox_sweep_max_messages)
+        )
         self.enable_evening_radar = bool(self.enable_evening_radar)
         self.evening_radar_hour_pt = max(0, min(23, int(self.evening_radar_hour_pt)))
         self.evening_radar_include_inbox = bool(self.evening_radar_include_inbox)
@@ -720,6 +747,9 @@ class BriefConfig:
                 filtering.get("automated_domain_allowlist", [])
             ),
             blocked_domains=_parse_domain_list(filtering.get("blocked_domains", [])),
+            always_summarize_newsletters=_parse_always_summarize_newsletters(
+                filtering.get("always_summarize_newsletters")
+            ),
             email_grain=str(sessions.get("email_grain", "thread")),
             dm_max_turns=int(sessions.get("dm_max_turns", 40)),
             dm_max_days=int(sessions.get("dm_max_days", 7)),
@@ -753,6 +783,14 @@ class BriefConfig:
             prep_lead_min_minutes=int(calendar.get("prep_lead_min_minutes", 45)),
             prep_lead_max_minutes=int(calendar.get("prep_lead_max_minutes", 60)),
             enable_prep_triggers=bool(calendar.get("enable_prep_triggers", True)),
+            enable_morning_inbox_sweep=bool(timers.get("enable_morning_inbox_sweep", True)),
+            morning_inbox_sweep_hour_pt=int(timers.get("morning_inbox_sweep_hour_pt", 7)),
+            morning_inbox_sweep_lookback_days=int(
+                timers.get("morning_inbox_sweep_lookback_days", 7)
+            ),
+            morning_inbox_sweep_max_messages=int(
+                timers.get("morning_inbox_sweep_max_messages", 30)
+            ),
             enable_evening_radar=bool(timers.get("enable_evening_radar", True)),
             evening_radar_hour_pt=int(timers.get("evening_radar_hour_pt", 18)),
             evening_radar_include_inbox=bool(timers.get("evening_radar_include_inbox", True)),

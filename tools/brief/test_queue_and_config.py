@@ -53,6 +53,11 @@ def test_brief_toml_example_is_valid_and_pii_free() -> None:
     assert parsed["limits"]["imminent_event_minutes"] == 60
     assert parsed["filtering"]["automated_domain_allowlist"] == ["alerts.example.org"]
     assert parsed["filtering"]["blocked_domains"] == ["marketing.example.net"]
+    assert parsed["filtering"]["always_summarize_newsletters"] == ["cloud chronicle"]
+    assert parsed["timers"]["enable_morning_inbox_sweep"] is True
+    assert parsed["timers"]["morning_inbox_sweep_hour_pt"] == 7
+    assert parsed["timers"]["morning_inbox_sweep_lookback_days"] == 7
+    assert parsed["timers"]["morning_inbox_sweep_max_messages"] == 30
     assert parsed["sessions"]["email_grain"] == "thread"
     assert parsed["safety"]["dry_run"] is True
     assert parsed["oauth"]["readonly_token_path"] == "/secrets/brief_readonly_token.json"
@@ -420,6 +425,13 @@ def test_layered_prompts_exist_and_cover_core_contracts() -> None:
     assert "PT" in base
     assert "trusted=false" in base
     assert "preferences.md" in base
+
+    intake = (prompts_dir / "intake.md").read_text(encoding="utf-8")
+    assert "timer/morning-inbox-sweep" in intake
+    assert "gmail.archive_threads" in intake
+    assert "Cloud Chronicle" in intake
+    assert "mbowdoin@rcsdk8.net" in intake
+    assert "Rosie" in intake
 
 
 def test_config_load_precedence_and_email_merging(
@@ -912,3 +924,79 @@ def test_config_shared_memory_dirs_parsing_and_isolation(
         secrets_path=None,
     )
     assert csv_cfg.shared_memory_dirs == [tmp_path / "c1", tmp_path / "c2"]
+
+
+def test_config_morning_inbox_sweep_and_always_summarize_newsletters(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("BRIEF_OWNER_EMAILS", raising=False)
+
+    defaults_cfg = BriefConfig()
+    assert defaults_cfg.enable_morning_inbox_sweep is True
+    assert defaults_cfg.morning_inbox_sweep_hour_pt == 7
+    assert defaults_cfg.morning_inbox_sweep_lookback_days == 7
+    assert defaults_cfg.morning_inbox_sweep_max_messages == 30
+    assert defaults_cfg.always_summarize_newsletters == ["cloud chronicle"]
+
+    # Legacy TOML without new [timers] or [filtering] keys preserves safe defaults.
+    legacy_toml = tmp_path / "legacy_sweep.toml"
+    legacy_toml.write_text('[owner]\nallowlisted_emails = ["owner@example.com"]\n', encoding="utf-8")
+    legacy_cfg = BriefConfig.load(
+        config_path=legacy_toml,
+        state_dir=tmp_path / "s_sw_leg",
+        memory_dir=tmp_path / "m_sw_leg",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert legacy_cfg.enable_morning_inbox_sweep is True
+    assert legacy_cfg.morning_inbox_sweep_hour_pt == 7
+    assert legacy_cfg.morning_inbox_sweep_lookback_days == 7
+    assert legacy_cfg.morning_inbox_sweep_max_messages == 30
+    assert legacy_cfg.always_summarize_newsletters == ["cloud chronicle"]
+
+    # Custom TOML values load and normalize cleanly.
+    custom_toml = tmp_path / "custom_sweep.toml"
+    custom_toml.write_text(
+        "[filtering]\n"
+        'always_summarize_newsletters = ["  Cloud Chronicle  ", "PTA Digest", "cloud chronicle", ""]\n'
+        "[timers]\n"
+        "enable_morning_inbox_sweep = false\n"
+        "morning_inbox_sweep_hour_pt = 8\n"
+        "morning_inbox_sweep_lookback_days = 10\n"
+        "morning_inbox_sweep_max_messages = 45\n",
+        encoding="utf-8",
+    )
+    custom_cfg = BriefConfig.load(
+        config_path=custom_toml,
+        state_dir=tmp_path / "s_sw_cust",
+        memory_dir=tmp_path / "m_sw_cust",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert custom_cfg.enable_morning_inbox_sweep is False
+    assert custom_cfg.morning_inbox_sweep_hour_pt == 8
+    assert custom_cfg.morning_inbox_sweep_lookback_days == 10
+    assert custom_cfg.morning_inbox_sweep_max_messages == 45
+    assert custom_cfg.always_summarize_newsletters == ["cloud chronicle", "pta digest"]
+
+    # Explicit empty list opts out without reverting to default.
+    optout_toml = tmp_path / "optout_nl.toml"
+    optout_toml.write_text("[filtering]\nalways_summarize_newsletters = []\n", encoding="utf-8")
+    optout_cfg = BriefConfig.load(
+        config_path=optout_toml,
+        state_dir=tmp_path / "s_sw_opt",
+        memory_dir=tmp_path / "m_sw_opt",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert optout_cfg.always_summarize_newsletters == []
+
+    # __post_init__ clamping and comma-separated string normalization.
+    clamped = BriefConfig(
+        morning_inbox_sweep_hour_pt=29,
+        morning_inbox_sweep_lookback_days=0,
+        morning_inbox_sweep_max_messages=-5,
+        always_summarize_newsletters="Cloud Chronicle, Room Parent, cloud chronicle",  # type: ignore[arg-type]
+    )
+    assert clamped.morning_inbox_sweep_hour_pt == 23
+    assert clamped.morning_inbox_sweep_lookback_days == 1
+    assert clamped.morning_inbox_sweep_max_messages == 1
+    assert clamped.always_summarize_newsletters == ["cloud chronicle", "room parent"]

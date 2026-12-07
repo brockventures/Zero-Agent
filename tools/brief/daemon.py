@@ -51,6 +51,7 @@ from tools.brief.timer_runner import (
     enqueue_evening_radar,
     enqueue_marketing_sweep,
     enqueue_morning_brief,
+    enqueue_morning_inbox_sweep,
     enqueue_social_last_seen_review,
     enqueue_weekly_proactive_digest,
 )
@@ -418,8 +419,10 @@ def classify_brief_category(
         return ("Urgent", BRIEF_EMBED_COLORS["Urgent"])
 
     if (
-        clean_tag.startswith("timer/marketing-sweep")
-        or str(ev.get("type") or "").strip().lower() == "marketing_sweep"
+        clean_tag.startswith(("timer/marketing-sweep", "timer/morning-inbox-sweep"))
+        or external_id.startswith("morning-inbox-sweep-")
+        or str(ev.get("type") or "").strip().lower()
+        in {"marketing_sweep", "morning_inbox_sweep"}
     ):
         return ("Inbox", BRIEF_EMBED_COLORS["Inbox"])
 
@@ -1498,6 +1501,7 @@ class BriefDaemonRunner:
         self._last_router_at: float | None = None
         self._last_watchdog_at: float | None = None
         self._last_morning_brief_date: str | None = None
+        self._last_morning_inbox_sweep_date: str | None = None
         self._last_dated_reminders_date: str | None = None
         self._last_daily_review_date: str | None = None
         self._last_evening_radar_date: str | None = None
@@ -1543,6 +1547,30 @@ class BriefDaemonRunner:
                 enqueued["morning_brief"] = ev_id
             except Exception:
                 logger.exception("BRIEF daemon morning_brief enqueue error")
+
+        if (
+            bool(getattr(self.config, "enable_morning_inbox_sweep", True))
+            and dt.hour >= int(getattr(self.config, "morning_inbox_sweep_hour_pt", 7))
+            and self._last_morning_inbox_sweep_date != date_str
+        ):
+            try:
+                ev_id = enqueue_morning_inbox_sweep(
+                    self.queue,
+                    now=now_ts,
+                    tz_name=self.config.timezone,
+                    config=self.config,
+                    gmail_client=gmail_client,
+                    lookback_days=int(
+                        getattr(self.config, "morning_inbox_sweep_lookback_days", 7)
+                    ),
+                    max_messages=int(
+                        getattr(self.config, "morning_inbox_sweep_max_messages", 30)
+                    ),
+                )
+                self._last_morning_inbox_sweep_date = date_str
+                enqueued["morning_inbox_sweep"] = ev_id
+            except Exception:
+                logger.exception("BRIEF daemon morning_inbox_sweep enqueue error")
 
         reminders_path = getattr(self.config, "reminders_path", None)
         if (
