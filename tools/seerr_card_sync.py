@@ -235,6 +235,72 @@ def _strip_readonly_keys(obj: Any) -> Any:
     return obj
 
 
+def _match_attachment_filename(
+    url: Any,
+    attachments: list[dict[str, Any]],
+) -> str | None:
+    """Return attachment filename if url matches a Discord attachment CDN/proxy URL."""
+    clean_url = str(url or "").strip()
+    if not clean_url or clean_url.startswith("attachment://"):
+        return None
+
+    parsed_url = urllib.parse.urlparse(clean_url)
+    url_no_query = urllib.parse.urlunparse(parsed_url._replace(query="", fragment=""))
+    unquoted_path = urllib.parse.unquote(parsed_url.path).rstrip("/")
+
+    for att in attachments:
+        if not isinstance(att, dict):
+            continue
+        filename = str(att.get("filename") or "").strip()
+        if not filename:
+            continue
+
+        for key in ("url", "proxy_url"):
+            att_link = str(att.get(key) or "").strip()
+            if not att_link:
+                continue
+            if clean_url == att_link:
+                return filename
+            parsed_att = urllib.parse.urlparse(att_link)
+            att_no_query = urllib.parse.urlunparse(parsed_att._replace(query="", fragment=""))
+            if url_no_query and url_no_query == att_no_query:
+                return filename
+
+        att_id = str(att.get("id") or "").strip()
+        if att_id:
+            suffix = f"/{att_id}/{filename}"
+            if unquoted_path.endswith(suffix) or suffix in parsed_url.path:
+                return filename
+
+    return None
+
+
+def _restore_attachment_urls(
+    embed: dict[str, Any],
+    attachments: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Rewrite Discord attachment CDN URLs in an embed back to attachment://<filename>."""
+    if not isinstance(embed, dict):
+        return embed
+    result = copy.deepcopy(embed)
+    if not isinstance(attachments, list) or not attachments:
+        return result
+
+    for section_key, url_key in (
+        ("thumbnail", "url"),
+        ("image", "url"),
+        ("author", "icon_url"),
+        ("footer", "icon_url"),
+    ):
+        section = result.get(section_key)
+        if isinstance(section, dict) and section.get(url_key):
+            matched_filename = _match_attachment_filename(section[url_key], attachments)
+            if matched_filename:
+                section[url_key] = f"attachment://{matched_filename}"
+
+    return result
+
+
 def _extract_embed_fields(embed: dict[str, Any]) -> dict[str, str]:
     fields_map: dict[str, str] = {}
     for field in embed.get("fields") or []:
@@ -1861,14 +1927,18 @@ def _apply_webhook_updates(
         state_entry = entry["state_entry"]
         new_status = entry["new_status"]
 
-        updated_embed = build_updated_embed(
-            item["embed"],
-            new_status=new_status,
-            new_color=entry["new_color"],
-            footer_suffix=entry["footer_suffix"],
-            progress_text=entry["progress_text"],
-            source_label=entry["source_label"],
-            title_override=entry.get("title_override"),
+        attachments = msg.get("attachments")
+        updated_embed = _restore_attachment_urls(
+            build_updated_embed(
+                item["embed"],
+                new_status=new_status,
+                new_color=entry["new_color"],
+                footer_suffix=entry["footer_suffix"],
+                progress_text=entry["progress_text"],
+                source_label=entry["source_label"],
+                title_override=entry.get("title_override"),
+            ),
+            attachments,
         )
 
         if not dry_run:
@@ -1879,7 +1949,12 @@ def _apply_webhook_updates(
                 continue
 
             payload_embeds = [
-                updated_embed if i == item["embed_index"] else _strip_readonly_keys(copy.deepcopy(e))
+                updated_embed
+                if i == item["embed_index"]
+                else _restore_attachment_urls(
+                    _strip_readonly_keys(copy.deepcopy(e)),
+                    attachments,
+                )
                 for i, e in enumerate(msg.get("embeds") or [])
             ]
 

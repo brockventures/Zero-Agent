@@ -2997,3 +2997,126 @@ def test_sync_seerr_cards_matches_plex_audiobooks_and_rewrites_title(monkeypatch
     assert soft_res["skipped"] == 1
 
 
+def test_restore_attachment_urls_rewrites_cdn_and_preserves_external():
+    attachments = [
+        {
+            "id": "1579378400739467325",
+            "filename": "hardcover_445946.jpg",
+            "url": "https://cdn.discordapp.com/attachments/1453427860793463000/1579378400739467325/hardcover_445946.jpg?ex=abc&is=def&hm=123",
+            "proxy_url": "https://media.discordapp.net/attachments/1453427860793463000/1579378400739467325/hardcover_445946.jpg?ex=abc&is=def&hm=123",
+        },
+        {
+            "id": "1579378400739467999",
+            "filename": "banner_art.png",
+            "url": "https://cdn.discordapp.com/attachments/1453427860793463000/1579378400739467999/banner_art.png",
+        },
+    ]
+
+    embed = {
+        "title": "Test Card",
+        "thumbnail": {
+            "url": "https://cdn.discordapp.com/attachments/1453427860793463000/1579378400739467325/hardcover_445946.jpg?ex=zzz",
+        },
+        "image": {
+            "url": "https://media.discordapp.net/attachments/1453427860793463000/1579378400739467325/hardcover_445946.jpg?ex=abc&is=def&hm=123",
+        },
+        "author": {
+            "name": "Shelfmark",
+            "icon_url": "https://cdn.discordapp.com/attachments/1453427860793463000/1579378400739467999/banner_art.png?ex=999",
+        },
+        "footer": {
+            "text": "Synced",
+            "icon_url": "https://example.com/static/icon.png",
+        },
+    }
+    orig_snapshot = copy.deepcopy(embed)
+
+    restored = scs._restore_attachment_urls(embed, attachments)
+    assert embed == orig_snapshot  # does not mutate input
+    assert restored["thumbnail"]["url"] == "attachment://hardcover_445946.jpg"
+    assert restored["image"]["url"] == "attachment://hardcover_445946.jpg"
+    assert restored["author"]["icon_url"] == "attachment://banner_art.png"
+    assert restored["footer"]["icon_url"] == "https://example.com/static/icon.png"
+
+    # External URLs and missing attachments are preserved unchanged
+    external_embed = {
+        "thumbnail": {"url": "https://image.tmdb.org/t/p/w600_and_h900_bestv2/poster.jpg"},
+    }
+    assert scs._restore_attachment_urls(external_embed, attachments) == external_embed
+    assert scs._restore_attachment_urls(embed, []) == embed
+
+
+def test_sync_seerr_cards_preserves_shelfmark_attachment_urls(monkeypatch):
+    monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs.time, "sleep", lambda _sec: None)
+
+    cdn_url = (
+        "https://cdn.discordapp.com/attachments/1453427860793463000/"
+        "1579378400739467325/hardcover_445946.jpg?ex=6b17&is=6b16&hm=abcd"
+    )
+    proxy_url = (
+        "https://media.discordapp.net/attachments/1453427860793463000/"
+        "1579378400739467325/hardcover_445946.jpg?ex=6b17&is=6b16&hm=abcd"
+    )
+    external_thumb = "https://image.tmdb.org/t/p/w600_and_h900_bestv2/external_cover.jpg"
+
+    primary_embed = _make_shelfmark_embed(
+        title="Book Request Automatically Approved: The Lions of Al-Rassan (1995)",
+        author="Guy Gavriel Kay",
+        requested_by="mike",
+        status="Processing",
+    )
+    primary_embed["thumbnail"] = {
+        "url": cdn_url,
+        "proxy_url": proxy_url,
+        "width": 893,
+        "height": 1360,
+    }
+    secondary_embed = {
+        "title": "Extra Info",
+        "image": {"url": proxy_url, "width": 893, "height": 1360},
+        "thumbnail": {"url": external_thumb},
+    }
+
+    messages = [
+        {
+            "id": "msg-shelfmark-att",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "author": {"username": "Shelfmark"},
+            "timestamp": "2026-12-07T06:05:54Z",
+            "attachments": [
+                {
+                    "id": "1579378400739467325",
+                    "filename": "hardcover_445946.jpg",
+                    "url": cdn_url,
+                    "proxy_url": proxy_url,
+                }
+            ],
+            "embeds": [primary_embed, secondary_embed],
+        }
+    ]
+    webhooks = [{"id": scs.DEFAULT_WEBHOOK_ID, "token": "wh-secret"}]
+
+    client = FakeHttpClient(messages, webhooks, [], {})
+    res = scs.sync_seerr_cards(
+        dry_run=False,
+        http_client=client,
+        calibre_fetcher=list,
+        plex_audiobook_fetcher=lambda: [
+            {"title": "The Lions of Al-Rassan", "author": "Guy Gavriel Kay"}
+        ],
+    )
+
+    assert res["errors"] == 0
+    assert res["updated"] == 1
+    assert len(client.patch_calls) == 1
+
+    _, patch_body = client.patch_calls[0]
+    patched_primary = patch_body["embeds"][0]
+    patched_secondary = patch_body["embeds"][1]
+    assert patched_primary["thumbnail"] == {"url": "attachment://hardcover_445946.jpg"}
+    assert patched_secondary["image"] == {"url": "attachment://hardcover_445946.jpg"}
+    assert patched_secondary["thumbnail"] == {"url": external_thumb}
+
+
+
