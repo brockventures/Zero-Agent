@@ -766,3 +766,146 @@ def test_forge_prompt_hint_and_build_reconcile_hooks(
     reopened = papercuts.list_papercuts(status="open", db_path=db_path)
     assert [r["id"] for r in reopened] == [pc_fail["id"]]
     assert reopened[0]["attempts"] == 1
+
+
+def test_completion_envelope_papercuts_section_and_missing_table(tmp_path: Path) -> None:
+    from tools import forge
+
+    # 1. Minimal DB without papercuts table -> omits papercut section cleanly
+    no_pc_db = tmp_path / "no_papercuts.db"
+    _insert_forge_build(no_pc_db, "fg-plain-1", "completed", repo=str(tmp_path))
+    env_no_table = forge.format_origin_completion_envelope("fg-plain-1", db_path=no_pc_db)
+    assert "### Resolved Papercut Bugs:" not in env_no_table
+    assert "plain-English explanation in #zero-ops" not in env_no_table
+
+    # 2. DB with papercuts table, non-papercut build -> omits papercut section cleanly
+    db_path = tmp_path / "with_papercuts.db"
+    papercuts.init_papercuts_db(db_path)
+    _insert_forge_build(db_path, "fg-plain-2", "completed", repo=str(tmp_path))
+    env_plain = forge.format_origin_completion_envelope("fg-plain-2", db_path=db_path)
+    assert "### Resolved Papercut Bugs:" not in env_plain
+    assert "plain-English explanation in #zero-ops" not in env_plain
+
+    # 3. Papercut Drain title with zero linked rows -> no dangling header, still includes #zero-ops guidance
+    _insert_forge_build(db_path, "fg-drain-empty", "completed", repo=str(tmp_path))
+    with get_db_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE forge_builds SET title = 'Papercut Drain (1 fix)' WHERE id = 'fg-drain-empty'"
+        )
+    env_drain_empty = forge.format_origin_completion_envelope("fg-drain-empty", db_path=db_path)
+    assert "### Resolved Papercut Bugs:" not in env_drain_empty
+    assert "plain-English explanation in #zero-ops" in env_drain_empty
+
+    # 4. Build with linked papercut -> includes section, sanitized/capped symptom & evidence, and guidance
+    repo = _make_git_repo(tmp_path, "env-repo")
+    long_trace = "Traceback (most recent call last):\n  line 1\n" + ("x" * 500)
+    pc = papercuts.file_papercut(
+        title="Broken calendar sync",
+        repo=str(repo),
+        target_files=["tools/cal.py"],
+        symptom="Calendar sync silently\ndrops recurring events on DST switch",
+        evidence=long_trace,
+        severity="high",
+        db_path=db_path,
+    )
+    _insert_forge_build(db_path, "fg-pc-linked", "completed", repo=str(repo))
+    with get_db_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE papercuts SET status = 'fixed', build_id = 'fg-pc-linked' WHERE id = ?",
+            (pc["id"],),
+        )
+
+    env_linked = forge.format_origin_completion_envelope("fg-pc-linked", db_path=db_path)
+    assert "### Resolved Papercut Bugs:" in env_linked
+    assert "Broken calendar sync" in env_linked
+    assert "severity: `high`" in env_linked
+    assert "status: `fixed`" in env_linked
+    assert "Symptom: Calendar sync silently drops recurring events on DST switch" in env_linked
+    assert "Evidence: Traceback (most recent call last): line 1 " in env_linked
+    assert "..." in env_linked
+    assert "plain-English explanation in #zero-ops" in env_linked
+    assert "zero papercut IDs, build IDs, file paths, function names, or code jargon" in env_linked
+
+
+def test_dispatch_build_completion_routes_papercut_build_to_zero_ops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools import forge
+
+    db_path = tmp_path / "forge.db"
+    repo = _make_git_repo(tmp_path, "route-repo")
+    other_channel_id = 1542081375287640084
+    dispatched: list[dict] = []
+    staged_cards: list[dict] = []
+
+    monkeypatch.setattr(forge, "_maybe_trigger_post_merge_autodeploy", lambda *a, **kw: {"status": "none"})
+    monkeypatch.setattr(forge, "post_pending_decision_cards", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "tools.bridge_state.get_runtime_rules",
+        lambda: {"auto_reload_on_bridge_merge": False},
+    )
+    monkeypatch.setattr(
+        "tools.outbox.queue_outbox_message",
+        lambda **kwargs: dispatched.append(kwargs),
+    )
+
+    def _capture_stage_decision(**kwargs):
+        staged_cards.append(kwargs)
+        return "dec-test"
+
+    monkeypatch.setattr(forge, "stage_decision", _capture_stage_decision)
+
+    pc = papercuts.file_papercut(
+        title="Bridge restart drops pending queue",
+        repo=str(repo),
+        target_files=["tools/bridge_handlers.py"],
+        symptom="Pending replies vanish when the Discord bridge restarts",
+        evidence="Queue empty after restart in bridge.log",
+        severity="high",
+        db_path=db_path,
+    )
+    _insert_forge_build(db_path, "fg-route-pc", "completed", repo=str(repo))
+    with get_db_connection(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE forge_builds
+            SET origin_channel_id = ?, origin_thread_id = NULL, touches_core_bridge = 1
+            WHERE id = 'fg-route-pc'
+            """,
+            (other_channel_id,),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_chunks (
+                id, build_id, chunk_index, title, target_files_json,
+                instructions, status
+            ) VALUES ('fg-route-pc-c0', 'fg-route-pc', 0, 'Fix bridge queue', '["tools/bridge_handlers.py"]', 'fix', 'merged')
+            """,
+        )
+        conn.execute(
+            "UPDATE papercuts SET status = 'queued', build_id = 'fg-route-pc', attempts = 1 WHERE id = ?",
+            (pc["id"],),
+        )
+
+    ok = forge.dispatch_build_completion_to_origin("fg-route-pc", db_path=db_path)
+    assert ok is True
+    assert len(dispatched) == 1
+    assert dispatched[0]["channel"] == forge.ZERO_OPS_CHANNEL_ID
+    assert "### Resolved Papercut Bugs:" in dispatched[0]["content"]
+    assert "Pending replies vanish when the Discord bridge restarts" in dispatched[0]["content"]
+    assert "plain-English explanation in #zero-ops" in dispatched[0]["content"]
+    assert staged_cards
+    assert all(card["channel_id"] == forge.ZERO_OPS_CHANNEL_ID for card in staged_cards)
+
+    # Non-papercut build keeps its original origin_channel_id
+    dispatched.clear()
+    _insert_forge_build(db_path, "fg-route-normal", "completed", repo=str(repo))
+    with get_db_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE forge_builds SET origin_channel_id = ? WHERE id = 'fg-route-normal'",
+            (other_channel_id,),
+        )
+    ok_normal = forge.dispatch_build_completion_to_origin("fg-route-normal", db_path=db_path)
+    assert ok_normal is True
+    assert len(dispatched) == 1
+    assert dispatched[0]["channel"] == other_channel_id

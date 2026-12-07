@@ -9505,6 +9505,51 @@ def detect_skill_and_rule_drift(repo_dir: Path | str, target_files: list[str]) -
     return warnings
 
 
+def _compact_papercut_text(value: Any, max_len: int = 350) -> str:
+    """Collapse whitespace/newlines and cap length for completion envelope readability."""
+    text = " ".join(str(value or "").split())
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 3].rstrip() + "..."
+
+
+def _get_build_papercuts(conn: sqlite3.Connection, build_id: str) -> list[dict[str, Any]]:
+    """Return papercut rows linked to build_id, or [] if the papercuts table does not exist."""
+    try:
+        cur = conn.execute(
+            """
+            SELECT id, title, symptom, evidence, severity, status
+            FROM papercuts
+            WHERE build_id = ?
+            ORDER BY created_at ASC
+            """,
+            (build_id,),
+        )
+        cols = [d[0] for d in (cur.description or ())]
+        results: list[dict[str, Any]] = []
+        for row in cur.fetchall():
+            if isinstance(row, sqlite3.Row) or hasattr(row, "keys"):
+                results.append(dict(row))
+            else:
+                results.append(dict(zip(cols, row)))
+        return results
+    except sqlite3.OperationalError:
+        return []
+
+
+def _safe_channel_int(value: Any) -> int | None:
+    """Normalize a Discord channel/thread ID to int, returning None when blank or invalid."""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def format_origin_completion_envelope(
     build_id: str,
     db_path: Path | str = FORGE_DB_PATH,
@@ -9519,6 +9564,7 @@ def format_origin_completion_envelope(
             "SELECT * FROM forge_chunks WHERE build_id = ? ORDER BY chunk_index ASC",
             (build_id,),
         ).fetchall()
+        linked_papercuts = _get_build_papercuts(conn, build_id)
         repo_key = _normalize_repo_basename(build["repo"])
         active_siblings = conn.execute(
             """
@@ -9554,6 +9600,23 @@ def format_origin_completion_envelope(
         lines.append("\n### Original Context Fact Sheet:")
         for f in fact_sheet:
             lines.append(f"- {f}")
+
+    if linked_papercuts:
+        lines.append("\n### Resolved Papercut Bugs:")
+        for pc in linked_papercuts:
+            pc_title = _compact_papercut_text(
+                pc.get("title") or pc.get("id") or "Untitled papercut",
+                max_len=160,
+            )
+            pc_severity = str(pc.get("severity") or "medium").strip().lower()
+            pc_status = str(pc.get("status") or "fixed").strip().lower()
+            pc_symptom = _compact_papercut_text(pc.get("symptom"), max_len=350)
+            pc_evidence = _compact_papercut_text(pc.get("evidence"), max_len=350)
+            lines.append(f"- **{pc_title}** (severity: `{pc_severity}`, status: `{pc_status}`)")
+            if pc_symptom:
+                lines.append(f"  - Symptom: {pc_symptom}")
+            if pc_evidence:
+                lines.append(f"  - Evidence: {pc_evidence}")
 
     # Skill and rule drift audit across target files of merged chunks
     merged_chunks = [c for c in chunks if str(c["status"] or "").strip().lower() == "merged"]
@@ -9629,12 +9692,22 @@ def format_origin_completion_envelope(
             err_msg = autodeploy_result.get("error") or "unknown error"
             autodeploy_note = f"\nAuto-deploy hook failed to launch ({err_msg})."
 
+    is_papercut_build = bool(linked_papercuts) or str(build["title"] or "").strip().startswith("Papercut Drain")
+    papercut_note = ""
+    if is_papercut_build:
+        papercut_note = (
+            "\nThis build resolved queued papercut bug(s). Post a clear plain-English explanation in #zero-ops "
+            "describing what was actually broken for Ryan and what the fix changed in everyday terms — "
+            "with zero papercut IDs, build IDs, file paths, function names, or code jargon."
+        )
+
     lines.append(
         "\nEvaluate the completed build ledger above against the original user request. "
         "Deliver a brief, single-message completion summary (1 short paragraph or 2–3 bullets, under 120 words) "
         "focusing strictly on WHAT changed for Ryan and WHY it works conceptually. "
         "Do NOT mention Python file names, function/method names, database table/column names, CSS/DOM selectors, "
         "internal variable names, FORGE build IDs, commit SHAs, or unit test pass counts unless Ryan explicitly asked where something lives in the code."
+        + papercut_note
         + reload_note
         + autodeploy_note
     )
@@ -9965,7 +10038,17 @@ def dispatch_build_completion_to_origin(build_id: str, db_path: Path | str = FOR
         db_path=db_path,
         autodeploy_result=autodeploy_result,
     )
-    target_ch = build["origin_thread_id"] or build["origin_channel_id"]
+    with get_db_connection(db_path) as conn:
+        linked_papercuts = _get_build_papercuts(conn, build_id)
+    origin_thread_int = _safe_channel_int(_row_get(build, "origin_thread_id"))
+    origin_channel_int = _safe_channel_int(_row_get(build, "origin_channel_id"))
+    target_ch = _row_get(build, "origin_thread_id") or _row_get(build, "origin_channel_id")
+    if (
+        linked_papercuts
+        and origin_thread_int != ZERO_OPS_CHANNEL_ID
+        and origin_channel_int != ZERO_OPS_CHANNEL_ID
+    ):
+        target_ch = ZERO_OPS_CHANNEL_ID
     reload_agents = _detect_build_reload_agents(build, chunks)
     if reload_agents:
         if _is_auto_reload_on_bridge_merge_enabled(build):
