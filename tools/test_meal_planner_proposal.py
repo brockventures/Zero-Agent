@@ -1,23 +1,30 @@
+import io
+import json
 import os
+import shutil
+import sys
+import tempfile
 import unittest
+import urllib.error
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import sys
-from pathlib import Path
 REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 if "/workspace" not in sys.path:
     sys.path.append("/workspace")
-from tools.meal_planner_proposal import (
-    is_dinner_recipe,
-    filter_eligible_recipes,
-    generate_proposal,
-    swap_slot,
-    format_proposal_markdown,
-    build_three_panel_menu_image,
-)
 from tools.bridge_handlers import handle_button_choice
+from tools.bridge_state import OWNER_USER_ID
+from tools.meal_planner_proposal import (
+    build_three_panel_menu_image,
+    filter_eligible_recipes,
+    format_proposal_markdown,
+    generate_proposal,
+    is_dinner_recipe,
+    lock_in_menu,
+    swap_slot,
+)
 
 
 class TestMealPlannerDinnerFilter(unittest.TestCase):
@@ -108,13 +115,11 @@ class TestMealPlannerDinnerFilter(unittest.TestCase):
 
         self.assertEqual([r["slug"] for r in tue], ["burger"])
         self.assertEqual([r["slug"] for r in sun], ["stew"])
-        self.assertEqual(set(r["slug"] for r in thu), {"burger", "chicken"})
+        self.assertEqual({r["slug"] for r in thu}, {"burger", "chicken"})
 
 
 class TestMealPlanGenerationAndSwap(unittest.TestCase):
     def setUp(self):
-        import tempfile
-        import os
         self.test_dir = tempfile.mkdtemp()
         self.temp_plan = os.path.join(self.test_dir, "test_active_plan.json")
         self.patcher = patch("tools.meal_planner_proposal.ACTIVE_PLAN_FILE", self.temp_plan)
@@ -122,7 +127,6 @@ class TestMealPlanGenerationAndSwap(unittest.TestCase):
 
     def tearDown(self):
         self.patcher.stop()
-        import shutil
         shutil.rmtree(self.test_dir, ignore_errors=True)
 
     def test_proposal_structure(self):
@@ -218,8 +222,6 @@ class TestMealPlanGenerationAndSwap(unittest.TestCase):
         self.assertIsNone(build_three_panel_menu_image({"meals": {}}))
 
     def test_build_three_panel_menu_image_with_mocked_images(self):
-        import io
-        import urllib.error
         from PIL import Image
 
         landscape_img = Image.new("RGB", (1200, 600), color=(200, 100, 50))
@@ -323,6 +325,7 @@ class TestButtonInterception(unittest.IsolatedAsyncioTestCase):
     async def test_swap_button_fast_path(self):
         mock_interaction = MagicMock()
         mock_interaction.id = 9991234
+        mock_interaction.user.id = OWNER_USER_ID
         mock_interaction.channel = AsyncMock()
         mock_turn_queue = AsyncMock()
 
@@ -335,6 +338,7 @@ class TestButtonInterception(unittest.IsolatedAsyncioTestCase):
     async def test_lock_in_button_fast_path(self):
         mock_interaction = MagicMock()
         mock_interaction.id = 9991235
+        mock_interaction.user.id = OWNER_USER_ID
         mock_interaction.channel = AsyncMock()
         mock_turn_queue = AsyncMock()
 
@@ -343,6 +347,181 @@ class TestButtonInterception(unittest.IsolatedAsyncioTestCase):
             mock_lock.assert_called_once()
             mock_turn_queue.put.assert_not_called()
             self.assertTrue(mock_interaction.channel.send.called)
+
+
+class TestLockInMenuMealieRestSync(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.temp_plan = os.path.join(self.test_dir, "active_plan.json")
+        self.temp_history = os.path.join(self.test_dir, "history.json")
+        self.temp_secrets = os.path.join(self.test_dir, "env.json")
+
+        self.plan_patcher = patch("tools.meal_planner_proposal.ACTIVE_PLAN_FILE", self.temp_plan)
+        self.hist_patcher = patch("tools.meal_planner_proposal.HISTORY_FILE", self.temp_history)
+        self.secrets_patcher = patch("tools.meal_planner_proposal.SECRETS_ENV_FILE", self.temp_secrets)
+        self.plan_patcher.start()
+        self.hist_patcher.start()
+        self.secrets_patcher.start()
+
+    def tearDown(self):
+        self.plan_patcher.stop()
+        self.hist_patcher.stop()
+        self.secrets_patcher.stop()
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def _write_plan(self, meals: dict):
+        with open(self.temp_plan, "w", encoding="utf-8") as f:
+            json.dump({"status": "proposed", "meals": meals}, f)
+
+    def test_idempotent_delete_post_and_uuid_formatting(self):
+        hex_id = "39e0598819394329a85403007c4f1648"
+        dashed_id = "0d1fe8aa-96f7-4eeb-8508-af42c3f7121b"
+        self._write_plan({
+            "tuesday": {
+                "day_name": "Tuesday",
+                "date": "2026-12-08",
+                "date_display": "Tue, Dec 08",
+                "recipe": {
+                    "id": hex_id,
+                    "name": "Quick Salmon Bowl",
+                    "slug": "quick-salmon-bowl",
+                    "total_time": "25 mins",
+                    "description": "Crispy salmon",
+                },
+            },
+            "thursday": {
+                "day_name": "Thursday",
+                "date": "2026-12-10",
+                "date_display": "Thu, Dec 10",
+                "recipe": {
+                    "id": dashed_id,
+                    "name": "Chicken Tacos",
+                    "slug": "chicken-tacos",
+                    "total_time": "30 mins",
+                    "description": "Taco night",
+                },
+            },
+        })
+
+        recorded_calls = []
+
+        def _fake_urlopen(req, timeout=15):
+            method = req.get_method()
+            url = req.full_url
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            recorded_calls.append({
+                "method": method,
+                "url": url,
+                "auth": req.get_header("Authorization"),
+                "body": body,
+            })
+            resp = MagicMock()
+            resp.__enter__.return_value = resp
+            if method == "GET" and "start_date=2026-12-08" in url:
+                payload = {
+                    "items": [
+                        {"id": 101, "date": "2026-12-08", "entryType": "dinner", "title": "Old Dinner"},
+                        {"id": 102, "date": "2026-12-08", "entryType": "lunch", "title": "Keep Lunch"},
+                    ]
+                }
+                resp.read.return_value = json.dumps(payload).encode("utf-8")
+            elif method == "GET":
+                resp.read.return_value = json.dumps({"items": []}).encode("utf-8")
+            elif method == "DELETE":
+                resp.read.return_value = b""
+            else:
+                resp.read.return_value = json.dumps({"id": 201}).encode("utf-8")
+            return resp
+
+        with (
+            patch.dict(os.environ, {"MEALIE_API_TOKEN": "env-test-token", "MEALIE_BASE_URL": "https://mealie.example.test"}),
+            patch("tools.workspace_mcp.calendar_create_event", return_value=json.dumps({"ok": True})),
+            patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+        ):
+            ok, report = lock_in_menu()
+
+        self.assertTrue(ok)
+        self.assertIn("Mealie synced", report)
+
+        # Verify exact call sequence:
+        # Tue: GET -> DELETE /101 (lunch /102 untouched) -> POST
+        # Thu: GET -> POST
+        self.assertEqual(
+            [(c["method"], c["url"].split("https://mealie.example.test")[1]) for c in recorded_calls],
+            [
+                ("GET", "/api/households/mealplans?start_date=2026-12-08&end_date=2026-12-08"),
+                ("DELETE", "/api/households/mealplans/101"),
+                ("POST", "/api/households/mealplans"),
+                ("GET", "/api/households/mealplans?start_date=2026-12-10&end_date=2026-12-10"),
+                ("POST", "/api/households/mealplans"),
+            ],
+        )
+        for call in recorded_calls:
+            self.assertEqual(call["auth"], "Bearer env-test-token")
+
+        tue_post = recorded_calls[2]["body"]
+        self.assertEqual(
+            tue_post,
+            {
+                "date": "2026-12-08",
+                "entryType": "dinner",
+                "title": "Quick Salmon Bowl",
+                "text": "",
+                "recipeId": "39e05988-1939-4329-a854-03007c4f1648",
+            },
+        )
+        thu_post = recorded_calls[4]["body"]
+        self.assertEqual(thu_post["recipeId"], dashed_id)
+
+    def test_reads_token_from_secrets_env_and_surfaces_http_error(self):
+        with open(self.temp_secrets, "w", encoding="utf-8") as f:
+            json.dump({"MEALIE_API_TOKEN": "secrets-file-token"}, f)
+
+        self._write_plan({
+            "tuesday": {
+                "day_name": "Tuesday",
+                "date": "2026-12-08",
+                "date_display": "Tue, Dec 08",
+                "recipe": {
+                    "id": "39e0598819394329a85403007c4f1648",
+                    "name": "Quick Salmon Bowl",
+                    "slug": "quick-salmon-bowl",
+                    "total_time": "25 mins",
+                    "description": "Crispy salmon",
+                },
+            }
+        })
+
+        seen_auth = []
+
+        def _failing_urlopen(req, timeout=15):
+            seen_auth.append(req.get_header("Authorization"))
+            if req.get_method() == "GET":
+                resp = MagicMock()
+                resp.__enter__.return_value = resp
+                resp.read.return_value = json.dumps({"items": []}).encode("utf-8")
+                return resp
+            raise urllib.error.HTTPError(
+                req.full_url,
+                422,
+                "Unprocessable Entity",
+                hdrs=None,
+                fp=io.BytesIO(b'{"detail":"invalid recipeId"}'),
+            )
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "MEALIE_API_TOKEN"}
+        with (
+            patch.dict(os.environ, clean_env, clear=True),
+            patch("tools.workspace_mcp.calendar_create_event", return_value=json.dumps({"ok": True})),
+            patch("urllib.request.urlopen", side_effect=_failing_urlopen),
+        ):
+            ok, report = lock_in_menu()
+
+        self.assertTrue(ok)
+        self.assertEqual(seen_auth, ["Bearer secrets-file-token", "Bearer secrets-file-token"])
+        self.assertIn("Mealie error:", report)
+        self.assertIn("HTTP 422 Unprocessable Entity", report)
+        self.assertIn("invalid recipeId", report)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: BLE001, ISC004, PERF102, PLW1510, RUF046, RUF059, S110, S112, SIM102
 """
 Weekly Meal Planning Proposal & Calendar Sync
 Author: Zero
@@ -10,14 +11,18 @@ the shared Family Google Calendar and Mealie.
 """
 
 import argparse
-from datetime import datetime, timedelta
+import contextlib
 import io
 import json
 import os
 import random
 import re
 import sys
+import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -44,19 +49,97 @@ except ImportError:
 
 _, HOST_2_IP, SSH_PORT, SSH_USER, SSH_KEY = resolve_nas_config()
 
-def _resolve_mealie_base() -> str:
-    val = os.environ.get("MEALIE_BASE_URL", "").strip()
+SECRETS_ENV_FILE = "/secrets/env.json"
+
+
+def _read_mealie_setting(key: str, default: str = "") -> str:
+    val = os.environ.get(key, "").strip()
     if val:
-        return val.rstrip("/")
-    env_file = Path("/secrets/env.json")
+        return val
+    env_file = Path(SECRETS_ENV_FILE)
     if env_file.exists():
-        try:
+        with contextlib.suppress(OSError, json.JSONDecodeError):
             data = json.loads(env_file.read_text(encoding="utf-8"))
-            if data.get("MEALIE_BASE_URL"):
-                return str(data["MEALIE_BASE_URL"]).strip().rstrip("/")
-        except Exception:
-            pass
-    return "https://mealie.brock.ventures"
+            if data.get(key):
+                return str(data[key]).strip()
+    return default
+
+
+def _resolve_mealie_base() -> str:
+    return _read_mealie_setting("MEALIE_BASE_URL", "https://mealie.brock.ventures").rstrip("/")
+
+
+def _resolve_mealie_token() -> str:
+    return _read_mealie_setting("MEALIE_API_TOKEN", "")
+
+
+def _mealie_api_request(
+    path: str,
+    method: str = "GET",
+    data: dict | None = None,
+    token: str | None = None,
+) -> dict | list | str | None:
+    """Execute an authenticated request against Mealie's v3 REST API."""
+    resolved_token = token if token is not None else _resolve_mealie_token()
+    if not resolved_token:
+        raise RuntimeError("MEALIE_API_TOKEN not found in environment or /secrets/env.json")
+
+    base_url = os.environ.get("MEALIE_BASE_URL", "").strip().rstrip("/") or MEALIE_BASE
+    url = f"{base_url}{path}"
+    headers = {
+        "Authorization": f"Bearer {resolved_token}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    body = json.dumps(data).encode("utf-8") if data is not None else None
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read().decode("utf-8") if resp else ""
+            if not raw:
+                return None
+            try:
+                return json.loads(raw)
+            except json.JSONDecodeError:
+                return raw
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        with contextlib.suppress(OSError, ValueError):
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+        msg = f"HTTP {exc.code} {exc.reason}" + (f": {detail}" if detail else "")
+        raise RuntimeError(msg) from exc
+
+
+def _sync_dinner_to_mealie(date_str: str, title: str, recipe_id: str) -> None:
+    """Replace any existing Mealie dinner entry on date_str and POST the new dinner via v3 REST API."""
+    recipe_uuid = str(uuid.UUID(str(recipe_id).strip()))
+    token = _resolve_mealie_token()
+    query = urllib.parse.urlencode({"start_date": date_str, "end_date": date_str})
+    existing = _mealie_api_request(f"/api/households/mealplans?{query}", method="GET", token=token)
+    if isinstance(existing, dict):
+        items = existing.get("items", [])
+    elif isinstance(existing, list):
+        items = existing
+    else:
+        items = []
+
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        entry_id = entry.get("id")
+        entry_date = str(entry.get("date") or "")[:10]
+        entry_type = str(entry.get("entryType") or entry.get("entry_type") or "").lower()
+        if entry_id not in (None, "") and entry_type == "dinner" and (not entry_date or entry_date == date_str):
+            _mealie_api_request(f"/api/households/mealplans/{entry_id}", method="DELETE", token=token)
+
+    payload = {
+        "date": date_str,
+        "entryType": "dinner",
+        "title": title,
+        "text": "",
+        "recipeId": recipe_uuid,
+    }
+    _mealie_api_request("/api/households/mealplans", method="POST", data=payload, token=token)
 
 
 MEALIE_BASE = _resolve_mealie_base()
@@ -772,27 +855,14 @@ def lock_in_menu() -> tuple[bool, str]:
         except Exception as e:
             calendar_sync_results.append(f"• {slot_data.get('date_display')}: {r_name} (Calendar error: {e})")
 
-        # 2. Sync to Mealie database
+        # 2. Sync to Mealie v3 REST API
         r_id = recipe.get("id", "")
         if r_id:
             try:
-                import subprocess
-                py_script = f"""
-import sqlite3, datetime
-con = sqlite3.connect('/app/data/mealie.db')
-now = datetime.datetime.now().isoformat()
-con.execute('DELETE FROM group_meal_plans WHERE date = ? AND entry_type = "dinner"', ('{date_str}',))
-con.execute('INSERT INTO group_meal_plans (created_at, update_at, date, entry_type, title, text, group_id, recipe_id, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', (now, now, '{date_str}', 'dinner', {json.dumps(r_name)}, '', '39e0598819394329a85403007c4f1648', '{r_id}', '0d1fe8aa96f74eeb8508af42c3f7121b'))
-con.commit()
-"""
-                ssh_cmd = [
-                    "ssh", "-i", str(SSH_KEY), "-p", str(SSH_PORT),
-                    "-o", "StrictHostKeyChecking=no", f"{SSH_USER}@{HOST_2_IP}",
-                    "docker exec -i mealie python -"
-                ]
-                subprocess.run(ssh_cmd, input=py_script, text=True, capture_output=True, timeout=10)
-            except Exception:
-                pass
+                _sync_dinner_to_mealie(date_str, r_name, r_id)
+                calendar_sync_results.append(f"• {slot_data.get('date_display')}: {r_name} (Mealie synced)")
+            except (RuntimeError, ValueError, OSError, urllib.error.URLError) as e:
+                calendar_sync_results.append(f"• {slot_data.get('date_display')}: {r_name} (Mealie error: {e})")
 
         # 3. Record in meal history
         history.append({
