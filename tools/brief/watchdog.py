@@ -41,6 +41,13 @@ from tools.brief.config import (
 )
 from tools.brief.queue import BriefQueue
 
+try:
+    from tools.bridge_formatting import strip_markdown_for_push_preview
+except ImportError:  # pragma: no cover - safe fallback if bridge_formatting unavailable
+
+    def strip_markdown_for_push_preview(text: str, *_args: Any, **_kwargs: Any) -> str:
+        return text
+
 logger = logging.getLogger(__name__)
 
 _DISCORD_API_BASE = "https://discord.com/api/v10"
@@ -272,15 +279,101 @@ def resolve_or_create_brief_webhook(
 
 
 def _append_wait_true(webhook_url: str, *, with_components: bool = False) -> str:
-    url = webhook_url
-    if "?" not in url:
-        url = f"{url}?wait=true"
-    elif "wait=" not in url:
-        url = f"{url}&wait=true"
-    if with_components and "with_components=" not in url:
-        sep = "&" if "?" in url else "?"
-        url = f"{url}{sep}with_components=true"
-    return url
+    parts = urllib.parse.urlsplit(webhook_url)
+    query_pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    updated: list[tuple[str, str]] = []
+    has_wait = False
+    has_components = False
+    for key, val in query_pairs:
+        if key == "wait":
+            if not has_wait:
+                updated.append(("wait", "true"))
+                has_wait = True
+            continue
+        if key == "with_components":
+            has_components = True
+        updated.append((key, val))
+    if not has_wait:
+        updated.append(("wait", "true"))
+    if with_components and not has_components:
+        updated.append(("with_components", "true"))
+    new_query = urllib.parse.urlencode(updated)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
+
+
+def _build_webhook_edit_url(
+    webhook_url: str,
+    message_id: str,
+    *,
+    with_components: bool = False,
+) -> str:
+    parts = urllib.parse.urlsplit(webhook_url)
+    base_path = parts.path.rstrip("/")
+    edit_path = f"{base_path}/messages/{urllib.parse.quote(str(message_id), safe='')}"
+    query_pairs = [
+        (key, val)
+        for key, val in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        if key != "wait"
+    ]
+    if with_components and not any(key == "with_components" for key, _ in query_pairs):
+        query_pairs.append(("with_components", "true"))
+    new_query = urllib.parse.urlencode(query_pairs)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, edit_path, new_query, ""))
+
+
+def _extract_message_id(raw_resp: bytes) -> str | None:
+    if not raw_resp:
+        return None
+    try:
+        decoded = raw_resp.decode("utf-8")
+        payload = json.loads(decoded) if decoded.strip() else None
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    msg_id = str(payload.get("id") or "").strip()
+    return msg_id or None
+
+
+def _prepare_push_preview_content(
+    content: str,
+    *,
+    strip_push_preview: bool = True,
+) -> tuple[str, bool]:
+    """Return (initial_content, needs_markdown_restore) for clean mobile push notifications."""
+    if not strip_push_preview or not content:
+        return content, False
+    initial_content = strip_markdown_for_push_preview(content)
+    if initial_content and initial_content.strip() and initial_content != content:
+        return initial_content, True
+    return content, False
+
+
+def _patch_discord_markdown_restore(
+    patch_url: str,
+    patch_payload: Mapping[str, Any],
+    *,
+    bot_token: str = "",
+    timeout: float = 15.0,
+    context_label: str = "BRIEF message",
+) -> None:
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": _DISCORD_USER_AGENT,
+    }
+    if bot_token:
+        headers["Authorization"] = f"Bot {bot_token}"
+    req = urllib.request.Request(
+        patch_url,
+        data=json.dumps(dict(patch_payload)).encode("utf-8"),
+        headers=headers,
+        method="PATCH",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, TimeoutError) as exc:
+        logger.warning("Failed to restore markdown after push preview (%s): %s", context_label, exc)
 
 
 def _post_discord_webhook_message(
@@ -288,11 +381,23 @@ def _post_discord_webhook_message(
     payload: Mapping[str, Any],
     *,
     timeout: float = 15.0,
+    strip_push_preview: bool = True,
 ) -> tuple[bool, int | None]:
-    has_components = bool(payload.get("components"))
+    post_payload = dict(payload)
+    rich_content = post_payload.get("content")
+    needs_restore = False
+    if isinstance(rich_content, str) and rich_content:
+        initial_content, needs_restore = _prepare_push_preview_content(
+            rich_content,
+            strip_push_preview=strip_push_preview,
+        )
+        if needs_restore:
+            post_payload["content"] = initial_content
+
+    has_components = bool(post_payload.get("components"))
     req = urllib.request.Request(
         _append_wait_true(webhook_url, with_components=has_components),
-        data=json.dumps(dict(payload)).encode("utf-8"),
+        data=json.dumps(post_payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
             "User-Agent": _DISCORD_USER_AGENT,
@@ -301,14 +406,29 @@ def _post_discord_webhook_message(
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            resp.read()
-        return True, None
+            raw_resp = resp.read()
     except urllib.error.HTTPError as exc:
         logger.warning("Failed to post BRIEF webhook message (%s): %s", exc.code, exc)
         return False, int(exc.code)
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
         logger.warning("Failed to post BRIEF webhook message: %s", exc)
         return False, None
+
+    if needs_restore and isinstance(rich_content, str):
+        msg_id = _extract_message_id(raw_resp)
+        if msg_id:
+            patch_payload: dict[str, Any] = {"content": rich_content}
+            if "embeds" in payload:
+                patch_payload["embeds"] = payload["embeds"]
+            if "components" in payload:
+                patch_payload["components"] = payload["components"]
+            _patch_discord_markdown_restore(
+                _build_webhook_edit_url(webhook_url, msg_id, with_components=has_components),
+                patch_payload,
+                timeout=timeout,
+                context_label=f"webhook message {msg_id}",
+            )
+    return True, None
 
 
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
@@ -484,6 +604,7 @@ def _post_discord_bot_message(
     embeds: Sequence[Mapping[str, Any]] | None = None,
     components: Sequence[Mapping[str, Any]] | None = None,
     timeout: float = 15.0,
+    strip_push_preview: bool = True,
 ) -> bool:
     if not bot_token:
         logger.warning("DISCORD_BOT_TOKEN not configured; cannot deliver BRIEF message.")
@@ -491,9 +612,13 @@ def _post_discord_bot_message(
     url = f"{_DISCORD_API_BASE}/channels/{int(channel_id)}/messages"
     embed_list = [dict(e) for e in embeds] if embeds else []
     component_list = [dict(c) for c in components] if components else []
+    initial_content, needs_restore = _prepare_push_preview_content(
+        content,
+        strip_push_preview=strip_push_preview,
+    )
     payload: dict[str, Any] = {}
-    if content or not embed_list:
-        payload["content"] = content
+    if initial_content or not embed_list:
+        payload["content"] = initial_content
     if embed_list:
         payload["embeds"] = embed_list
     if component_list:
@@ -511,11 +636,27 @@ def _post_discord_bot_message(
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            resp.read()
-        return True
+            raw_resp = resp.read()
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, TimeoutError) as exc:
         logger.warning("Failed to deliver BRIEF message to channel %s: %s", channel_id, exc)
         return False
+
+    if needs_restore:
+        msg_id = _extract_message_id(raw_resp)
+        if msg_id:
+            patch_payload: dict[str, Any] = {"content": content}
+            if embed_list:
+                patch_payload["embeds"] = embed_list
+            if component_list:
+                patch_payload["components"] = component_list
+            _patch_discord_markdown_restore(
+                f"{url}/{urllib.parse.quote(msg_id, safe='')}",
+                patch_payload,
+                bot_token=bot_token,
+                timeout=timeout,
+                context_label=f"channel {channel_id} message {msg_id}",
+            )
+    return True
 
 
 def dispatch_brief_discord_message(
@@ -529,6 +670,7 @@ def dispatch_brief_discord_message(
     embeds: Sequence[Mapping[str, Any]] | None = None,
     components: Sequence[Mapping[str, Any]] | None = None,
     timeout: float = 15.0,
+    strip_push_preview: bool = True,
 ) -> bool:
     """Post a message to #brief via dedicated webhook with bot-token fallback."""
     bot_token = _resolve_discord_bot_token(secrets_path=secrets_path)
@@ -540,6 +682,7 @@ def dispatch_brief_discord_message(
             embeds=embeds,
             components=components,
             timeout=timeout,
+            strip_push_preview=strip_push_preview,
         )
 
     clean_name = str(webhook_name or "").strip() or "BRIEF"
@@ -582,6 +725,7 @@ def dispatch_brief_discord_message(
             webhook_url,
             payload,
             timeout=timeout,
+            strip_push_preview=strip_push_preview,
         )
         if ok:
             return True
@@ -602,6 +746,7 @@ def dispatch_brief_discord_message(
                     refreshed_url,
                     payload,
                     timeout=timeout,
+                    strip_push_preview=strip_push_preview,
                 )
                 if retry_ok:
                     return True
@@ -615,6 +760,7 @@ def dispatch_brief_discord_message(
         embeds=embeds,
         components=components,
         timeout=timeout,
+        strip_push_preview=strip_push_preview,
     )
 
 
@@ -1019,6 +1165,7 @@ def post_brief_alert(
         webhook_name=webhook_name,
         webhook_avatar_url=webhook_avatar_url,
         timeout=timeout,
+        strip_push_preview=False,
     ):
         return False
 

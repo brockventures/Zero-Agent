@@ -2840,3 +2840,160 @@ def test_dispatch_brief_discord_message_components_and_400_fallback(
         clear_webhook_cache()
 
 
+def test_dispatch_brief_discord_message_push_preview_strip_and_patch_restore(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import io
+    import urllib.error
+
+    clear_webhook_cache()
+    monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-bot-token")
+
+    rich_md = "**Urgent** update from [Alice](https://example.com/item) with `code`"
+    expected_plain = "Urgent update from Alice with code"
+
+    class _FakeResp:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            if isinstance(self._payload, bytes):
+                return self._payload
+            return json.dumps(self._payload).encode("utf-8")
+
+    try:
+        # 1. Webhook path preserves existing query params, POSTs stripped preview, and PATCHes back rich markdown.
+        wh_calls: list[dict[str, Any]] = []
+
+        def _urlopen_wh(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            wh_calls.append({"method": req.get_method(), "url": req.full_url, "body": body})
+            if req.get_method() == "POST":
+                return _FakeResp({"id": "wh-msg-1"})
+            return _FakeResp({"id": "wh-msg-1", "content": rich_md})
+
+        monkeypatch.setenv(
+            "BRIEF_DISCORD_WEBHOOK_URL",
+            "https://discord.com/api/webhooks/901/tok-901?thread_id=77",
+        )
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_wh)
+        assert (
+            dispatch_brief_discord_message(
+                12345,
+                rich_md,
+                secrets_path=None,
+                webhook_avatar_url="https://example.com/avatar.png",
+            )
+            is True
+        )
+        assert len(wh_calls) == 2
+        assert wh_calls[0]["method"] == "POST"
+        assert wh_calls[0]["url"] == "https://discord.com/api/webhooks/901/tok-901?thread_id=77&wait=true"
+        assert wh_calls[0]["body"]["content"] == expected_plain
+        assert wh_calls[0]["body"]["username"] == "BRIEF"
+        assert wh_calls[0]["body"]["avatar_url"] == "https://example.com/avatar.png"
+
+        assert wh_calls[1]["method"] == "PATCH"
+        assert (
+            wh_calls[1]["url"]
+            == "https://discord.com/api/webhooks/901/tok-901/messages/wh-msg-1?thread_id=77"
+        )
+        assert wh_calls[1]["body"] == {"content": rich_md}
+
+        # 2. Webhook POST returning no message id (e.g. mock ignoring ?wait=true) still succeeds without PATCH.
+        wh_no_id_calls: list[str] = []
+
+        def _urlopen_wh_no_id(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            wh_no_id_calls.append(req.get_method())
+            return _FakeResp(b"")
+
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_wh_no_id)
+        assert dispatch_brief_discord_message(12345, rich_md, secrets_path=None) is True
+        assert wh_no_id_calls == ["POST"]
+
+        # 3. Webhook follow-up PATCH failure logs a warning and still returns True.
+        def _urlopen_wh_patch_fail(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            if req.get_method() == "PATCH":
+                raise urllib.error.HTTPError(req.full_url, 500, "Server Error", {}, io.BytesIO(b"{}"))
+            return _FakeResp({"id": "wh-msg-patch-fail"})
+
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_wh_patch_fail)
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            assert dispatch_brief_discord_message(12345, rich_md, secrets_path=None) is True
+        assert "Failed to restore markdown after push preview" in caplog.text
+
+        # 4. Bot-token fallback (use_webhook=False and 403 fallback) POSTs stripped preview and PATCHes back.
+        monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
+        bot_calls: list[dict[str, Any]] = []
+
+        def _urlopen_bot_fallback(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            headers = {k.lower(): v for k, v in req.header_items()}
+            bot_calls.append(
+                {
+                    "method": req.get_method(),
+                    "url": req.full_url,
+                    "headers": headers,
+                    "body": body,
+                }
+            )
+            if req.get_method() == "GET" and req.full_url.endswith("/webhooks"):
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b"{}"))
+            if req.get_method() == "POST":
+                return _FakeResp({"id": "bot-msg-1"})
+            return _FakeResp({"id": "bot-msg-1", "content": rich_md})
+
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_bot_fallback)
+        assert dispatch_brief_discord_message(12345, rich_md, secrets_path=None) is True
+        assert [c["method"] for c in bot_calls] == ["GET", "POST", "PATCH"]
+        assert bot_calls[1]["url"] == "https://discord.com/api/v10/channels/12345/messages"
+        assert bot_calls[1]["body"] == {"content": expected_plain}
+        assert bot_calls[2]["url"] == "https://discord.com/api/v10/channels/12345/messages/bot-msg-1"
+        assert bot_calls[2]["headers"]["authorization"] == "Bot test-bot-token"
+        assert bot_calls[2]["body"] == {"content": rich_md}
+
+        # 5. Bot PATCH failure logs warning and returns True; empty-stripped content ("---") posts directly.
+        bot_patch_fail_calls: list[tuple[str, Any]] = []
+
+        def _urlopen_bot_patch_fail(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            bot_patch_fail_calls.append((req.get_method(), body))
+            if req.get_method() == "PATCH":
+                raise urllib.error.URLError("transient")
+            return _FakeResp({"id": "bot-msg-2"})
+
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_bot_patch_fail)
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            assert (
+                dispatch_brief_discord_message(12345, rich_md, secrets_path=None, use_webhook=False)
+                is True
+            )
+        assert "Failed to restore markdown after push preview" in caplog.text
+        assert bot_patch_fail_calls == [
+            ("POST", {"content": expected_plain}),
+            ("PATCH", {"content": rich_md}),
+        ]
+
+        bot_patch_fail_calls.clear()
+        assert dispatch_brief_discord_message(12345, "---", secrets_path=None, use_webhook=False) is True
+        assert bot_patch_fail_calls == [("POST", {"content": "---"})]
+    finally:
+        clear_webhook_cache()
+
+
+
