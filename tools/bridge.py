@@ -156,6 +156,7 @@ ext_turn_queue = PersistentTurnQueue(EXT_QUEUE_FILE)
 queue_worker_task = None
 ext_queue_worker_task = None
 pulse_bridge_task = None
+seerr_watcher_task = None
 scheduler = None
 
 
@@ -308,7 +309,7 @@ async def _dispatch_scheduled(
 
 
 def _start_queue_workers():
-    global queue_worker_task, ext_queue_worker_task, pulse_bridge_task
+    global queue_worker_task, ext_queue_worker_task, pulse_bridge_task, seerr_watcher_task
     if queue_worker_task is None or queue_worker_task.done():
         queue_worker_task = asyncio.create_task(
             queue_worker(
@@ -339,6 +340,12 @@ def _start_queue_workers():
             pulse_bridge_task = asyncio.create_task(pulse_bridge_loop(bot))
         except Exception as pe:
             print(f"[Bridge] Warning initializing PULSE bridge loop: {pe}")
+    if seerr_watcher_task is None or seerr_watcher_task.done():
+        try:
+            from tools.bridge_seerr_watcher import seerr_watcher_loop
+            seerr_watcher_task = asyncio.create_task(seerr_watcher_loop(bot))
+        except Exception as se:
+            print(f"[Bridge] Warning initializing Seerr fast watcher loop: {se}")
 
 
 async def _start_scheduler():
@@ -1469,6 +1476,11 @@ async def slash_voice(interaction: discord.Interaction, action: str = "join", mo
 
 @bot.event
 async def on_message(msg: discord.Message):
+    try:
+        from tools.bridge_seerr_watcher import notify_seerr_message
+        notify_seerr_message(msg)
+    except Exception as se:
+        print(f"[Bridge] Warning notifying Seerr fast watcher: {se}")
     await handle_message(
         msg=msg,
         bot=bot,
