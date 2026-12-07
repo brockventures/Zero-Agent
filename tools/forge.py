@@ -10886,6 +10886,195 @@ def _preserve_readonly_merge_commit(
     }
 
 
+def _extract_ebusy_unlink_paths(output: str) -> list[str]:
+    """Extract unique relative paths from git EBUSY unlink error lines."""
+    seen: set[str] = set()
+    paths: list[str] = []
+    for match in re.finditer(
+        r"unable to unlink old ['\"]([^'\"]+)['\"]:\s*Device or resource busy",
+        output or "",
+        flags=re.IGNORECASE,
+    ):
+        rel = match.group(1)
+        if rel and rel not in seen:
+            seen.add(rel)
+            paths.append(rel)
+    return paths
+
+
+def _resolve_repo_relative_path(repo_root: Path, rel_path: str) -> Optional[Path]:
+    """Resolve rel_path strictly inside repo_root, rejecting traversal or symlink escapes."""
+    raw = (rel_path or "").replace("\\", "/")
+    if not raw:
+        return None
+    rel = Path(raw)
+    if rel.is_absolute() or ".." in rel.parts:
+        return None
+    root_resolved = repo_root.resolve()
+    candidate = (root_resolved / rel).resolve()
+    if candidate == root_resolved or not candidate.is_relative_to(root_resolved):
+        return None
+    return candidate
+
+
+def _recover_ebusy_ff_pull(
+    repo_dir: Path,
+    default_branch: str,
+    pull_output: str,
+) -> tuple[bool, list[str], str]:
+    """Recover from EBUSY single-file bind-mount unlink failures during fast-forward pull."""
+    ebusy_paths = _extract_ebusy_unlink_paths(pull_output)
+    if not ebusy_paths:
+        return False, [], ""
+
+    repo_root = repo_dir.resolve()
+    ebusy_targets: dict[str, Path] = {}
+    for rel_p in ebusy_paths:
+        target = _resolve_repo_relative_path(repo_root, rel_p)
+        if target is None:
+            return False, [], f"Refusing EBUSY recovery for unsafe path '{rel_p}' outside repository {repo_root}."
+        ebusy_targets[rel_p] = target
+
+    def _run(cmd: list[str], timeout: int = 60) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            cmd,
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    fetch_proc = _run(["git", "fetch", "origin", default_branch], timeout=60)
+    if fetch_proc.returncode != 0:
+        f_err = f"{fetch_proc.stdout or ''}\n{fetch_proc.stderr or ''}".strip()
+        return False, [], f"EBUSY recovery failed: git fetch origin {default_branch} failed: {f_err[-800:]}"
+
+    target_ref = f"origin/{default_branch}"
+    anc_proc = _run(["git", "merge-base", "--is-ancestor", "HEAD", target_ref], timeout=30)
+    if anc_proc.returncode != 0:
+        anc_err = f"{anc_proc.stdout or ''}\n{anc_proc.stderr or ''}".strip()
+        return (
+            False,
+            [],
+            f"Aborting EBUSY recovery: HEAD is not an ancestor of {target_ref}. {anc_err[-400:]}".strip(),
+        )
+
+    diff_proc = _run(["git", "diff", "--name-status", "--no-renames", f"HEAD..{target_ref}"], timeout=60)
+    if diff_proc.returncode != 0:
+        d_err = f"{diff_proc.stdout or ''}\n{diff_proc.stderr or ''}".strip()
+        return False, [], f"EBUSY recovery failed: git diff --name-status failed: {d_err[-800:]}"
+
+    update_rels: list[str] = []
+    delete_rels: list[str] = []
+    for line in (diff_proc.stdout or "").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2:
+            return False, [], f"EBUSY recovery failed: unexpected git diff --name-status line '{line}'."
+        status = parts[0].strip()
+        if status.startswith(("R", "C")) and len(parts) >= 3:
+            if status.startswith("R"):
+                delete_rels.append(parts[1])
+            update_rels.append(parts[2])
+        elif status == "D":
+            delete_rels.append(parts[1])
+        elif status in ("M", "A", "T"):
+            update_rels.append(parts[1])
+        else:
+            return False, [], f"EBUSY recovery failed: unsupported diff status '{status}' for '{parts[1]}'."
+
+    update_entries: list[tuple[str, Path]] = []
+    for rel_p in update_rels:
+        target = _resolve_repo_relative_path(repo_root, rel_p)
+        if target is None:
+            return False, [], f"Refusing EBUSY recovery for unsafe diff path '{rel_p}' outside repository {repo_root}."
+        update_entries.append((rel_p, target))
+
+    delete_entries: list[tuple[str, Path]] = []
+    for rel_p in delete_rels:
+        target = _resolve_repo_relative_path(repo_root, rel_p)
+        if target is None:
+            return False, [], f"Refusing EBUSY recovery for unsafe deleted path '{rel_p}' outside repository {repo_root}."
+        delete_entries.append((rel_p, target))
+
+    ebusy_set = set(ebusy_targets.keys())
+    ebusy_deleted = [rel_p for rel_p, _ in delete_entries if rel_p in ebusy_set]
+    if ebusy_deleted:
+        return (
+            False,
+            [],
+            f"Cannot delete EBUSY bind-mounted file(s) on {target_ref}: {', '.join(ebusy_deleted)}",
+        )
+
+    ebusy_updates = [(rel_p, tgt) for rel_p, tgt in update_entries if rel_p in ebusy_set]
+    normal_updates = [rel_p for rel_p, _ in update_entries if rel_p not in ebusy_set]
+    normal_deletes = [(rel_p, tgt) for rel_p, tgt in delete_entries if rel_p not in ebusy_set]
+
+    for rel_p, target_path in ebusy_updates:
+        show_proc = subprocess.run(
+            ["git", "show", f"{target_ref}:{rel_p}"],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=False,
+            timeout=60,
+        )
+        if show_proc.returncode != 0:
+            s_err = (show_proc.stderr or b"").decode("utf-8", errors="replace").strip()
+            return False, [], f"EBUSY recovery failed: git show {target_ref}:{rel_p} failed: {s_err[-800:]}"
+        try:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(target_path, "wb") as fh:
+                fh.write(show_proc.stdout)
+        except OSError as exc:
+            return False, [], f"EBUSY recovery failed writing '{rel_p}' in-place: {exc}"
+
+    for idx in range(0, len(normal_updates), 100):
+        batch = normal_updates[idx : idx + 100]
+        co_proc = _run(["git", "checkout", target_ref, "--", *batch], timeout=60)
+        if co_proc.returncode != 0:
+            c_err = f"{co_proc.stdout or ''}\n{co_proc.stderr or ''}".strip()
+            return False, [], f"EBUSY recovery failed: git checkout {target_ref} failed: {c_err[-800:]}"
+
+    for rel_p, target_path in normal_deletes:
+        try:
+            if target_path.exists() or target_path.is_symlink():
+                target_path.unlink()
+        except OSError as exc:
+            return False, [], f"EBUSY recovery failed unlinking deleted file '{rel_p}': {exc}"
+
+    reset_proc = _run(["git", "reset", "--mixed", target_ref], timeout=60)
+    if reset_proc.returncode != 0:
+        r_err = f"{reset_proc.stdout or ''}\n{reset_proc.stderr or ''}".strip()
+        return False, [], f"EBUSY recovery failed: git reset --mixed {target_ref} failed: {r_err[-800:]}"
+
+    head_proc = _run(["git", "rev-parse", "HEAD"], timeout=15)
+    ref_proc = _run(["git", "rev-parse", target_ref], timeout=15)
+    head_sha = (head_proc.stdout or "").strip()
+    ref_sha = (ref_proc.stdout or "").strip()
+    if head_proc.returncode != 0 or ref_proc.returncode != 0 or not head_sha or head_sha != ref_sha:
+        return (
+            False,
+            [],
+            f"EBUSY post-recovery alignment check failed: HEAD ({head_sha}) != {target_ref} ({ref_sha}).",
+        )
+
+    touched_paths = [rel_p for rel_p, _ in update_entries] + [rel_p for rel_p, _ in delete_entries]
+    for idx in range(0, len(touched_paths), 100):
+        batch = touched_paths[idx : idx + 100]
+        wt_diff = _run(["git", "diff", "--quiet", "HEAD", "--", *batch], timeout=30)
+        idx_diff = _run(["git", "diff", "--cached", "--quiet", "--", *batch], timeout=30)
+        st_proc = _run(["git", "status", "--porcelain", "--", *batch], timeout=30)
+        if wt_diff.returncode != 0 or idx_diff.returncode != 0 or st_proc.returncode != 0 or (st_proc.stdout or "").strip():
+            return (
+                False,
+                [],
+                "EBUSY post-recovery verification failed: diff remains on updated paths after reset.",
+            )
+
+    return True, [rel_p for rel_p, _ in ebusy_updates], ""
+
+
 def land_preserved_branch(
     branch_or_build_id: str,
     repo_dir: Optional[Path | str] = None,
@@ -11044,17 +11233,32 @@ def land_preserved_branch(
                 method=method,
             )
 
+    ebusy_recovered_files: list[str] = []
     pull_proc = _run_cmd(["git", "pull", "--ff-only", "origin", resolved_default_branch], timeout=60)
     if pull_proc.returncode != 0:
         p_err = f"{pull_proc.stdout or ''}\n{pull_proc.stderr or ''}".strip()
-        return _err_result(
-            f"git pull --ff-only origin {resolved_default_branch} failed: {p_err[-800:]}",
-            method=method,
-            pr_number=pr_number,
-            pr_url=pr_url,
-        )
+        if _extract_ebusy_unlink_paths(p_err):
+            rec_ok, ebusy_recovered_files, rec_err = _recover_ebusy_ff_pull(
+                resolved_repo,
+                resolved_default_branch,
+                p_err,
+            )
+            if not rec_ok:
+                return _err_result(
+                    rec_err or f"git pull --ff-only origin {resolved_default_branch} failed: {p_err[-800:]}",
+                    method=method,
+                    pr_number=pr_number,
+                    pr_url=pr_url,
+                )
+        else:
+            return _err_result(
+                f"git pull --ff-only origin {resolved_default_branch} failed: {p_err[-800:]}",
+                method=method,
+                pr_number=pr_number,
+                pr_url=pr_url,
+            )
 
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "build_id": build_id,
         "branch": resolved_branch,
@@ -11064,6 +11268,9 @@ def land_preserved_branch(
         "pr_number": pr_number,
         "pr_url": pr_url,
     }
+    if ebusy_recovered_files:
+        result["ebusy_recovered_files"] = ebusy_recovered_files
+    return result
 
 
 def _prepare_clean_repo_and_sync_base(

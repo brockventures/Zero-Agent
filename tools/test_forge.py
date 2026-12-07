@@ -10492,5 +10492,250 @@ def test_brief_reload_slash_reload_all_and_resilience(tmp_path, monkeypatch):
     asyncio.run(_run())
 
 
+def _init_ebusy_land_repos(tmp_path: Path):
+    """Create a bare origin repo, a local clone, and an upstream pusher clone."""
+    origin_dir = tmp_path / "origin.git"
+    local_dir = tmp_path / "local"
+    pusher_dir = tmp_path / "pusher"
+
+    def _git(cwd: Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    origin_dir.mkdir()
+    _git(origin_dir, "init", "--bare", "-b", "main")
+
+    subprocess.run(["git", "clone", str(origin_dir), str(local_dir)], check=True, capture_output=True, text=True)
+    for repo in (local_dir,):
+        _git(repo, "config", "user.name", "Test Bot")
+        _git(repo, "config", "user.email", "test@example.com")
+
+    (local_dir / "AGY.md").write_text("v1 AGY\n", encoding="utf-8")
+    (local_dir / "agents.md").write_text("v1 agents\n", encoding="utf-8")
+    (local_dir / "normal.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (local_dir / "obsolete.py").write_text("OLD = True\n", encoding="utf-8")
+    _git(local_dir, "add", ".")
+    _git(local_dir, "commit", "-m", "initial")
+    _git(local_dir, "push", "-u", "origin", "main")
+
+    subprocess.run(["git", "clone", str(origin_dir), str(pusher_dir)], check=True, capture_output=True, text=True)
+    _git(pusher_dir, "config", "user.name", "Test Bot")
+    _git(pusher_dir, "config", "user.email", "test@example.com")
+    return origin_dir, local_dir, pusher_dir, _git
+
+
+def test_land_preserved_branch_ebusy_multifile_and_mixed_pr_recovery(tmp_path, monkeypatch):
+    """EBUSY recovery handles multiple bind-mounted files + normal updated/deleted files with zero diff and preserved inodes."""
+    _, local_dir, pusher_dir, _git = _init_ebusy_land_repos(tmp_path)
+
+    branch_name = "forge/ro-preserved-ebusy-mixed"
+    _git(pusher_dir, "checkout", "-b", branch_name)
+    # Include UTF-8 non-ASCII + LF bytes to verify binary byte-for-byte preservation.
+    agy_v2 = b"v2 AGY \xe2\x9c\x93\nline2\n"
+    agents_v2 = b"v2 agents \xf0\x9f\xa6\x80\nline2\n"
+    (pusher_dir / "AGY.md").write_bytes(agy_v2)
+    (pusher_dir / "agents.md").write_bytes(agents_v2)
+    (pusher_dir / "normal.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (pusher_dir / "added.py").write_text("NEW = 42\n", encoding="utf-8")
+    (pusher_dir / "obsolete.py").unlink()
+    _git(pusher_dir, "add", "-A")
+    _git(pusher_dir, "commit", "-m", "update bind mounts and normal files")
+    _git(pusher_dir, "push", "origin", branch_name)
+
+    agy_ino_before = (local_dir / "AGY.md").stat().st_ino
+    agents_ino_before = (local_dir / "agents.md").stat().st_ino
+
+    real_run = subprocess.run
+    monkeypatch.setattr(forge_mod.shutil, "which", lambda name: "/usr/bin/gh" if name == "gh" else None)
+
+    def _fake_run(cmd, *args, **kwargs):
+        if cmd and Path(cmd[0]).name == "gh":
+            if cmd[1:3] == ["pr", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+            if cmd[1:3] == ["pr", "create"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/example/repo/pull/14\n", stderr="")
+            if cmd[1:3] == ["pr", "merge"]:
+                # Simulate GitHub merging the PR onto origin/main
+                _git(pusher_dir, "checkout", "main")
+                _git(pusher_dir, "merge", "--ff-only", branch_name)
+                _git(pusher_dir, "push", "origin", "main")
+                return subprocess.CompletedProcess(cmd, 0, stdout="Merged\n", stderr="")
+        if cmd[:3] == ["git", "pull", "--ff-only"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr=(
+                    "error: unable to unlink old 'AGY.md': Device or resource busy\n"
+                    "error: unable to unlink old 'agents.md': Device or resource busy\n"
+                ),
+            )
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(forge_mod.subprocess, "run", _fake_run)
+
+    res = forge_mod.land_preserved_branch(branch_name, repo_dir=local_dir, default_branch="main")
+    assert res["ok"] is True
+    assert res["method"] == "gh_pr"
+    assert res["pr_number"] == 14
+    assert res["pr_url"] == "https://github.com/example/repo/pull/14"
+    assert res["default_branch"] == "main"
+    assert set(res["ebusy_recovered_files"]) == {"AGY.md", "agents.md"}
+
+    # Inodes preserved (written in-place without unlinking)
+    assert (local_dir / "AGY.md").stat().st_ino == agy_ino_before
+    assert (local_dir / "agents.md").stat().st_ino == agents_ino_before
+    assert (local_dir / "AGY.md").read_bytes() == agy_v2
+    assert (local_dir / "agents.md").read_bytes() == agents_v2
+
+    # Mixed PR non-EBUSY changes also landed cleanly
+    assert (local_dir / "normal.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+    assert (local_dir / "added.py").read_text(encoding="utf-8") == "NEW = 42\n"
+    assert not (local_dir / "obsolete.py").exists()
+
+    # HEAD aligned to origin/main with zero diff
+    assert _git(local_dir, "rev-parse", "HEAD") == _git(local_dir, "rev-parse", "origin/main")
+    assert _git(local_dir, "status", "--porcelain") == ""
+
+
+def test_land_preserved_branch_ebusy_diverged_head_aborts(tmp_path, monkeypatch):
+    """EBUSY recovery refuses to reset when local HEAD is not an ancestor of origin/<default_branch>."""
+    _, local_dir, pusher_dir, _git = _init_ebusy_land_repos(tmp_path)
+
+    branch_name = "forge/ro-preserved-diverged"
+    _git(pusher_dir, "checkout", "-b", branch_name)
+    (pusher_dir / "AGY.md").write_text("v2 AGY\n", encoding="utf-8")
+    _git(pusher_dir, "add", "AGY.md")
+    _git(pusher_dir, "commit", "-m", "remote change")
+    _git(pusher_dir, "push", "origin", branch_name)
+    _git(pusher_dir, "checkout", "main")
+    _git(pusher_dir, "merge", "--ff-only", branch_name)
+    _git(pusher_dir, "push", "origin", "main")
+
+    # Create an unpushed local commit on main so HEAD diverges from origin/main
+    (local_dir / "local_only.txt").write_text("keep me\n", encoding="utf-8")
+    _git(local_dir, "add", "local_only.txt")
+    _git(local_dir, "commit", "-m", "unpushed local commit")
+    local_head_before = _git(local_dir, "rev-parse", "HEAD")
+
+    real_run = subprocess.run
+    monkeypatch.setattr(forge_mod.shutil, "which", lambda name: "/usr/bin/gh" if name == "gh" else None)
+
+    def _fake_run(cmd, *args, **kwargs):
+        if cmd and Path(cmd[0]).name == "gh":
+            if cmd[1:3] == ["pr", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout='[{"number": 15, "url": "https://github.com/example/repo/pull/15"}]', stderr="")
+            if cmd[1:3] == ["pr", "merge"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="Merged\n", stderr="")
+        if cmd[:3] == ["git", "pull", "--ff-only"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr="error: unable to unlink old 'AGY.md': Device or resource busy\n",
+            )
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(forge_mod.subprocess, "run", _fake_run)
+
+    res = forge_mod.land_preserved_branch(branch_name, repo_dir=local_dir, default_branch="main")
+    assert res["ok"] is False
+    assert "not an ancestor" in res["error"]
+    assert _git(local_dir, "rev-parse", "HEAD") == local_head_before
+    assert (local_dir / "AGY.md").read_text(encoding="utf-8") == "v1 AGY\n"
+    assert (local_dir / "local_only.txt").exists()
+
+
+def test_land_preserved_branch_non_ebusy_pull_failure_no_fallback(tmp_path, monkeypatch):
+    """Non-EBUSY git pull failures return ok=False immediately without triggering recovery fallback."""
+    _, local_dir, pusher_dir, _git = _init_ebusy_land_repos(tmp_path)
+
+    branch_name = "forge/ro-preserved-non-ebusy"
+    _git(pusher_dir, "checkout", "-b", branch_name)
+    (pusher_dir / "normal.py").write_text("VALUE = 99\n", encoding="utf-8")
+    _git(pusher_dir, "add", "normal.py")
+    _git(pusher_dir, "commit", "-m", "normal update")
+    _git(pusher_dir, "push", "origin", branch_name)
+    _git(pusher_dir, "checkout", "main")
+    _git(pusher_dir, "merge", "--ff-only", branch_name)
+    _git(pusher_dir, "push", "origin", "main")
+
+    real_run = subprocess.run
+    seen_cmds: list[list[str]] = []
+    monkeypatch.setattr(forge_mod.shutil, "which", lambda name: "/usr/bin/gh" if name == "gh" else None)
+
+    def _fake_run(cmd, *args, **kwargs):
+        seen_cmds.append(list(cmd))
+        if cmd and Path(cmd[0]).name == "gh":
+            if cmd[1:3] == ["pr", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout='[{"number": 16, "url": "https://github.com/example/repo/pull/16"}]', stderr="")
+            if cmd[1:3] == ["pr", "merge"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="Merged\n", stderr="")
+        if cmd[:3] == ["git", "pull", "--ff-only"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr="fatal: Not possible to fast-forward, aborting.\n",
+            )
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(forge_mod.subprocess, "run", _fake_run)
+
+    res = forge_mod.land_preserved_branch(branch_name, repo_dir=local_dir, default_branch="main")
+    assert res["ok"] is False
+    assert "Not possible to fast-forward" in res["error"]
+    assert not any(c[:2] == ["git", "reset"] for c in seen_cmds)
+    assert not any(c[:2] == ["git", "diff"] for c in seen_cmds)
+
+
+def test_land_preserved_branch_ebusy_rejects_escape_and_deleted_mount(tmp_path, monkeypatch):
+    """EBUSY recovery rejects paths escaping repo_root and refuses silent recovery when an EBUSY file is deleted."""
+    _, local_dir, pusher_dir, _git = _init_ebusy_land_repos(tmp_path)
+
+    branch_name = "forge/ro-preserved-edge"
+    _git(pusher_dir, "checkout", "-b", branch_name)
+    (pusher_dir / "AGY.md").unlink()
+    _git(pusher_dir, "add", "-A")
+    _git(pusher_dir, "commit", "-m", "delete AGY.md")
+    _git(pusher_dir, "push", "origin", branch_name)
+    _git(pusher_dir, "checkout", "main")
+    _git(pusher_dir, "merge", "--ff-only", branch_name)
+    _git(pusher_dir, "push", "origin", "main")
+
+    real_run = subprocess.run
+    monkeypatch.setattr(forge_mod.shutil, "which", lambda name: "/usr/bin/gh" if name == "gh" else None)
+
+    pull_stderr = "error: unable to unlink old '../escape.md': Device or resource busy\n"
+
+    def _fake_run(cmd, *args, **kwargs):
+        if cmd and Path(cmd[0]).name == "gh":
+            if cmd[1:3] == ["pr", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout='[{"number": 17, "url": "https://github.com/example/repo/pull/17"}]', stderr="")
+            if cmd[1:3] == ["pr", "merge"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="Merged\n", stderr="")
+        if cmd[:3] == ["git", "pull", "--ff-only"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=pull_stderr)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(forge_mod.subprocess, "run", _fake_run)
+
+    res_escape = forge_mod.land_preserved_branch(branch_name, repo_dir=local_dir, default_branch="main")
+    assert res_escape["ok"] is False
+    assert "unsafe path" in res_escape["error"]
+
+    pull_stderr = "error: unable to unlink old 'AGY.md': Device or resource busy\n"
+    res_deleted = forge_mod.land_preserved_branch(branch_name, repo_dir=local_dir, default_branch="main")
+    assert res_deleted["ok"] is False
+    assert "Cannot delete EBUSY bind-mounted file" in res_deleted["error"]
+    assert (local_dir / "AGY.md").exists()
+
+
 if __name__ == "__main__":
     unittest.main()
