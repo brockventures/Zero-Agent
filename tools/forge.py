@@ -1903,6 +1903,7 @@ def init_forge_db(db_path: Path | str = FORGE_DB_PATH) -> None:
                 expires_at REAL NOT NULL,
                 created_at REAL NOT NULL,
                 executing_started_at REAL,
+                post_claimed_at REAL,
                 resolved_at REAL,
                 receipt_text TEXT NOT NULL DEFAULT '',
                 wake_prompt TEXT NOT NULL DEFAULT ''
@@ -1951,6 +1952,7 @@ def init_forge_db(db_path: Path | str = FORGE_DB_PATH) -> None:
         _ensure_column(conn, "forge_chunks", "tokens_json", "TEXT NOT NULL DEFAULT '{}'")
         _ensure_column(conn, "forge_chunks", "total_tokens", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "forge_decisions", "executing_started_at", "REAL")
+        _ensure_column(conn, "forge_decisions", "post_claimed_at", "REAL")
         _ensure_column(conn, "forge_decisions", "wake_prompt", "TEXT NOT NULL DEFAULT ''")
 
 
@@ -10001,6 +10003,9 @@ def dispatch_build_failure_to_origin(build_id: str, db_path: Path | str = FORGE_
         return False
 
 
+DECISION_POST_CLAIM_TTL_SECONDS = 30.0
+
+
 def post_pending_decision_cards(
     channel_id: Optional[int] = None,
     db_path: Path | str = FORGE_DB_PATH,
@@ -10010,26 +10015,29 @@ def post_pending_decision_cards(
     """Post any pending Decision Cards whose Discord REST delivery hasn't completed yet (`message_id IS NULL`)."""
     now = time.time()
     cutoff = now - float(max_age_seconds)
+    claim_cutoff = now - float(DECISION_POST_CLAIM_TTL_SECONDS)
     with get_db_connection(db_path) as conn:
         if channel_id is not None:
             rows = conn.execute(
                 """
                 SELECT id FROM forge_decisions
                 WHERE status = 'pending' AND message_id IS NULL
+                  AND (post_claimed_at IS NULL OR post_claimed_at <= ?)
                   AND channel_id = ? AND expires_at > ? AND created_at >= ?
                 ORDER BY created_at ASC
                 """,
-                (int(channel_id), now, cutoff),
+                (claim_cutoff, int(channel_id), now, cutoff),
             ).fetchall()
         else:
             rows = conn.execute(
                 """
                 SELECT id FROM forge_decisions
                 WHERE status = 'pending' AND message_id IS NULL
+                  AND (post_claimed_at IS NULL OR post_claimed_at <= ?)
                   AND expires_at > ? AND created_at >= ?
                 ORDER BY created_at ASC
                 """,
-                (now, cutoff),
+                (claim_cutoff, now, cutoff),
             ).fetchall()
 
     posted: list[str] = []
@@ -15619,6 +15627,25 @@ def _post_decision_card_rest(
     components = _build_decision_card_components(decision_id, handler_type)
     headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json"}
     url = f"https://discord.com/api/v10/channels/{row['channel_id']}/messages"
+
+    claim_ts = time.time()
+    claim_cutoff = claim_ts - float(DECISION_POST_CLAIM_TTL_SECONDS)
+    with get_db_connection(db_path) as conn:
+        cur = conn.execute(
+            """
+            UPDATE forge_decisions
+            SET post_claimed_at = ?
+            WHERE id = ?
+              AND status = 'pending'
+              AND message_id IS NULL
+              AND (post_claimed_at IS NULL OR post_claimed_at <= ?)
+            """,
+            (claim_ts, decision_id, claim_cutoff),
+        )
+        if cur.rowcount != 1:
+            return None
+
+    posted_msg_id: Optional[int] = None
     try:
         resp = requests.post(
             url,
@@ -15629,33 +15656,53 @@ def _post_decision_card_rest(
         if resp.status_code < 300:
             msg_id = int(resp.json()["id"])
             with get_db_connection(db_path) as conn:
-                conn.execute("UPDATE forge_decisions SET message_id = ? WHERE id = ?", (msg_id, decision_id))
-            try:
-                from tools.channel_history import record_message
-
-                card_title = raw_title.strip()
-                card_summary = raw_summary.strip()
-                embed_summary_text = f"🛡️ **{card_title}**\n{card_summary}"
-                channel_id_int = int(row["channel_id"])
-                ch_name = (
-                    "zero-chat"
-                    if channel_id_int == ZERO_CHAT_CHANNEL_ID
-                    else ("forge" if channel_id_int == FORGE_CHANNEL_ID else f"channel-{channel_id_int}")
+                conn.execute(
+                    "UPDATE forge_decisions SET message_id = ?, post_claimed_at = NULL WHERE id = ?",
+                    (msg_id, decision_id),
                 )
-                record_message(
-                    channel_id=channel_id_int,
-                    channel_name=ch_name,
-                    author_name="Zero",
-                    is_bot=True,
-                    content="",
-                    msg_id=msg_id,
-                    embed_summary=embed_summary_text,
-                )
-            except Exception as hist_err:
-                print(f"[FORGE] Warning: Failed to record decision card in channel history: {hist_err}")
-            return msg_id
+            posted_msg_id = msg_id
     except Exception as e:
         print(f"[FORGE] Warning posting decision card {decision_id}: {e}")
+    finally:
+        if posted_msg_id is None:
+            try:
+                with get_db_connection(db_path) as conn:
+                    conn.execute(
+                        """
+                        UPDATE forge_decisions
+                        SET post_claimed_at = NULL
+                        WHERE id = ? AND post_claimed_at = ? AND message_id IS NULL
+                        """,
+                        (decision_id, claim_ts),
+                    )
+            except Exception as release_err:
+                print(f"[FORGE] Warning releasing decision card claim {decision_id}: {release_err}")
+
+    if posted_msg_id is not None:
+        try:
+            from tools.channel_history import record_message
+
+            card_title = raw_title.strip()
+            card_summary = raw_summary.strip()
+            embed_summary_text = f"🛡️ **{card_title}**\n{card_summary}"
+            channel_id_int = int(row["channel_id"])
+            ch_name = (
+                "zero-chat"
+                if channel_id_int == ZERO_CHAT_CHANNEL_ID
+                else ("forge" if channel_id_int == FORGE_CHANNEL_ID else f"channel-{channel_id_int}")
+            )
+            record_message(
+                channel_id=channel_id_int,
+                channel_name=ch_name,
+                author_name="Zero",
+                is_bot=True,
+                content="",
+                msg_id=posted_msg_id,
+                embed_summary=embed_summary_text,
+            )
+        except Exception as hist_err:
+            print(f"[FORGE] Warning: Failed to record decision card in channel history: {hist_err}")
+        return posted_msg_id
     return None
 
 

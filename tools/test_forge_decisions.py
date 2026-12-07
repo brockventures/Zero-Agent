@@ -25,6 +25,7 @@ from collections import deque
 import json
 import sqlite3
 import threading
+import time
 from unittest.mock import MagicMock
 import pytest
 
@@ -2062,3 +2063,315 @@ def test_merge_verified_ref_into_default_branch_auto_rebases_on_concurrent_advan
     assert not (repo / ".git" / "CHERRY_PICK_HEAD").exists()
     assert _git(repo, "rev-parse", "main").stdout.strip() == main_before_sha
     assert _git(repo, "status", "--porcelain").stdout.strip() == ""
+
+
+# ---------------------------------------------------------------------------
+# 11. Concurrent Decision Card REST posting claim guard
+# ---------------------------------------------------------------------------
+
+
+def test_init_forge_db_adds_post_claimed_at_to_legacy_db(tmp_path, monkeypatch):
+    """init_forge_db idempotently migrates legacy forge_decisions tables missing post_claimed_at."""
+    legacy_db = tmp_path / "legacy_forge.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.executescript(
+        """
+        CREATE TABLE forge_decisions (
+            id TEXT PRIMARY KEY,
+            category TEXT NOT NULL,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            handler_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            channel_id INTEGER NOT NULL,
+            message_id INTEGER,
+            is_private INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'pending',
+            expires_at REAL NOT NULL,
+            created_at REAL NOT NULL,
+            executing_started_at REAL,
+            resolved_at REAL,
+            receipt_text TEXT NOT NULL DEFAULT '',
+            wake_prompt TEXT NOT NULL DEFAULT ''
+        );
+        INSERT INTO forge_decisions (
+            id, category, title, summary, handler_type, payload_json,
+            channel_id, is_private, status, expires_at, created_at
+        ) VALUES (
+            'dec-legacy-1', 'ops', 'Legacy Card', 'Legacy summary.',
+            'bridge_reload', '{}', 1542081375287640084, 1, 'pending', 9999999999, 9999990000
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    forge_mod.init_forge_db(legacy_db)
+    # Second call must also remain idempotent
+    forge_mod.init_forge_db(legacy_db)
+
+    with forge_mod.get_db_connection(legacy_db) as c2:
+        cols = {r["name"] for r in c2.execute("PRAGMA table_info(forge_decisions)").fetchall()}
+        assert "post_claimed_at" in cols
+
+    monkeypatch.setattr(forge_mod.time, "time", lambda: 9999990010.0)
+    monkeypatch.setattr(forge_mod, "_is_live_discord_blocked", lambda *a, **kw: False)
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = {"id": "777888999"}
+    monkeypatch.setattr(forge_mod.requests, "post", lambda *a, **kw: resp)
+
+    posted = forge_mod.post_pending_decision_cards(db_path=legacy_db, token="fake-tok")
+    assert posted == ["dec-legacy-1"]
+
+
+def test_concurrent_decision_card_posting_prevents_double_post(isolated_env, monkeypatch):
+    """Concurrent stage_decision(post_to_discord=True) and post_pending_decision_cards() must only POST once."""
+    db_path = isolated_env["db_path"]
+    monkeypatch.setattr(forge_mod, "_get_discord_token", lambda **kw: "fake-tok")
+    monkeypatch.setattr(forge_mod, "_is_live_discord_blocked", lambda *a, **kw: False)
+
+    # Phase 1: In-flight HTTP POST from stage_decision while post_pending_decision_cards & _post_decision_card_rest run
+    in_flight = threading.Event()
+    release_post = threading.Event()
+    post_calls: list[str] = []
+    post_lock = threading.Lock()
+
+    def slow_post(url, **kwargs):
+        with post_lock:
+            post_calls.append(url)
+        in_flight.set()
+        assert release_post.wait(timeout=5.0)
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"id": "444555666"}
+        return resp
+
+    monkeypatch.setattr(forge_mod.requests, "post", slow_post)
+
+    stage_result: dict = {}
+    stage_errors: list[Exception] = []
+
+    def _run_stage():
+        try:
+            res = forge_mod.stage_decision(
+                category="ops",
+                title="Concurrent Card",
+                summary="Verify atomic claim prevents double post.",
+                handler_type="bridge_reload",
+                payload={"target_agent": "zero"},
+                channel_id=forge_mod.ZERO_CHAT_CHANNEL_ID,
+                db_path=db_path,
+                post_to_discord=True,
+                token="fake-tok",
+            )
+            stage_result.update(res)
+        except Exception as exc:
+            stage_errors.append(exc)
+
+    t1 = threading.Thread(target=_run_stage)
+    t1.start()
+    assert in_flight.wait(timeout=5.0)
+
+    did = stage_result.get("decision_id")
+    # Fetch decision_id from DB while stage_decision is blocked in requests.post
+    with forge_mod.get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT id, post_claimed_at, message_id FROM forge_decisions").fetchone()
+    assert row is not None
+    did = row["id"]
+    assert row["post_claimed_at"] is not None
+    assert row["message_id"] is None
+
+    # Concurrent sweepers must skip or fail claim cleanly without calling requests.post
+    assert forge_mod.post_pending_decision_cards(db_path=db_path, token="fake-tok") == []
+    assert forge_mod.post_pending_decision_cards(channel_id=forge_mod.ZERO_CHAT_CHANNEL_ID, db_path=db_path, token="fake-tok") == []
+    assert forge_mod._post_decision_card_rest(did, db_path=db_path, token="fake-tok") is None
+    assert len(post_calls) == 1
+
+    release_post.set()
+    t1.join(timeout=5.0)
+    assert not stage_errors
+    assert stage_result["discord_message_id"] == 444555666
+
+    with forge_mod.get_db_connection(db_path) as conn:
+        final_row = conn.execute("SELECT message_id, post_claimed_at FROM forge_decisions WHERE id = ?", (did,)).fetchone()
+    assert final_row["message_id"] == 444555666
+    assert final_row["post_claimed_at"] is None
+
+    # Phase 2: Pure barrier race between two _post_decision_card_rest threads
+    staged2 = forge_mod.stage_decision(
+        category="ops",
+        title="Barrier Race Card",
+        summary="Race two threads directly on _post_decision_card_rest.",
+        handler_type="bridge_reload",
+        payload={"target_agent": "zero"},
+        channel_id=forge_mod.ZERO_CHAT_CHANNEL_ID,
+        db_path=db_path,
+        post_to_discord=False,
+    )
+    did2 = staged2["decision_id"]
+    race_calls: list[str] = []
+    race_lock = threading.Lock()
+
+    def race_post(url, **kwargs):
+        with race_lock:
+            race_calls.append(url)
+        time.sleep(0.05)
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"id": "888999000"}
+        return resp
+
+    monkeypatch.setattr(forge_mod.requests, "post", race_post)
+    barrier = threading.Barrier(2)
+    results: list[int | None] = []
+    race_errors: list[Exception] = []
+
+    def _racer():
+        try:
+            barrier.wait(timeout=5.0)
+            results.append(forge_mod._post_decision_card_rest(did2, db_path=db_path, token="fake-tok"))
+        except Exception as exc:
+            race_errors.append(exc)
+
+    r1 = threading.Thread(target=_racer)
+    r2 = threading.Thread(target=_racer)
+    r1.start()
+    r2.start()
+    r1.join(timeout=5.0)
+    r2.join(timeout=5.0)
+
+    assert not race_errors
+    assert len(race_calls) == 1
+    assert sorted(results, key=lambda x: -1 if x is None else x) == [None, 888999000]
+    with forge_mod.get_db_connection(db_path) as conn:
+        row2 = conn.execute("SELECT message_id, post_claimed_at FROM forge_decisions WHERE id = ?", (did2,)).fetchone()
+    assert row2["message_id"] == 888999000
+    assert row2["post_claimed_at"] is None
+
+
+def test_decision_post_claim_lease_active_and_expired_recovery(isolated_env, monkeypatch):
+    """Active leases (<30s) are skipped by both callers; expired leases (>30s) are reclaimed and posted."""
+    db_path = isolated_env["db_path"]
+    base_now = 1800000000.0
+    now_ref = {"t": base_now}
+    monkeypatch.setattr(forge_mod.time, "time", lambda: now_ref["t"])
+    monkeypatch.setattr(forge_mod, "_is_live_discord_blocked", lambda *a, **kw: False)
+
+    staged = forge_mod.stage_decision(
+        category="ops",
+        title="Lease Test Card",
+        summary="Verify lease active skip and expiry recovery.",
+        handler_type="bridge_reload",
+        payload={"target_agent": "zero"},
+        channel_id=forge_mod.ZERO_CHAT_CHANNEL_ID,
+        db_path=db_path,
+        post_to_discord=False,
+    )
+    did = staged["decision_id"]
+
+    post_calls: list[str] = []
+
+    def fake_post(url, **kwargs):
+        post_calls.append(url)
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"id": str(10000 + len(post_calls))}
+        return resp
+
+    monkeypatch.setattr(forge_mod.requests, "post", fake_post)
+
+    # Set an active lease 5 seconds ago (< DECISION_POST_CLAIM_TTL_SECONDS)
+    active_claim_ts = base_now - 5.0
+    with forge_mod.get_db_connection(db_path) as conn:
+        conn.execute("UPDATE forge_decisions SET post_claimed_at = ? WHERE id = ?", (active_claim_ts, did))
+
+    assert forge_mod.post_pending_decision_cards(db_path=db_path, token="fake-tok") == []
+    assert forge_mod.post_pending_decision_cards(channel_id=forge_mod.ZERO_CHAT_CHANNEL_ID, db_path=db_path, token="fake-tok") == []
+    assert forge_mod._post_decision_card_rest(did, db_path=db_path, token="fake-tok") is None
+    assert post_calls == []
+
+    # Advance clock past the 30s lease TTL -> expired lease reclaimed cleanly via channel_id branch
+    now_ref["t"] = active_claim_ts + forge_mod.DECISION_POST_CLAIM_TTL_SECONDS + 1.0
+    posted = forge_mod.post_pending_decision_cards(channel_id=forge_mod.ZERO_CHAT_CHANNEL_ID, db_path=db_path, token="fake-tok")
+    assert posted == [did]
+    assert len(post_calls) == 1
+
+    with forge_mod.get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT message_id, post_claimed_at FROM forge_decisions WHERE id = ?", (did,)).fetchone()
+    assert row["message_id"] == 10001
+    assert row["post_claimed_at"] is None
+
+
+def test_decision_post_claim_released_on_http_error_exception_and_cas_protected(isolated_env, monkeypatch):
+    """HTTP >=300 and exceptions release post_claimed_at for retry without clobbering newer leases."""
+    db_path = isolated_env["db_path"]
+    now_ref = {"t": 1800000100.0}
+    monkeypatch.setattr(forge_mod.time, "time", lambda: now_ref["t"])
+    monkeypatch.setattr(forge_mod, "_is_live_discord_blocked", lambda *a, **kw: False)
+
+    staged = forge_mod.stage_decision(
+        category="ops",
+        title="Retryable Card",
+        summary="Verify failed REST attempts release claim.",
+        handler_type="bridge_reload",
+        payload={"target_agent": "zero"},
+        channel_id=forge_mod.ZERO_CHAT_CHANNEL_ID,
+        db_path=db_path,
+        post_to_discord=False,
+    )
+    did = staged["decision_id"]
+
+    # Missing token early return must not leave a stale claim
+    monkeypatch.setattr(forge_mod, "_get_discord_token", lambda **kw: None)
+    assert forge_mod._post_decision_card_rest(did, db_path=db_path, token=None) is None
+    with forge_mod.get_db_connection(db_path) as conn:
+        assert conn.execute("SELECT post_claimed_at FROM forge_decisions WHERE id = ?", (did,)).fetchone()["post_claimed_at"] is None
+
+    # 1. Non-2xx response releases claim immediately
+    err_resp = MagicMock(status_code=500)
+    monkeypatch.setattr(forge_mod.requests, "post", lambda *a, **kw: err_resp)
+    assert forge_mod._post_decision_card_rest(did, db_path=db_path, token="fake-tok") is None
+    with forge_mod.get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT message_id, post_claimed_at FROM forge_decisions WHERE id = ?", (did,)).fetchone()
+    assert row["message_id"] is None
+    assert row["post_claimed_at"] is None
+
+    # 2. Raised exception releases claim immediately
+    def raise_post(*a, **kw):
+        raise RuntimeError("transient network error")
+
+    monkeypatch.setattr(forge_mod.requests, "post", raise_post)
+    assert forge_mod._post_decision_card_rest(did, db_path=db_path, token="fake-tok") is None
+    with forge_mod.get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT message_id, post_claimed_at FROM forge_decisions WHERE id = ?", (did,)).fetchone()
+    assert row["message_id"] is None
+    assert row["post_claimed_at"] is None
+
+    # 3. Immediate retry succeeds
+    ok_resp = MagicMock(status_code=200)
+    ok_resp.json.return_value = {"id": "333444555"}
+    monkeypatch.setattr(forge_mod.requests, "post", lambda *a, **kw: ok_resp)
+    assert forge_mod._post_decision_card_rest(did, db_path=db_path, token="fake-tok") == 333444555
+
+    # 4. CAS guard: slow failed caller cannot clobber a newer caller's lease
+    staged2 = forge_mod.stage_decision(
+        category="ops",
+        title="CAS Lease Card",
+        summary="Verify CAS release guard.",
+        handler_type="bridge_reload",
+        payload={"target_agent": "zero"},
+        channel_id=forge_mod.ZERO_CHAT_CHANNEL_ID,
+        db_path=db_path,
+        post_to_discord=False,
+    )
+    did2 = staged2["decision_id"]
+    newer_claim_ts = now_ref["t"] + 40.0
+
+    def slow_fail_after_reclaim(*a, **kw):
+        # Simulate newer caller taking over lease after expiry while caller 1 is in flight
+        with forge_mod.get_db_connection(db_path) as c2:
+            c2.execute("UPDATE forge_decisions SET post_claimed_at = ? WHERE id = ?", (newer_claim_ts, did2))
+        return MagicMock(status_code=502)
+
+    monkeypatch.setattr(forge_mod.requests, "post", slow_fail_after_reclaim)
+    assert forge_mod._post_decision_card_rest(did2, db_path=db_path, token="fake-tok") is None
+    with forge_mod.get_db_connection(db_path) as conn:
+        row2 = conn.execute("SELECT post_claimed_at FROM forge_decisions WHERE id = ?", (did2,)).fetchone()
+    assert row2["post_claimed_at"] == newer_claim_ts
