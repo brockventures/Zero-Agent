@@ -27,6 +27,7 @@ from tools.brief.actions import (
     CALENDAR_WRITE_SCOPE,
     GMAIL_API_BASE,
     GMAIL_COMPOSE_SCOPE,
+    GMAIL_MODIFY_SCOPE,
     READONLY_OAUTH_SCOPES,
     WRITE_OAUTH_SCOPES,
     GoogleCalendarWriteClient,
@@ -139,7 +140,9 @@ def test_gate_config_defaults_toml_example_and_aliases(
 
 
 def test_allowlist_and_canonical_proposal_hash_stability() -> None:
-    assert ALLOWED_GATE_ACTIONS == frozenset({"calendar.create", "calendar.update", "gmail.create_draft"})
+    assert ALLOWED_GATE_ACTIONS == frozenset(
+        {"calendar.create", "calendar.update", "gmail.create_draft", "gmail.archive_thread"}
+    )
 
     for blocked in ("gmail.send", "gmail.delete", "calendar.delete", "shell.exec", ""):
         with pytest.raises(ValueError):
@@ -377,6 +380,34 @@ def test_validate_action_args_gmail_create_draft_and_crlf_injection() -> None:
         )
 
 
+def test_validate_action_args_gmail_archive_thread() -> None:
+    assert validate_action_args(
+        "gmail.archive_thread",
+        {"thread_id": "  18f123abc_XYZ-9  "},
+    ) == {"thread_id": "18f123abc_XYZ-9"}
+
+    with pytest.raises(ValueError, match="Missing required argument"):
+        validate_action_args("gmail.archive_thread", {})
+
+    with pytest.raises(ValueError, match="Unsupported argument"):
+        validate_action_args(
+            "gmail.archive_thread",
+            {"thread_id": "18f123", "removeLabelIds": ["SENT"]},
+        )
+
+    for non_str_tid in (None, 123):
+        with pytest.raises(TypeError, match="thread_id"):
+            validate_action_args("gmail.archive_thread", {"thread_id": non_str_tid})
+
+    for bad_tid in ("", "   ", "bad/thread", "../etc", "a" * 129):
+        with pytest.raises(ValueError, match="thread_id"):
+            validate_action_args("gmail.archive_thread", {"thread_id": bad_tid})
+
+    for crlf_tid in ("18f123\r\n", "18f123\n", "18f123\x00"):
+        with pytest.raises(ValueError, match="CR, LF, or NUL"):
+            validate_action_args("gmail.archive_thread", {"thread_id": crlf_tid})
+
+
 def test_resolve_gate_write_credentials_strict_separation_and_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -399,7 +430,7 @@ def test_resolve_gate_write_credentials_strict_separation_and_fallback(
     # 2. Missing write token + fallback enabled -> uses shared oauth for calendar,
     #    but STRICTLY REFUSES fallback for gmail.* actions
     captured_requests: list[dict[str, Any]] = []
-    mock_scope = f"{CALENDAR_WRITE_SCOPE} {GMAIL_COMPOSE_SCOPE}"
+    mock_scope = f"{CALENDAR_WRITE_SCOPE} {GMAIL_COMPOSE_SCOPE} {GMAIL_MODIFY_SCOPE}"
 
     def _fake_urlopen(req: Any, timeout: float = 15.0) -> _FakeHttpResponse:
         captured_requests.append(
@@ -431,6 +462,12 @@ def test_resolve_gate_write_credentials_strict_separation_and_fallback(
         resolve_gate_write_credentials(
             cfg_fallback,
             action="gmail.create_draft",
+            fallback_oauth_path=shared_oauth,
+        )
+    with pytest.raises(RuntimeError, match="shared fallback is strictly prohibited"):
+        resolve_gate_write_credentials(
+            cfg_fallback,
+            action="gmail.archive_thread",
             fallback_oauth_path=shared_oauth,
         )
     with pytest.raises(RuntimeError, match="strictly prohibited"):
@@ -475,13 +512,45 @@ def test_resolve_gate_write_credentials_strict_separation_and_fallback(
         )
 
     # 4. Scope verification: fail closed if token exchange returns non-empty scope missing action scope
-    mock_scope = CALENDAR_WRITE_SCOPE  # missing gmail.compose
+    mock_scope = CALENDAR_WRITE_SCOPE  # missing gmail.compose and gmail.modify
     with pytest.raises(RuntimeError, match=GMAIL_COMPOSE_SCOPE):
         resolve_gate_write_credentials(
             cfg_strict,
             action="gmail.create_draft",
             fallback_oauth_path=shared_oauth,
         )
+
+    mock_scope = GMAIL_COMPOSE_SCOPE  # sufficient for create_draft, missing gmail.modify for archive_thread
+    res_compose_draft = resolve_gate_write_credentials(
+        cfg_strict,
+        action="gmail.create_draft",
+        fallback_oauth_path=shared_oauth,
+    )
+    assert res_compose_draft["access_token"] == "ya29.write-access-token"
+    with pytest.raises(RuntimeError, match=GMAIL_MODIFY_SCOPE):
+        resolve_gate_write_credentials(
+            cfg_strict,
+            action="gmail.archive_thread",
+            fallback_oauth_path=shared_oauth,
+        )
+
+    mock_scope = GMAIL_MODIFY_SCOPE  # satisfies both gmail.create_draft and gmail.archive_thread
+    assert (
+        resolve_gate_write_credentials(
+            cfg_strict,
+            action="gmail.create_draft",
+            fallback_oauth_path=shared_oauth,
+        )["access_token"]
+        == "ya29.write-access-token"
+    )
+    assert (
+        resolve_gate_write_credentials(
+            cfg_strict,
+            action="gmail.archive_thread",
+            fallback_oauth_path=shared_oauth,
+        )["access_token"]
+        == "ya29.write-access-token"
+    )
 
     mock_scope = GMAIL_COMPOSE_SCOPE  # missing calendar.events
     with pytest.raises(RuntimeError, match=CALENDAR_WRITE_SCOPE):
@@ -532,6 +601,7 @@ def test_build_oauth_consent_urls_never_leaks_client_secret(tmp_path: Path) -> N
     assert "calendar.readonly" in ro_qs["scope"][0]
     assert "calendar.events" not in ro_qs["scope"][0]
     assert "gmail.compose" not in ro_qs["scope"][0]
+    assert "gmail.modify" not in ro_qs["scope"][0]
     assert "gmail.send" not in ro_qs["scope"][0]
 
     wr_parsed = urllib.parse.urlparse(urls["write_url"])
@@ -542,7 +612,9 @@ def test_build_oauth_consent_urls_never_leaks_client_secret(tmp_path: Path) -> N
     assert wr_qs["scope"] == [WRITE_OAUTH_SCOPES]
     assert CALENDAR_WRITE_SCOPE in wr_qs["scope"][0]
     assert GMAIL_COMPOSE_SCOPE in wr_qs["scope"][0]
+    assert GMAIL_MODIFY_SCOPE in wr_qs["scope"][0]
     assert "gmail.send" not in wr_qs["scope"][0]
+    assert "mail.google.com" not in wr_qs["scope"][0]
 
     serialized = json.dumps(urls)
     assert secret_val not in serialized
@@ -636,6 +708,8 @@ def test_exchange_oauth_authorization_code_roles_scopes_and_atomic_write(
     )
     resolved = resolve_gate_write_credentials(cfg_written, action="gmail.create_draft")
     assert resolved["access_token"] == "ya29.wr-access"
+    resolved_archive = resolve_gate_write_credentials(cfg_written, action="gmail.archive_thread")
+    assert resolved_archive["access_token"] == "ya29.wr-access"
 
     # 3. Missing refresh_token rejected
     mock_response_payload = {"access_token": "ya29.no-rt", "scope": WRITE_OAUTH_SCOPES}
@@ -652,20 +726,41 @@ def test_exchange_oauth_authorization_code_roles_scopes_and_atomic_write(
         exchange_oauth_authorization_code("4/code", role="write", oauth_client_path=client_path)
 
     mock_response_payload = {
-        "access_token": "ya29.send-scope",
+        "access_token": "ya29.no-modify",
         "refresh_token": "1//rt",
-        "scope": f"{WRITE_OAUTH_SCOPES} https://www.googleapis.com/auth/gmail.send",
+        "scope": f"{CALENDAR_WRITE_SCOPE} {GMAIL_COMPOSE_SCOPE}",
     }
-    with pytest.raises(RuntimeError, match="prohibited scope"):
+    with pytest.raises(RuntimeError, match="missing required scope"):
         exchange_oauth_authorization_code("4/code", role="write", oauth_client_path=client_path)
 
-    mock_response_payload = {
-        "access_token": "ya29.ro-with-write",
-        "refresh_token": "1//rt",
-        "scope": f"{READONLY_OAUTH_SCOPES} {GMAIL_COMPOSE_SCOPE}",
-    }
-    with pytest.raises(RuntimeError, match="prohibited scope"):
-        exchange_oauth_authorization_code("4/code", role="readonly", oauth_client_path=client_path)
+    for forbidden_scope in (
+        "https://www.googleapis.com/auth/gmail.send",
+        "https://mail.google.com/",
+    ):
+        mock_response_payload = {
+            "access_token": "ya29.forbidden-scope",
+            "refresh_token": "1//rt",
+            "scope": f"{WRITE_OAUTH_SCOPES} {forbidden_scope}",
+        }
+        with pytest.raises(RuntimeError, match="prohibited scope"):
+            exchange_oauth_authorization_code("4/code", role="write", oauth_client_path=client_path)
+
+        mock_response_payload = {
+            "access_token": "ya29.ro-forbidden-scope",
+            "refresh_token": "1//rt",
+            "scope": f"{READONLY_OAUTH_SCOPES} {forbidden_scope}",
+        }
+        with pytest.raises(RuntimeError, match="prohibited scope"):
+            exchange_oauth_authorization_code("4/code", role="readonly", oauth_client_path=client_path)
+
+    for ro_forbidden in (GMAIL_COMPOSE_SCOPE, GMAIL_MODIFY_SCOPE, CALENDAR_WRITE_SCOPE):
+        mock_response_payload = {
+            "access_token": "ya29.ro-with-write",
+            "refresh_token": "1//rt",
+            "scope": f"{READONLY_OAUTH_SCOPES} {ro_forbidden}",
+        }
+        with pytest.raises(RuntimeError, match="prohibited scope"):
+            exchange_oauth_authorization_code("4/code", role="readonly", oauth_client_path=client_path)
 
     # 5. OAuth redirect error & bad role rejected
     with pytest.raises(RuntimeError, match="access_denied"):
@@ -959,3 +1054,107 @@ def test_execute_action_dry_run_and_live_http_requests(
         assert "ya29.live-write-token" not in dumped
         assert "super-secret-value-do-not-leak" not in dumped
         assert "refresh-secret-do-not-leak" not in dumped
+
+
+def test_gmail_archive_thread_client_scope_cache_and_execute_action(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_token = _write_oauth_file(tmp_path / "brief_write_token.json", mode=0o600)
+    cfg_dry = BriefConfig(
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        gate_write_token_path=write_token,
+        dry_run=True,
+    )
+
+    def _forbid_network(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Dry-run must not make network calls")
+
+    monkeypatch.setattr("tools.brief.actions.urllib.request.urlopen", _forbid_network)
+
+    dry_archive = execute_action(
+        "gmail.archive_thread",
+        {"thread_id": "18f-thr-1"},
+        cfg_dry,
+    )
+    assert dry_archive == {
+        "dry_run": True,
+        "action": "gmail.archive_thread",
+        "thread_id": "18f-thr-1",
+        "archived": True,
+        "removed_labels": ["INBOX"],
+        "gmail_url": "https://mail.google.com/mail/u/0/#all/18f-thr-1",
+        "proposal_hash": canonical_proposal_hash("gmail.archive_thread", {"thread_id": "18f-thr-1"}),
+    }
+
+    # Client with cached gmail.compose-only token must NOT reuse it for gmail.archive_thread
+    cfg_live = BriefConfig(
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        gate_write_token_path=write_token,
+        dry_run=False,
+    )
+    granted_scope = GMAIL_COMPOSE_SCOPE
+    calls: list[dict[str, Any]] = []
+
+    def _mock_urlopen(req: Any, timeout: float = 15.0) -> _FakeHttpResponse:
+        url = req.full_url
+        method = req.get_method()
+        raw_body = req.data.decode("utf-8") if req.data else ""
+        calls.append({"url": url, "method": method, "body": raw_body})
+        if url == "https://oauth2.googleapis.com/token":
+            return _FakeHttpResponse(
+                {
+                    "access_token": "ya29.scoped-token",
+                    "expires_in": 3600,
+                    "scope": granted_scope,
+                }
+            )
+        if url == f"{GMAIL_API_BASE}/users/me/drafts" and method == "POST":
+            return _FakeHttpResponse({"id": "d-1", "message": {"id": "m-1", "threadId": "t-1"}})
+        if url == f"{GMAIL_API_BASE}/users/me/threads/18f-thr-1/modify" and method == "POST":
+            return _FakeHttpResponse({"id": "18f-thr-1", "historyId": "999"})
+        raise AssertionError(f"Unexpected HTTP call: {method} {url}")
+
+    monkeypatch.setattr("tools.brief.actions.urllib.request.urlopen", _mock_urlopen)
+
+    compose_only_client = GoogleGmailDraftWriteClient(cfg_live, now_fn=lambda: 5000.0)
+    compose_only_client.create_draft({"to": "a@example.com", "subject": "Hi", "body": "Hello"})
+    with pytest.raises(RuntimeError, match=GMAIL_MODIFY_SCOPE):
+        compose_only_client.archive_thread("18f-thr-1")
+    # Verify no modify request was ever dispatched
+    assert all("/modify" not in call["url"] for call in calls)
+
+    # Invalid thread_id rejected before any HTTP call
+    calls.clear()
+    with pytest.raises(ValueError, match="thread_id"):
+        compose_only_client.archive_thread("bad/id")
+    with pytest.raises(ValueError, match="CR, LF, or NUL"):
+        compose_only_client.archive_thread("18f-thr-1\r\n")
+    assert calls == []
+
+    # With WRITE_OAUTH_SCOPES, cached token is shared across create_draft and archive_thread
+    granted_scope = WRITE_OAUTH_SCOPES
+    full_client = GoogleGmailDraftWriteClient(cfg_live, now_fn=lambda: 5000.0)
+    full_client.create_draft({"to": "a@example.com", "subject": "Hi", "body": "Hello"})
+    live_archive = execute_action(
+        "gmail.archive_thread",
+        {"thread_id": "18f-thr-1"},
+        cfg_live,
+        api_client=full_client,
+    )
+    assert live_archive == {
+        "dry_run": False,
+        "action": "gmail.archive_thread",
+        "thread_id": "18f-thr-1",
+        "archived": True,
+        "removed_labels": ["INBOX"],
+        "gmail_url": "https://mail.google.com/mail/u/0/#all/18f-thr-1",
+        "proposal_hash": canonical_proposal_hash("gmail.archive_thread", {"thread_id": "18f-thr-1"}),
+    }
+    # 1 token + 1 draft POST + 1 threads/modify POST = 3 calls
+    assert len(calls) == 3
+    assert calls[2]["url"] == f"{GMAIL_API_BASE}/users/me/threads/18f-thr-1/modify"
+    assert calls[2]["method"] == "POST"
+    assert json.loads(calls[2]["body"]) == {"removeLabelIds": ["INBOX"]}

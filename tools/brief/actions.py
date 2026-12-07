@@ -25,7 +25,9 @@ from tools.brief.config import BriefConfig
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_GATE_ACTIONS = frozenset({"calendar.create", "calendar.update", "gmail.create_draft"})
+ALLOWED_GATE_ACTIONS = frozenset(
+    {"calendar.create", "calendar.update", "gmail.create_draft", "gmail.archive_thread"}
+)
 GOOGLE_OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
 CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3"
@@ -38,12 +40,12 @@ READONLY_OAUTH_SCOPES = (
 )
 CALENDAR_WRITE_SCOPE = "https://www.googleapis.com/auth/calendar.events"
 GMAIL_COMPOSE_SCOPE = "https://www.googleapis.com/auth/gmail.compose"
-WRITE_OAUTH_SCOPES = f"{CALENDAR_WRITE_SCOPE} {GMAIL_COMPOSE_SCOPE}"
+GMAIL_MODIFY_SCOPE = "https://www.googleapis.com/auth/gmail.modify"
+WRITE_OAUTH_SCOPES = f"{CALENDAR_WRITE_SCOPE} {GMAIL_COMPOSE_SCOPE} {GMAIL_MODIFY_SCOPE}"
 
 _FORBIDDEN_OAUTH_SCOPES = frozenset(
     {
         "https://www.googleapis.com/auth/gmail.send",
-        "https://www.googleapis.com/auth/gmail.modify",
         "https://mail.google.com/",
     }
 )
@@ -58,6 +60,7 @@ _UPDATE_ALLOWED_KEYS = frozenset({"event_id", "calendar_id"}) | _UPDATE_MUTABLE_
 _DRAFT_REQUIRED_KEYS = frozenset({"to", "subject", "body"})
 _DRAFT_OPTIONAL_KEYS = frozenset({"cc", "bcc", "thread_id", "in_reply_to", "references"})
 _DRAFT_ALLOWED_KEYS = _DRAFT_REQUIRED_KEYS | _DRAFT_OPTIONAL_KEYS
+_ARCHIVE_ALLOWED_KEYS = frozenset({"thread_id"})
 
 _EMAIL_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$")
 _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -74,6 +77,7 @@ __all__ = [
     "DEFAULT_GOOGLE_OAUTH_PATH",
     "GMAIL_API_BASE",
     "GMAIL_COMPOSE_SCOPE",
+    "GMAIL_MODIFY_SCOPE",
     "GOOGLE_OAUTH_AUTH_URL",
     "GOOGLE_TOKEN_URI",
     "READONLY_OAUTH_SCOPES",
@@ -136,6 +140,16 @@ def _normalize_optional_text(raw_value: Any, field_name: str) -> str:
 def _reject_crlf(value: str, field_name: str) -> None:
     if "\r" in value or "\n" in value or "\x00" in value:
         raise ValueError(f"{field_name} must not contain CR, LF, or NUL characters")
+
+
+def _validate_thread_id(raw_tid: Any) -> str:
+    if not isinstance(raw_tid, str):
+        raise TypeError("thread_id must be a string matching ^[A-Za-z0-9_-]{1,128}$")
+    _reject_crlf(raw_tid, "thread_id")
+    tid_clean = raw_tid.strip()
+    if not _THREAD_ID_RE.fullmatch(tid_clean):
+        raise ValueError("thread_id must match ^[A-Za-z0-9_-]{1,128}$")
+    return tid_clean
 
 
 def _validate_email_sequence(
@@ -285,14 +299,7 @@ def validate_action_args(
                 args["bcc"], "bcc", allow_single_str=True, required=False
             )
         if "thread_id" in args and args["thread_id"] is not None:
-            raw_tid = args["thread_id"]
-            if not isinstance(raw_tid, str):
-                raise ValueError("thread_id must match ^[A-Za-z0-9_-]{1,128}$")
-            _reject_crlf(raw_tid, "thread_id")
-            tid_clean = raw_tid.strip()
-            if not _THREAD_ID_RE.fullmatch(tid_clean):
-                raise ValueError("thread_id must match ^[A-Za-z0-9_-]{1,128}$")
-            normalized["thread_id"] = tid_clean
+            normalized["thread_id"] = _validate_thread_id(args["thread_id"])
         if "in_reply_to" in args and args["in_reply_to"] is not None:
             normalized["in_reply_to"] = _validate_header_text(
                 args["in_reply_to"], "in_reply_to", max_len=_MAX_IN_REPLY_TO_LEN
@@ -302,6 +309,14 @@ def validate_action_args(
                 args["references"], "references", max_len=_MAX_REFERENCES_LEN
             )
         return normalized
+
+    if action == "gmail.archive_thread":
+        extra = raw_keys - _ARCHIVE_ALLOWED_KEYS
+        if extra:
+            raise ValueError(f"Unsupported argument(s) for gmail.archive_thread: {sorted(extra)}")
+        if "thread_id" not in args:
+            raise ValueError("Missing required argument(s) for gmail.archive_thread: ['thread_id']")
+        return {"thread_id": _validate_thread_id(args.get("thread_id"))}
 
     # action == "calendar.update"
     extra = raw_keys - _UPDATE_ALLOWED_KEYS
@@ -461,6 +476,40 @@ def _post_oauth_token_form(
     raise RuntimeError(f"{context_label} returned unexpected JSON payload.")
 
 
+def _validate_gate_action_name(action: str | None) -> str | None:
+    if action is None:
+        return None
+    if not isinstance(action, str) or not action.strip():
+        raise ValueError(f"Disallowed gate action: {action!r}")
+    action_str = action.strip()
+    if action_str == "gmail.send" or (
+        action_str.startswith("gmail.") and action_str not in ALLOWED_GATE_ACTIONS
+    ):
+        raise RuntimeError(f"Disallowed gate action {action_str!r}; strictly prohibited.")
+    return action_str
+
+
+def _validate_token_scopes_for_action(scope_str: str, action_str: str | None) -> None:
+    if not scope_str or not action_str:
+        return
+    granted_scopes = set(scope_str.split())
+    if action_str == "gmail.create_draft" and not (
+        {GMAIL_COMPOSE_SCOPE, GMAIL_MODIFY_SCOPE} & granted_scopes
+    ):
+        raise RuntimeError(
+            f"Google OAuth token is missing required scope {GMAIL_COMPOSE_SCOPE} "
+            f"(or {GMAIL_MODIFY_SCOPE}) for {action_str}."
+        )
+    if action_str == "gmail.archive_thread" and GMAIL_MODIFY_SCOPE not in granted_scopes:
+        raise RuntimeError(
+            f"Google OAuth token is missing required scope {GMAIL_MODIFY_SCOPE} for {action_str}."
+        )
+    if action_str.startswith("calendar.") and CALENDAR_WRITE_SCOPE not in granted_scopes:
+        raise RuntimeError(
+            f"Google OAuth token is missing required scope {CALENDAR_WRITE_SCOPE} for {action_str}."
+        )
+
+
 def resolve_gate_write_credentials(
     config: BriefConfig,
     *,
@@ -475,15 +524,7 @@ def resolve_gate_write_credentials(
     shared `/secrets/google_oauth.json` fallback is strictly prohibited even when
     `config.gate_allow_shared_oauth_fallback` is True. `gmail.send` is always banned.
     """
-    action_str: str | None = None
-    if action is not None:
-        if not isinstance(action, str) or not action.strip():
-            raise ValueError(f"Disallowed gate action: {action!r}")
-        action_str = action.strip()
-        if action_str == "gmail.send" or (
-            action_str.startswith("gmail.") and action_str not in ALLOWED_GATE_ACTIONS
-        ):
-            raise RuntimeError(f"Disallowed gate action {action_str!r}; strictly prohibited.")
+    action_str = _validate_gate_action_name(action)
 
     write_path = Path(config.gate_write_token_path)
     fallback_path = Path(fallback_oauth_path)
@@ -538,16 +579,7 @@ def resolve_gate_write_credentials(
         raise RuntimeError("Google OAuth token exchange response missing access_token.")
 
     scope_str = str(token_payload.get("scope") or "").strip()
-    if scope_str and action_str:
-        granted_scopes = set(scope_str.split())
-        if action_str == "gmail.create_draft" and GMAIL_COMPOSE_SCOPE not in granted_scopes:
-            raise RuntimeError(
-                f"Google OAuth token is missing required scope {GMAIL_COMPOSE_SCOPE} for {action_str}."
-            )
-        if action_str.startswith("calendar.") and CALENDAR_WRITE_SCOPE not in granted_scopes:
-            raise RuntimeError(
-                f"Google OAuth token is missing required scope {CALENDAR_WRITE_SCOPE} for {action_str}."
-            )
+    _validate_token_scopes_for_action(scope_str, action_str)
 
     now_ts = (now_fn or time.time)()
     expires_in = int(token_payload.get("expires_in", 3600))
@@ -690,6 +722,7 @@ def exchange_oauth_authorization_code(
             & {
                 CALENDAR_WRITE_SCOPE,
                 GMAIL_COMPOSE_SCOPE,
+                GMAIL_MODIFY_SCOPE,
                 "https://www.googleapis.com/auth/calendar",
             }
         )
@@ -817,6 +850,24 @@ class _BaseGoogleWriteClient:
         self._lock = threading.Lock()
         self._access_token: str | None = None
         self._expires_at: float = 0.0
+        self._token_scope: str = ""
+        self._cached_action: str | None = None
+
+    def _can_reuse_cached_token(self, target_action: str | None) -> bool:
+        if self._token_scope:
+            try:
+                _validate_token_scopes_for_action(self._token_scope, target_action)
+            except RuntimeError:
+                return False
+            return True
+        if target_action == self._cached_action:
+            return True
+        return (
+            isinstance(target_action, str)
+            and isinstance(self._cached_action, str)
+            and target_action.startswith("calendar.")
+            and self._cached_action.startswith("calendar.")
+        )
 
     def _get_token(
         self,
@@ -824,13 +875,16 @@ class _BaseGoogleWriteClient:
         force_refresh: bool = False,
         action: str | None = None,
     ) -> str:
-        target_action = action if action is not None else self._DEFAULT_ACTION
+        target_action = _validate_gate_action_name(
+            action if action is not None else self._DEFAULT_ACTION
+        )
         with self._lock:
             now_ts = float(self._now_fn())
             if (
                 not force_refresh
                 and self._access_token is not None
                 and now_ts < (self._expires_at - 60.0)
+                and self._can_reuse_cached_token(target_action)
             ):
                 return self._access_token
             resolved = resolve_gate_write_credentials(
@@ -842,6 +896,8 @@ class _BaseGoogleWriteClient:
             )
             self._access_token = str(resolved["access_token"])
             self._expires_at = float(resolved["expires_at"])
+            self._token_scope = str(resolved.get("scope") or "")
+            self._cached_action = target_action
             return self._access_token
 
     def _request_json(
@@ -975,6 +1031,18 @@ class GoogleGmailDraftWriteClient(_BaseGoogleWriteClient):
         url = f"{GMAIL_API_BASE}/users/me/drafts"
         return self._request_json("POST", url, body, action="gmail.create_draft")
 
+    def archive_thread(self, thread_id: str) -> dict[str, Any]:
+        """POST `{GMAIL_API_BASE}/users/me/threads/{thread_id}/modify` stripping only `INBOX`."""
+        tid = _validate_thread_id(thread_id)
+        encoded_tid = urllib.parse.quote(tid, safe="")
+        url = f"{GMAIL_API_BASE}/users/me/threads/{encoded_tid}/modify"
+        return self._request_json(
+            "POST",
+            url,
+            {"removeLabelIds": ["INBOX"]},
+            action="gmail.archive_thread",
+        )
+
 
 def _build_calendar_api_payload(
     action: str,
@@ -1073,6 +1141,32 @@ def execute_action(
             "to": to_list,
             "cc": cc_list,
             "subject": subject_str,
+            "gmail_url": gmail_url,
+            "proposal_hash": proposal_hash,
+        }
+
+    if action == "gmail.archive_thread":
+        tid = str(normalized["thread_id"])
+        gmail_url = f"https://mail.google.com/mail/u/0/#all/{tid}"
+        if effective_dry_run:
+            return {
+                "dry_run": True,
+                "action": action,
+                "thread_id": tid,
+                "archived": True,
+                "removed_labels": ["INBOX"],
+                "gmail_url": gmail_url,
+                "proposal_hash": proposal_hash,
+            }
+
+        client = api_client or GoogleGmailDraftWriteClient(config)
+        client.archive_thread(tid)
+        return {
+            "dry_run": False,
+            "action": action,
+            "thread_id": tid,
+            "archived": True,
+            "removed_labels": ["INBOX"],
             "gmail_url": gmail_url,
             "proposal_hash": proposal_hash,
         }
