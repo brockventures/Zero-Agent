@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hmac
 import importlib
+import ipaddress
 import json
 import os
 import signal
@@ -1024,7 +1025,10 @@ class ZeroHealthHandler(BaseHTTPRequestHandler):
         if not self._is_public_landing_host(host_header):
             accept_header = self.headers.get("Accept", "")
             query_str = self.path.partition("?")[2]
-            if self._is_admin_route(clean_path, host_header, accept_header, query_str):
+            if self._is_gifts_route(clean_path):
+                if not self._check_gifts_auth(send_body=False):
+                    return
+            elif self._is_admin_route(clean_path, host_header, accept_header, query_str):
                 if not self._check_admin_auth(send_body=False):
                     return
             elif not self._is_public_liveness_or_avatar_route(clean_path, host_header):
@@ -1217,6 +1221,51 @@ class ZeroHealthHandler(BaseHTTPRequestHandler):
             return True
         return False
 
+    _IPV6_ULA_NETWORK = ipaddress.IPv6Network("fc00::/7")
+
+    @classmethod
+    def _is_gifts_route(cls, clean_path: str) -> bool:
+        return clean_path == "/gifts" or clean_path == "/api/gifts" or clean_path.startswith("/api/gifts/")
+
+    @staticmethod
+    def _is_rfc1918_ipv4(ip: ipaddress.IPv4Address) -> bool:
+        octets = ip.packed
+        if octets[0] == 10:
+            return True
+        if octets[0] == 172 and 16 <= octets[1] <= 31:
+            return True
+        return octets[0] == 192 and octets[1] == 168
+
+    @classmethod
+    def _is_private_or_loopback_ip(cls, raw_ip: str) -> bool:
+        if not isinstance(raw_ip, str):
+            return False
+        cleaned = raw_ip.strip()
+        if not cleaned:
+            return False
+        if cleaned.startswith("["):
+            end_bracket = cleaned.find("]")
+            if end_bracket == -1:
+                return False
+            cleaned = cleaned[1:end_bracket].strip()
+        elif cleaned.count(":") == 1:
+            host_part, port_part = cleaned.split(":", 1)
+            if port_part.isdigit():
+                cleaned = host_part.strip()
+        if "%" in cleaned:
+            cleaned = cleaned.split("%", 1)[0].strip()
+        try:
+            ip = ipaddress.ip_address(cleaned)
+        except ValueError:
+            return False
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_loopback:
+            return True
+        if isinstance(ip, ipaddress.IPv4Address):
+            return cls._is_rfc1918_ipv4(ip)
+        return ip in cls._IPV6_ULA_NETWORK
+
     def _is_external_cf_request(self) -> bool:
         headers = getattr(self, "headers", None) or {}
         for k, v in headers.items():
@@ -1242,6 +1291,36 @@ class ZeroHealthHandler(BaseHTTPRequestHandler):
 
     def _is_trusted_loopback(self) -> bool:
         return self._is_loopback_client() and not self._is_external_cf_request()
+
+    def _is_trusted_lan_client(self) -> bool:
+        if self._is_external_cf_request():
+            return False
+        client_addr = getattr(self, "client_address", None)
+        if client_addr is None:
+            client_ip = "127.0.0.1"
+        elif isinstance(client_addr, (tuple, list)):
+            if not client_addr:
+                return False
+            client_ip = str(client_addr[0] or "").strip()
+        elif isinstance(client_addr, str):
+            client_ip = client_addr.strip()
+        else:
+            return False
+        if not self._is_private_or_loopback_ip(client_ip):
+            return False
+
+        headers = getattr(self, "headers", None) or {}
+        for k, v in headers.items():
+            key_lower = k.lower()
+            if key_lower == "x-real-ip":
+                if not self._is_private_or_loopback_ip("" if v is None else str(v)):
+                    return False
+            elif key_lower == "x-forwarded-for":
+                raw_xff = "" if v is None else str(v)
+                entries = [part.strip() for part in raw_xff.split(",")]
+                if not entries or any(not self._is_private_or_loopback_ip(entry) for entry in entries):
+                    return False
+        return True
 
     @staticmethod
     def _parse_token_collection(raw_val) -> list[str]:
@@ -1453,6 +1532,11 @@ class ZeroHealthHandler(BaseHTTPRequestHandler):
         self._send_auth_error(401, "unauthorized", "Valid admin Bearer token required", send_body=send_body)
         return False
 
+    def _check_gifts_auth(self, send_body: bool = True) -> bool:
+        if self._is_trusted_lan_client():
+            return True
+        return self._check_admin_auth(send_body=send_body)
+
     def _proxy_to_gotchi_gateway(self, method: str) -> None:
         if not self._check_gotchi_external_auth():
             return
@@ -1643,7 +1727,7 @@ class ZeroHealthHandler(BaseHTTPRequestHandler):
             self._proxy_to_gotchi_gateway("POST")
             return
         if clean_path in ("/api/gifts/vote", "/api/gifts/recipient"):
-            if not self._check_admin_auth():
+            if not self._check_gifts_auth():
                 return
             self._handle_gifts_post(clean_path)
             return
@@ -1716,7 +1800,10 @@ class ZeroHealthHandler(BaseHTTPRequestHandler):
                 self.wfile.write(b"Not Found")
             return
 
-        if self._is_admin_route(clean_path, host_header, accept_header, query_str):
+        if self._is_gifts_route(clean_path):
+            if not self._check_gifts_auth():
+                return
+        elif self._is_admin_route(clean_path, host_header, accept_header, query_str):
             if not self._check_admin_auth():
                 return
         elif not self._is_public_liveness_or_avatar_route(clean_path, host_header):

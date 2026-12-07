@@ -1158,6 +1158,161 @@ class TestZeroHealthServer(unittest.TestCase):
             h_big.do_POST()
             h_big.send_response.assert_called_once_with(400)
 
+    def test_gifts_private_lan_access_and_external_cf_enforcement(self):
+        import tools.gift_feed as gf
+
+        gift_file = self.temp_path / "gift_feed.json"
+        gf.add_items(
+            [
+                {
+                    "id": "lan-item-1",
+                    "recipient": "Mom",
+                    "title": "Linen Apron",
+                    "price": 55,
+                    "source": "Wirecutter",
+                }
+            ],
+            data_path=gift_file,
+        )
+        env_tokens = {
+            "ZERO_HEALTH_ADMIN_TOKEN": "gift-lan-admin-tok",
+            "ZERO_ADMIN_TOKEN": "",
+            "GOTCHI_BEARER_TOKEN": "",
+            "GOTCHI_DEVICE_TOKENS": '{"gotchi-mike-01": "collab-mike-tok"}',
+            "MVG_DEVICE_TOKENS": "",
+            "GIFT_FEED_DATA_PATH": str(gift_file),
+        }
+
+        # Helper IP parsing checks (RFC 1918 + loopback + ULA vs public/RFC5737/link-local/invalid)
+        import ipaddress
+        for priv_ip in (
+            "127.0.0.1",
+            "::1",
+            "[::1]:8443",
+            "::ffff:127.0.0.1",
+            str(ipaddress.IPv4Address(0x0A000001)),
+            str(ipaddress.IPv4Address(0xAC100001)),
+            "192.168.99.82",
+            "192.168.99.50:54321",
+            "::ffff:192.168.99.82",
+            "fd12:3456:789a::1",
+        ):
+            self.assertTrue(zhealth.ZeroHealthHandler._is_private_or_loopback_ip(priv_ip), priv_ip)
+
+        for non_priv_ip in (
+            "8.8.8.8",
+            "198.51.100.42",
+            "203.0.113.10",
+            "169.254.169.254",
+            "::ffff:8.8.8.8",
+            "",
+            "not-an-ip",
+            "192.168.99.82:abc",
+        ):
+            self.assertFalse(zhealth.ZeroHealthHandler._is_private_or_loopback_ip(non_priv_ip), non_priv_ip)
+
+        lan_proxy_addr = ("192.168.99.82", 54321)
+        lan_headers = {
+            "Host": "zero.brock.ventures",
+            "X-Real-IP": "192.168.99.50",
+            "X-Forwarded-For": "192.168.99.50, 192.168.99.82",
+        }
+
+        with patch.dict(os.environ, env_tokens, clear=False):
+            # 1. Private RFC 1918 LAN request without Bearer token succeeds on /gifts and /api/gifts*
+            h_get_html = self._make_handler("/gifts", lan_headers, command="GET", client_address=lan_proxy_addr)
+            h_get_html.do_GET()
+            h_get_html.send_response.assert_called_once_with(200)
+            self.assertIn("Linen Apron", h_get_html.wfile.getvalue().decode("utf-8"))
+
+            h_head_html = self._make_handler("/gifts", lan_headers, command="HEAD", client_address=lan_proxy_addr)
+            h_head_html.do_HEAD()
+            h_head_html.send_response.assert_called_once_with(200)
+            self.assertEqual(h_head_html.wfile.getvalue(), b"")
+
+            h_get_api = self._make_handler("/api/gifts", lan_headers, command="GET", client_address=lan_proxy_addr)
+            h_get_api.do_GET()
+            h_get_api.send_response.assert_called_once_with(200)
+            self.assertEqual(json.loads(h_get_api.wfile.getvalue().decode("utf-8"))["items"][0]["id"], "lan-item-1")
+
+            vote_bytes = json.dumps({"item_id": "lan-item-1", "vote": "up"}).encode("utf-8")
+            h_post_vote = self._make_handler(
+                "/api/gifts/vote",
+                {**lan_headers, "Content-Type": "application/json", "Content-Length": str(len(vote_bytes))},
+                body=vote_bytes,
+                command="POST",
+                client_address=lan_proxy_addr,
+            )
+            h_post_vote.do_POST()
+            h_post_vote.send_response.assert_called_once_with(200)
+            self.assertEqual(json.loads(h_post_vote.wfile.getvalue().decode("utf-8"))["item"]["vote"], "up")
+
+            # 2. Private LAN client does NOT bypass other admin routes like /api/forge or /dashboard
+            for admin_path in ("/api/forge", "/dashboard", "/api/search?q=test"):
+                h_admin = self._make_handler(admin_path, lan_headers, command="GET", client_address=lan_proxy_addr)
+                h_admin.do_GET()
+                h_admin.send_response.assert_called_once_with(401)
+
+            # 3. External CF headers or public forwarded IPs MUST still return 401 without admin Bearer token
+            untrusted_cases = (
+                (lan_proxy_addr, {"Host": "zero.brock.ventures", "CF-Connecting-IP": "198.51.100.88"}),
+                (lan_proxy_addr, {"Host": "zero.brock.ventures", "CF-Ray": "8a1b2c3d4e5f-SJC"}),
+                (("127.0.0.1", 54321), {"Host": "zero.brock.ventures", "CF-Connecting-IP": "198.51.100.88"}),
+                (lan_proxy_addr, {"Host": "zero.brock.ventures", "X-Forwarded-For": "8.8.8.8"}),
+                (lan_proxy_addr, {"Host": "zero.brock.ventures", "X-Forwarded-For": "8.8.8.8, 192.168.99.82"}),
+                (lan_proxy_addr, {"Host": "zero.brock.ventures", "X-Real-IP": "8.8.8.8"}),
+            )
+            for c_addr, hdrs in untrusted_cases:
+                h_g = self._make_handler("/gifts", hdrs, command="GET", client_address=c_addr)
+                h_g.do_GET()
+                h_g.send_response.assert_called_once_with(401)
+
+                h_h = self._make_handler("/gifts", hdrs, command="HEAD", client_address=c_addr)
+                h_h.do_HEAD()
+                h_h.send_response.assert_called_once_with(401)
+
+                h_p = self._make_handler(
+                    "/api/gifts/vote",
+                    {**hdrs, "Content-Type": "application/json", "Content-Length": str(len(vote_bytes))},
+                    body=vote_bytes,
+                    command="POST",
+                    client_address=c_addr,
+                )
+                h_p.do_POST()
+                h_p.send_response.assert_called_once_with(401)
+
+            # 4. External CF / public XFF requests WITH valid admin Bearer token return 200
+            for hdrs in (
+                {
+                    "Host": "zero.brock.ventures",
+                    "CF-Connecting-IP": "198.51.100.88",
+                    "Authorization": "Bearer gift-lan-admin-tok",
+                },
+                {
+                    "Host": "zero.brock.ventures",
+                    "CF-Ray": "8a1b2c3d4e5f-SJC",
+                    "Authorization": "Bearer gift-lan-admin-tok",
+                },
+                {
+                    "Host": "zero.brock.ventures",
+                    "X-Forwarded-For": "8.8.8.8",
+                    "Authorization": "Bearer gift-lan-admin-tok",
+                },
+            ):
+                h_ok_get = self._make_handler("/gifts", hdrs, command="GET", client_address=lan_proxy_addr)
+                h_ok_get.do_GET()
+                h_ok_get.send_response.assert_called_once_with(200)
+
+                h_ok_post = self._make_handler(
+                    "/api/gifts/vote",
+                    {**hdrs, "Content-Type": "application/json", "Content-Length": str(len(vote_bytes))},
+                    body=vote_bytes,
+                    command="POST",
+                    client_address=lan_proxy_addr,
+                )
+                h_ok_post.do_POST()
+                h_ok_post.send_response.assert_called_once_with(200)
+
 
 if __name__ == "__main__":
     unittest.main()
