@@ -222,6 +222,32 @@ _DISPATCHED_DECISION_WAKES: dict[str, float] = {}
 _DECISION_WAKE_DEDUP_CAP = 2048
 
 
+async def _dispatch_decision_edit_wake(
+    wake_prompt: str,
+    channel_id: int | None,
+    decision_id: str,
+) -> None:
+    """Dispatch a deduplicated agent wake turn after a plain-English Decision Card edit."""
+    if not str(wake_prompt or "").strip():
+        return
+    dedup_key = f"dec-wake-edit-{decision_id}"
+    if dedup_key in _DISPATCHED_DECISION_WAKES:
+        return
+    while len(_DISPATCHED_DECISION_WAKES) >= _DECISION_WAKE_DEDUP_CAP and _DISPATCHED_DECISION_WAKES:
+        _DISPATCHED_DECISION_WAKES.pop(next(iter(_DISPATCHED_DECISION_WAKES)), None)
+    _DISPATCHED_DECISION_WAKES[dedup_key] = time.time()
+    try:
+        await _dispatch_scheduled(
+            prompt=wake_prompt,
+            job_name=f"Decision Card Edit Launch ({decision_id})",
+            channel_id=int(channel_id) if channel_id is not None else None,
+            job_id=dedup_key,
+        )
+    except Exception as wake_err:
+        _DISPATCHED_DECISION_WAKES.pop(dedup_key, None)
+        print(f"[Bridge] Error dispatching edit wake for Decision Card {decision_id}: {wake_err}")
+
+
 async def _dispatch_scheduled(
     prompt: str,
     job_name: str = "Sidecar",
@@ -1164,23 +1190,58 @@ async def on_button_interaction(interaction: discord.Interaction):
                     import tools.forge
                     with tools.forge.get_db_connection(tools.forge.FORGE_DB_PATH) as conn:
                         row = conn.execute(
-                            "SELECT handler_type, payload_json FROM forge_decisions WHERE id = ?",
+                            "SELECT title, summary, handler_type, payload_json, channel_id, status "
+                            "FROM forge_decisions WHERE id = ?",
                             (decision_id,),
                         ).fetchone()
-                    handler_type = (row["handler_type"] or "") if row else ""
-                    cur_payload = json.loads(row["payload_json"]) if row and row["payload_json"] else {}
-                    if handler_type == "brief_proposal":
-                        modal = tools.forge.BriefProposalEditModal(
-                            decision_id,
-                            cur_payload,
-                            db_path=tools.forge.FORGE_DB_PATH,
+                    if not row:
+                        await interaction.response.send_message(
+                            "⚠️ Decision Card not found.",
+                            ephemeral=True,
                         )
-                    else:
-                        modal = tools.forge.ForgeDecisionEditModal(
-                            decision_id,
-                            cur_payload,
-                            db_path=tools.forge.FORGE_DB_PATH,
+                        return
+                    status = str(row["status"] or "").strip()
+                    if status != "pending":
+                        await interaction.response.send_message(
+                            f"⚠️ This Decision Card is already {status}.",
+                            ephemeral=True,
                         )
+                        return
+
+                    raw_payload = row["payload_json"]
+                    cur_payload: dict = {}
+                    if isinstance(raw_payload, dict):
+                        cur_payload = dict(raw_payload)
+                    elif raw_payload:
+                        try:
+                            parsed_payload = json.loads(raw_payload)
+                            if isinstance(parsed_payload, dict):
+                                cur_payload = parsed_payload
+                        except Exception:
+                            cur_payload = {}
+
+                    raw_ch = row["channel_id"]
+                    if raw_ch in (None, "", 0, "0"):
+                        raw_ch = (
+                            getattr(interaction, "channel_id", None)
+                            or getattr(getattr(interaction, "channel", None), "id", None)
+                        )
+                    try:
+                        target_ch = int(raw_ch) if raw_ch not in (None, "", 0, "0") else None
+                    except (TypeError, ValueError):
+                        target_ch = None
+
+                    handler_type = str(row["handler_type"] or "").strip()
+                    modal = tools.forge.build_decision_edit_modal(
+                        decision_id,
+                        handler_type,
+                        cur_payload,
+                        db_path=tools.forge.FORGE_DB_PATH,
+                        on_wake_callback=_dispatch_decision_edit_wake,
+                        channel_id=target_ch,
+                        title=str(row["title"] or ""),
+                        summary=str(row["summary"] or ""),
+                    )
                     await interaction.response.send_modal(modal)
                 except Exception as me:
                     try:
