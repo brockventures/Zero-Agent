@@ -807,16 +807,22 @@ class TestForgeEngine(unittest.TestCase):
         # 3. Test post_or_update_job_widget (POST then PATCH)
         with patch.object(forge_mod, "TASKS_DIR", tasks_tmp):
             with patch.object(forge_mod, "_get_discord_token", return_value="fake_bot_token"):
-                # Initial POST: create widget
+                # Initial POST (push preview) + PATCH (V2 card upgrade): create widget
                 mock_post_resp = MagicMock()
                 mock_post_resp.status_code = 200
                 mock_post_resp.json.return_value = {"id": "1122334455"}
+                mock_init_patch_resp = MagicMock()
+                mock_init_patch_resp.status_code = 200
 
-                with patch("requests.post", return_value=mock_post_resp) as mock_post, patch("requests.patch") as mock_patch:
+                with patch("requests.post", return_value=mock_post_resp) as mock_post, patch(
+                    "requests.patch", return_value=mock_init_patch_resp
+                ) as mock_patch:
                     posted_id = post_or_update_job_widget(task_id, db_path=self.db_path)
                     self.assertEqual(posted_id, 1122334455)
                     self.assertTrue(mock_post.called)
-                    self.assertFalse(mock_patch.called)
+                    self.assertTrue(mock_patch.called)
+                    self.assertEqual(mock_post.call_count, 1)
+                    self.assertEqual(mock_patch.call_count, 1)
 
                 # Verify forge_message_id is recorded in SQLite
                 with forge_mod.get_db_connection(self.db_path) as conn:
@@ -958,19 +964,22 @@ class TestForgeEngine(unittest.TestCase):
             self.assertEqual(mock_outbox.call_args.kwargs["channel"], ZERO_OPS_CHANNEL_ID)
 
         # 2. Test repeated detached job failure circuit breaker
+        script_path = Path(self.tmp_dir.name) / "configure_hardcover.py"
+        script_path.write_text("print('configure')\n", encoding="utf-8")
+        job_cmd = f"python3 {script_path}"
         now = time.time()
         with forge_mod.get_db_connection(self.db_path) as conn:
             for idx in (1, 2):
                 conn.execute(
                     """
                     INSERT INTO forge_jobs (id, name, command, start_time, end_time, status, exit_code)
-                    VALUES (?, 'Configure Hardcover', 'python3 /workspace/scratch/configure_hardcover.py', ?, ?, 'failed', 1)
+                    VALUES (?, 'Configure Hardcover', ?, ?, ?, 'failed', 1)
                     """,
-                    (f"dt-fail-{idx}", now - 60.0 + idx, now - 50.0 + idx),
+                    (f"dt-fail-{idx}", job_cmd, now - 60.0 + idx, now - 50.0 + idx),
                 )
 
         ok_cb, cb_reason = forge_mod._check_recent_repeated_job_failures(
-            "python3 /workspace/scratch/configure_hardcover.py",
+            job_cmd,
             "Configure Hardcover",
             db_path=self.db_path,
         )
@@ -978,7 +987,7 @@ class TestForgeEngine(unittest.TestCase):
         self.assertIn("Circuit Breaker Triggered", cb_reason)
         with self.assertRaises(RuntimeError):
             forge_mod.start_job(
-                command="python3 /workspace/scratch/configure_hardcover.py",
+                command=job_cmd,
                 name="Configure Hardcover",
                 db_path=self.db_path,
             )
@@ -4660,7 +4669,7 @@ def test_worker_model_attempt_escalation_and_fallback_ladder():
     assert forge_mod.WORKER_MODEL_FALLBACK_MAP["gemini-4-hydrogen-high"] == "gemini-4-neon-medium"
     assert forge_mod.WORKER_MODEL_FALLBACK_MAP["gemini-4-hydrogen-xhigh"] == "gemini-4-neon-medium"
     assert forge_mod.WORKER_MODEL_FALLBACK_MAP["gemini-4-neon-medium"] == "gemini-4-neon-high"
-    assert forge_mod.WORKER_MODEL_FALLBACK_MAP["gemini-4-neon-high"] == "gemini-4-argon-high"
+    assert forge_mod.WORKER_MODEL_FALLBACK_MAP["gemini-4-neon-high"] == "gemini-4-carbon-high"
     assert forge_mod.WORKER_MODEL_FALLBACK_MAP["gemini-4-argon-low"] == "gemini-4-neon-medium"
     assert forge_mod.WORKER_MODEL_FALLBACK_MAP["gemini-4-argon-medium"] == "gemini-4-neon-medium"
     assert forge_mod.WORKER_MODEL_FALLBACK_MAP["gemini-4-argon-high"] == "gemini-4-neon-high"
@@ -4689,7 +4698,7 @@ def test_worker_model_attempt_escalation_and_fallback_ladder():
     )
     assert (
         forge_mod.resolve_worker_model_fallback("gemini-4-neon-high", attempt=1, max_attempts=3)
-        == "gemini-4-argon-high"
+        == "gemini-4-carbon-high"
     )
     assert (
         forge_mod.resolve_worker_model_fallback("gemini-4-hydrogen-high", attempt=2, max_attempts=3)
@@ -4715,7 +4724,7 @@ def test_worker_model_attempt_escalation_and_fallback_ladder():
             max_attempts=3,
             rejected_models={"gemini-4-hydrogen-high", "gemini-4-neon-medium", "gemini-4-neon-high"},
         )
-        == "gemini-4-argon-high"
+        == "gemini-4-carbon-high"
     )
 
 
@@ -5166,6 +5175,7 @@ def test_baseball_decision_card_bridge_reload_deferred_to_ivy_outbox(tmp_path, m
         )
 
     monkeypatch.setattr(forge_mod, "_get_discord_token", lambda for_forge_channel=False, for_channel_id=None: None)
+    monkeypatch.setattr(forge_mod, "_is_auto_reload_on_bridge_merge_enabled", lambda *a, **kw: False)
 
     rest_post_calls = []
     pending_calls = []
@@ -5191,12 +5201,12 @@ def test_baseball_decision_card_bridge_reload_deferred_to_ivy_outbox(tmp_path, m
     assert dec_row is not None
     assert dec_row["status"] == "pending"
     assert dec_row["message_id"] is None
-    assert dec_row["title"] == "Reload Bridge: Baseball Bridge Update"
+    assert dec_row["title"] == "Reload Ivy Bridge: Baseball Bridge Update"
     assert "fg-" not in dec_row["title"]
     assert "dec-" not in dec_row["title"]
     assert "fg-" not in dec_row["summary"]
     assert "dec-" not in dec_row["summary"]
-    assert "**Approve Action:** Reloads the Discord bridge in-place to activate the update." in dec_row["summary"]
+    assert "**Approve Action:** Reloads the Ivy Discord bridge in-place to activate the update." in dec_row["summary"]
     assert json.loads(dec_row["payload_json"])["build_id"] == build_id
     assert dec_row["expires_at"] > now
 
@@ -5208,7 +5218,7 @@ def test_baseball_decision_card_bridge_reload_deferred_to_ivy_outbox(tmp_path, m
     assert "dec-" not in embed_reload["description"]
 
     text_reload = format_decision_card_text(dec_row)
-    assert text_reload.startswith("🛡️ **Reload Bridge: Baseball Bridge Update**\n")
+    assert text_reload.startswith("🛡️ **Reload Ivy Bridge: Baseball Bridge Update**\n")
     assert "Expires" not in text_reload
     assert "fg-" not in text_reload
     assert "dec-" not in text_reload
@@ -5243,6 +5253,7 @@ def test_decision_card_bridge_reload_omits_ids_and_pending_expiration(tmp_path, 
         )
 
     monkeypatch.setattr(forge_mod, "_get_discord_token", lambda *a, **kw: None)
+    monkeypatch.setattr(forge_mod, "_is_auto_reload_on_bridge_merge_enabled", lambda *a, **kw: False)
     monkeypatch.setattr(forge_mod, "post_pending_decision_cards", lambda *a, **kw: [])
     monkeypatch.setattr("tools.outbox.queue_outbox_message", lambda **kw: {"ok": True})
 
@@ -5259,14 +5270,14 @@ def test_decision_card_bridge_reload_omits_ids_and_pending_expiration(tmp_path, 
     assert dec_row["id"].startswith("dec-")
     assert dec_row["expires_at"] >= now + 86000.0
     assert len(dec_row["title"]) <= 100
-    assert dec_row["title"].startswith("Reload Bridge: Refactor Discord Bridge Pipeline Event Loop")
+    assert dec_row["title"].startswith("Reload Zero Bridge: Refactor Discord Bridge Pipeline Event Loop")
     assert build_id not in dec_row["title"]
     assert "fg-" not in dec_row["title"]
     assert "dec-" not in dec_row["title"]
     assert build_id not in dec_row["summary"]
     assert "fg-" not in dec_row["summary"]
     assert "dec-" not in dec_row["summary"]
-    assert "**Approve Action:** Reloads the Discord bridge in-place to activate the update." in dec_row["summary"]
+    assert "**Approve Action:** Reloads the Zero Discord bridge in-place to activate the update." in dec_row["summary"]
 
     payload = json.loads(dec_row["payload_json"])
     assert payload["build_id"] == build_id
@@ -8784,6 +8795,7 @@ def test_bridge_reload_card_layout_omits_duplicate_title(tmp_path, monkeypatch):
         )
 
     monkeypatch.setattr(forge_mod, "_get_discord_token", lambda *a, **kw: None)
+    monkeypatch.setattr(forge_mod, "_is_auto_reload_on_bridge_merge_enabled", lambda *a, **kw: False)
     monkeypatch.setattr(forge_mod, "post_pending_decision_cards", lambda *a, **kw: [])
     monkeypatch.setattr("tools.outbox.queue_outbox_message", lambda **kw: {"ok": True})
 
@@ -8795,8 +8807,8 @@ def test_bridge_reload_card_layout_omits_duplicate_title(tmp_path, monkeypatch):
             (forge_mod.ZERO_OPS_CHANNEL_ID,),
         ).fetchone()
 
-    assert dec_row["title"] == "Reload Bridge: Unique Reload Build Title"
-    assert dec_row["summary"] == "**Approve Action:** Reloads the Discord bridge in-place to activate the update."
+    assert dec_row["title"] == "Reload Zero Bridge: Unique Reload Build Title"
+    assert dec_row["summary"] == "**Approve Action:** Reloads the Zero Discord bridge in-place to activate the update."
     assert "Unique Reload Build Title" not in dec_row["summary"]
     payload = json.loads(dec_row["payload_json"])
     assert payload["reason"] == f"FORGE build {build_id} (Unique Reload Build Title)"
