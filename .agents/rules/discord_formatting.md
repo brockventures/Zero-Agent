@@ -17,9 +17,9 @@ description: Discord formatting invariants, link preview collapse, and mobile vi
   - Never use `file:///` links (use inline monospace backticks like `/app/bridge.py`).
   - Keep link labels strictly plain text (`[label](<url>):`). Never wrap links in bold/italics (`**[label](<url>):**` or `[**label**](<url>)`) or outer parentheses `([label](<url>))`.
   - Never wrap URLs or Discord mention/channel snowflakes (<@ID>, <@&ROLE_ID>, <#ID>) in backticks (e.g. `<https://...>` or `<@453030589914939393>`, never `` `<https://...>` `` or `` `<@453030589914939393>` ``), as backticks disable clickable links and live Discord pings.
-- **Inline Code Backtick (` `) Discipline — Commands & Copy-Paste Code Only:**
-  - Reserve inline backticks strictly for exact runnable commands (`pytest tests/test_foo.py`), CLI flags (`--model`), or literal code/path snippets when copy-paste precision is needed.
-  - **NEVER** wrap package names (write playwright, beautifulsoup4, ruff), file/tool names in prose (write Dockerfile), plain numbers, counts, ratios, percentages, dollar amounts, timestamps, dates, or English words in backticks (write **50/50**, **100%**, **$200/mo**, **7:00 AM PT**, and **Low** / **High** in plain text or bold, NEVER `` `50/50` ``, `` `100%` ``, `` `7:00 AM PT` ``, or `` `Low` ``).
+- **Inline Code Backtick (` `) Discipline — Code Only, Never Prose or Numbers:**
+  - Reserve inline backticks strictly for actual code identifiers: file paths (`/workspace/tools/bridge.py`), shell commands (`pytest`), CLI flags (`--model`), or literal variable/model IDs (`gemini-4-argon-low`).
+  - **NEVER** wrap plain numbers, counts, ratios, percentages, dollar amounts, timestamps, dates, or English words in backticks (write **50/50**, **100%**, **$200/mo**, **7:00 AM PT**, and **Low** / **High** in plain text or bold, NEVER `` `50/50` ``, `` `100%` ``, `` `7:00 AM PT` ``, or `` `Low` ``).
 
 ## 2. Mobile Viewport Discipline
 - **Ban Literal Unicode Bullets (`•`):** Discord treats `•` as plain text, breaking mobile hanging indents. ALWAYS use standard markdown hyphens (`- `) and 2-space indentation (`  - `) for nested bullets.
@@ -54,7 +54,9 @@ Lead with the answer on sentence one (zero preamble or closing recap). Keep ever
   - `#the-banana-stand`: Formal agent coordination, specs, and benchmarks in a single message (`<= 1,980` chars) with a compact `v1.1` handoff envelope (`<= 180` chars).
 
 ## 4. Emoji Discipline, Native Reactions (`[REACT: <emoji>]`) & Interactive Buttons
-- **No Inline Emojis in Conversational Prose (Allow Functional Header & List Markers):** Do **NOT** sprinkle decorative inline emojis into conversational prose or tack them onto casual chat replies across Home or Crab Cavern channels. **Functional emojis in structured headers, section titles, status markers, and bulleted lists ARE allowed** (e.g., `✅`, `⚠️`, `🚨`, `🛠️`, `🔍`, `📊`, `🛡️`) in sidecars, digests, triage reports, and structured ops readouts to keep them scannable.
+- **Inline Prose Emoji Restraint (Zero-By-Default on Routine Turns):** Most technical, operational, and informational replies need **zero** inline emojis. Reserve inline emojis for genuine punchlines, dry banter, or real milestones (~1 in 3–5 messages, max 1 emoji when used).
+- **Ban Habitual End-of-Message Emoji Sign-Offs:** Never tack trailing emoji pairs or clusters onto the end of replies as a closing signature stamp.
+- **No Canned Generic Defaults:** When an inline emoji or reaction is warranted, pick one specific to the subject, joke, or domain (`💀` for a cursed bug, `⚾` for baseball, `🖨️` for 3D printing, `🍻`, `🔥`, `👀`) rather than defaulting to repetitive generic markers (`🎯`, `🚀`, `🫡`).
 - **Stand-Alone `[REACT: <emoji>]` for Closing Acknowledgments:** When a message only requires an acknowledgment, confirmation, or appreciation (e.g. `"thanks"`, `"got it"`, `"sounds good"`, `"nice"`, or appreciating a joke/win in `#lounge`), emit **ONLY** `[REACT: <emoji>]` (max 1 emoji) with **zero accompanying text**. The bridge applies the native reaction to the message and deletes the status placeholder without posting redundant text chatter.
 - **When to Pair `[REACT: <emoji>]` with Text (No Robotic Receipt Stamps):**
   - **Ban Receipt-Stamp Reactions on Text Replies:** Never prefix routine text replies with `[REACT: 🫡]`, `[REACT: 🎯]`, or `[REACT: 👍]` as a robotic "message received" habit.
