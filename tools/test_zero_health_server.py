@@ -22,9 +22,13 @@ if str(WORKSPACE) not in sys.path:
     sys.path.append(str(WORKSPACE))
 if "tools" in sys.modules and hasattr(sys.modules["tools"], "__path__"):
     local_tools = str(CURRENT_DIR / "tools")
-    if local_tools in sys.modules["tools"].__path__:
-        sys.modules["tools"].__path__.remove(local_tools)
-    sys.modules["tools"].__path__.insert(0, local_tools)
+    tools_path = sys.modules["tools"].__path__
+    if isinstance(tools_path, list):
+        if local_tools in tools_path:
+            tools_path.remove(local_tools)
+        tools_path.insert(0, local_tools)
+    else:
+        sys.modules["tools"].__path__ = [local_tools, *[p for p in tools_path if p != local_tools]]
 
 import tools.zero_health_server as zhealth
 
@@ -956,6 +960,203 @@ class TestZeroHealthServer(unittest.TestCase):
         )
         self.assertEqual(admin_payload["pending_decisions_count"], 2)
         self.assertEqual({d["id"] for d in admin_payload["decisions"]}, {"dec-pub", "dec-priv"})
+
+    def test_gifts_routes_require_admin_auth_and_reject_public_landing(self):
+        self.assertTrue(zhealth.ZeroHealthHandler._is_admin_route("/gifts", "zero.brock.ventures"))
+        self.assertTrue(zhealth.ZeroHealthHandler._is_admin_route("/api/gifts", "zero.brock.ventures"))
+        self.assertTrue(zhealth.ZeroHealthHandler._is_admin_route("/api/gifts/summary", "zero.brock.ventures"))
+        self.assertTrue(zhealth.ZeroHealthHandler._is_admin_route("/api/gifts/vote", "zero.brock.ventures"))
+        self.assertTrue(zhealth.ZeroHealthHandler._is_admin_route("/api/gifts/recipient", "zero.brock.ventures"))
+
+        env_tokens = {
+            "ZERO_HEALTH_ADMIN_TOKEN": "gift-admin-tok",
+            "ZERO_ADMIN_TOKEN": "",
+            "GOTCHI_BEARER_TOKEN": "",
+            "GOTCHI_DEVICE_TOKENS": '{"gotchi-mike-01": "collab-mike-tok"}',
+            "MVG_DEVICE_TOKENS": "",
+        }
+        remote_addr = ("198.51.100.44", 51234)
+        gift_file = self.temp_path / "gift_feed.json"
+
+        with patch.dict(os.environ, {**env_tokens, "GIFT_FEED_DATA_PATH": str(gift_file)}, clear=False):
+            # 1. Unauthenticated external CF and non-loopback GET/HEAD/POST fail closed with 401
+            for hdrs in (
+                {"Host": "zero.brock.ventures", "CF-Connecting-IP": "198.51.100.88"},
+                {"Host": "198.51.100.10:8769"},
+            ):
+                for path in ("/gifts", "/api/gifts", "/api/gifts/summary"):
+                    hg = self._make_handler(path, hdrs, command="GET", client_address=remote_addr)
+                    hg.do_GET()
+                    hg.send_response.assert_called_once_with(401)
+
+                hh = self._make_handler("/gifts", hdrs, command="HEAD", client_address=remote_addr)
+                hh.do_HEAD()
+                hh.send_response.assert_called_once_with(401)
+                self.assertEqual(hh.wfile.getvalue(), b"")
+
+                for p_path in ("/api/gifts/vote", "/api/gifts/recipient"):
+                    p_hdrs = {**hdrs, "Content-Length": "2"}
+                    hp = self._make_handler(p_path, p_hdrs, body=b"{}", command="POST", client_address=remote_addr)
+                    hp.do_POST()
+                    hp.send_response.assert_called_once_with(401)
+
+            # 2. Collaborator token is rejected with 403 Forbidden
+            collab_hdrs = {
+                "Host": "zero.brock.ventures",
+                "CF-Connecting-IP": "198.51.100.88",
+                "Authorization": "Bearer collab-mike-tok",
+            }
+            for path in ("/gifts", "/api/gifts", "/api/gifts/summary"):
+                hc = self._make_handler(path, collab_hdrs, command="GET", client_address=remote_addr)
+                hc.do_GET()
+                hc.send_response.assert_called_once_with(403)
+
+            hp_collab = self._make_handler(
+                "/api/gifts/vote",
+                {**collab_hdrs, "Content-Length": "2"},
+                body=b"{}",
+                command="POST",
+                client_address=remote_addr,
+            )
+            hp_collab.do_POST()
+            hp_collab.send_response.assert_called_once_with(403)
+
+            # 3. Public landing host never exposes /gifts or /api/gifts/*
+            h_pub_get = self._make_handler(
+                "/gifts",
+                {"Host": "www.brock.ventures", "CF-Connecting-IP": "198.51.100.88"},
+                command="GET",
+                client_address=remote_addr,
+            )
+            h_pub_get.do_GET()
+            h_pub_get.send_response.assert_called_once_with(404)
+
+            h_pub_post = self._make_handler(
+                "/api/gifts/vote",
+                {"Host": "www.brock.ventures", "CF-Connecting-IP": "198.51.100.88", "Content-Length": "2"},
+                body=b"{}",
+                command="POST",
+                client_address=remote_addr,
+            )
+            h_pub_post.do_POST()
+            h_pub_post.send_response.assert_called_once_with(404)
+
+    def test_gifts_endpoints_end_to_end(self):
+        import tools.gift_feed as gf
+
+        gift_file = self.temp_path / "gift_feed.json"
+        gf.add_items(
+            [
+                {
+                    "id": "e2e-mom-1",
+                    "recipient": "Mom",
+                    "title": "Copper Garden Trowel",
+                    "price": 42,
+                    "source": "Uncommon Goods",
+                    "url": "https://example.com/trowel",
+                    "why": "Ergonomic handle for raised beds",
+                },
+                {
+                    "id": "e2e-emily-1",
+                    "recipient": "Emily",
+                    "title": "Cashmere Wrap",
+                    "price": 120,
+                    "source": "Wirecutter",
+                },
+            ],
+            data_path=gift_file,
+        )
+
+        with patch.dict(os.environ, {"GIFT_FEED_DATA_PATH": str(gift_file)}, clear=False):
+            # 1. GET /gifts returns HTML
+            h_html = self._make_handler("/gifts", {"Host": "zero.brock.ventures"}, command="GET")
+            h_html.do_GET()
+            h_html.send_response.assert_called_once_with(200)
+            self.assertIn("text/html", self._sent_headers(h_html).get("content-type", ""))
+            html_body = h_html.wfile.getvalue().decode("utf-8")
+            self.assertIn("Family Gift Feed", html_body)
+            self.assertIn("Copper Garden Trowel", html_body)
+
+            # 2. HEAD /gifts and HEAD /api/gifts
+            h_head = self._make_handler("/gifts", {"Host": "zero.brock.ventures"}, command="HEAD")
+            h_head.do_HEAD()
+            h_head.send_response.assert_called_once_with(200)
+            self.assertEqual(h_head.wfile.getvalue(), b"")
+
+            # 3. GET /api/gifts (all and filtered)
+            h_api = self._make_handler("/api/gifts?recipient=Mom", {"Host": "zero.brock.ventures"}, command="GET")
+            h_api.do_GET()
+            h_api.send_response.assert_called_once_with(200)
+            api_payload = json.loads(h_api.wfile.getvalue().decode("utf-8"))
+            self.assertEqual(len(api_payload["items"]), 1)
+            self.assertEqual(api_payload["items"][0]["id"], "e2e-mom-1")
+
+            # 4. POST /api/gifts/vote (valid)
+            vote_bytes = json.dumps({"item_id": "e2e-mom-1", "vote": "up", "feedback_note": "Looks great"}).encode("utf-8")
+            h_vote = self._make_handler(
+                "/api/gifts/vote",
+                {"Host": "zero.brock.ventures", "Content-Type": "application/json", "Content-Length": str(len(vote_bytes))},
+                body=vote_bytes,
+                command="POST",
+            )
+            h_vote.do_POST()
+            h_vote.send_response.assert_called_once_with(200)
+            vote_resp = json.loads(h_vote.wfile.getvalue().decode("utf-8"))
+            self.assertTrue(vote_resp["ok"])
+            self.assertEqual(vote_resp["item"]["vote"], "up")
+            self.assertEqual(vote_resp["item"]["feedback_note"], "Looks great")
+
+            # 5. POST /api/gifts/recipient (update + clear budget)
+            rec_bytes = json.dumps({"name": "Mom", "budget": 75, "notes": "Loves gardening"}).encode("utf-8")
+            h_rec = self._make_handler(
+                "/api/gifts/recipient",
+                {"Host": "zero.brock.ventures", "Content-Type": "application/json", "Content-Length": str(len(rec_bytes))},
+                body=rec_bytes,
+                command="POST",
+            )
+            h_rec.do_POST()
+            h_rec.send_response.assert_called_once_with(200)
+            rec_resp = json.loads(h_rec.wfile.getvalue().decode("utf-8"))
+            self.assertEqual(rec_resp["recipient"]["budget"], 75)
+            self.assertEqual(rec_resp["recipient"]["notes"], "Loves gardening")
+
+            # 6. GET /api/gifts/summary reflects updates
+            h_sum = self._make_handler("/api/gifts/summary", {"Host": "zero.brock.ventures"}, command="GET")
+            h_sum.do_GET()
+            h_sum.send_response.assert_called_once_with(200)
+            sum_resp = json.loads(h_sum.wfile.getvalue().decode("utf-8"))
+            self.assertEqual(sum_resp["counts"]["up"], 1)
+            self.assertEqual(sum_resp["recipients"]["Mom"]["budget"], 75)
+
+            # 7. Validation & error handling (400 bad vote, 404 unknown item, 400 >64KB payload)
+            bad_vote = json.dumps({"item_id": "e2e-mom-1", "vote": "invalid"}).encode("utf-8")
+            h_400 = self._make_handler(
+                "/api/gifts/vote",
+                {"Host": "zero.brock.ventures", "Content-Length": str(len(bad_vote))},
+                body=bad_vote,
+                command="POST",
+            )
+            h_400.do_POST()
+            h_400.send_response.assert_called_once_with(400)
+
+            missing_vote = json.dumps({"item_id": "does-not-exist", "vote": "up"}).encode("utf-8")
+            h_404 = self._make_handler(
+                "/api/gifts/vote",
+                {"Host": "zero.brock.ventures", "Content-Length": str(len(missing_vote))},
+                body=missing_vote,
+                command="POST",
+            )
+            h_404.do_POST()
+            h_404.send_response.assert_called_once_with(404)
+
+            h_big = self._make_handler(
+                "/api/gifts/vote",
+                {"Host": "zero.brock.ventures", "Content-Length": "70000"},
+                body=b"{}",
+                command="POST",
+            )
+            h_big.do_POST()
+            h_big.send_response.assert_called_once_with(400)
 
 
 if __name__ == "__main__":

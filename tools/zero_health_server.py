@@ -1054,6 +1054,12 @@ class ZeroHealthHandler(BaseHTTPRequestHandler):
         elif clean_path in ("/api/telemetry", "/api/context", "/api/sessions", "/api/vulcan", "/api/forge"):
             code = 200
             content_type = "application/json"
+        elif clean_path == "/gifts":
+            code = 200
+            content_type = "text/html; charset=utf-8"
+        elif clean_path in ("/api/gifts", "/api/gifts/summary"):
+            code = 200
+            content_type = "application/json"
         elif clean_path in ("/api/health", "/health", "/api/status", "/status"):
             code, _ = self._evaluate_health(strict=strict)
             content_type = "application/json"
@@ -1199,6 +1205,8 @@ class ZeroHealthHandler(BaseHTTPRequestHandler):
         query_str: str = "",
     ) -> bool:
         if clean_path in cls._ADMIN_ONLY_PATHS:
+            return True
+        if clean_path == "/gifts" or clean_path == "/api/gifts" or clean_path.startswith("/api/gifts/"):
             return True
         if (
             clean_path in ("", "/", "/ivy")
@@ -1500,8 +1508,132 @@ class ZeroHealthHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Headers", "Accept, Content-Type")
         self.end_headers()
 
+    def _send_json_response(self, status_code: int, payload: dict) -> None:
+        body = json.dumps(payload, indent=2).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json_body(self, max_bytes: int = 65536) -> tuple[dict | None, tuple[int, str, str] | None]:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or not str(raw_len).strip():
+            return None, (400, "missing_content_length", "Content-Length header is required")
+        try:
+            content_len = int(str(raw_len).strip())
+        except ValueError:
+            return None, (400, "invalid_content_length", "Content-Length must be an integer")
+        if content_len <= 0:
+            return None, (400, "empty_body", "JSON request body is required")
+        if content_len > max_bytes:
+            return None, (400, "payload_too_large", f"Request body exceeds {max_bytes} byte limit")
+        raw_bytes = self.rfile.read(content_len)
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return None, (400, "invalid_json", f"Invalid JSON payload: {exc}")
+        if not isinstance(parsed, dict):
+            return None, (400, "invalid_json", "JSON payload must be an object")
+        return parsed, None
+
+    def _handle_gifts_post(self, clean_path: str) -> None:
+        data, err = self._read_json_body(max_bytes=65536)
+        if err is not None:
+            status_code, code, message = err
+            self._send_json_response(status_code, {"ok": False, "error": code, "message": message})
+            return
+
+        import tools.gift_feed as gf
+        importlib.reload(gf)
+
+        if clean_path == "/api/gifts/vote":
+            raw_id = data.get("item_id") if "item_id" in data else data.get("id")
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                self._send_json_response(400, {"ok": False, "error": "invalid_item_id", "message": "item_id must be a non-empty string"})
+                return
+            has_vote = "vote" in data
+            has_note = "feedback_note" in data
+            if not has_vote and not has_note:
+                self._send_json_response(400, {"ok": False, "error": "missing_fields", "message": "Provide vote or feedback_note"})
+                return
+            vote_arg = gf._VOTE_UNSET
+            if has_vote:
+                raw_vote = data.get("vote")
+                if raw_vote is not None and not isinstance(raw_vote, str):
+                    self._send_json_response(400, {"ok": False, "error": "invalid_vote", "message": "vote must be null, 'up', 'down', or 'purchased'"})
+                    return
+                vote_arg = raw_vote
+            note_arg = None
+            if has_note:
+                raw_note = data.get("feedback_note")
+                if raw_note is None:
+                    note_arg = ""
+                elif isinstance(raw_note, str):
+                    if len(raw_note) > 2000:
+                        self._send_json_response(400, {"ok": False, "error": "note_too_long", "message": "feedback_note exceeds 2000 characters"})
+                        return
+                    note_arg = raw_note
+                else:
+                    self._send_json_response(400, {"ok": False, "error": "invalid_note", "message": "feedback_note must be a string"})
+                    return
+            try:
+                updated_item = gf.record_vote(raw_id.strip(), vote=vote_arg, feedback_note=note_arg)
+            except KeyError as exc:
+                self._send_json_response(404, {"ok": False, "error": "not_found", "message": str(exc)})
+                return
+            except (ValueError, TypeError) as exc:
+                self._send_json_response(400, {"ok": False, "error": "bad_request", "message": str(exc)})
+                return
+            self._send_json_response(200, {"ok": True, "item": updated_item, "summary": gf.summarize_feedback()})
+            return
+
+        if clean_path == "/api/gifts/recipient":
+            raw_name = data.get("name") if "name" in data else data.get("recipient")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                self._send_json_response(400, {"ok": False, "error": "invalid_name", "message": "name must be a non-empty string"})
+                return
+            has_budget = "budget" in data
+            raw_budget = data.get("budget")
+            clear_budget = has_budget and (raw_budget is None or (isinstance(raw_budget, str) and not raw_budget.strip()))
+            budget_arg = None if (clear_budget or not has_budget) else raw_budget
+            has_notes = "notes" in data
+            notes_arg = None
+            if has_notes:
+                raw_notes = data.get("notes")
+                if raw_notes is None:
+                    notes_arg = ""
+                elif isinstance(raw_notes, str):
+                    if len(raw_notes) > 2000:
+                        self._send_json_response(400, {"ok": False, "error": "notes_too_long", "message": "notes exceeds 2000 characters"})
+                        return
+                    notes_arg = raw_notes
+                else:
+                    self._send_json_response(400, {"ok": False, "error": "invalid_notes", "message": "notes must be a string"})
+                    return
+            try:
+                updated_rec = gf.update_recipient(
+                    raw_name.strip(),
+                    budget=budget_arg,
+                    notes=notes_arg,
+                    clear_budget=clear_budget,
+                )
+            except (ValueError, TypeError) as exc:
+                self._send_json_response(400, {"ok": False, "error": "bad_request", "message": str(exc)})
+                return
+            self._send_json_response(200, {"ok": True, "recipient": updated_rec, "summary": gf.summarize_feedback()})
+            return
+
+        self._send_json_response(404, {"ok": False, "error": "not_found", "message": "Unknown gift endpoint"})
+
     def do_POST(self):
         clean_path = self.path.split("?")[0].rstrip("/")
+        host_header = self.headers.get("Host", "").lower()
+        if self._is_public_landing_host(host_header):
+            self.send_response(404)
+            self.end_headers()
+            return
         if (
             clean_path.startswith("/api/voice")
             or clean_path.startswith("/api/gotchi")
@@ -1509,6 +1641,11 @@ class ZeroHealthHandler(BaseHTTPRequestHandler):
             or clean_path.startswith("/api/journal")
         ):
             self._proxy_to_gotchi_gateway("POST")
+            return
+        if clean_path in ("/api/gifts/vote", "/api/gifts/recipient"):
+            if not self._check_admin_auth():
+                return
+            self._handle_gifts_post(clean_path)
             return
         self.send_response(404)
         self.end_headers()
@@ -1603,11 +1740,42 @@ class ZeroHealthHandler(BaseHTTPRequestHandler):
 
         # 1b. Gotchi V4.4 Interactive Hardware Assembly & Wiring Guide
         elif clean_path in ("/gotchi", "/gotchi/assembly"):
-            import importlib
             import tools.gotchi_assembly_portal as gap
             importlib.reload(gap)
             body = gap.render_gotchi_assembly_html().encode("utf-8")
             content_type = "text/html; charset=utf-8"
+            status_code = 200
+
+        # 1c. Private LAN Family Christmas Gift Feed
+        elif clean_path == "/gifts":
+            import tools.gift_feed as gf
+            importlib.reload(gf)
+            body = gf.render_gift_feed_html().encode("utf-8")
+            content_type = "text/html; charset=utf-8"
+            status_code = 200
+
+        elif clean_path == "/api/gifts":
+            import tools.gift_feed as gf
+            importlib.reload(gf)
+            recipient_filter = query_params.get("recipient", [None])[0]
+            payload = gf.load_feed()
+            if recipient_filter:
+                rec_norm = recipient_filter.strip().lower()
+                payload["items"] = [
+                    item for item in payload.get("items", [])
+                    if str(item.get("recipient", "")).strip().lower() == rec_norm
+                ]
+            body = json.dumps(payload, indent=2).encode("utf-8")
+            content_type = "application/json"
+            status_code = 200
+
+        elif clean_path == "/api/gifts/summary":
+            import tools.gift_feed as gf
+            importlib.reload(gf)
+            recipient_filter = query_params.get("recipient", [None])[0]
+            payload = gf.summarize_feedback(recipient=recipient_filter)
+            body = json.dumps(payload, indent=2).encode("utf-8")
+            content_type = "application/json"
             status_code = 200
 
         elif clean_path in (
@@ -1629,7 +1797,6 @@ class ZeroHealthHandler(BaseHTTPRequestHandler):
             return
 
         elif clean_path.startswith("/gotchi/assets/"):
-            import importlib
             import tools.gotchi_assembly_portal as gap
             importlib.reload(gap)
             asset_name = clean_path.split("/gotchi/assets/", 1)[1]
