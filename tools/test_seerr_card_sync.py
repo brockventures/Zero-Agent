@@ -2665,3 +2665,287 @@ def test_sync_seerr_cards_triggers_now_available_publisher_and_fails_soft(monkey
     assert len(failsoft_client.patch_calls) == 1
 
 
+def test_seerr_404_negative_cache_persists_and_skips_http_while_500_is_not_cached(tmp_path, monkeypatch):
+    import requests
+
+    cache_file = tmp_path / "seerr_404_cache.json"
+    monkeypatch.setenv("SEERR_404_CACHE_PATH", str(cache_file))
+
+    now_ts = 1_800_000_000.0
+    monkeypatch.setattr(scs.time, "time", lambda: now_ts)
+
+    # Corrupt cache file fails soft to empty
+    cache_file.write_text("{corrupt-json", encoding="utf-8")
+    assert scs._load_404_cache(cache_file) == {}
+
+    # Unwritable path fails soft on save
+    bad_parent = tmp_path / "not_a_dir"
+    bad_parent.write_text("file", encoding="utf-8")
+    scs._save_404_cache(bad_parent / "cache.json", {"movie:1": now_ts})
+
+    calls: list[str] = []
+
+    class StatusHttpClient:
+        def __init__(self, status_by_path: dict[str, int]):
+            self.status_by_path = status_by_path
+
+        def get(self, url: str, headers: dict[str, str] | None = None, timeout: int = 15):
+            calls.append(url)
+            for suffix, code in self.status_by_path.items():
+                if url.endswith(suffix):
+                    if code == 404:
+                        resp = requests.Response()
+                        resp.status_code = 404
+                        raise requests.HTTPError("404 Not Found", response=resp)
+                    if code == 500:
+                        resp = requests.Response()
+                        resp.status_code = 500
+                        raise requests.HTTPError("500 Server Error", response=resp)
+                    return FakeResponse({"id": 123, "title": "Recovered"})
+            return FakeResponse({}, status_code=404)
+
+    # Run 1: 404 is persisted; 500 is NOT persisted
+    client1 = StatusHttpClient({"/movie/999001": 404, "/tv/999002": 500})
+    assert (
+        scs._fetch_seerr_detail_memoized(
+            client1, TEST_SEERR_URL, TEST_SEERR_KEY, "movie", 999001, {}
+        )
+        is None
+    )
+    assert (
+        scs._fetch_seerr_detail_memoized(
+            client1, TEST_SEERR_URL, TEST_SEERR_KEY, "tv", 999002, {}
+        )
+        is None
+    )
+    assert len(calls) == 2
+
+    persisted = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert "movie:999001" in persisted
+    assert "tv:999002" not in persisted
+
+    # Run 2 (fresh in-memory cache): movie/999001 skips HTTP, tv/999002 retries HTTP
+    calls.clear()
+    client2 = StatusHttpClient({"/movie/999001": 404, "/tv/999002": 500})
+    assert (
+        scs._fetch_seerr_detail_memoized(
+            client2, TEST_SEERR_URL, TEST_SEERR_KEY, "movie", 999001, {}
+        )
+        is None
+    )
+    assert (
+        scs._fetch_seerr_detail_memoized(
+            client2, TEST_SEERR_URL, TEST_SEERR_KEY, "tv", 999002, {}
+        )
+        is None
+    )
+    assert calls == [f"{TEST_SEERR_URL}/api/v1/tv/999002"]
+
+    # Expired TTL entry is pruned and re-queried
+    calls.clear()
+    expired_ts = now_ts - scs.SEERR_404_TTL_SECONDS - 10.0
+    scs._save_404_cache(cache_file, {"movie:999001": expired_ts})
+    assert scs._load_404_cache(cache_file) == {}
+    cache_file.write_text(json.dumps({"movie:999001": expired_ts}), encoding="utf-8")
+    client3 = StatusHttpClient({"/movie/999001": 200})
+    detail = scs._fetch_seerr_detail_memoized(
+        client3, TEST_SEERR_URL, TEST_SEERR_KEY, "movie", 999001, {}
+    )
+    assert detail == {"id": 123, "title": "Recovered"}
+    assert calls == [f"{TEST_SEERR_URL}/api/v1/movie/999001"]
+
+
+def test_seerr_404_negative_cache_in_sync_seerr_cards(tmp_path, monkeypatch):
+    cache_file = tmp_path / "sync_404_cache.json"
+    monkeypatch.setenv("SEERR_404_CACHE_PATH", str(cache_file))
+    monkeypatch.setenv("SEERR_BASE_URL", TEST_SEERR_URL)
+    monkeypatch.setenv("SEERR_API_KEY", TEST_SEERR_KEY)
+    monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs, "get_arr_config", lambda _svc: None)
+
+    messages = [
+        {
+            "id": "msg-1",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-12-06T12:00:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Deleted Movie (2020)",
+                    status="Processing",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/deleted.jpg",
+                )
+            ],
+        }
+    ]
+    webhooks = [{"id": scs.DEFAULT_WEBHOOK_ID, "token": "wh-secret"}]
+    seerr_pages = [
+        {
+            "pageInfo": {"pages": 1},
+            "results": [
+                {
+                    "id": 301,
+                    "status": 2,
+                    "createdAt": "2026-12-06T12:00:00Z",
+                    "requestedBy": {"username": "ryan"},
+                    "media": {"mediaType": "movie", "tmdbId": 777666, "status": 3},
+                }
+            ],
+        }
+    ]
+
+    # Run 1: FakeHttpClient returns 404 for movie/777666 -> cached on disk
+    client1 = FakeHttpClient(messages, webhooks, seerr_pages, details={})
+    scs.sync_seerr_cards(dry_run=True, http_client=client1)
+    assert any(u.endswith("/api/v1/movie/777666") for u, _ in client1.get_calls)
+    assert "movie:777666" in json.loads(cache_file.read_text(encoding="utf-8"))
+
+    # Run 2: subsequent sync skips /api/v1/movie/777666 HTTP lookup
+    client2 = FakeHttpClient(messages, webhooks, seerr_pages, details={})
+    scs.sync_seerr_cards(dry_run=True, http_client=client2)
+    assert not any(u.endswith("/api/v1/movie/777666") for u, _ in client2.get_calls)
+
+
+def test_get_plex_config_and_fetch_plex_audiobooks(tmp_path, monkeypatch):
+    monkeypatch.delenv("PLEX_BASE_URL", raising=False)
+    monkeypatch.delenv("PLEX_TOKEN", raising=False)
+
+    missing_file = tmp_path / "missing.json"
+    assert scs.get_plex_config(missing_file) is None
+
+    env_file = tmp_path / "env.json"
+    env_file.write_text(
+        json.dumps({
+            "PLEX_BASE_URL": "https://198.51.100.13:32400/",
+            "PLEX_TOKEN": "test-plex-token",
+        }),
+        encoding="utf-8",
+    )
+    assert scs.get_plex_config(env_file) == ("https://198.51.100.13:32400", "test-plex-token")
+
+    monkeypatch.setenv("PLEX_BASE_URL", "https://198.51.100.13:32400/")
+    monkeypatch.setenv("PLEX_TOKEN", "test-plex-token")
+
+    seen_requests: list[tuple[str, dict[str, str] | None]] = []
+
+    class PlexHttpClient:
+        def __init__(self, response: Any = None, exc: Exception | None = None):
+            self.response = response
+            self.exc = exc
+
+        def get(self, url: str, headers: dict[str, str] | None = None, timeout: int = 15):
+            seen_requests.append((url, headers))
+            if self.exc:
+                raise self.exc
+            return self.response
+
+    ok_payload = {
+        "MediaContainer": {
+            "Metadata": [
+                {"title": "The Lions of Al-Rassan", "parentTitle": "Guy Gavriel Kay"},
+                {"title": "", "parentTitle": "Ignored"},
+            ]
+        }
+    }
+    books = scs._fetch_plex_audiobooks(http_client=PlexHttpClient(FakeResponse(ok_payload)))
+    assert books == [{"title": "The Lions of Al-Rassan", "author": "Guy Gavriel Kay"}]
+    assert seen_requests == [
+        (
+            "https://198.51.100.13:32400/library/sections/4/all?type=9",
+            {"X-Plex-Token": "test-plex-token", "Accept": "application/json"},
+        )
+    ]
+
+    # Soft-fail on HTTP error or unconfigured Plex
+    assert scs._fetch_plex_audiobooks(http_client=PlexHttpClient(exc=RuntimeError("plex down"))) == []
+    monkeypatch.delenv("PLEX_BASE_URL", raising=False)
+    monkeypatch.delenv("PLEX_TOKEN", raising=False)
+    monkeypatch.setattr(scs, "get_plex_config", lambda: None)
+    assert scs._fetch_plex_audiobooks(http_client=PlexHttpClient(FakeResponse(ok_payload))) == []
+
+
+def test_sync_seerr_cards_matches_plex_audiobooks_and_rewrites_title(monkeypatch):
+    monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs.time, "sleep", lambda _sec: None)
+
+    messages = [
+        {
+            "id": "msg-audiobook-1",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "author": {"username": "Shelfmark"},
+            "timestamp": "2026-12-06T12:00:00Z",
+            "embeds": [
+                _make_shelfmark_embed(
+                    title="Book Request Automatically Approved: The Lions of Al-Rassan (1995)",
+                    author="Guy Gavriel Kay",
+                    requested_by="ryan",
+                    status="Processing",
+                    progress="Searching",
+                )
+            ],
+        },
+        {
+            "id": "msg-ebook-1",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "author": {"username": "Shelfmark"},
+            "timestamp": "2026-12-06T12:05:00Z",
+            "embeds": [
+                _make_shelfmark_embed(
+                    title="Book Request Automatically Approved: Cage of Souls (2019)",
+                    author="Adrian Tchaikovsky",
+                    requested_by="iacoley",
+                    status="Processing",
+                )
+            ],
+        },
+    ]
+    webhooks = [{"id": scs.DEFAULT_WEBHOOK_ID, "token": "wh-secret"}]
+
+    live_client = FakeHttpClient(messages, webhooks, [], {})
+    res = scs.sync_seerr_cards(
+        dry_run=False,
+        http_client=live_client,
+        calibre_fetcher=lambda: [{"title": "Cage of Souls", "author": "Adrian Tchaikovsky"}],
+        plex_audiobook_fetcher=lambda: [
+            {"title": "The Lions of Al-Rassan", "author": "Guy Gavriel Kay"}
+        ],
+    )
+
+    assert res["errors"] == 0
+    assert res["updated"] == 2
+    assert res["skipped"] == 0
+    assert len(live_client.patch_calls) == 2
+
+    # First patched card: matched via Plex Audiobooks
+    _, audiobook_patch = live_client.patch_calls[0]
+    audiobook_embed = audiobook_patch["embeds"][0]
+    assert audiobook_embed["title"] == (
+        "Audiobook Request Automatically Approved: The Lions of Al-Rassan (1995)"
+    )
+    assert audiobook_embed["color"] == scs.COLOR_AVAILABLE
+    assert audiobook_embed["footer"]["text"].startswith(
+        "Status synced via Plex • Available on Plex Audiobooks ("
+    )
+    audiobook_fields = {f["name"]: f["value"] for f in audiobook_embed["fields"]}
+    assert audiobook_fields["Request Status"] == "Available"
+    assert "Progress" not in audiobook_fields
+
+    # Second patched card: matched via Calibre, title stays Book Request
+    _, ebook_patch = live_client.patch_calls[1]
+    ebook_embed = ebook_patch["embeds"][0]
+    assert ebook_embed["title"] == "Book Request Automatically Approved: Cage of Souls (2019)"
+    assert ebook_embed["footer"]["text"].startswith("Status synced via Calibre • Available in Calibre (")
+
+    # Plex fetcher failure fails soft without breaking Calibre sync
+    soft_client = FakeHttpClient(messages, webhooks, [], {})
+    soft_res = scs.sync_seerr_cards(
+        dry_run=False,
+        http_client=soft_client,
+        calibre_fetcher=lambda: [{"title": "Cage of Souls", "author": "Adrian Tchaikovsky"}],
+        plex_audiobook_fetcher=lambda: (_ for _ in ()).throw(RuntimeError("plex timeout")),
+    )
+    assert soft_res["errors"] == 0
+    assert soft_res["updated"] == 1
+    assert soft_res["skipped"] == 1
+
+

@@ -59,6 +59,8 @@ DEFAULT_CHANNEL_ID = 1453427860793463000
 DEFAULT_WEBHOOK_ID = "1453553876241350687"
 DEFAULT_CALIBRE_CONTAINER = "calibre-web-automated"
 DEFAULT_CALIBRE_DB_PATH = "/calibre-library/metadata.db"
+DEFAULT_SEERR_404_CACHE_PATH = Path("/workspace/data/seerr_detail_404_cache.json")
+SEERR_404_TTL_SECONDS = 30 * 86400
 DISCORD_API_BASE = "https://discord.com/api/v10"
 PT = ZoneInfo("America/Los_Angeles")
 STALE_SEARCH_AGE_SECONDS = 600.0
@@ -104,6 +106,7 @@ _SHELFMARK_TITLE_PREFIX_RE = re.compile(
     r"^(book|audiobook)\s+request(?:\s+[^:]+)?:\s*(.+)$",
     re.IGNORECASE,
 )
+_BOOK_REQUEST_PREFIX_RE = re.compile(r"^book request", re.IGNORECASE)
 _TRAILING_YEAR_RE = re.compile(r"^(.*?)\s*\((\d{4})\)\s*$")
 _PARENTHETICAL_RE = re.compile(r"\s*(?:\([^)]*\)|\[[^\]]*\])\s*$")
 _SUBTITLE_SEP_RE = re.compile(r"\s*(?::|\s[-–—]\s|\(|\[)")
@@ -163,6 +166,31 @@ def get_arr_config(
         return None
 
     return base_url.rstrip("/"), api_key
+
+
+def get_plex_config(
+    env_path: str | Path = "/secrets/env.json",
+) -> tuple[str, str] | None:
+    """Resolve PLEX_BASE_URL and PLEX_TOKEN from environment or secrets file, failing soft."""
+    base_url = (os.environ.get("PLEX_BASE_URL") or "").strip()
+    token = (os.environ.get("PLEX_TOKEN") or "").strip()
+
+    secrets_file = Path(env_path)
+    if (not base_url or not token) and secrets_file.exists():
+        try:
+            data = json.loads(secrets_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                if not base_url and data.get("PLEX_BASE_URL"):
+                    base_url = str(data["PLEX_BASE_URL"]).strip()
+                if not token and data.get("PLEX_TOKEN"):
+                    token = str(data["PLEX_TOKEN"]).strip()
+        except (OSError, json.JSONDecodeError, TypeError) as exc:
+            logger.warning("Failed reading %s for plex: %s", secrets_file, exc)
+
+    if not base_url or not token:
+        return None
+
+    return base_url.rstrip("/"), token
 
 
 def _normalize_title(text: str) -> str:
@@ -1022,9 +1050,13 @@ def build_updated_embed(
     now_pt: datetime | None = None,
     progress_text: str | None = None,
     source_label: str = "Seerr",
+    title_override: str | None = None,
 ) -> dict[str, Any]:
     """Return a clean deep-copied Discord embed updated with live status and PT footer."""
     embed = copy.deepcopy(orig_embed)
+
+    if title_override is not None and str(title_override).strip():
+        embed["title"] = str(title_override).strip()
 
     fields = embed.get("fields")
     if not isinstance(fields, list):
@@ -1166,6 +1198,59 @@ def _fetch_seerr_requests(
     return all_requests
 
 
+def _resolve_404_cache_path(negative_cache_path: str | Path | None = None) -> Path:
+    if negative_cache_path is not None:
+        return Path(negative_cache_path)
+    env_path = (os.environ.get("SEERR_404_CACHE_PATH") or "").strip()
+    if env_path:
+        return Path(env_path)
+    return DEFAULT_SEERR_404_CACHE_PATH
+
+
+def _load_404_cache(path: str | Path | None = None) -> dict[str, float]:
+    """Load and prune unexpired Seerr 404 negative cache entries, failing soft."""
+    cache_path = _resolve_404_cache_path(path)
+    if not cache_path.exists():
+        return {}
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        logger.warning("Failed reading Seerr 404 cache %s: %s", cache_path, exc)
+        return {}
+
+    if not isinstance(raw, dict):
+        return {}
+
+    now = time.time()
+    pruned: dict[str, float] = {}
+    for k, v in raw.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            ts = float(v)
+            if math.isfinite(ts) and (now - ts) < SEERR_404_TTL_SECONDS:
+                pruned[str(k)] = ts
+    return pruned
+
+
+def _save_404_cache(path: str | Path | None, data: dict[str, float]) -> None:
+    """Persist pruned Seerr 404 negative cache entries to disk, failing soft."""
+    cache_path = _resolve_404_cache_path(path)
+    now = time.time()
+    pruned: dict[str, float] = {}
+    for k, v in data.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            ts = float(v)
+            if math.isfinite(ts) and (now - ts) < SEERR_404_TTL_SECONDS:
+                pruned[str(k)] = ts
+
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_path.with_name(f".{cache_path.name}.tmp")
+        tmp_path.write_text(json.dumps(pruned, indent=2, sort_keys=True), encoding="utf-8")
+        tmp_path.replace(cache_path)
+    except OSError as exc:
+        logger.warning("Failed writing Seerr 404 cache %s: %s", cache_path, exc)
+
+
 def _fetch_seerr_detail_memoized(
     http_client: Any,
     seerr_base_url: str,
@@ -1173,22 +1258,53 @@ def _fetch_seerr_detail_memoized(
     media_type: str,
     tmdb_id: int | str,
     cache: dict[tuple[str, str], dict[str, Any] | None],
+    negative_cache_path: str | Path | None = None,
+    negative_cache: dict[str, float] | None = None,
 ) -> dict[str, Any] | None:
     key = (media_type, str(tmdb_id))
     if key in cache:
         return cache[key]
 
+    neg_key = f"{media_type}:{tmdb_id}"
+    resolved_neg_path = _resolve_404_cache_path(negative_cache_path)
+    neg_cache = negative_cache if negative_cache is not None else _load_404_cache(resolved_neg_path)
+    now = time.time()
+    cached_ts = neg_cache.get(neg_key)
+    if isinstance(cached_ts, (int, float)) and not isinstance(cached_ts, bool):
+        ts = float(cached_ts)
+        if math.isfinite(ts) and (now - ts) < SEERR_404_TTL_SECONDS:
+            cache[key] = None
+            return None
+        neg_cache.pop(neg_key, None)
+
+    is_404 = False
     try:
         resp = http_client.get(
             f"{seerr_base_url}/api/v1/{media_type}/{tmdb_id}",
             headers={"X-Api-Key": seerr_api_key},
             timeout=HTTP_TIMEOUT,
         )
+        if getattr(resp, "status_code", None) == 404:
+            is_404 = True
         resp.raise_for_status()
+        if is_404:
+            logger.info("Seerr detail %s/%s returned 404; caching negative entry", media_type, tmdb_id)
+            neg_cache[neg_key] = time.time()
+            _save_404_cache(resolved_neg_path, neg_cache)
+            cache[key] = None
+            return None
         detail = resp.json()
         cache[key] = detail if isinstance(detail, dict) else None
     except (requests.RequestException, RuntimeError, ValueError, TypeError) as exc:
-        logger.warning("Failed fetching Seerr detail %s/%s: %s", media_type, tmdb_id, exc)
+        exc_resp = getattr(exc, "response", None)
+        if getattr(exc_resp, "status_code", None) == 404:
+            is_404 = True
+        if is_404:
+            logger.info("Seerr detail %s/%s returned 404; caching negative entry", media_type, tmdb_id)
+            neg_cache[neg_key] = time.time()
+            _save_404_cache(resolved_neg_path, neg_cache)
+        else:
+            logger.warning("Failed fetching Seerr detail %s/%s: %s", media_type, tmdb_id, exc)
         cache[key] = None
 
     return cache[key]
@@ -1361,6 +1477,52 @@ def _fetch_calibre_books(
     return books
 
 
+def _fetch_plex_audiobooks(
+    http_client: Any = None,
+    section_id: int = 4,
+) -> list[dict[str, str]]:
+    """Query Plex Audiobooks library section (albums, type=9), failing soft with []."""
+    cfg = get_plex_config()
+    if not cfg:
+        return []
+    base_url, token = cfg
+
+    own_session = http_client is None
+    client = http_client or requests.Session()
+    try:
+        resp = client.get(
+            f"{base_url}/library/sections/{section_id}/all?type=9",
+            headers={"X-Plex-Token": token, "Accept": "application/json"},
+            timeout=HTTP_TIMEOUT,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    except (requests.RequestException, RuntimeError, ValueError, TypeError) as exc:
+        logger.warning("Failed fetching Plex audiobooks from section %s: %s", section_id, exc)
+        return []
+    finally:
+        if own_session and hasattr(client, "close"):
+            client.close()
+
+    container = payload.get("MediaContainer") if isinstance(payload, dict) else None
+    metadata = container.get("Metadata") if isinstance(container, dict) else None
+    if not isinstance(metadata, list):
+        return []
+
+    audiobooks: list[dict[str, str]] = []
+    for item in metadata:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        audiobooks.append({
+            "title": title,
+            "author": str(item.get("parentTitle") or "").strip(),
+        })
+    return audiobooks
+
+
 def _resolve_seerr_candidates(
     http_client: Any,
     seerr_candidate_items: list[dict[str, Any]],
@@ -1369,12 +1531,15 @@ def _resolve_seerr_candidates(
     discord_token: str = "",
     dry_run: bool = False,
     publish_now_available: bool = True,
+    negative_cache_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     seerr_base_url, seerr_api_key = get_seerr_config()
     requests_list = _fetch_seerr_requests(http_client, seerr_base_url, seerr_api_key)
 
     needed_types = {item["card"]["media_type"] for item in seerr_candidate_items}
     detail_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
+    resolved_neg_path = _resolve_404_cache_path(negative_cache_path)
+    negative_cache = _load_404_cache(resolved_neg_path)
     enriched_candidates: list[dict[str, Any]] = []
 
     for req in requests_list:
@@ -1397,6 +1562,8 @@ def _resolve_seerr_candidates(
                 media_type,
                 tmdb_id,
                 detail_cache,
+                negative_cache_path=resolved_neg_path,
+                negative_cache=negative_cache,
             )
 
         enriched_candidates.append({"request": req, "detail": detail})
@@ -1554,13 +1721,23 @@ def _resolve_book_candidates(
     book_candidate_items: list[dict[str, Any]],
     calibre_books: list[dict[str, Any]],
     summary: dict[str, Any],
+    plex_audiobooks: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     pending_updates: list[dict[str, Any]] = []
     for item in book_candidate_items:
         card = item["card"]
         msg = item["message"]
         msg_id = str(msg.get("id") or "")
+
+        matched_source = ""
         matched_book = match_book_in_calibre(card, calibre_books)
+        if matched_book:
+            matched_source = "calibre"
+        elif plex_audiobooks:
+            matched_book = match_book_in_calibre(card, plex_audiobooks)
+            if matched_book:
+                matched_source = "plex"
+
         if not matched_book:
             if msg_id:
                 summary["tracked_states"][msg_id] = {
@@ -1582,6 +1759,17 @@ def _resolve_book_candidates(
         if msg_id:
             summary["tracked_states"][msg_id] = state_entry
 
+        title_override: str | None = None
+        if matched_source == "plex":
+            footer_suffix = "Available on Plex Audiobooks"
+            source_label = "Plex"
+            orig_title = str(item["embed"].get("title") or "").strip()
+            if _BOOK_REQUEST_PREFIX_RE.match(orig_title):
+                title_override = _BOOK_REQUEST_PREFIX_RE.sub("Audiobook Request", orig_title, count=1)
+        else:
+            footer_suffix = "Available in Calibre"
+            source_label = "Calibre"
+
         norm_old_progress = (card.get("current_progress") or "").strip()
         pending_updates.append({
             "item": item,
@@ -1589,10 +1777,11 @@ def _resolve_book_candidates(
             "request_id": None,
             "new_status": new_status,
             "new_color": COLOR_AVAILABLE,
-            "footer_suffix": "Available in Calibre",
+            "footer_suffix": footer_suffix,
             "progress_text": None,
             "progress_changed": bool(norm_old_progress),
-            "source_label": "Calibre",
+            "source_label": source_label,
+            "title_override": title_override,
         })
 
     return pending_updates
@@ -1627,6 +1816,7 @@ def _apply_webhook_updates(
             footer_suffix=entry["footer_suffix"],
             progress_text=entry["progress_text"],
             source_label=entry["source_label"],
+            title_override=entry.get("title_override"),
         )
 
         if not dry_run:
@@ -1678,6 +1868,7 @@ def sync_seerr_cards(
     strip_stale_search: bool = True,
     calibre_fetcher: Callable[[], list[dict[str, Any]]] | None = None,
     publish_now_available: bool = True,
+    plex_audiobook_fetcher: Callable[[], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Scan Discord webhook cards in #media-requests and sync live statuses from Seerr/Calibre."""
     target_id_set: set[str] | None = None
@@ -1805,8 +1996,27 @@ def sync_seerr_cards(
                 logger.warning("Calibre book lookup failed; skipping book sync: %s", exc)
                 calibre_books = []
 
+            fetch_plex = plex_audiobook_fetcher or (lambda: _fetch_plex_audiobooks(http_client))
+            try:
+                plex_audiobooks = fetch_plex() or []
+            except (
+                requests.RequestException,
+                OSError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                json.JSONDecodeError,
+            ) as exc:
+                logger.warning("Plex audiobook lookup failed; continuing without Plex: %s", exc)
+                plex_audiobooks = []
+
             pending_updates.extend(
-                _resolve_book_candidates(book_candidate_items, calibre_books, summary)
+                _resolve_book_candidates(
+                    book_candidate_items,
+                    calibre_books,
+                    summary,
+                    plex_audiobooks=plex_audiobooks,
+                )
             )
 
         _apply_webhook_updates(
