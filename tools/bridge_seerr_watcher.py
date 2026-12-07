@@ -26,6 +26,7 @@ for _path in [str(Path(__file__).resolve().parent.parent), str(Path(__file__).re
 
 try:
     from tools.deliver_image import get_discord_token
+    from tools.now_available_publisher import poll_plex_recently_added
     from tools.seerr_card_sync import (
         DEFAULT_CHANNEL_ID,
         SYNCABLE_STATUSES,
@@ -37,6 +38,7 @@ try:
     )
 except ImportError:
     from deliver_image import get_discord_token
+    from now_available_publisher import poll_plex_recently_added
     from seerr_card_sync import (
         DEFAULT_CHANNEL_ID,
         SYNCABLE_STATUSES,
@@ -52,6 +54,7 @@ SEARCH_IDLE_TIMEOUT_SECONDS = 600.0
 MAX_TRACK_SECONDS = 21600.0
 BOOTSTRAP_MAX_AGE_SECONDS = 900.0
 BOOTSTRAP_MESSAGE_LIMIT = 10
+PLEX_POLL_INTERVAL_SECONDS = 120.0
 
 
 @dataclass
@@ -95,6 +98,8 @@ class SeerrFastWatcher:
         sync_fn: Callable[..., dict[str, Any]] | None = None,
         fetch_messages_fn: Callable[[int | str, int], list[dict[str, Any]]] | None = None,
         clock: Callable[[], float] | None = None,
+        plex_poll_interval: float = PLEX_POLL_INTERVAL_SECONDS,
+        plex_poll_fn: Callable[[], Any] | None = None,
     ) -> None:
         self.channel_id = channel_id
         self.poll_interval = float(poll_interval)
@@ -104,6 +109,9 @@ class SeerrFastWatcher:
         self._sync_fn = sync_fn or sync_seerr_cards
         self._fetch_messages_fn = fetch_messages_fn
         self._clock = clock or time.time
+        self.plex_poll_interval = float(plex_poll_interval)
+        self._plex_poll_fn = plex_poll_fn or poll_plex_recently_added
+        self._last_plex_poll_at = float(self._clock())
         self._tracked: dict[str, TrackedSeerrCard] = {}
         self._wake_event = asyncio.Event()
 
@@ -258,17 +266,48 @@ class SeerrFastWatcher:
 
         return summary
 
+    async def _poll_plex_now(self) -> Any:
+        """Run one Plex recently-added poll in a worker thread, failing soft."""
+        self._last_plex_poll_at = float(self._clock())
+        if self._plex_poll_fn is None:
+            return None
+        try:
+            return await asyncio.to_thread(self._plex_poll_fn)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("SeerrFastWatcher Plex poll failed: %s", exc)
+            return None
+
+    async def _maybe_poll_plex(self) -> Any:
+        """Poll Plex recently-added when plex_poll_interval has elapsed."""
+        if self.plex_poll_interval <= 0:
+            return None
+        now = float(self._clock())
+        if (now - self._last_plex_poll_at) < self.plex_poll_interval:
+            return None
+        return await self._poll_plex_now()
+
     async def run_forever(self) -> None:
-        """Sleep with zero polling while idle; poll every 10s while tracked cards exist."""
+        """Sleep when idle until webhook or Plex poll interval; poll every 10s while cards exist."""
         while True:
             try:
                 if not self._tracked:
                     self._wake_event.clear()
                     if not self._tracked:
-                        await self._wake_event.wait()
+                        if self.plex_poll_interval > 0:
+                            elapsed = float(self._clock()) - self._last_plex_poll_at
+                            remaining = max(0.0, self.plex_poll_interval - elapsed)
+                            try:
+                                await asyncio.wait_for(self._wake_event.wait(), timeout=remaining)
+                            except TimeoutError:
+                                await self._poll_plex_now()
+                        else:
+                            await self._wake_event.wait()
                     continue
 
                 await self.poll_once()
+                await self._maybe_poll_plex()
 
                 if not self._tracked:
                     continue

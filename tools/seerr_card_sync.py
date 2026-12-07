@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Deterministic Seerr -> Discord #media-requests webhook card auto-sync.
 
 Scans recent Seerr webhook cards in Discord #media-requests whose Request Status
@@ -50,6 +49,11 @@ try:
     from tools import nas_config
 except ImportError:
     import nas_config  # type: ignore[no-redef]
+
+try:
+    from tools.now_available_publisher import publish_seerr_availability
+except ImportError:
+    from now_available_publisher import publish_seerr_availability
 
 DEFAULT_CHANNEL_ID = 1453427860793463000
 DEFAULT_WEBHOOK_ID = "1453553876241350687"
@@ -746,6 +750,16 @@ def _build_downloading_line(downloading_items: list[dict[str, Any]], is_tv: bool
     return f"{header}\n{bar_line}"
 
 
+def _season_file_counts(s_entry: dict[str, Any]) -> tuple[int, int]:
+    """Return (file_count, denom) for a Sonarr season entry."""
+    stats = s_entry.get("statistics") or {}
+    file_count = max(0, _to_int(stats.get("episodeFileCount")) or 0)
+    ep_count = _to_int(stats.get("episodeCount"))
+    total_ep_count = _to_int(stats.get("totalEpisodeCount"))
+    denom = ep_count if (ep_count is not None and ep_count > 0) else (total_ep_count or 0)
+    return file_count, max(0, denom)
+
+
 def _compute_media_progress_with_queue(
     media_type: str,
     req: dict[str, Any],
@@ -827,6 +841,22 @@ def _compute_media_progress_with_queue(
                     break
         matched_series_id = _to_int(matched_series.get("id")) if matched_series else None
 
+        series_season_nums: set[int] = set()
+        if matched_series:
+            for s_entry in matched_series.get("seasons") or []:
+                if not isinstance(s_entry, dict):
+                    continue
+                sn = _to_int(s_entry.get("seasonNumber"))
+                if sn is not None and sn > 0:
+                    series_season_nums.add(sn)
+        season_mismatch = bool(
+            req_seasons
+            and matched_series
+            and series_season_nums
+            and not (req_seasons & series_season_nums)
+        )
+
+        queued_seasons: set[int] = set()
         for q in sonarr_queue or []:
             if not isinstance(q, dict):
                 continue
@@ -841,13 +871,19 @@ def _compute_media_progress_with_queue(
             )
             if not series_matches:
                 continue
-            if req_seasons:
-                q_ep = q.get("episode") or {}
-                ep_season = _to_int(q_ep.get("seasonNumber"))
-                if ep_season is None:
-                    ep_season = _to_int(q.get("seasonNumber"))
-                if ep_season is not None and ep_season not in req_seasons:
-                    continue
+            q_ep = q.get("episode") or {}
+            ep_season = _to_int(q_ep.get("seasonNumber"))
+            if ep_season is None:
+                ep_season = _to_int(q.get("seasonNumber"))
+            if (
+                req_seasons
+                and not season_mismatch
+                and ep_season is not None
+                and ep_season not in req_seasons
+            ):
+                continue
+            if ep_season is not None:
+                queued_seasons.add(ep_season)
             queue_items.append(q)
 
         relevant_seasons: list[dict[str, Any]] = []
@@ -858,7 +894,14 @@ def _compute_media_progress_with_queue(
                 sn = _to_int(s_entry.get("seasonNumber"))
                 if sn is None:
                     continue
-                if req_seasons:
+                if season_mismatch:
+                    if sn <= 0:
+                        continue
+                    file_count, denom = _season_file_counts(s_entry)
+                    is_monitored = bool(s_entry.get("monitored"))
+                    if sn in queued_seasons or (is_monitored and file_count < denom):
+                        relevant_seasons.append(s_entry)
+                elif req_seasons:
                     if sn in req_seasons:
                         relevant_seasons.append(s_entry)
                 elif sn > 0:
@@ -869,23 +912,21 @@ def _compute_media_progress_with_queue(
             sn = _to_int(s_entry.get("seasonNumber"))
             if sn is not None:
                 matched_season_nums.add(sn)
-            stats = s_entry.get("statistics") or {}
-            file_count = max(0, _to_int(stats.get("episodeFileCount")) or 0)
-            ep_count = _to_int(stats.get("episodeCount"))
-            total_ep_count = _to_int(stats.get("totalEpisodeCount"))
-            denom = ep_count if (ep_count is not None and ep_count > 0) else (total_ep_count or 0)
-            denom = max(0, denom)
+            file_count, denom = _season_file_counts(s_entry)
             total_episodes += denom
             downloaded_episodes += min(file_count, denom) if denom > 0 else file_count
             if denom > 0 and file_count >= denom:
                 completed_seasons += 1
 
+        use_req_season_counts = bool(req_seasons) and not season_mismatch
         if relevant_seasons:
-            total_seasons = len(req_seasons) if req_seasons else len(relevant_seasons)
+            total_seasons = len(req_seasons) if use_req_season_counts else len(relevant_seasons)
 
         has_any_files = downloaded_episodes > 0
         all_seasons_present = (
-            len(matched_season_nums) >= len(req_seasons) if req_seasons else bool(relevant_seasons)
+            len(matched_season_nums) >= len(req_seasons)
+            if use_req_season_counts
+            else bool(relevant_seasons)
         )
         all_imported = all_seasons_present and total_episodes > 0 and downloaded_episodes >= total_episodes
 
@@ -1325,6 +1366,9 @@ def _resolve_seerr_candidates(
     seerr_candidate_items: list[dict[str, Any]],
     strip_stale_search: bool,
     summary: dict[str, Any],
+    discord_token: str = "",
+    dry_run: bool = False,
+    publish_now_available: bool = True,
 ) -> list[dict[str, Any]]:
     seerr_base_url, seerr_api_key = get_seerr_config()
     requests_list = _fetch_seerr_requests(http_client, seerr_base_url, seerr_api_key)
@@ -1458,6 +1502,29 @@ def _resolve_seerr_candidates(
         }
         if msg_id:
             summary["tracked_states"][msg_id] = state_entry
+
+        norm_new_status = new_status.strip().lower()
+        if (
+            publish_now_available
+            and not dry_run
+            and norm_new_status in ("available", "partially available")
+        ):
+            try:
+                publish_seerr_availability(
+                    http_client=http_client,
+                    discord_token=discord_token,
+                    req=req,
+                    detail=detail,
+                    requested_seasons=card.get("requested_seasons"),
+                    sonarr_series=sonarr_series if card["media_type"] == "tv" else None,
+                    dry_run=dry_run,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed publishing #now-available for %s: %s",
+                    card.get("title"),
+                    exc,
+                )
 
         status_changed = new_status.strip().lower() != card["current_status"].strip().lower()
         norm_new_progress = (progress_text or "").strip()
@@ -1610,6 +1677,7 @@ def sync_seerr_cards(
     message_ids: set[str] | list[str] | None = None,
     strip_stale_search: bool = True,
     calibre_fetcher: Callable[[], list[dict[str, Any]]] | None = None,
+    publish_now_available: bool = True,
 ) -> dict[str, Any]:
     """Scan Discord webhook cards in #media-requests and sync live statuses from Seerr/Calibre."""
     target_id_set: set[str] | None = None
@@ -1715,6 +1783,9 @@ def sync_seerr_cards(
                     seerr_candidate_items,
                     strip_stale_search,
                     summary,
+                    discord_token=discord_token,
+                    dry_run=dry_run,
+                    publish_now_available=publish_now_available,
                 )
             )
 

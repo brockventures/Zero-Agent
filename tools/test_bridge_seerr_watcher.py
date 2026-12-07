@@ -469,3 +469,136 @@ def test_seerr_watcher_loop_and_missing_state_eviction(monkeypatch):
 
     asyncio.run(run_loop_briefly())
     assert bootstrapped_calls == [1]
+
+
+def test_periodic_idle_plex_poll_and_non_starvation():
+    plex_calls: list[float] = []
+    clock = FakeClock(initial=1000.0)
+
+    def fake_plex_poll() -> dict[str, Any]:
+        plex_calls.append(clock())
+        return {"action": "polled", "posted": 0}
+
+    idle_watcher = bsw.SeerrFastWatcher(
+        poll_interval=0.01,
+        plex_poll_interval=0.02,
+        plex_poll_fn=fake_plex_poll,
+        clock=clock,
+    )
+
+    async def run_idle() -> None:
+        task = asyncio.create_task(idle_watcher.run_forever())
+        try:
+            await asyncio.sleep(0.08)
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(run_idle())
+    assert len(plex_calls) >= 2
+
+    # Active download loop must not starve Plex polling once plex_poll_interval elapses
+    active_plex_calls: list[float] = []
+    active_clock = FakeClock(initial=2000.0)
+    sync_count = 0
+
+    def fake_active_sync(**kwargs: Any) -> dict[str, Any]:
+        nonlocal sync_count
+        sync_count += 1
+        if sync_count == 2:
+            active_clock.advance(125.0)
+        return {
+            "tracked_states": {
+                mid: {
+                    "status": "Processing",
+                    "has_active_queue": True,
+                    "has_progress": True,
+                    "updated": False,
+                }
+                for mid in kwargs["message_ids"]
+            }
+        }
+
+    def fake_active_plex_poll() -> dict[str, Any]:
+        active_plex_calls.append(active_clock())
+        return {"action": "polled"}
+
+    active_watcher = bsw.SeerrFastWatcher(
+        poll_interval=0.01,
+        plex_poll_interval=120.0,
+        sync_fn=fake_active_sync,
+        plex_poll_fn=fake_active_plex_poll,
+        clock=active_clock,
+    )
+    active_watcher.notify_message(_make_discord_msg(msg_id="m-active", status="Processing"))
+
+    async def run_active() -> None:
+        task = asyncio.create_task(active_watcher.run_forever())
+        try:
+            await asyncio.sleep(0.06)
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(run_active())
+    assert active_plex_calls == [2125.0]
+    assert sync_count >= 2
+
+
+def test_plex_poll_fails_soft_without_breaking_watcher():
+    clock = FakeClock()
+    plex_attempts = 0
+    synced_ids: list[set[str]] = []
+
+    def flaky_plex_poll() -> dict[str, Any]:
+        nonlocal plex_attempts
+        plex_attempts += 1
+        if plex_attempts == 1:
+            raise RuntimeError("plex offline")
+        return {"action": "polled"}
+
+    def fake_sync(**kwargs: Any) -> dict[str, Any]:
+        mids = set(kwargs["message_ids"])
+        synced_ids.append(mids)
+        return {
+            "tracked_states": {
+                mid: {
+                    "status": "Available",
+                    "has_active_queue": False,
+                    "has_progress": False,
+                    "updated": True,
+                }
+                for mid in mids
+            }
+        }
+
+    watcher = bsw.SeerrFastWatcher(
+        poll_interval=0.01,
+        plex_poll_interval=0.02,
+        sync_fn=fake_sync,
+        plex_poll_fn=flaky_plex_poll,
+        clock=clock,
+    )
+
+    async def scenario() -> None:
+        task = asyncio.create_task(watcher.run_forever())
+        try:
+            await asyncio.sleep(0.07)
+            assert plex_attempts >= 2
+            assert watcher.notify_message(_make_discord_msg(msg_id="m-after-err")) is True
+            await asyncio.sleep(0.05)
+            assert synced_ids == [{"m-after-err"}]
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(scenario())

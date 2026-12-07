@@ -2440,3 +2440,228 @@ def test_sync_seerr_cards_surfaces_import_blocked_for_old_card(monkeypatch):
     assert "✅ Downloading" in patched_fields["Progress"]
 
 
+def test_tv_tmdb_tvdb_season_mismatch_progress():
+    """TMDB-vs-TVDB season mismatch (e.g. Pokemon TMDB S25 vs Sonarr TVDB S1-S20) tracks queue and incomplete seasons."""
+    tv_req = {
+        "id": 701,
+        "status": 2,
+        "seasons": [{"seasonNumber": 25, "status": 2}],
+        "media": {"mediaType": "tv", "tmdbId": 60572, "tvdbId": 76703, "status": 3},
+    }
+    tv_detail = {"name": "Pokemon", "firstAirDate": "1997-04-01"}
+    sonarr_series = [{
+        "id": 88,
+        "tvdbId": 76703,
+        "tmdbId": 60572,
+        "seasons": [
+            {
+                "seasonNumber": 0,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 0, "episodeCount": 10, "totalEpisodeCount": 10},
+            },
+            {
+                "seasonNumber": 18,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 48, "episodeCount": 48, "totalEpisodeCount": 48},
+            },
+            {
+                "seasonNumber": 19,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 10, "episodeCount": 25, "totalEpisodeCount": 25},
+            },
+            {
+                "seasonNumber": 20,
+                "monitored": False,
+                "statistics": {"episodeFileCount": 0, "episodeCount": 20, "totalEpisodeCount": 20},
+            },
+        ],
+    }]
+    sonarr_queue = [{
+        "seriesId": 88,
+        "series": {"tvdbId": 76703, "tmdbId": 60572},
+        "episode": {"seasonNumber": 19, "episodeNumber": 11},
+        "size": 1000,
+        "sizeleft": 600,
+        "timeleft": "00:04:00",
+        "status": "downloading",
+        "trackedDownloadState": "downloading",
+    }]
+
+    progress, active = scs._compute_media_progress_with_queue(
+        "tv",
+        tv_req,
+        tv_detail,
+        "Processing",
+        {25},
+        [],
+        [],
+        sonarr_queue,
+        sonarr_series,
+    )
+    assert active is True
+    assert progress == (
+        "✅ Searching\n"
+        "⏳ Downloading (4m)\n"
+        "▓▓▓▓░░░░░░ 40%\n"
+        "⬜ Importing\n"
+        "⬜ Available on Plex\n"
+        "Episodes: 10/25\n"
+        "▓▓▓▓░░░░░░ 40%"
+    )
+
+    # Multi-season mismatch (e.g. S19 queued + S20 monitored incomplete) renders season bar using relevant_seasons
+    sonarr_series[0]["seasons"][3]["monitored"] = True
+    multi_progress, multi_active = scs._compute_media_progress_with_queue(
+        "tv",
+        tv_req,
+        tv_detail,
+        "Processing",
+        {25},
+        [],
+        [],
+        sonarr_queue,
+        sonarr_series,
+    )
+    assert multi_active is True
+    assert "Episodes: 10/45" in multi_progress
+    assert "Seasons: 0/2 complete" in multi_progress
+
+
+def test_sync_seerr_cards_triggers_now_available_publisher_and_fails_soft(monkeypatch):
+    monkeypatch.setenv("SEERR_BASE_URL", TEST_SEERR_URL)
+    monkeypatch.setenv("SEERR_API_KEY", TEST_SEERR_KEY)
+    monkeypatch.setenv("SONARR_BASE_URL", TEST_SONARR_URL)
+    monkeypatch.setenv("SONARR_API_KEY", TEST_SONARR_KEY)
+    monkeypatch.delenv("RADARR_BASE_URL", raising=False)
+    monkeypatch.delenv("RADARR_API_KEY", raising=False)
+    monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs.time, "sleep", lambda _sec: None)
+
+    partial_progress = (
+        "✅ Searching\n"
+        "⬜ Downloading\n"
+        "⬜ Importing\n"
+        "⬜ Available on Plex\n"
+        "Episodes: 12/24\n"
+        "▓▓▓▓▓░░░░░ 50%\n"
+        "Seasons: 1/2 complete\n"
+        "▓▓▓▓▓░░░░░ 50%"
+    )
+
+    messages = [
+        {
+            "id": "msg-movie-avail",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-12-06T08:00:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Dune (2021)",
+                    status="Processing",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/dune.jpg",
+                )
+            ],
+        },
+        {
+            "id": "msg-tv-partial-unchanged",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-12-06T08:05:00Z",
+            "embeds": [
+                _make_embed(
+                    "Series Request Automatically Approved: Andor (2022)",
+                    status="Partially Available",
+                    requested_by="ryan",
+                    seasons="1, 2",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/andor.jpg",
+                    progress=partial_progress,
+                )
+            ],
+        },
+    ]
+    webhooks = [{"id": scs.DEFAULT_WEBHOOK_ID, "token": "wh-secret"}]
+    seerr_pages = [{
+        "pageInfo": {"pages": 1},
+        "results": [
+            {
+                "id": 801,
+                "status": 5,
+                "createdAt": "2026-12-06T08:00:00Z",
+                "requestedBy": {"username": "ryan"},
+                "media": {"mediaType": "movie", "tmdbId": 438631, "status": 5},
+            },
+            {
+                "id": 802,
+                "status": 2,
+                "createdAt": "2026-12-06T08:05:00Z",
+                "requestedBy": {"username": "ryan"},
+                "seasons": [{"seasonNumber": 1, "status": 5}, {"seasonNumber": 2, "status": 2}],
+                "media": {"mediaType": "tv", "tmdbId": 83867, "tvdbId": 391025, "status": 4},
+            },
+        ],
+    }]
+    details = {
+        ("movie", "438631"): {"title": "Dune", "releaseDate": "2021-09-15", "posterPath": "/dune.jpg"},
+        ("tv", "83867"): {
+            "name": "Andor",
+            "firstAirDate": "2022-09-21",
+            "posterPath": "/andor.jpg",
+            "mediaInfo": {
+                "tvdbId": 391025,
+                "seasons": [{"seasonNumber": 1, "status": 5}, {"seasonNumber": 2, "status": 3}],
+            },
+        },
+    }
+    arr_responses = {
+        f"{TEST_SONARR_URL}/api/v3/queue": {"records": []},
+        f"{TEST_SONARR_URL}/api/v3/series": [{
+            "id": 12,
+            "tvdbId": 391025,
+            "tmdbId": 83867,
+            "seasons": [
+                {"seasonNumber": 1, "statistics": {"episodeFileCount": 12, "episodeCount": 12, "totalEpisodeCount": 12}},
+                {"seasonNumber": 2, "statistics": {"episodeFileCount": 0, "episodeCount": 12, "totalEpisodeCount": 12}},
+            ],
+        }],
+    }
+
+    published_calls: list[dict[str, Any]] = []
+
+    def fake_publish(**kwargs: Any) -> dict[str, Any]:
+        published_calls.append(kwargs)
+        return {"action": "posted"}
+
+    monkeypatch.setattr(scs, "publish_seerr_availability", fake_publish)
+
+    # dry_run=True and publish_now_available=False must NOT call publisher
+    dry_client = FakeHttpClient(messages, webhooks, seerr_pages, details, arr_responses=arr_responses)
+    scs.sync_seerr_cards(dry_run=True, http_client=dry_client)
+    assert published_calls == []
+
+    disabled_client = FakeHttpClient(messages, webhooks, seerr_pages, details, arr_responses=arr_responses)
+    scs.sync_seerr_cards(dry_run=False, http_client=disabled_client, publish_now_available=False)
+    assert published_calls == []
+
+    # Live run invokes publisher for Available AND unchanged Partially Available card
+    live_client = FakeHttpClient(messages, webhooks, seerr_pages, details, arr_responses=arr_responses)
+    res = scs.sync_seerr_cards(dry_run=False, http_client=live_client)
+    assert res["errors"] == 0
+    assert res["updated"] == 1
+    assert res["skipped"] == 1
+    assert [c["req"]["id"] for c in published_calls] == [801, 802]
+    assert published_calls[0]["discord_token"] == TEST_DISCORD_TOKEN
+    assert published_calls[0]["sonarr_series"] is None
+    assert published_calls[1]["requested_seasons"] == {1, 2}
+    assert isinstance(published_calls[1]["sonarr_series"], list)
+
+    # Publisher exception fails soft without breaking #media-requests sync
+    def broken_publish(**_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("now-available webhook unreachable")
+
+    monkeypatch.setattr(scs, "publish_seerr_availability", broken_publish)
+    failsoft_client = FakeHttpClient(messages, webhooks, seerr_pages, details, arr_responses=arr_responses)
+    failsoft_res = scs.sync_seerr_cards(dry_run=False, http_client=failsoft_client)
+    assert failsoft_res["errors"] == 0
+    assert failsoft_res["updated"] == 1
+    assert len(failsoft_client.patch_calls) == 1
+
+
