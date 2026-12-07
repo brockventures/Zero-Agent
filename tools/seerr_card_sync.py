@@ -51,9 +51,21 @@ except ImportError:
     import nas_config  # type: ignore[no-redef]
 
 try:
-    from tools.now_available_publisher import publish_seerr_availability
+    from tools.now_available_publisher import (
+        build_plex_web_url,
+        fetch_plex_machine_id,
+        find_plex_item,
+        publish_book_availability,
+        publish_seerr_availability,
+    )
 except ImportError:
-    from now_available_publisher import publish_seerr_availability
+    from now_available_publisher import (
+        build_plex_web_url,
+        fetch_plex_machine_id,
+        find_plex_item,
+        publish_book_availability,
+        publish_seerr_availability,
+    )
 
 DEFAULT_CHANNEL_ID = 1453427860793463000
 DEFAULT_WEBHOOK_ID = "1453553876241350687"
@@ -1117,6 +1129,7 @@ def build_updated_embed(
     progress_text: str | None = None,
     source_label: str = "Seerr",
     title_override: str | None = None,
+    action_link: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Return a clean deep-copied Discord embed updated with live status and PT footer."""
     embed = copy.deepcopy(orig_embed)
@@ -1157,6 +1170,28 @@ def build_updated_embed(
             for f in fields
             if not (isinstance(f, dict) and str(f.get("name") or "").strip().lower() == "progress")
         ]
+
+    if (new_status or "").strip().lower() == "available" and action_link:
+        raw_label, raw_url = action_link
+        clean_label = str(raw_label or "").strip()
+        clean_url = str(raw_url or "").strip()
+        if clean_label and clean_url:
+            link_value = f"[{clean_label}]({clean_url})"
+            updated_plex = False
+            deduped_fields: list[dict[str, Any]] = []
+            for f in embed["fields"]:
+                if isinstance(f, dict) and str(f.get("name") or "").strip().lower() == "plex":
+                    if not updated_plex:
+                        f["name"] = "Plex"
+                        f["value"] = link_value
+                        f["inline"] = True
+                        deduped_fields.append(f)
+                        updated_plex = True
+                else:
+                    deduped_fields.append(f)
+            if not updated_plex:
+                deduped_fields.append({"name": "Plex", "value": link_value, "inline": True})
+            embed["fields"] = deduped_fields
 
     embed["color"] = new_color
 
@@ -1637,8 +1672,130 @@ def _fetch_plex_audiobooks(
         audiobooks.append({
             "title": title,
             "author": str(item.get("parentTitle") or "").strip(),
+            "rating_key": str(item.get("ratingKey") or "").strip(),
+            "thumb": str(item.get("thumb") or "").strip(),
         })
     return audiobooks
+
+
+def _get_cached_plex_machine_id(
+    http_client: Any,
+    machine_id_cache: list[str | None] | None = None,
+) -> tuple[tuple[str, str] | None, str | None]:
+    cfg = get_plex_config()
+    if not cfg or http_client is None:
+        return cfg, None
+    if machine_id_cache is not None and machine_id_cache:
+        return cfg, machine_id_cache[0]
+    machine_id = fetch_plex_machine_id(http_client, cfg[0], cfg[1])
+    if machine_id_cache is not None:
+        machine_id_cache.append(machine_id)
+    return cfg, machine_id
+
+
+def _build_plex_url_from_rating_key(
+    http_client: Any,
+    rating_key: str | int | None,
+    machine_id_cache: list[str | None] | None = None,
+) -> str | None:
+    clean_rk = str(rating_key or "").strip()
+    if not clean_rk:
+        return None
+    _cfg, machine_id = _get_cached_plex_machine_id(http_client, machine_id_cache)
+    return build_plex_web_url(machine_id, clean_rk)
+
+
+def _resolve_seerr_plex_url(
+    http_client: Any,
+    req: dict[str, Any],
+    detail: dict[str, Any] | None,
+    media_type: str,
+    title: str | None,
+    year: int | None,
+    pub_res: dict[str, Any] | None,
+    machine_id_cache: list[str | None],
+) -> str | None:
+    if isinstance(pub_res, dict):
+        pub_url = str(pub_res.get("plex_web_url") or "").strip()
+        if pub_url.startswith(("http://", "https://")):
+            return pub_url
+        pub_rk = str(pub_res.get("rating_key") or "").strip()
+        if pub_rk:
+            built = _build_plex_url_from_rating_key(http_client, pub_rk, machine_id_cache)
+            if built:
+                return built
+
+    media_obj = req.get("media") if isinstance(req.get("media"), dict) else {}
+    media_url = str(media_obj.get("mediaUrl") or "").strip()
+    if media_url.startswith(("http://", "https://")):
+        return media_url
+
+    media_rk = str(media_obj.get("ratingKey") or "").strip()
+    if media_rk:
+        built = _build_plex_url_from_rating_key(http_client, media_rk, machine_id_cache)
+        if built:
+            return built
+
+    # Fallback lookup when publisher was skipped/already_published without rating_key.
+    should_lookup = (
+        pub_res is None
+        or (isinstance(pub_res, dict) and pub_res.get("reason") == "already_published")
+    )
+    if should_lookup and http_client is not None:
+        cfg, machine_id = _get_cached_plex_machine_id(http_client, machine_id_cache)
+        if cfg and machine_id:
+            detail_dict = detail if isinstance(detail, dict) else {}
+            detail_info = (
+                detail_dict.get("mediaInfo")
+                if isinstance(detail_dict.get("mediaInfo"), dict)
+                else {}
+            )
+            tmdb_id = (
+                _to_int(media_obj.get("tmdbId"))
+                or _to_int(detail_dict.get("id"))
+                or _to_int(detail_info.get("tmdbId"))
+            )
+            tvdb_id = (
+                _to_int(media_obj.get("tvdbId"))
+                or _to_int(detail_info.get("tvdbId"))
+                or _to_int(detail_dict.get("tvdbId"))
+                or _to_int((detail_dict.get("externalIds") or {}).get("tvdbId"))
+            )
+            plex_item = find_plex_item(
+                http_client,
+                cfg[0],
+                cfg[1],
+                media_type,
+                tmdb_id=tmdb_id,
+                tvdb_id=tvdb_id,
+                title=title,
+                year=year,
+            )
+            if plex_item and plex_item.get("ratingKey"):
+                return build_plex_web_url(machine_id, str(plex_item["ratingKey"]))
+
+    return None
+
+
+def _extract_external_book_cover(
+    embed: dict[str, Any],
+    attachments: list[dict[str, Any]] | None = None,
+) -> str | None:
+    att_list = attachments if isinstance(attachments, list) else []
+    for section_key in ("thumbnail", "image"):
+        section = embed.get(section_key)
+        if not isinstance(section, dict):
+            continue
+        raw_url = str(section.get("url") or "").strip()
+        if not raw_url or not raw_url.startswith(("http://", "https://")):
+            continue
+        lowered = raw_url.lower()
+        if "cdn.discordapp.com/attachments/" in lowered or "media.discordapp.net/attachments/" in lowered:
+            continue
+        if att_list and _match_attachment_filename(raw_url, att_list):
+            continue
+        return raw_url
+    return None
 
 
 def _resolve_seerr_candidates(
@@ -1746,6 +1903,7 @@ def _resolve_seerr_candidates(
             sonarr_series = _fetch_sonarr_series(http_client, sonarr_url, sonarr_key)
 
     pending_updates: list[dict[str, Any]] = []
+    machine_id_cache: list[str | None] = []
     for entry in resolved_items:
         item = entry["item"]
         card = item["card"]
@@ -1789,16 +1947,25 @@ def _resolve_seerr_candidates(
             summary["tracked_states"][msg_id] = state_entry
 
         norm_new_status = new_status.strip().lower()
+        pub_res: dict[str, Any] | None = None
         if (
             publish_now_available
             and not dry_run
             and norm_new_status in ("available", "partially available")
         ):
+            req_for_pub = req
+            req_by_obj = req.get("requestedBy")
+            has_req_by = isinstance(req_by_obj, dict) and any(
+                str(req_by_obj.get(k) or "").strip()
+                for k in ("displayName", "plexUsername", "username", "jellyfinUsername")
+            )
+            if not has_req_by and card.get("requested_by"):
+                req_for_pub = {**req, "requestedBy": {"displayName": card["requested_by"]}}
             try:
-                publish_seerr_availability(
+                pub_res = publish_seerr_availability(
                     http_client=http_client,
                     discord_token=discord_token,
-                    req=req,
+                    req=req_for_pub,
                     detail=detail,
                     requested_seasons=card.get("requested_seasons"),
                     sonarr_series=sonarr_series if card["media_type"] == "tv" else None,
@@ -1810,6 +1977,21 @@ def _resolve_seerr_candidates(
                     card.get("title"),
                     exc,
                 )
+
+        action_link: tuple[str, str] | None = None
+        if norm_new_status == "available":
+            plex_url = _resolve_seerr_plex_url(
+                http_client=http_client,
+                req=req,
+                detail=detail,
+                media_type=card["media_type"],
+                title=card.get("title"),
+                year=card.get("year"),
+                pub_res=pub_res,
+                machine_id_cache=machine_id_cache,
+            )
+            if plex_url:
+                action_link = ("Watch on Plex", plex_url)
 
         status_changed = new_status.strip().lower() != card["current_status"].strip().lower()
         norm_new_progress = (progress_text or "").strip()
@@ -1830,6 +2012,7 @@ def _resolve_seerr_candidates(
             "progress_text": progress_text,
             "progress_changed": progress_changed,
             "source_label": "Seerr",
+            "action_link": action_link,
         })
 
     return pending_updates
@@ -1840,8 +2023,13 @@ def _resolve_book_candidates(
     calibre_books: list[dict[str, Any]],
     summary: dict[str, Any],
     plex_audiobooks: list[dict[str, Any]] | None = None,
+    http_client: Any = None,
+    discord_token: str = "",
+    dry_run: bool = False,
+    publish_now_available: bool = True,
 ) -> list[dict[str, Any]]:
     pending_updates: list[dict[str, Any]] = []
+    machine_id_cache: list[str | None] = []
     for item in book_candidate_items:
         card = item["card"]
         msg = item["message"]
@@ -1877,6 +2065,9 @@ def _resolve_book_candidates(
         if msg_id:
             summary["tracked_states"][msg_id] = state_entry
 
+        rating_key = ""
+        plex_web_url: str | None = None
+        plex_item_payload: dict[str, Any] | None = None
         title_override: str | None = None
         if matched_source == "plex":
             footer_suffix = "Available on Plex Audiobooks"
@@ -1884,9 +2075,62 @@ def _resolve_book_candidates(
             orig_title = str(item["embed"].get("title") or "").strip()
             if _BOOK_REQUEST_PREFIX_RE.match(orig_title):
                 title_override = _BOOK_REQUEST_PREFIX_RE.sub("Audiobook Request", orig_title, count=1)
+
+            rating_key = str(
+                matched_book.get("rating_key") or matched_book.get("ratingKey") or ""
+            ).strip()
+            thumb = str(matched_book.get("thumb") or "").strip()
+            if rating_key or thumb:
+                plex_item_payload = {
+                    "title": str(matched_book.get("title") or card["title"]).strip(),
+                    "parentTitle": str(matched_book.get("author") or card.get("author") or "").strip(),
+                }
+                if rating_key:
+                    plex_item_payload["ratingKey"] = rating_key
+                if thumb:
+                    plex_item_payload["thumb"] = thumb
+            if rating_key:
+                plex_web_url = _build_plex_url_from_rating_key(
+                    http_client, rating_key, machine_id_cache
+                )
         else:
             footer_suffix = "Available in Calibre"
             source_label = "Calibre"
+
+        pub_res: dict[str, Any] | None = None
+        if publish_now_available and not dry_run:
+            try:
+                pub_res = publish_book_availability(
+                    http_client=http_client,
+                    discord_token=discord_token,
+                    title=str(matched_book.get("title") or card["title"]).strip(),
+                    author=str(matched_book.get("author") or card.get("author") or "").strip() or None,
+                    requested_by=str(card.get("requested_by") or "").strip() or None,
+                    description=str(item["embed"].get("description") or "").strip() or None,
+                    cover_url=_extract_external_book_cover(item["embed"], msg.get("attachments")),
+                    rating_key=rating_key or None,
+                    plex_item=plex_item_payload,
+                    action_url=plex_web_url,
+                    source="plex" if matched_source == "plex" else "calibre",
+                    dry_run=dry_run,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed publishing #now-available book for %s: %s",
+                    card.get("title"),
+                    exc,
+                )
+
+        if matched_source == "plex" and not plex_web_url and isinstance(pub_res, dict):
+            pub_url = str(pub_res.get("plex_web_url") or "").strip()
+            if pub_url.startswith(("http://", "https://")):
+                plex_web_url = pub_url
+            elif pub_res.get("rating_key"):
+                plex_web_url = _build_plex_url_from_rating_key(
+                    http_client, pub_res.get("rating_key"), machine_id_cache
+                )
+
+        action_link = ("Listen on Plex", plex_web_url) if (matched_source == "plex" and plex_web_url) else None
 
         norm_old_progress = (card.get("current_progress") or "").strip()
         pending_updates.append({
@@ -1900,6 +2144,7 @@ def _resolve_book_candidates(
             "progress_changed": bool(norm_old_progress),
             "source_label": source_label,
             "title_override": title_override,
+            "action_link": action_link,
         })
 
     return pending_updates
@@ -1937,6 +2182,7 @@ def _apply_webhook_updates(
                 progress_text=entry["progress_text"],
                 source_label=entry["source_label"],
                 title_override=entry.get("title_override"),
+                action_link=entry.get("action_link"),
             ),
             attachments,
         )
@@ -2143,6 +2389,10 @@ def sync_seerr_cards(
                     calibre_books,
                     summary,
                     plex_audiobooks=plex_audiobooks,
+                    http_client=http_client,
+                    discord_token=discord_token,
+                    dry_run=dry_run,
+                    publish_now_available=publish_now_available,
                 )
             )
 

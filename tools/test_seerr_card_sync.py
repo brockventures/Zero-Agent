@@ -2890,13 +2890,32 @@ def test_get_plex_config_and_fetch_plex_audiobooks(tmp_path, monkeypatch):
     ok_payload = {
         "MediaContainer": {
             "Metadata": [
-                {"title": "The Lions of Al-Rassan", "parentTitle": "Guy Gavriel Kay"},
+                {
+                    "title": "The Lions of Al-Rassan",
+                    "parentTitle": "Guy Gavriel Kay",
+                    "ratingKey": "450",
+                    "thumb": "/library/metadata/450/thumb/1",
+                },
+                {"title": "Unlinked Book", "parentTitle": "Unknown"},
                 {"title": "", "parentTitle": "Ignored"},
             ]
         }
     }
     books = scs._fetch_plex_audiobooks(http_client=PlexHttpClient(FakeResponse(ok_payload)))
-    assert books == [{"title": "The Lions of Al-Rassan", "author": "Guy Gavriel Kay"}]
+    assert books == [
+        {
+            "title": "The Lions of Al-Rassan",
+            "author": "Guy Gavriel Kay",
+            "rating_key": "450",
+            "thumb": "/library/metadata/450/thumb/1",
+        },
+        {
+            "title": "Unlinked Book",
+            "author": "Unknown",
+            "rating_key": "",
+            "thumb": "",
+        },
+    ]
     assert seen_requests == [
         (
             "https://198.51.100.13:32400/library/sections/4/all?type=9",
@@ -3117,6 +3136,366 @@ def test_sync_seerr_cards_preserves_shelfmark_attachment_urls(monkeypatch):
     assert patched_primary["thumbnail"] == {"url": "attachment://hardcover_445946.jpg"}
     assert patched_secondary["image"] == {"url": "attachment://hardcover_445946.jpg"}
     assert patched_secondary["thumbnail"] == {"url": external_thumb}
+
+
+def test_build_updated_embed_action_link_and_dedup():
+    plex_url = "https://app.plex.tv/desktop#!/server/srv123/details?key=%2Flibrary%2Fmetadata%2F501"
+    orig = _make_embed(
+        "Movie Request Automatically Approved: Arrival (2016)",
+        status="Processing",
+    )
+
+    # Non-Available status ignores action_link
+    proc = scs.build_updated_embed(
+        orig,
+        new_status="Processing",
+        new_color=scs.COLOR_PROCESSING,
+        footer_suffix="Processing",
+        action_link=("Watch on Plex", plex_url),
+    )
+    assert all(f["name"].lower() != "plex" for f in proc["fields"])
+
+    # Available adds inline Plex field
+    avail = scs.build_updated_embed(
+        orig,
+        new_status="Available",
+        new_color=scs.COLOR_AVAILABLE,
+        footer_suffix="Available on Plex",
+        action_link=("Watch on Plex", plex_url),
+    )
+    plex_fields = [f for f in avail["fields"] if f["name"] == "Plex"]
+    assert plex_fields == [
+        {"name": "Plex", "value": f"[Watch on Plex]({plex_url})", "inline": True}
+    ]
+
+    # Existing duplicate/lowercase Plex fields are updated & collapsed to 1 field
+    with_dups = copy.deepcopy(avail)
+    with_dups["fields"].append({"name": "plex", "value": "old", "inline": False})
+    new_url = "https://app.plex.tv/desktop#!/server/srv123/details?key=%2Flibrary%2Fmetadata%2F999"
+    deduped = scs.build_updated_embed(
+        with_dups,
+        new_status="Available",
+        new_color=scs.COLOR_AVAILABLE,
+        footer_suffix="Available on Plex",
+        action_link=("Watch on Plex", new_url),
+    )
+    plex_fields_2 = [f for f in deduped["fields"] if f["name"].lower() == "plex"]
+    assert plex_fields_2 == [
+        {"name": "Plex", "value": f"[Watch on Plex]({new_url})", "inline": True}
+    ]
+
+
+def test_sync_seerr_cards_attaches_watch_on_plex_links(monkeypatch):
+    plex_url = "https://198.51.100.13:32400"
+    machine_id = "machine-id-xyz"
+    monkeypatch.setenv("SEERR_BASE_URL", TEST_SEERR_URL)
+    monkeypatch.setenv("SEERR_API_KEY", TEST_SEERR_KEY)
+    monkeypatch.setenv("PLEX_BASE_URL", plex_url)
+    monkeypatch.setenv("PLEX_TOKEN", "test-plex-token")
+    monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs, "get_arr_config", lambda _svc: None)
+    monkeypatch.setattr(scs.time, "sleep", lambda _sec: None)
+
+    messages = [
+        {
+            "id": "msg-rk",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-12-06T08:00:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Dune (2021)",
+                    status="Processing",
+                    requested_by="Alice",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/dune.jpg",
+                )
+            ],
+        },
+        {
+            "id": "msg-direct-url",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-12-06T08:05:00Z",
+            "embeds": [
+                _make_embed(
+                    "Series Request Automatically Approved: Severance (2022)",
+                    status="Processing",
+                    requested_by="Bob",
+                    seasons="1",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/sev.jpg",
+                )
+            ],
+        },
+        {
+            "id": "msg-media-url",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-12-06T08:10:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Arrival (2016)",
+                    status="Processing",
+                    requested_by="Cara",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/arrival.jpg",
+                )
+            ],
+        },
+    ]
+    webhooks = [{"id": scs.DEFAULT_WEBHOOK_ID, "token": "wh-secret"}]
+    seerr_pages = [{
+        "pageInfo": {"pages": 1},
+        "results": [
+            {
+                "id": 901,
+                "status": 5,
+                "createdAt": "2026-12-06T08:00:00Z",
+                # Intentionally omit requestedBy so fallback from card["requested_by"] is verified
+                "media": {"mediaType": "movie", "tmdbId": 438631, "status": 5},
+            },
+            {
+                "id": 902,
+                "status": 5,
+                "createdAt": "2026-12-06T08:05:00Z",
+                "requestedBy": {"displayName": "Bob"},
+                "seasons": [{"seasonNumber": 1, "status": 5}],
+                "media": {"mediaType": "tv", "tmdbId": 95396, "status": 5},
+            },
+            {
+                "id": 903,
+                "status": 5,
+                "createdAt": "2026-12-06T08:10:00Z",
+                "requestedBy": {"displayName": "Cara"},
+                "media": {
+                    "mediaType": "movie",
+                    "tmdbId": 329865,
+                    "status": 5,
+                    "mediaUrl": "https://app.plex.tv/desktop#!/server/seerr-srv/details?key=%2Flibrary%2Fmetadata%2F888",
+                },
+            },
+        ],
+    }]
+    details = {
+        ("movie", "438631"): {"title": "Dune", "releaseDate": "2021-09-15", "posterPath": "/dune.jpg"},
+        ("tv", "95396"): {"name": "Severance", "firstAirDate": "2022-02-18", "posterPath": "/sev.jpg"},
+        ("movie", "329865"): {"title": "Arrival", "releaseDate": "2016-11-11", "posterPath": "/arrival.jpg"},
+    }
+    arr_responses = {
+        f"{plex_url}/identity": {"MediaContainer": {"machineIdentifier": machine_id}},
+    }
+
+    pub_calls: list[dict[str, Any]] = []
+
+    def fake_pub(**kwargs: Any) -> dict[str, Any]:
+        pub_calls.append(kwargs)
+        req_id = kwargs["req"]["id"]
+        if req_id == 901:
+            return {"action": "posted", "rating_key": "501"}
+        if req_id == 902:
+            return {
+                "action": "posted",
+                "plex_web_url": "https://app.plex.tv/desktop#!/server/direct-srv/details?key=%2Flibrary%2Fmetadata%2F777",
+            }
+        return {"action": "noop", "reason": "already_published"}
+
+    monkeypatch.setattr(scs, "publish_seerr_availability", fake_pub)
+
+    client = FakeHttpClient(messages, webhooks, seerr_pages, details, arr_responses=arr_responses)
+    res = scs.sync_seerr_cards(dry_run=False, http_client=client)
+
+    assert res["errors"] == 0
+    assert res["updated"] == 3
+    assert len(client.patch_calls) == 3
+
+    # Card 1 fallback requestedBy was populated for publish_seerr_availability
+    assert pub_calls[0]["req"]["requestedBy"] == {"displayName": "Alice"}
+
+    fields_by_msg = {
+        url.rsplit("/", 1)[-1]: {f["name"]: f for f in body["embeds"][0]["fields"]}
+        for url, body in client.patch_calls
+    }
+    assert fields_by_msg["msg-rk"]["Plex"] == {
+        "name": "Plex",
+        "value": (
+            f"[Watch on Plex](https://app.plex.tv/desktop#!/server/{machine_id}"
+            "/details?key=%2Flibrary%2Fmetadata%2F501)"
+        ),
+        "inline": True,
+    }
+    assert fields_by_msg["msg-direct-url"]["Plex"] == {
+        "name": "Plex",
+        "value": (
+            "[Watch on Plex](https://app.plex.tv/desktop#!/server/direct-srv"
+            "/details?key=%2Flibrary%2Fmetadata%2F777)"
+        ),
+        "inline": True,
+    }
+    assert fields_by_msg["msg-media-url"]["Plex"] == {
+        "name": "Plex",
+        "value": (
+            "[Watch on Plex](https://app.plex.tv/desktop#!/server/seerr-srv"
+            "/details?key=%2Flibrary%2Fmetadata%2F888)"
+        ),
+        "inline": True,
+    }
+
+
+def test_sync_seerr_cards_shelfmark_plex_link_and_now_available_publishing(monkeypatch):
+    plex_url = "https://198.51.100.13:32400"
+    machine_id = "plex-books-srv"
+    monkeypatch.setenv("PLEX_BASE_URL", plex_url)
+    monkeypatch.setenv("PLEX_TOKEN", "test-plex-token")
+    monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs.time, "sleep", lambda _sec: None)
+
+    cdn_url = (
+        "https://cdn.discordapp.com/attachments/1453427860793463000/"
+        "1579378400739467325/hardcover_445946.jpg?ex=6b17&is=6b16&hm=abcd"
+    )
+    external_cover = "https://covers.example.com/cage_of_souls.jpg"
+
+    audio_embed = _make_shelfmark_embed(
+        title="Book Request Automatically Approved: The Lions of Al-Rassan (1995)",
+        author="Guy Gavriel Kay",
+        requested_by="ryan",
+        status="Processing",
+    )
+    audio_embed["thumbnail"] = {"url": cdn_url, "width": 600, "height": 900}
+
+    ebook_embed = _make_shelfmark_embed(
+        title="Book Request Automatically Approved: Cage of Souls (2019)",
+        author="Adrian Tchaikovsky",
+        requested_by="laura",
+        status="Processing",
+    )
+    ebook_embed["thumbnail"] = {"url": external_cover, "width": 600, "height": 900}
+
+    messages = [
+        {
+            "id": "msg-audio-link",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "author": {"username": "Shelfmark"},
+            "timestamp": "2026-12-06T12:00:00Z",
+            "attachments": [
+                {
+                    "id": "1579378400739467325",
+                    "filename": "hardcover_445946.jpg",
+                    "url": cdn_url,
+                }
+            ],
+            "embeds": [audio_embed],
+        },
+        {
+            "id": "msg-ebook-pub",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "author": {"username": "Shelfmark"},
+            "timestamp": "2026-12-06T12:05:00Z",
+            "embeds": [ebook_embed],
+        },
+    ]
+    webhooks = [{"id": scs.DEFAULT_WEBHOOK_ID, "token": "wh-secret"}]
+    arr_responses = {
+        f"{plex_url}/identity": {"MediaContainer": {"machineIdentifier": machine_id}},
+    }
+
+    book_pub_calls: list[dict[str, Any]] = []
+
+    def fake_book_pub(**kwargs: Any) -> dict[str, Any]:
+        book_pub_calls.append(kwargs)
+        return {"action": "posted"}
+
+    monkeypatch.setattr(scs, "publish_book_availability", fake_book_pub)
+
+    plex_books = [
+        {
+            "title": "The Lions of Al-Rassan",
+            "author": "Guy Gavriel Kay",
+            "rating_key": "450",
+            "thumb": "/library/metadata/450/thumb/1",
+        }
+    ]
+    calibre_books = [{"title": "Cage of Souls", "author": "Adrian Tchaikovsky"}]
+
+    # dry_run=True and publish_now_available=False skip publish_book_availability
+    dry_client = FakeHttpClient(messages, webhooks, [], {}, arr_responses=arr_responses)
+    dry_res = scs.sync_seerr_cards(
+        dry_run=True,
+        http_client=dry_client,
+        calibre_fetcher=lambda: calibre_books,
+        plex_audiobook_fetcher=lambda: plex_books,
+    )
+    assert dry_res["updated"] == 2
+    assert book_pub_calls == []
+
+    no_pub_client = FakeHttpClient(messages, webhooks, [], {}, arr_responses=arr_responses)
+    scs.sync_seerr_cards(
+        dry_run=False,
+        publish_now_available=False,
+        http_client=no_pub_client,
+        calibre_fetcher=lambda: calibre_books,
+        plex_audiobook_fetcher=lambda: plex_books,
+    )
+    assert book_pub_calls == []
+
+    # Live run calls publish_book_availability for both + attaches Listen on Plex to audiobook card
+    live_client = FakeHttpClient(messages, webhooks, [], {}, arr_responses=arr_responses)
+    live_res = scs.sync_seerr_cards(
+        dry_run=False,
+        http_client=live_client,
+        calibre_fetcher=lambda: calibre_books,
+        plex_audiobook_fetcher=lambda: plex_books,
+    )
+    assert live_res["errors"] == 0
+    assert live_res["updated"] == 2
+    assert len(book_pub_calls) == 2
+
+    expected_plex_url = (
+        f"https://app.plex.tv/desktop#!/server/{machine_id}/details?key=%2Flibrary%2Fmetadata%2F450"
+    )
+    audio_call, ebook_call = book_pub_calls
+    assert audio_call["source"] == "plex"
+    assert audio_call["rating_key"] == "450"
+    assert audio_call["plex_item"] == {
+        "title": "The Lions of Al-Rassan",
+        "parentTitle": "Guy Gavriel Kay",
+        "ratingKey": "450",
+        "thumb": "/library/metadata/450/thumb/1",
+    }
+    assert audio_call["cover_url"] is None  # Discord attachment URL is not leaked cross-channel
+    assert audio_call["action_url"] == expected_plex_url
+    assert audio_call["requested_by"] == "ryan"
+
+    assert ebook_call["source"] == "calibre"
+    assert ebook_call["cover_url"] == external_cover
+    assert ebook_call["requested_by"] == "laura"
+
+    # #media-requests PATCH preserves attachment:// and attaches Listen on Plex for audiobook only
+    _, audio_patch = live_client.patch_calls[0]
+    patched_audio = audio_patch["embeds"][0]
+    assert patched_audio["thumbnail"] == {"url": "attachment://hardcover_445946.jpg"}
+    assert {
+        "name": "Plex",
+        "value": f"[Listen on Plex]({expected_plex_url})",
+        "inline": True,
+    } in patched_audio["fields"]
+
+    _, ebook_patch = live_client.patch_calls[1]
+    patched_ebook = ebook_patch["embeds"][0]
+    assert all(f["name"].lower() != "plex" for f in patched_ebook["fields"])
+
+    # Fail soft if publish_book_availability raises
+    monkeypatch.setattr(
+        scs,
+        "publish_book_availability",
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError("now-available down")),
+    )
+    soft_client = FakeHttpClient(messages, webhooks, [], {}, arr_responses=arr_responses)
+    soft_res = scs.sync_seerr_cards(
+        dry_run=False,
+        http_client=soft_client,
+        calibre_fetcher=lambda: calibre_books,
+        plex_audiobook_fetcher=lambda: plex_books,
+    )
+    assert soft_res["errors"] == 0
+    assert soft_res["updated"] == 2
+    assert len(soft_client.patch_calls) == 2
+
 
 
 
