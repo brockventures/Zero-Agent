@@ -20,6 +20,10 @@ import tools.seerr_card_sync as scs
 
 TEST_SEERR_URL = "https://198.51.100.10:5055"
 TEST_SEERR_KEY = "test-seerr-api-key"
+TEST_RADARR_URL = "https://198.51.100.11:7878"
+TEST_RADARR_KEY = "test-radarr-api-key"
+TEST_SONARR_URL = "https://198.51.100.12:8989"
+TEST_SONARR_KEY = "test-sonarr-api-key"
 TEST_DISCORD_TOKEN = "test-discord-bot-token"
 
 
@@ -46,12 +50,14 @@ class FakeHttpClient:
         seerr_pages: list[dict[str, Any]],
         details: dict[tuple[str, str], dict[str, Any]],
         patch_status: int = 200,
+        arr_responses: dict[str, Any] | None = None,
     ):
         self.messages = messages
         self.webhooks = webhooks
         self.seerr_pages = seerr_pages
         self.details = details
         self.patch_status = patch_status
+        self.arr_responses = arr_responses or {}
         self.get_calls: list[tuple[str, dict[str, Any] | None]] = []
         self.patch_calls: list[tuple[str, dict[str, Any]]] = []
 
@@ -63,6 +69,11 @@ class FakeHttpClient:
         timeout: int = 15,
     ) -> FakeResponse:
         self.get_calls.append((url, params))
+        if url in self.arr_responses:
+            val = self.arr_responses[url]
+            if isinstance(val, Exception):
+                raise val
+            return FakeResponse(val)
         if url.endswith("/messages"):
             return FakeResponse(self.messages)
         if url.endswith("/webhooks"):
@@ -99,6 +110,7 @@ def _make_embed(
     seasons: str | None = None,
     poster_url: str = "https://image.tmdb.org/t/p/w600_and_h900_bestv2/abc123.jpg",
     include_readonly: bool = True,
+    progress: str | None = None,
 ) -> dict[str, Any]:
     fields = [
         {"name": "Requested By", "value": requested_by, "inline": True},
@@ -106,6 +118,8 @@ def _make_embed(
     ]
     if seasons is not None:
         fields.append({"name": "Requested Seasons", "value": seasons, "inline": True})
+    if progress is not None:
+        fields.append({"name": "Progress", "value": progress, "inline": False})
 
     embed: dict[str, Any] = {
         "title": title,
@@ -172,6 +186,7 @@ def test_parse_seerr_embed_movie_and_tv():
         "year": 2024,
         "requested_by": "Alice",
         "current_status": "Processing",
+        "current_progress": "",
         "requested_seasons": set(),
         "poster_path": "/dune2.jpg",
         "message_ts": "2026-11-19T08:00:00Z",
@@ -183,6 +198,7 @@ def test_parse_seerr_embed_movie_and_tv():
         requested_by="Bob",
         seasons="1, 2",
         poster_url="https://image.tmdb.org/t/p/original/office_us.jpg?v=2",
+        progress="✅ Searching\n⬜ Downloading",
     )
     parsed_tv = scs.parse_seerr_embed(tv_embed, message_ts="2026-11-19T08:05:00Z")
     assert parsed_tv is not None
@@ -191,6 +207,7 @@ def test_parse_seerr_embed_movie_and_tv():
     assert parsed_tv["year"] == 2005
     assert parsed_tv["requested_by"] == "Bob"
     assert parsed_tv["current_status"] == "Partially Available"
+    assert parsed_tv["current_progress"] == "✅ Searching\n⬜ Downloading"
     assert parsed_tv["requested_seasons"] == {1, 2}
     assert parsed_tv["poster_path"] == "/office_us.jpg"
 
@@ -404,9 +421,17 @@ def test_sync_seerr_cards_dry_run_and_live_patch(monkeypatch):
     monkeypatch.setenv("SEERR_BASE_URL", TEST_SEERR_URL)
     monkeypatch.setenv("SEERR_API_KEY", TEST_SEERR_KEY)
     monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs, "get_arr_config", lambda _svc: None)
 
     sleep_calls: list[float] = []
     monkeypatch.setattr(scs.time, "sleep", lambda sec: sleep_calls.append(sec))
+
+    initial_searching_progress = (
+        "⏳ Searching\n"
+        "⬜ Downloading\n"
+        "⬜ Importing\n"
+        "⬜ Available on Plex"
+    )
 
     messages = [
         # Candidate 1: Movie Processing -> Available
@@ -438,7 +463,7 @@ def test_sync_seerr_cards_dry_run_and_live_patch(monkeypatch):
                 )
             ],
         },
-        # Candidate 3: Unchanged (still Processing)
+        # Candidate 3: Unchanged (still Processing with matching progress)
         {
             "id": "msg-3",
             "webhook_id": scs.DEFAULT_WEBHOOK_ID,
@@ -449,6 +474,7 @@ def test_sync_seerr_cards_dry_run_and_live_patch(monkeypatch):
                     status="Processing",
                     requested_by="ryan",
                     poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/solaris.jpg",
+                    progress=initial_searching_progress,
                 )
             ],
         },
@@ -597,3 +623,443 @@ def test_seerr_card_sync_transient_timeout_suppression(monkeypatch):
     ok_reset, _ = sc.run_seerr_card_sync()
     assert ok_reset is True
     assert sc._SEERR_SYNC_TRANSIENT_STREAK == 0
+
+
+def test_render_progress_bar_and_format_eta():
+    assert scs.render_progress_bar(-0.5) == "░░░░░░░░░░"
+    assert scs.render_progress_bar(0.0) == "░░░░░░░░░░"
+    assert scs.render_progress_bar(0.5) == "▓▓▓▓▓░░░░░"
+    assert scs.render_progress_bar(1.0) == "▓▓▓▓▓▓▓▓▓▓"
+    assert scs.render_progress_bar(1.8) == "▓▓▓▓▓▓▓▓▓▓"
+    assert scs.render_progress_bar(float("nan")) == "░░░░░░░░░░"
+    assert scs.render_progress_bar(0.5, width=4) == "▓▓░░"
+
+    assert scs.format_eta(None) == ""
+    assert scs.format_eta("") == ""
+    assert scs.format_eta("00:00:00") == ""
+    assert scs.format_eta("00:00:25") == "<1m"
+    assert scs.format_eta("00:04:12") == "4m"
+    assert scs.format_eta("01:12:30") == "1h 12m"
+    assert scs.format_eta("02:00:00") == "2h"
+    assert scs.format_eta("1.02:30:00") == "1d 2h"
+    assert scs.format_eta("00:04:12.1234567") == "4m"
+    assert scs.format_eta("not-an-eta") == ""
+
+
+def test_get_arr_config_env_file_and_fail_soft(tmp_path, monkeypatch):
+    for var in ("RADARR_BASE_URL", "RADARR_API_KEY", "SONARR_BASE_URL", "SONARR_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+    missing_file = tmp_path / "missing.json"
+    assert scs.get_arr_config("radarr", missing_file) is None
+    assert scs.get_arr_config("sonarr", missing_file) is None
+    assert scs.get_arr_config("lidarr", missing_file) is None
+
+    env_file = tmp_path / "env.json"
+    env_file.write_text(
+        json.dumps({
+            "RADARR_BASE_URL": f"{TEST_RADARR_URL}/",
+            "RADARR_API_KEY": TEST_RADARR_KEY,
+        }),
+        encoding="utf-8",
+    )
+    assert scs.get_arr_config("radarr", env_file) == (TEST_RADARR_URL, TEST_RADARR_KEY)
+    assert scs.get_arr_config("sonarr", env_file) is None
+
+    monkeypatch.setenv("SONARR_BASE_URL", f"{TEST_SONARR_URL}/")
+    monkeypatch.setenv("SONARR_API_KEY", TEST_SONARR_KEY)
+    assert scs.get_arr_config("sonarr", env_file) == (TEST_SONARR_URL, TEST_SONARR_KEY)
+
+
+def test_movie_progress_full_lifecycle():
+    req = {"id": 1, "status": 2, "media": {"mediaType": "movie", "tmdbId": 693134}}
+    detail = {"id": 693134, "title": "Dune: Part Two"}
+
+    # 0. Pending Approval
+    pending = scs.compute_media_progress(
+        "movie", req, detail, "Pending Approval", set(), [], [], [], []
+    )
+    assert pending == (
+        "⬜ Searching\n"
+        "⬜ Downloading\n"
+        "⬜ Importing\n"
+        "⬜ Available on Plex"
+    )
+
+    # 1. Searching (Processing, empty queue/movies)
+    searching = scs.compute_media_progress(
+        "movie", req, detail, "Processing", set(), [], [], [], []
+    )
+    assert searching == (
+        "⏳ Searching\n"
+        "⬜ Downloading\n"
+        "⬜ Importing\n"
+        "⬜ Available on Plex"
+    )
+
+    # 2. Downloading with bar & ETA
+    queue_dl = [{
+        "movieId": 10,
+        "movie": {"tmdbId": 693134},
+        "size": 1000,
+        "sizeleft": 350,
+        "timeleft": "00:04:12",
+        "status": "downloading",
+        "trackedDownloadState": "downloading",
+    }]
+    downloading = scs.compute_media_progress(
+        "movie", req, detail, "Processing", set(), queue_dl, [{"id": 10, "tmdbId": 693134, "hasFile": False}], [], []
+    )
+    assert downloading == (
+        "✅ Searching\n"
+        "⏳ Downloading ▓▓▓▓▓▓░░░░ 65% (4m)\n"
+        "⬜ Importing\n"
+        "⬜ Available on Plex"
+    )
+
+    # 3. Importing
+    queue_imp = [{
+        "movieId": 10,
+        "movie": {"tmdbId": 693134},
+        "size": 1000,
+        "sizeleft": 0,
+        "status": "completed",
+        "trackedDownloadState": "importPending",
+    }]
+    importing = scs.compute_media_progress(
+        "movie", req, detail, "Processing", set(), queue_imp, [{"id": 10, "tmdbId": 693134, "hasFile": False}], [], []
+    )
+    assert importing == (
+        "✅ Searching\n"
+        "✅ Downloading\n"
+        "⏳ Importing\n"
+        "⬜ Available on Plex"
+    )
+
+    # 4. Syncing to Plex (hasFile=True in Radarr, Seerr still Processing)
+    syncing = scs.compute_media_progress(
+        "movie", req, detail, "Processing", set(), [], [{"id": 10, "tmdbId": 693134, "hasFile": True}], [], []
+    )
+    assert syncing == (
+        "✅ Searching\n"
+        "✅ Downloading\n"
+        "✅ Importing\n"
+        "⏳ Syncing to Plex"
+    )
+
+    # 5. Available -> None, and build_updated_embed strips Progress field
+    assert scs.compute_media_progress(
+        "movie", req, detail, "Available", set(), [], [{"id": 10, "tmdbId": 693134, "hasFile": True}], [], []
+    ) is None
+
+    orig_with_progress = _make_embed(
+        "Movie Request Automatically Approved: Dune: Part Two (2024)",
+        status="Processing",
+        progress=syncing,
+    )
+    avail_embed = scs.build_updated_embed(
+        orig_with_progress,
+        new_status="Available",
+        new_color=scs.COLOR_AVAILABLE,
+        footer_suffix="Available on Plex",
+        progress_text=None,
+    )
+    field_names = [f["name"].lower() for f in avail_embed["fields"]]
+    assert "progress" not in field_names
+
+
+def test_tv_multi_episode_and_active_download_bar():
+    req = {"id": 2, "status": 2, "media": {"mediaType": "tv", "tmdbId": 95396, "tvdbId": 371980}}
+    detail = {"id": 95396, "name": "Severance", "mediaInfo": {"tvdbId": 371980}}
+    sonarr_series = [{
+        "id": 77,
+        "tvdbId": 371980,
+        "tmdbId": 95396,
+        "seasons": [
+            {"seasonNumber": 1, "statistics": {"episodeFileCount": 9, "episodeCount": 9, "totalEpisodeCount": 9}},
+            {"seasonNumber": 2, "statistics": {"episodeFileCount": 3, "episodeCount": 10, "totalEpisodeCount": 10}},
+        ],
+    }]
+    sonarr_queue = [
+        {
+            "seriesId": 77,
+            "series": {"tvdbId": 371980, "tmdbId": 95396},
+            "episode": {"seasonNumber": 2, "episodeNumber": 4},
+            "size": 1000,
+            "sizeleft": 400,
+            "timeleft": "00:03:00",
+            "status": "downloading",
+            "trackedDownloadState": "downloading",
+        },
+        {
+            "seriesId": 77,
+            "series": {"tvdbId": 371980, "tmdbId": 95396},
+            "episode": {"seasonNumber": 2, "episodeNumber": 5},
+            "size": 1000,
+            "sizeleft": 600,
+            "timeleft": "00:06:15",
+            "status": "downloading",
+            "trackedDownloadState": "downloading",
+        },
+        # Unrequested season 1 upgrade should be ignored when requested_seasons == {2}
+        {
+            "seriesId": 77,
+            "series": {"tvdbId": 371980, "tmdbId": 95396},
+            "episode": {"seasonNumber": 1, "episodeNumber": 1},
+            "size": 5000,
+            "sizeleft": 4900,
+            "timeleft": "00:50:00",
+            "status": "downloading",
+            "trackedDownloadState": "downloading",
+        },
+    ]
+
+    progress = scs.compute_media_progress(
+        "tv", req, detail, "Partially Available", {2}, [], [], sonarr_queue, sonarr_series
+    )
+    assert progress == (
+        "✅ Searching\n"
+        "⏳ Downloading ▓▓▓▓▓░░░░░ 50% (6m, 2 active)\n"
+        "⬜ Importing\n"
+        "⬜ Available on Plex\n"
+        "Episodes: ▓▓▓░░░░░░░ 3/10 (30%)"
+    )
+    assert "Seasons:" not in progress
+    assert len(progress) <= 600
+
+
+def test_tv_multi_season_bars():
+    req = {"id": 3, "status": 2, "media": {"mediaType": "tv", "tmdbId": 83867, "tvdbId": 393189}}
+    detail = {"id": 83867, "name": "Andor"}
+    sonarr_series = [{
+        "id": 88,
+        "tvdbId": 393189,
+        "tmdbId": 83867,
+        "seasons": [
+            {"seasonNumber": 0, "statistics": {"episodeFileCount": 0, "episodeCount": 2, "totalEpisodeCount": 2}},
+            {"seasonNumber": 1, "statistics": {"episodeFileCount": 12, "episodeCount": 12, "totalEpisodeCount": 12}},
+            {"seasonNumber": 2, "statistics": {"episodeFileCount": 6, "episodeCount": 12, "totalEpisodeCount": 12}},
+        ],
+    }]
+
+    progress = scs.compute_media_progress(
+        "tv", req, detail, "Partially Available", {1, 2}, [], [], [], sonarr_series
+    )
+    assert progress == (
+        "✅ Searching\n"
+        "⬜ Downloading\n"
+        "⬜ Importing\n"
+        "⬜ Available on Plex\n"
+        "Episodes: ▓▓▓▓▓▓▓▓░░ 18/24 (75%)\n"
+        "Seasons: ▓▓▓▓▓░░░░░ 1/2 complete"
+    )
+
+
+def test_sync_stale_progress_cleanup_and_diff_gating(monkeypatch):
+    monkeypatch.setenv("SEERR_BASE_URL", TEST_SEERR_URL)
+    monkeypatch.setenv("SEERR_API_KEY", TEST_SEERR_KEY)
+    monkeypatch.setenv("RADARR_BASE_URL", TEST_RADARR_URL)
+    monkeypatch.setenv("RADARR_API_KEY", TEST_RADARR_KEY)
+    monkeypatch.delenv("SONARR_BASE_URL", raising=False)
+    monkeypatch.delenv("SONARR_API_KEY", raising=False)
+    monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs.time, "sleep", lambda _sec: None)
+
+    unchanged_progress = (
+        "✅ Searching\n"
+        "⏳ Downloading ▓▓▓▓▓░░░░░ 50% (5m)\n"
+        "⬜ Importing\n"
+        "⬜ Available on Plex"
+    )
+
+    messages = [
+        # Already Available in Discord, but still has stale Progress field -> must be stripped
+        {
+            "id": "msg-stale",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-11-19T08:00:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Dune (2021)",
+                    status="Available",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/dune.jpg",
+                    progress="⏳ Searching\n⬜ Downloading",
+                )
+            ],
+        },
+        # Still Processing and Progress text identical -> diff-gated no-op skip
+        {
+            "id": "msg-noop",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-11-19T08:10:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Arrival (2016)",
+                    status="Processing",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/arrival.jpg",
+                    progress=unchanged_progress,
+                )
+            ],
+        },
+        # Still Processing, Progress text changed (0% -> 50%) -> PATCHed with progress_updated=True
+        {
+            "id": "msg-prog",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-11-19T08:20:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Interstellar (2014)",
+                    status="Processing",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/interstellar.jpg",
+                    progress="⏳ Searching\n⬜ Downloading\n⬜ Importing\n⬜ Available on Plex",
+                )
+            ],
+        },
+    ]
+
+    webhooks = [{"id": scs.DEFAULT_WEBHOOK_ID, "token": "wh-secret"}]
+    seerr_pages = [{
+        "pageInfo": {"pages": 1},
+        "results": [
+            {
+                "id": 301,
+                "status": 5,
+                "createdAt": "2026-11-19T08:00:00Z",
+                "requestedBy": {"username": "ryan"},
+                "media": {"mediaType": "movie", "tmdbId": 438631, "status": 5},
+            },
+            {
+                "id": 302,
+                "status": 2,
+                "createdAt": "2026-11-19T08:10:00Z",
+                "requestedBy": {"username": "ryan"},
+                "media": {"mediaType": "movie", "tmdbId": 329865, "status": 3},
+            },
+            {
+                "id": 303,
+                "status": 2,
+                "createdAt": "2026-11-19T08:20:00Z",
+                "requestedBy": {"username": "ryan"},
+                "media": {"mediaType": "movie", "tmdbId": 157336, "status": 3},
+            },
+        ],
+    }]
+    details = {
+        ("movie", "438631"): {"title": "Dune", "releaseDate": "2021-09-15", "posterPath": "/dune.jpg"},
+        ("movie", "329865"): {"title": "Arrival", "releaseDate": "2016-11-11", "posterPath": "/arrival.jpg"},
+        ("movie", "157336"): {"title": "Interstellar", "releaseDate": "2014-11-05", "posterPath": "/interstellar.jpg"},
+    }
+    arr_responses = {
+        f"{TEST_RADARR_URL}/api/v3/queue": {
+            "records": [
+                {
+                    "movieId": 1,
+                    "movie": {"tmdbId": 329865},
+                    "size": 1000,
+                    "sizeleft": 500,
+                    "timeleft": "00:05:00",
+                    "status": "downloading",
+                },
+                {
+                    "movieId": 2,
+                    "movie": {"tmdbId": 157336},
+                    "size": 1000,
+                    "sizeleft": 500,
+                    "timeleft": "00:05:00",
+                    "status": "downloading",
+                },
+            ]
+        },
+        f"{TEST_RADARR_URL}/api/v3/movie": [
+            {"id": 1, "tmdbId": 329865, "hasFile": False},
+            {"id": 2, "tmdbId": 157336, "hasFile": False},
+        ],
+    }
+
+    client = FakeHttpClient(messages, webhooks, seerr_pages, details, arr_responses=arr_responses)
+    res = scs.sync_seerr_cards(dry_run=False, http_client=client)
+
+    assert res["candidates"] == 3
+    assert res["updated"] == 2
+    assert res["skipped"] == 1
+    assert res["errors"] == 0
+    assert len(client.patch_calls) == 2
+
+    # msg-stale had Progress stripped
+    stale_patch_url, stale_patch_body = client.patch_calls[0]
+    assert stale_patch_url.endswith("/messages/msg-stale")
+    stale_fields = [f["name"].lower() for f in stale_patch_body["embeds"][0]["fields"]]
+    assert "progress" not in stale_fields
+
+    # msg-prog had Progress updated while status stayed Processing
+    prog_patch_url, prog_patch_body = client.patch_calls[1]
+    assert prog_patch_url.endswith("/messages/msg-prog")
+    prog_field = next(f for f in prog_patch_body["embeds"][0]["fields"] if f["name"] == "Progress")
+    assert prog_field["value"] == unchanged_progress
+    assert prog_field["inline"] is False
+    assert res["changes"][1]["progress_updated"] is True
+
+    # Sonarr was never queried because there were no active TV candidates
+    assert not any(TEST_SONARR_URL in url for url, _ in client.get_calls)
+
+
+def test_sync_fail_soft_on_arr_errors_and_only_queries_needed_arr(monkeypatch):
+    import requests
+
+    monkeypatch.setenv("SEERR_BASE_URL", TEST_SEERR_URL)
+    monkeypatch.setenv("SEERR_API_KEY", TEST_SEERR_KEY)
+    monkeypatch.setenv("RADARR_BASE_URL", TEST_RADARR_URL)
+    monkeypatch.setenv("RADARR_API_KEY", TEST_RADARR_KEY)
+    monkeypatch.setenv("SONARR_BASE_URL", TEST_SONARR_URL)
+    monkeypatch.setenv("SONARR_API_KEY", TEST_SONARR_KEY)
+    monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs.time, "sleep", lambda _sec: None)
+
+    messages = [
+        {
+            "id": "msg-tv-err",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "timestamp": "2026-11-19T08:00:00Z",
+            "embeds": [
+                _make_embed(
+                    "Series Request Automatically Approved: Severance (2022)",
+                    status="Processing",
+                    requested_by="ryan",
+                    seasons="2",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/sev.jpg",
+                )
+            ],
+        }
+    ]
+    webhooks = [{"id": scs.DEFAULT_WEBHOOK_ID, "token": "wh-secret"}]
+    seerr_pages = [{
+        "pageInfo": {"pages": 1},
+        "results": [{
+            "id": 401,
+            "status": 2,
+            "createdAt": "2026-11-19T08:00:00Z",
+            "requestedBy": {"username": "ryan"},
+            "seasons": [{"seasonNumber": 2, "status": 2}],
+            "media": {"mediaType": "tv", "tmdbId": 95396, "status": 3},
+        }],
+    }]
+    details = {
+        ("tv", "95396"): {"name": "Severance", "firstAirDate": "2022-02-18", "posterPath": "/sev.jpg"},
+    }
+    arr_responses = {
+        f"{TEST_SONARR_URL}/api/v3/queue": requests.exceptions.ConnectTimeout("sonarr down"),
+        f"{TEST_SONARR_URL}/api/v3/series": RuntimeError("HTTP 502"),
+    }
+
+    client = FakeHttpClient(messages, webhooks, seerr_pages, details, arr_responses=arr_responses)
+    res = scs.sync_seerr_cards(dry_run=True, http_client=client)
+
+    assert res["errors"] == 0
+    assert res["updated"] == 1
+    assert res["changes"][0]["progress_updated"] is True
+    # Only Sonarr queried; Radarr never queried when no active movie candidates exist
+    assert any(TEST_SONARR_URL in url for url, _ in client.get_calls)
+    assert not any(TEST_RADARR_URL in url for url, _ in client.get_calls)

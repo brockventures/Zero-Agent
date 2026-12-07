@@ -13,6 +13,7 @@ import argparse
 import copy
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -52,6 +53,17 @@ SYNCABLE_STATUSES = frozenset({
     "partially available",
 })
 
+TERMINAL_STATUSES = frozenset({
+    "available",
+    "declined",
+    "failed",
+})
+
+ARR_ENV_KEYS = {
+    "radarr": ("RADARR_BASE_URL", "RADARR_API_KEY"),
+    "sonarr": ("SONARR_BASE_URL", "SONARR_API_KEY"),
+}
+
 READONLY_EMBED_KEYS = frozenset({
     "type",
     "proxy_url",
@@ -73,6 +85,7 @@ _TITLE_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _TRAILING_YEAR_RE = re.compile(r"^(.*?)\s*\((\d{4})\)\s*$")
+_ETA_RE = re.compile(r"^(?:(\d+)\.)?(\d{1,2}):(\d{2}):(\d{2})(?:\.\d+)?$")
 
 
 def get_seerr_config(env_path: str | Path = "/secrets/env.json") -> tuple[str, str]:
@@ -96,6 +109,36 @@ def get_seerr_config(env_path: str | Path = "/secrets/env.json") -> tuple[str, s
             "Seerr configuration missing: set SEERR_BASE_URL and SEERR_API_KEY "
             "in environment or /secrets/env.json"
         )
+
+    return base_url.rstrip("/"), api_key
+
+
+def get_arr_config(
+    service: str,
+    env_path: str | Path = "/secrets/env.json",
+) -> tuple[str, str] | None:
+    """Resolve Radarr or Sonarr base URL and API key, failing soft if unconfigured."""
+    keys = ARR_ENV_KEYS.get((service or "").strip().lower())
+    if not keys:
+        return None
+    url_key, api_key_name = keys
+
+    base_url = (os.environ.get(url_key) or "").strip()
+    api_key = (os.environ.get(api_key_name) or "").strip()
+
+    secrets_file = Path(env_path)
+    if (not base_url or not api_key) and secrets_file.exists():
+        try:
+            data = json.loads(secrets_file.read_text(encoding="utf-8"))
+            if not base_url and data.get(url_key):
+                base_url = str(data[url_key]).strip()
+            if not api_key and data.get(api_key_name):
+                api_key = str(data[api_key_name]).strip()
+        except (OSError, json.JSONDecodeError, TypeError) as exc:
+            logger.warning("Failed reading %s for %s: %s", secrets_file, service, exc)
+
+    if not base_url or not api_key:
+        return None
 
     return base_url.rstrip("/"), api_key
 
@@ -189,6 +232,7 @@ def parse_seerr_embed(embed: dict[str, Any], message_ts: str = "") -> dict[str, 
         "year": year,
         "requested_by": requested_by,
         "current_status": current_status,
+        "current_progress": fields_map.get("progress", ""),
         "requested_seasons": requested_seasons,
         "poster_path": poster_path,
         "message_ts": message_ts,
@@ -390,12 +434,322 @@ def match_card_to_request(card: dict[str, Any], candidates: list[Any]) -> Any | 
     return None
 
 
+def render_progress_bar(ratio: float, width: int = 10) -> str:
+    """Render a compact Unicode block progress bar clamped to [0.0, 1.0]."""
+    if width <= 0:
+        return ""
+    try:
+        val = float(ratio)
+    except (TypeError, ValueError):
+        val = 0.0
+    if not math.isfinite(val):
+        val = 0.0
+    clamped = max(0.0, min(1.0, val))
+    filled = max(0, min(width, round(clamped * width)))
+    return "▓" * filled + "░" * (width - filled)
+
+
+def _parse_eta_seconds(timeleft: str | None) -> int:
+    """Parse an Arr TimeSpan string ('HH:MM:SS' or 'D.HH:MM:SS') into whole seconds."""
+    if not timeleft or not isinstance(timeleft, str):
+        return 0
+    match = _ETA_RE.match(timeleft.strip())
+    if not match:
+        return 0
+    days = int(match.group(1) or 0)
+    hours = int(match.group(2))
+    minutes = int(match.group(3))
+    seconds = int(match.group(4))
+    return (days * 86400) + (hours * 3600) + (minutes * 60) + seconds
+
+
+def format_eta(timeleft: str | None) -> str:
+    """Format an Arr TimeSpan string into a compact human ETA ('4m', '1h 12m', '<1m', '')."""
+    total_seconds = _parse_eta_seconds(timeleft)
+    if total_seconds <= 0:
+        return ""
+    if total_seconds < 60:
+        return "<1m"
+    days = total_seconds // 86400
+    hours = (total_seconds % 86400) // 3600
+    minutes = (total_seconds % 3600) // 60
+    if days > 0:
+        return f"{days}d {hours}h" if hours > 0 else f"{days}d"
+    if hours > 0:
+        return f"{hours}h {minutes}m" if minutes > 0 else f"{hours}h"
+    return f"{minutes}m"
+
+
+def _to_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
+
+
+def _classify_queue_items(
+    items: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split Arr queue items into (downloading_or_queued, importing)."""
+    downloading: list[dict[str, Any]] = []
+    importing: list[dict[str, Any]] = []
+    for item in items:
+        tracked = str(item.get("trackedDownloadState") or "").strip().lower()
+        status = str(item.get("status") or "").strip().lower()
+        if tracked in ("importpending", "importing") or status == "completed":
+            importing.append(item)
+        elif tracked not in ("imported", "failed", "failedpending") and status != "failed":
+            downloading.append(item)
+    return downloading, importing
+
+
+def _build_downloading_line(downloading_items: list[dict[str, Any]], is_tv: bool) -> str:
+    """Render the active Downloading checklist line with aggregate bar, %, ETA, and count."""
+    total_size = 0.0
+    total_left = 0.0
+    max_eta_secs = 0
+    max_eta_raw: str | None = None
+
+    for item in downloading_items:
+        size = max(0.0, _to_float(item.get("size"), 0.0))
+        raw_left = item.get("sizeleft")
+        left = size if raw_left is None else max(0.0, min(size, _to_float(raw_left, size)))
+        total_size += size
+        total_left += left
+
+        raw_tl = item.get("timeleft")
+        eta_secs = _parse_eta_seconds(raw_tl)
+        if eta_secs > max_eta_secs:
+            max_eta_secs = eta_secs
+            max_eta_raw = raw_tl
+
+    ratio = (total_size - total_left) / total_size if total_size > 0 else 0.0
+    ratio = max(0.0, min(1.0, ratio))
+    pct = round(ratio * 100)
+
+    details: list[str] = []
+    eta_str = format_eta(max_eta_raw)
+    if eta_str:
+        details.append(eta_str)
+    if is_tv and len(downloading_items) > 1:
+        details.append(f"{len(downloading_items)} active")
+    suffix = f" ({', '.join(details)})" if details else ""
+
+    return f"⏳ Downloading {render_progress_bar(ratio)} {pct}%{suffix}"
+
+
+def compute_media_progress(
+    media_type: str,
+    req: dict[str, Any],
+    detail: dict[str, Any] | None,
+    new_status: str,
+    requested_seasons: set[int] | None = None,
+    radarr_queue: list[dict[str, Any]] | None = None,
+    radarr_movies: list[dict[str, Any]] | None = None,
+    sonarr_queue: list[dict[str, Any]] | None = None,
+    sonarr_series: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """Compute a compact 4-stage progress checklist (and TV episode/season bars) for active cards."""
+    norm_status = (new_status or "").strip().lower()
+    if norm_status in TERMINAL_STATUSES or norm_status not in SYNCABLE_STATUSES:
+        return None
+
+    m_type = (media_type or "").strip().lower()
+    if m_type == "series":
+        m_type = "tv"
+
+    req_dict = req or {}
+    detail_dict = detail or {}
+    media = req_dict.get("media") or {}
+    detail_media_info = detail_dict.get("mediaInfo") or {}
+
+    tmdb_id = (
+        _to_int(media.get("tmdbId"))
+        or _to_int(detail_dict.get("id"))
+        or _to_int(detail_media_info.get("tmdbId"))
+    )
+    tvdb_id = (
+        _to_int(media.get("tvdbId"))
+        or _to_int(detail_media_info.get("tvdbId"))
+        or _to_int(detail_dict.get("tvdbId"))
+        or _to_int((detail_dict.get("externalIds") or {}).get("tvdbId"))
+    )
+
+    req_seasons = set(requested_seasons or set())
+    queue_items: list[dict[str, Any]] = []
+    has_any_files = False
+    all_imported = False
+    total_episodes = 0
+    downloaded_episodes = 0
+    total_seasons = 0
+    completed_seasons = 0
+
+    if m_type == "movie":
+        matched_movie: dict[str, Any] | None = None
+        if tmdb_id is not None:
+            for m in radarr_movies or []:
+                if isinstance(m, dict) and _to_int(m.get("tmdbId")) == tmdb_id:
+                    matched_movie = m
+                    break
+        matched_movie_id = _to_int(matched_movie.get("id")) if matched_movie else None
+        all_imported = bool(matched_movie and matched_movie.get("hasFile"))
+        has_any_files = all_imported
+
+        for q in radarr_queue or []:
+            if not isinstance(q, dict):
+                continue
+            q_tmdb = _to_int((q.get("movie") or {}).get("tmdbId")) or _to_int(q.get("tmdbId"))
+            q_movie_id = _to_int(q.get("movieId"))
+            if (tmdb_id is not None and q_tmdb == tmdb_id) or (
+                matched_movie_id is not None and q_movie_id == matched_movie_id
+            ):
+                queue_items.append(q)
+    else:
+        matched_series: dict[str, Any] | None = None
+        for s in sonarr_series or []:
+            if not isinstance(s, dict):
+                continue
+            if tvdb_id is not None and _to_int(s.get("tvdbId")) == tvdb_id:
+                matched_series = s
+                break
+        if matched_series is None and tmdb_id is not None:
+            for s in sonarr_series or []:
+                if isinstance(s, dict) and _to_int(s.get("tmdbId")) == tmdb_id:
+                    matched_series = s
+                    break
+        matched_series_id = _to_int(matched_series.get("id")) if matched_series else None
+
+        for q in sonarr_queue or []:
+            if not isinstance(q, dict):
+                continue
+            q_series = q.get("series") or {}
+            q_tvdb = _to_int(q_series.get("tvdbId"))
+            q_tmdb = _to_int(q_series.get("tmdbId"))
+            q_series_id = _to_int(q.get("seriesId"))
+            series_matches = (
+                (tvdb_id is not None and q_tvdb == tvdb_id)
+                or (tmdb_id is not None and q_tmdb == tmdb_id)
+                or (matched_series_id is not None and q_series_id == matched_series_id)
+            )
+            if not series_matches:
+                continue
+            if req_seasons:
+                q_ep = q.get("episode") or {}
+                ep_season = _to_int(q_ep.get("seasonNumber"))
+                if ep_season is None:
+                    ep_season = _to_int(q.get("seasonNumber"))
+                if ep_season is not None and ep_season not in req_seasons:
+                    continue
+            queue_items.append(q)
+
+        relevant_seasons: list[dict[str, Any]] = []
+        if matched_series:
+            for s_entry in matched_series.get("seasons") or []:
+                if not isinstance(s_entry, dict):
+                    continue
+                sn = _to_int(s_entry.get("seasonNumber"))
+                if sn is None:
+                    continue
+                if req_seasons:
+                    if sn in req_seasons:
+                        relevant_seasons.append(s_entry)
+                elif sn > 0:
+                    relevant_seasons.append(s_entry)
+
+        matched_season_nums: set[int] = set()
+        for s_entry in relevant_seasons:
+            sn = _to_int(s_entry.get("seasonNumber"))
+            if sn is not None:
+                matched_season_nums.add(sn)
+            stats = s_entry.get("statistics") or {}
+            file_count = max(0, _to_int(stats.get("episodeFileCount")) or 0)
+            ep_count = _to_int(stats.get("episodeCount"))
+            total_ep_count = _to_int(stats.get("totalEpisodeCount"))
+            denom = ep_count if (ep_count is not None and ep_count > 0) else (total_ep_count or 0)
+            denom = max(0, denom)
+            total_episodes += denom
+            downloaded_episodes += min(file_count, denom) if denom > 0 else file_count
+            if denom > 0 and file_count >= denom:
+                completed_seasons += 1
+
+        if relevant_seasons:
+            total_seasons = len(req_seasons) if req_seasons else len(relevant_seasons)
+
+        has_any_files = downloaded_episodes > 0
+        all_seasons_present = (
+            len(matched_season_nums) >= len(req_seasons) if req_seasons else bool(relevant_seasons)
+        )
+        all_imported = all_seasons_present and total_episodes > 0 and downloaded_episodes >= total_episodes
+
+    downloading_items, importing_items = _classify_queue_items(queue_items)
+
+    # Stage 1: Searching
+    if norm_status == "pending approval":
+        stage_1 = "⬜ Searching"
+    elif downloading_items or importing_items or has_any_files or norm_status == "partially available":
+        stage_1 = "✅ Searching"
+    else:
+        stage_1 = "⏳ Searching"
+
+    # Stage 2: Downloading
+    if all_imported or (importing_items and not downloading_items):
+        stage_2 = "✅ Downloading"
+    elif downloading_items:
+        stage_2 = _build_downloading_line(downloading_items, is_tv=(m_type == "tv"))
+    else:
+        stage_2 = "⬜ Downloading"
+
+    # Stage 3: Importing
+    if all_imported:
+        stage_3 = "✅ Importing"
+    elif importing_items:
+        stage_3 = "⏳ Importing"
+    else:
+        stage_3 = "⬜ Importing"
+
+    # Stage 4: Available on Plex
+    if all_imported:
+        stage_4 = "⏳ Syncing to Plex"
+    else:
+        stage_4 = "⬜ Available on Plex"
+
+    lines = [stage_1, stage_2, stage_3, stage_4]
+
+    if m_type == "tv":
+        if total_episodes > 1:
+            ep_ratio = max(0.0, min(1.0, downloaded_episodes / total_episodes))
+            ep_pct = round(ep_ratio * 100)
+            lines.append(
+                f"Episodes: {render_progress_bar(ep_ratio)} {downloaded_episodes}/{total_episodes} ({ep_pct}%)"
+            )
+        if total_seasons >= 2:
+            s_ratio = max(0.0, min(1.0, completed_seasons / total_seasons))
+            lines.append(
+                f"Seasons: {render_progress_bar(s_ratio)} {completed_seasons}/{total_seasons} complete"
+            )
+
+    return "\n".join(lines)
+
+
 def build_updated_embed(
     orig_embed: dict[str, Any],
     new_status: str,
     new_color: int,
     footer_suffix: str,
     now_pt: datetime | None = None,
+    progress_text: str | None = None,
 ) -> dict[str, Any]:
     """Return a clean deep-copied Discord embed updated with live Seerr status and PT footer."""
     embed = copy.deepcopy(orig_embed)
@@ -414,6 +768,25 @@ def build_updated_embed(
 
     if not updated_field:
         fields.append({"name": "Request Status", "value": new_status, "inline": True})
+
+    is_terminal = (new_status or "").strip().lower() in TERMINAL_STATUSES
+    clean_progress = (progress_text or "").strip()
+    if not is_terminal and clean_progress:
+        updated_progress = False
+        for field in fields:
+            if isinstance(field, dict) and str(field.get("name") or "").strip().lower() == "progress":
+                field["value"] = clean_progress
+                field["inline"] = False
+                updated_progress = True
+                break
+        if not updated_progress:
+            fields.append({"name": "Progress", "value": clean_progress, "inline": False})
+    else:
+        embed["fields"] = [
+            f
+            for f in fields
+            if not (isinstance(f, dict) and str(f.get("name") or "").strip().lower() == "progress")
+        ]
 
     embed["color"] = new_color
 
@@ -548,6 +921,90 @@ def _fetch_seerr_detail_memoized(
     return cache[key]
 
 
+def _fetch_arr_json(
+    http_client: Any,
+    url: str,
+    api_key: str,
+    params: dict[str, Any] | None = None,
+) -> Any | None:
+    """Fetch JSON from a Radarr/Sonarr v3 endpoint, failing soft on network/parse errors."""
+    try:
+        resp = http_client.get(
+            url,
+            headers={"X-Api-Key": api_key},
+            params=params,
+            timeout=HTTP_TIMEOUT,
+        )
+        resp.raise_for_status()
+        return resp.json()
+    except (requests.RequestException, RuntimeError, ValueError, TypeError) as exc:
+        logger.warning("Arr request failed for %s: %s", url, exc)
+        return None
+
+
+def _fetch_radarr_queue(
+    http_client: Any,
+    base_url: str,
+    api_key: str,
+) -> list[dict[str, Any]]:
+    payload = _fetch_arr_json(
+        http_client,
+        f"{base_url.rstrip('/')}/api/v3/queue",
+        api_key,
+        params={"includeMovie": "true", "pageSize": 200},
+    )
+    records = payload.get("records") if isinstance(payload, dict) else None
+    return [r for r in records if isinstance(r, dict)] if isinstance(records, list) else []
+
+
+def _fetch_radarr_movies(
+    http_client: Any,
+    base_url: str,
+    api_key: str,
+    tmdb_id: int | str | None = None,
+) -> list[dict[str, Any]]:
+    params = {"tmdbId": tmdb_id} if tmdb_id is not None else None
+    payload = _fetch_arr_json(
+        http_client,
+        f"{base_url.rstrip('/')}/api/v3/movie",
+        api_key,
+        params=params,
+    )
+    if isinstance(payload, list):
+        return [m for m in payload if isinstance(m, dict)]
+    if isinstance(payload, dict):
+        return [payload]
+    return []
+
+
+def _fetch_sonarr_queue(
+    http_client: Any,
+    base_url: str,
+    api_key: str,
+) -> list[dict[str, Any]]:
+    payload = _fetch_arr_json(
+        http_client,
+        f"{base_url.rstrip('/')}/api/v3/queue",
+        api_key,
+        params={"includeSeries": "true", "includeEpisode": "true", "pageSize": 200},
+    )
+    records = payload.get("records") if isinstance(payload, dict) else None
+    return [r for r in records if isinstance(r, dict)] if isinstance(records, list) else []
+
+
+def _fetch_sonarr_series(
+    http_client: Any,
+    base_url: str,
+    api_key: str,
+) -> list[dict[str, Any]]:
+    payload = _fetch_arr_json(
+        http_client,
+        f"{base_url.rstrip('/')}/api/v3/series",
+        api_key,
+    )
+    return [s for s in payload if isinstance(s, dict)] if isinstance(payload, list) else []
+
+
 def sync_seerr_cards(
     channel_id: int | str = DEFAULT_CHANNEL_ID,
     limit: int = 100,
@@ -588,7 +1045,9 @@ def sync_seerr_cards(
                 parsed = parse_seerr_embed(embed, message_ts=str(msg.get("timestamp") or ""))
                 if not parsed:
                     continue
-                if parsed["current_status"].strip().lower() not in SYNCABLE_STATUSES:
+                is_syncable = parsed["current_status"].strip().lower() in SYNCABLE_STATUSES
+                has_progress = bool(parsed.get("current_progress"))
+                if not is_syncable and not has_progress:
                     continue
                 candidate_items.append({
                     "message": msg,
@@ -640,13 +1099,12 @@ def sync_seerr_cards(
 
             enriched_candidates.append({"request": req, "detail": detail})
 
-        webhook_tokens: dict[str, str] = {}
-        if not dry_run:
-            webhook_tokens = _fetch_webhook_tokens(http_client, discord_token, channel_id)
+        resolved_items: list[dict[str, Any]] = []
+        need_radarr = False
+        need_sonarr = False
 
         for item in candidate_items:
             card = item["card"]
-            msg = item["message"]
             matched = match_card_to_request(card, enriched_candidates)
             if not matched:
                 summary["skipped"] += 1
@@ -659,8 +1117,71 @@ def sync_seerr_cards(
                 detail=detail,
                 requested_seasons=card["requested_seasons"],
             )
+            if new_status.strip().lower() in SYNCABLE_STATUSES:
+                if card["media_type"] == "movie":
+                    need_radarr = True
+                elif card["media_type"] == "tv":
+                    need_sonarr = True
 
-            if new_status.strip().lower() == card["current_status"].strip().lower():
+            resolved_items.append({
+                "item": item,
+                "req": req,
+                "detail": detail,
+                "new_status": new_status,
+                "new_color": new_color,
+                "footer_suffix": footer_suffix,
+            })
+
+        radarr_queue: list[dict[str, Any]] = []
+        radarr_movies: list[dict[str, Any]] = []
+        if need_radarr:
+            radarr_cfg = get_arr_config("radarr")
+            if radarr_cfg:
+                radarr_url, radarr_key = radarr_cfg
+                radarr_queue = _fetch_radarr_queue(http_client, radarr_url, radarr_key)
+                radarr_movies = _fetch_radarr_movies(http_client, radarr_url, radarr_key)
+
+        sonarr_queue: list[dict[str, Any]] = []
+        sonarr_series: list[dict[str, Any]] = []
+        if need_sonarr:
+            sonarr_cfg = get_arr_config("sonarr")
+            if sonarr_cfg:
+                sonarr_url, sonarr_key = sonarr_cfg
+                sonarr_queue = _fetch_sonarr_queue(http_client, sonarr_url, sonarr_key)
+                sonarr_series = _fetch_sonarr_series(http_client, sonarr_url, sonarr_key)
+
+        webhook_tokens: dict[str, str] = {}
+        if not dry_run:
+            webhook_tokens = _fetch_webhook_tokens(http_client, discord_token, channel_id)
+
+        for entry in resolved_items:
+            item = entry["item"]
+            card = item["card"]
+            msg = item["message"]
+            req = entry["req"]
+            detail = entry["detail"]
+            new_status = entry["new_status"]
+            new_color = entry["new_color"]
+            footer_suffix = entry["footer_suffix"]
+
+            progress_text = compute_media_progress(
+                media_type=card["media_type"],
+                req=req,
+                detail=detail,
+                new_status=new_status,
+                requested_seasons=card["requested_seasons"],
+                radarr_queue=radarr_queue,
+                radarr_movies=radarr_movies,
+                sonarr_queue=sonarr_queue,
+                sonarr_series=sonarr_series,
+            )
+
+            status_changed = new_status.strip().lower() != card["current_status"].strip().lower()
+            norm_new_progress = (progress_text or "").strip()
+            norm_old_progress = (card.get("current_progress") or "").strip()
+            progress_changed = norm_new_progress != norm_old_progress
+
+            if not status_changed and not progress_changed:
                 summary["skipped"] += 1
                 continue
 
@@ -669,6 +1190,7 @@ def sync_seerr_cards(
                 new_status=new_status,
                 new_color=new_color,
                 footer_suffix=footer_suffix,
+                progress_text=progress_text,
             )
 
             if not dry_run:
@@ -705,6 +1227,7 @@ def sync_seerr_cards(
                 "media_type": card["media_type"],
                 "old_status": card["current_status"],
                 "new_status": new_status,
+                "progress_updated": progress_changed,
                 "dry_run": dry_run,
             })
 
