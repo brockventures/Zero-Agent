@@ -16,10 +16,14 @@ import logging
 import math
 import os
 import re
+import shlex
+import sqlite3
+import subprocess
 import sys
 import time
 import unicodedata
 import urllib.parse
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -42,8 +46,15 @@ try:
 except ImportError:
     from deliver_image import get_discord_token
 
+try:
+    from tools import nas_config
+except ImportError:
+    import nas_config  # type: ignore[no-redef]
+
 DEFAULT_CHANNEL_ID = 1453427860793463000
 DEFAULT_WEBHOOK_ID = "1453553876241350687"
+DEFAULT_CALIBRE_CONTAINER = "calibre-web-automated"
+DEFAULT_CALIBRE_DB_PATH = "/calibre-library/metadata.db"
 DISCORD_API_BASE = "https://discord.com/api/v10"
 PT = ZoneInfo("America/Los_Angeles")
 STALE_SEARCH_AGE_SECONDS = 600.0
@@ -85,7 +96,13 @@ _TITLE_PREFIX_RE = re.compile(
     r"^(movie|series|tv)\s+request(?:\s+[^:]+)?:\s*(.+)$",
     re.IGNORECASE,
 )
+_SHELFMARK_TITLE_PREFIX_RE = re.compile(
+    r"^(book|audiobook)\s+request(?:\s+[^:]+)?:\s*(.+)$",
+    re.IGNORECASE,
+)
 _TRAILING_YEAR_RE = re.compile(r"^(.*?)\s*\((\d{4})\)\s*$")
+_PARENTHETICAL_RE = re.compile(r"\s*(?:\([^)]*\)|\[[^\]]*\])\s*$")
+_SUBTITLE_SEP_RE = re.compile(r"\s*(?::|\s[-–—]\s|\(|\[)")
 _ETA_RE = re.compile(r"^(?:(\d+)\.)?(\d{1,2}):(\d{2}):(\d{2})(?:\.\d+)?$")
 
 
@@ -186,6 +203,33 @@ def _strip_readonly_keys(obj: Any) -> Any:
     return obj
 
 
+def _extract_embed_fields(embed: dict[str, Any]) -> dict[str, str]:
+    fields_map: dict[str, str] = {}
+    for field in embed.get("fields") or []:
+        if isinstance(field, dict) and field.get("name"):
+            key = str(field["name"]).strip().lower()
+            fields_map[key] = str(field.get("value") or "").strip()
+    return fields_map
+
+
+def _strip_parentheticals(text: str) -> str:
+    clean = (text or "").strip()
+    while clean:
+        stripped = _PARENTHETICAL_RE.sub("", clean).strip()
+        if stripped == clean or not stripped:
+            break
+        clean = stripped
+    return clean
+
+
+def _strip_subtitle(text: str) -> str:
+    clean = (text or "").strip()
+    if not clean:
+        return ""
+    head = _SUBTITLE_SEP_RE.split(clean, maxsplit=1)[0].strip()
+    return head or clean
+
+
 def parse_seerr_embed(embed: dict[str, Any], message_ts: str = "") -> dict[str, Any] | None:
     """Parse a Seerr Discord webhook embed into structured card metadata."""
     if not isinstance(embed, dict):
@@ -211,11 +255,7 @@ def parse_seerr_embed(embed: dict[str, Any], message_ts: str = "") -> dict[str, 
     else:
         title = title_body
 
-    fields_map: dict[str, str] = {}
-    for field in embed.get("fields") or []:
-        if isinstance(field, dict) and field.get("name"):
-            key = str(field["name"]).strip().lower()
-            fields_map[key] = str(field.get("value") or "").strip()
+    fields_map = _extract_embed_fields(embed)
 
     requested_by = fields_map.get("requested by", "")
     current_status = fields_map.get("request status", "")
@@ -238,6 +278,148 @@ def parse_seerr_embed(embed: dict[str, Any], message_ts: str = "") -> dict[str, 
         "poster_path": poster_path,
         "message_ts": message_ts,
     }
+
+
+def parse_shelfmark_embed(
+    embed: dict[str, Any],
+    message_ts: str = "",
+    author_name: str = "",
+) -> dict[str, Any] | None:
+    """Parse a Shelfmark Discord webhook embed into structured book card metadata."""
+    if not isinstance(embed, dict):
+        return None
+
+    clean_author_name = (author_name or "").strip()
+    if clean_author_name and "shelfmark" not in clean_author_name.lower():
+        return None
+
+    raw_title = (embed.get("title") or "").strip()
+    if not raw_title:
+        return None
+
+    prefix_match = _SHELFMARK_TITLE_PREFIX_RE.match(raw_title)
+    if not prefix_match:
+        return None
+
+    kind = prefix_match.group(1).lower()
+    title_body = prefix_match.group(2).strip()
+
+    year: int | None = None
+    year_match = _TRAILING_YEAR_RE.match(title_body)
+    if year_match:
+        title = year_match.group(1).strip()
+        year = int(year_match.group(2))
+    else:
+        title = title_body
+
+    if not title:
+        return None
+
+    fields_map = _extract_embed_fields(embed)
+
+    thumb = embed.get("thumbnail") or {}
+    thumb_url = thumb.get("url") if isinstance(thumb, dict) else ""
+    poster_path = _normalize_poster_path(thumb_url)
+
+    return {
+        "media_type": "book",
+        "request_kind": kind,
+        "title": title,
+        "year": year,
+        "author": fields_map.get("author", ""),
+        "requested_by": fields_map.get("requested by", ""),
+        "current_status": fields_map.get("request status", ""),
+        "current_progress": fields_map.get("progress", ""),
+        "requested_seasons": set(),
+        "poster_path": poster_path,
+        "message_ts": message_ts,
+    }
+
+
+def _author_match_score(card_author: str, book_author: str) -> int:
+    """Score author overlap: 3=substring/exact, 2=all tokens overlap, 1=last name, 0=none."""
+    c_norm = _normalize_title(card_author)
+    b_norm = _normalize_title(book_author)
+    if not c_norm or not b_norm:
+        return 0
+    if c_norm in b_norm or b_norm in c_norm:
+        return 3
+
+    c_tokens = [t for t in c_norm.split() if len(t) > 1] or c_norm.split()
+    b_tokens = [t for t in b_norm.split() if len(t) > 1] or b_norm.split()
+    b_set = set(b_tokens)
+    if c_tokens and all(t in b_set for t in c_tokens):
+        return 2
+
+    if "," in card_author:
+        last_part = _normalize_title(card_author.split(",", 1)[0])
+        last_tokens = [t for t in last_part.split() if len(t) > 1] or last_part.split()
+        card_last = last_tokens[-1] if last_tokens else ""
+    else:
+        card_last = c_tokens[-1] if c_tokens else ""
+
+    if card_last and card_last in b_set:
+        return 1
+    return 0
+
+
+def match_book_in_calibre(
+    card: dict[str, Any],
+    calibre_books: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Match a parsed Shelfmark book card against Calibre catalog entries."""
+    if not card or not calibre_books:
+        return None
+
+    raw_card_title = str(card.get("title") or "").strip()
+    card_norm = _normalize_title(raw_card_title)
+    if not card_norm:
+        return None
+
+    card_clean = _normalize_title(_strip_parentheticals(raw_card_title)) or card_norm
+    card_base = _normalize_title(_strip_subtitle(raw_card_title))
+    card_author = str(card.get("author") or "").strip()
+
+    exact_matches: list[dict[str, Any]] = []
+    subtitle_matches: list[dict[str, Any]] = []
+
+    for book in calibre_books:
+        if not isinstance(book, dict):
+            continue
+        raw_book_title = str(book.get("title") or "").strip()
+        book_norm = _normalize_title(raw_book_title)
+        if not book_norm:
+            continue
+
+        book_clean = _normalize_title(_strip_parentheticals(raw_book_title)) or book_norm
+        if book_norm == card_norm or book_clean == card_clean:
+            exact_matches.append(book)
+            continue
+
+        book_base = _normalize_title(_strip_subtitle(raw_book_title))
+        if (card_base and book_clean == card_base) or (book_base and card_clean == book_base):
+            subtitle_matches.append(book)
+
+    for pool, is_ambiguous in ((exact_matches, False), (subtitle_matches, True)):
+        if not pool:
+            continue
+        if not card_author:
+            return pool[0]
+
+        scored: list[tuple[int, dict[str, Any]]] = []
+        for book in pool:
+            book_author = str(book.get("author") or "").strip()
+            score = _author_match_score(card_author, book_author)
+            if score > 0:
+                scored.append((score, book))
+            elif not book_author and not is_ambiguous and len(pool) == 1:
+                scored.append((0, book))
+
+        if scored:
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            return scored[0][1]
+
+    return None
 
 
 def resolve_seerr_request_status(
@@ -778,8 +960,9 @@ def build_updated_embed(
     footer_suffix: str,
     now_pt: datetime | None = None,
     progress_text: str | None = None,
+    source_label: str = "Seerr",
 ) -> dict[str, Any]:
-    """Return a clean deep-copied Discord embed updated with live Seerr status and PT footer."""
+    """Return a clean deep-copied Discord embed updated with live status and PT footer."""
     embed = copy.deepcopy(orig_embed)
 
     fields = embed.get("fields")
@@ -826,7 +1009,8 @@ def build_updated_embed(
         dt_pt = now_pt.astimezone(PT)
 
     pt_str = dt_pt.strftime("%Y-%m-%d %I:%M %p PT")
-    embed["footer"] = {"text": f"Status synced via Seerr • {footer_suffix} ({pt_str})"}
+    clean_source = (source_label or "Seerr").strip() or "Seerr"
+    embed["footer"] = {"text": f"Status synced via {clean_source} • {footer_suffix} ({pt_str})"}
 
     return _strip_readonly_keys(embed)
 
@@ -1033,6 +1217,371 @@ def _fetch_sonarr_series(
     return [s for s in payload if isinstance(s, dict)] if isinstance(payload, list) else []
 
 
+def _fetch_calibre_books(
+    ssh_runner: Callable[..., tuple[int, str, str]] | None = None,
+) -> list[dict[str, str]]:
+    """Query Calibre metadata.db in read-only mode on Host 1, failing soft with []."""
+    query = (
+        "SELECT b.title, COALESCE(GROUP_CONCAT(a.name, ', '), b.author_sort, '') "
+        "FROM books b "
+        "LEFT JOIN books_authors_link bal ON bal.book = b.id "
+        "LEFT JOIN authors a ON a.id = bal.author "
+        "GROUP BY b.id"
+    )
+
+    local_db_path = (os.environ.get("CALIBRE_METADATA_DB_PATH") or "").strip()
+    if local_db_path:
+        try:
+            conn = sqlite3.connect(f"file:{local_db_path}?mode=ro", uri=True, timeout=5)
+            try:
+                rows = conn.execute(query).fetchall()
+            finally:
+                conn.close()
+            return [
+                {"title": str(r[0] or "").strip(), "author": str(r[1] or "").strip()}
+                for r in rows
+                if r and str(r[0] or "").strip()
+            ]
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+            logger.warning("Failed reading local Calibre DB %s: %s", local_db_path, exc)
+            return []
+
+    container = (os.environ.get("CALIBRE_CONTAINER_NAME") or DEFAULT_CALIBRE_CONTAINER).strip()
+    db_path = (os.environ.get("CALIBRE_LIBRARY_DB") or DEFAULT_CALIBRE_DB_PATH).strip()
+    db_uri = f"file:{db_path}?mode=ro"
+    py_code = (
+        "import json, sqlite3; "
+        f"c = sqlite3.connect({json.dumps(db_uri)}, uri=True, timeout=5); "
+        f"rows = c.execute({json.dumps(query)}).fetchall(); "
+        "c.close(); "
+        "print(json.dumps([{'title': r[0] or '', 'author': r[1] or ''} for r in rows]))"
+    )
+    remote_cmd = (
+        "PATH=/usr/local/bin:/usr/bin:/bin:$PATH "
+        f"docker exec {shlex.quote(container)} python3 -c {shlex.quote(py_code)}"
+    )
+
+    runner = ssh_runner or nas_config.run_ssh
+    try:
+        rc, stdout, stderr = runner(nas_config.HOST_1_IP, remote_cmd, timeout=15)
+    except (OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+        logger.warning("Failed running Calibre SSH lookup on Host 1: %s", exc)
+        return []
+
+    if rc != 0:
+        logger.warning(
+            "Calibre SSH lookup returned exit code %s: %s",
+            rc,
+            (stderr or "").strip()[:200],
+        )
+        return []
+
+    try:
+        payload = json.loads((stdout or "").strip())
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        logger.warning("Failed parsing Calibre catalog JSON: %s", exc)
+        return []
+
+    if not isinstance(payload, list):
+        logger.warning("Unexpected Calibre catalog payload type: %s", type(payload).__name__)
+        return []
+
+    books: list[dict[str, str]] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        books.append({
+            "title": title,
+            "author": str(item.get("author") or "").strip(),
+        })
+    return books
+
+
+def _resolve_seerr_candidates(
+    http_client: Any,
+    seerr_candidate_items: list[dict[str, Any]],
+    strip_stale_search: bool,
+    summary: dict[str, Any],
+) -> list[dict[str, Any]]:
+    seerr_base_url, seerr_api_key = get_seerr_config()
+    requests_list = _fetch_seerr_requests(http_client, seerr_base_url, seerr_api_key)
+
+    needed_types = {item["card"]["media_type"] for item in seerr_candidate_items}
+    detail_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
+    enriched_candidates: list[dict[str, Any]] = []
+
+    for req in requests_list:
+        if not isinstance(req, dict):
+            continue
+        media = req.get("media") or {}
+        media_type = str(media.get("mediaType") or req.get("type") or "").strip().lower()
+        if media_type == "series":
+            media_type = "tv"
+        if media_type not in needed_types:
+            continue
+
+        tmdb_id = media.get("tmdbId")
+        detail: dict[str, Any] | None = None
+        if tmdb_id is not None:
+            detail = _fetch_seerr_detail_memoized(
+                http_client,
+                seerr_base_url,
+                seerr_api_key,
+                media_type,
+                tmdb_id,
+                detail_cache,
+            )
+
+        enriched_candidates.append({"request": req, "detail": detail})
+
+    resolved_items: list[dict[str, Any]] = []
+    need_radarr = False
+    need_sonarr = False
+
+    for item in seerr_candidate_items:
+        card = item["card"]
+        matched = match_card_to_request(card, enriched_candidates)
+        if not matched:
+            msg_id = str(item["message"].get("id") or "")
+            if msg_id:
+                summary["tracked_states"][msg_id] = {
+                    "status": card["current_status"],
+                    "has_active_queue": False,
+                    "has_progress": bool(card.get("current_progress")),
+                    "updated": False,
+                }
+            summary["skipped"] += 1
+            continue
+
+        req = matched["request"]
+        detail = matched["detail"]
+        new_status, new_color, footer_suffix = resolve_seerr_request_status(
+            req,
+            detail=detail,
+            requested_seasons=card["requested_seasons"],
+        )
+        if new_status.strip().lower() in SYNCABLE_STATUSES:
+            if card["media_type"] == "movie":
+                need_radarr = True
+            elif card["media_type"] == "tv":
+                need_sonarr = True
+
+        resolved_items.append({
+            "item": item,
+            "req": req,
+            "detail": detail,
+            "new_status": new_status,
+            "new_color": new_color,
+            "footer_suffix": footer_suffix,
+        })
+
+    radarr_queue: list[dict[str, Any]] = []
+    radarr_movies: list[dict[str, Any]] = []
+    if need_radarr:
+        radarr_cfg = get_arr_config("radarr")
+        if radarr_cfg:
+            radarr_url, radarr_key = radarr_cfg
+            radarr_queue = _fetch_radarr_queue(http_client, radarr_url, radarr_key)
+            radarr_movies = _fetch_radarr_movies(http_client, radarr_url, radarr_key)
+
+    sonarr_queue: list[dict[str, Any]] = []
+    sonarr_series: list[dict[str, Any]] = []
+    if need_sonarr:
+        sonarr_cfg = get_arr_config("sonarr")
+        if sonarr_cfg:
+            sonarr_url, sonarr_key = sonarr_cfg
+            sonarr_queue = _fetch_sonarr_queue(http_client, sonarr_url, sonarr_key)
+            sonarr_series = _fetch_sonarr_series(http_client, sonarr_url, sonarr_key)
+
+    pending_updates: list[dict[str, Any]] = []
+    for entry in resolved_items:
+        item = entry["item"]
+        card = item["card"]
+        msg = item["message"]
+        req = entry["req"]
+        detail = entry["detail"]
+        new_status = entry["new_status"]
+        new_color = entry["new_color"]
+        footer_suffix = entry["footer_suffix"]
+
+        progress_text, has_active_queue = _compute_media_progress_with_queue(
+            media_type=card["media_type"],
+            req=req,
+            detail=detail,
+            new_status=new_status,
+            requested_seasons=card["requested_seasons"],
+            radarr_queue=radarr_queue,
+            radarr_movies=radarr_movies,
+            sonarr_queue=sonarr_queue,
+            sonarr_series=sonarr_series,
+        )
+
+        if (
+            strip_stale_search
+            and progress_text is not None
+            and not has_active_queue
+            and new_status.strip().lower() != "partially available"
+        ):
+            msg_ts = _parse_iso_ts(card.get("message_ts"))
+            if msg_ts is not None and (time.time() - msg_ts) > STALE_SEARCH_AGE_SECONDS:
+                progress_text = None
+
+        msg_id = str(msg.get("id") or "")
+        state_entry: dict[str, Any] = {
+            "status": new_status,
+            "has_active_queue": has_active_queue,
+            "has_progress": bool(progress_text),
+            "updated": False,
+        }
+        if msg_id:
+            summary["tracked_states"][msg_id] = state_entry
+
+        status_changed = new_status.strip().lower() != card["current_status"].strip().lower()
+        norm_new_progress = (progress_text or "").strip()
+        norm_old_progress = (card.get("current_progress") or "").strip()
+        progress_changed = norm_new_progress != norm_old_progress
+
+        if not status_changed and not progress_changed:
+            summary["skipped"] += 1
+            continue
+
+        pending_updates.append({
+            "item": item,
+            "state_entry": state_entry,
+            "request_id": req.get("id"),
+            "new_status": new_status,
+            "new_color": new_color,
+            "footer_suffix": footer_suffix,
+            "progress_text": progress_text,
+            "progress_changed": progress_changed,
+            "source_label": "Seerr",
+        })
+
+    return pending_updates
+
+
+def _resolve_book_candidates(
+    book_candidate_items: list[dict[str, Any]],
+    calibre_books: list[dict[str, Any]],
+    summary: dict[str, Any],
+) -> list[dict[str, Any]]:
+    pending_updates: list[dict[str, Any]] = []
+    for item in book_candidate_items:
+        card = item["card"]
+        msg = item["message"]
+        msg_id = str(msg.get("id") or "")
+        matched_book = match_book_in_calibre(card, calibre_books)
+        if not matched_book:
+            if msg_id:
+                summary["tracked_states"][msg_id] = {
+                    "status": card["current_status"],
+                    "has_active_queue": False,
+                    "has_progress": bool(card.get("current_progress")),
+                    "updated": False,
+                }
+            summary["skipped"] += 1
+            continue
+
+        new_status = "Available"
+        state_entry: dict[str, Any] = {
+            "status": new_status,
+            "has_active_queue": False,
+            "has_progress": False,
+            "updated": False,
+        }
+        if msg_id:
+            summary["tracked_states"][msg_id] = state_entry
+
+        norm_old_progress = (card.get("current_progress") or "").strip()
+        pending_updates.append({
+            "item": item,
+            "state_entry": state_entry,
+            "request_id": None,
+            "new_status": new_status,
+            "new_color": COLOR_AVAILABLE,
+            "footer_suffix": "Available in Calibre",
+            "progress_text": None,
+            "progress_changed": bool(norm_old_progress),
+            "source_label": "Calibre",
+        })
+
+    return pending_updates
+
+
+def _apply_webhook_updates(
+    http_client: Any,
+    discord_token: str,
+    channel_id: int | str,
+    pending_updates: list[dict[str, Any]],
+    dry_run: bool,
+    summary: dict[str, Any],
+) -> None:
+    if not pending_updates:
+        return
+
+    webhook_tokens: dict[str, str] = {}
+    if not dry_run:
+        webhook_tokens = _fetch_webhook_tokens(http_client, discord_token, channel_id)
+
+    for entry in pending_updates:
+        item = entry["item"]
+        card = item["card"]
+        msg = item["message"]
+        state_entry = entry["state_entry"]
+        new_status = entry["new_status"]
+
+        updated_embed = build_updated_embed(
+            item["embed"],
+            new_status=new_status,
+            new_color=entry["new_color"],
+            footer_suffix=entry["footer_suffix"],
+            progress_text=entry["progress_text"],
+            source_label=entry["source_label"],
+        )
+
+        if not dry_run:
+            wh_id = str(msg.get("webhook_id") or "")
+            wh_token = webhook_tokens.get(wh_id)
+            if not wh_token:
+                summary["errors"] += 1
+                continue
+
+            payload_embeds = [
+                updated_embed if i == item["embed_index"] else _strip_readonly_keys(copy.deepcopy(e))
+                for i, e in enumerate(msg.get("embeds") or [])
+            ]
+
+            try:
+                patch_resp = http_client.patch(
+                    f"{DISCORD_API_BASE}/webhooks/{wh_id}/{wh_token}/messages/{msg['id']}",
+                    headers={"Content-Type": "application/json"},
+                    json={"embeds": payload_embeds},
+                    timeout=HTTP_TIMEOUT,
+                )
+                patch_resp.raise_for_status()
+                time.sleep(0.4)
+            except (requests.RequestException, RuntimeError, ValueError) as exc:
+                logger.warning("Failed patching Discord message %s: %s", msg.get("id"), exc)
+                summary["errors"] += 1
+                continue
+
+        state_entry["updated"] = True
+        summary["updated"] += 1
+        summary["changes"].append({
+            "message_id": str(msg.get("id") or ""),
+            "request_id": entry["request_id"],
+            "title": card["title"],
+            "media_type": card["media_type"],
+            "old_status": card["current_status"],
+            "new_status": new_status,
+            "progress_updated": entry["progress_changed"],
+            "dry_run": dry_run,
+        })
+
+
 def sync_seerr_cards(
     channel_id: int | str = DEFAULT_CHANNEL_ID,
     limit: int = 100,
@@ -1040,8 +1589,9 @@ def sync_seerr_cards(
     http_client: Any = None,
     message_ids: set[str] | list[str] | None = None,
     strip_stale_search: bool = True,
+    calibre_fetcher: Callable[[], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """Scan Discord webhook cards in #media-requests and sync live statuses from Seerr."""
+    """Scan Discord webhook cards in #media-requests and sync live statuses from Seerr/Calibre."""
     target_id_set: set[str] | None = None
     if message_ids is not None:
         target_id_set = {
@@ -1081,7 +1631,8 @@ def sync_seerr_cards(
         discord_token = get_discord_token()
         messages = _fetch_discord_messages(http_client, discord_token, channel_id, limit)
 
-        candidate_items: list[dict[str, Any]] = []
+        seerr_candidate_items: list[dict[str, Any]] = []
+        book_candidate_items: list[dict[str, Any]] = []
         for msg in messages:
             if not isinstance(msg, dict) or not msg.get("webhook_id"):
                 continue
@@ -1091,24 +1642,41 @@ def sync_seerr_cards(
             if not isinstance(embeds, list):
                 continue
 
-            for idx, embed in enumerate(embeds):
-                parsed = parse_seerr_embed(embed, message_ts=str(msg.get("timestamp") or ""))
-                if not parsed:
-                    continue
-                is_syncable = parsed["current_status"].strip().lower() in SYNCABLE_STATUSES
-                has_progress = bool(parsed.get("current_progress"))
-                if not is_syncable and not has_progress:
-                    continue
-                candidate_items.append({
-                    "message": msg,
-                    "embed_index": idx,
-                    "embed": embed,
-                    "card": parsed,
-                })
+            author_obj = msg.get("author")
+            author_name = str(author_obj.get("username") or "") if isinstance(author_obj, dict) else ""
+            msg_ts = str(msg.get("timestamp") or "")
 
+            for idx, embed in enumerate(embeds):
+                parsed = parse_seerr_embed(embed, message_ts=msg_ts)
+                if parsed:
+                    is_syncable = parsed["current_status"].strip().lower() in SYNCABLE_STATUSES
+                    has_progress = bool(parsed.get("current_progress"))
+                    if is_syncable or has_progress:
+                        seerr_candidate_items.append({
+                            "message": msg,
+                            "embed_index": idx,
+                            "embed": embed,
+                            "card": parsed,
+                        })
+                    continue
+
+                parsed_book = parse_shelfmark_embed(
+                    embed,
+                    message_ts=msg_ts,
+                    author_name=author_name,
+                )
+                if parsed_book and parsed_book["current_status"].strip().lower() in SYNCABLE_STATUSES:
+                    book_candidate_items.append({
+                        "message": msg,
+                        "embed_index": idx,
+                        "embed": embed,
+                        "card": parsed_book,
+                    })
+
+        total_candidates = len(seerr_candidate_items) + len(book_candidate_items)
         summary: dict[str, Any] = {
             "scanned": len(messages),
-            "candidates": len(candidate_items),
+            "candidates": total_candidates,
             "updated": 0,
             "skipped": 0,
             "errors": 0,
@@ -1116,200 +1684,48 @@ def sync_seerr_cards(
             "tracked_states": {},
         }
 
-        if not candidate_items:
+        if total_candidates == 0:
             return summary
 
-        seerr_base_url, seerr_api_key = get_seerr_config()
-        requests_list = _fetch_seerr_requests(http_client, seerr_base_url, seerr_api_key)
-
-        needed_types = {item["card"]["media_type"] for item in candidate_items}
-        detail_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
-        enriched_candidates: list[dict[str, Any]] = []
-
-        for req in requests_list:
-            if not isinstance(req, dict):
-                continue
-            media = req.get("media") or {}
-            media_type = str(media.get("mediaType") or req.get("type") or "").strip().lower()
-            if media_type == "series":
-                media_type = "tv"
-            if media_type not in needed_types:
-                continue
-
-            tmdb_id = media.get("tmdbId")
-            detail: dict[str, Any] | None = None
-            if tmdb_id is not None:
-                detail = _fetch_seerr_detail_memoized(
+        pending_updates: list[dict[str, Any]] = []
+        if seerr_candidate_items:
+            pending_updates.extend(
+                _resolve_seerr_candidates(
                     http_client,
-                    seerr_base_url,
-                    seerr_api_key,
-                    media_type,
-                    tmdb_id,
-                    detail_cache,
+                    seerr_candidate_items,
+                    strip_stale_search,
+                    summary,
                 )
-
-            enriched_candidates.append({"request": req, "detail": detail})
-
-        resolved_items: list[dict[str, Any]] = []
-        need_radarr = False
-        need_sonarr = False
-
-        for item in candidate_items:
-            card = item["card"]
-            matched = match_card_to_request(card, enriched_candidates)
-            if not matched:
-                msg_id = str(item["message"].get("id") or "")
-                if msg_id:
-                    summary["tracked_states"][msg_id] = {
-                        "status": card["current_status"],
-                        "has_active_queue": False,
-                        "has_progress": bool(card.get("current_progress")),
-                        "updated": False,
-                    }
-                summary["skipped"] += 1
-                continue
-
-            req = matched["request"]
-            detail = matched["detail"]
-            new_status, new_color, footer_suffix = resolve_seerr_request_status(
-                req,
-                detail=detail,
-                requested_seasons=card["requested_seasons"],
-            )
-            if new_status.strip().lower() in SYNCABLE_STATUSES:
-                if card["media_type"] == "movie":
-                    need_radarr = True
-                elif card["media_type"] == "tv":
-                    need_sonarr = True
-
-            resolved_items.append({
-                "item": item,
-                "req": req,
-                "detail": detail,
-                "new_status": new_status,
-                "new_color": new_color,
-                "footer_suffix": footer_suffix,
-            })
-
-        radarr_queue: list[dict[str, Any]] = []
-        radarr_movies: list[dict[str, Any]] = []
-        if need_radarr:
-            radarr_cfg = get_arr_config("radarr")
-            if radarr_cfg:
-                radarr_url, radarr_key = radarr_cfg
-                radarr_queue = _fetch_radarr_queue(http_client, radarr_url, radarr_key)
-                radarr_movies = _fetch_radarr_movies(http_client, radarr_url, radarr_key)
-
-        sonarr_queue: list[dict[str, Any]] = []
-        sonarr_series: list[dict[str, Any]] = []
-        if need_sonarr:
-            sonarr_cfg = get_arr_config("sonarr")
-            if sonarr_cfg:
-                sonarr_url, sonarr_key = sonarr_cfg
-                sonarr_queue = _fetch_sonarr_queue(http_client, sonarr_url, sonarr_key)
-                sonarr_series = _fetch_sonarr_series(http_client, sonarr_url, sonarr_key)
-
-        webhook_tokens: dict[str, str] = {}
-        if not dry_run:
-            webhook_tokens = _fetch_webhook_tokens(http_client, discord_token, channel_id)
-
-        for entry in resolved_items:
-            item = entry["item"]
-            card = item["card"]
-            msg = item["message"]
-            req = entry["req"]
-            detail = entry["detail"]
-            new_status = entry["new_status"]
-            new_color = entry["new_color"]
-            footer_suffix = entry["footer_suffix"]
-
-            progress_text, has_active_queue = _compute_media_progress_with_queue(
-                media_type=card["media_type"],
-                req=req,
-                detail=detail,
-                new_status=new_status,
-                requested_seasons=card["requested_seasons"],
-                radarr_queue=radarr_queue,
-                radarr_movies=radarr_movies,
-                sonarr_queue=sonarr_queue,
-                sonarr_series=sonarr_series,
             )
 
-            if (
-                strip_stale_search
-                and progress_text is not None
-                and not has_active_queue
-                and new_status.strip().lower() != "partially available"
-            ):
-                msg_ts = _parse_iso_ts(card.get("message_ts"))
-                if msg_ts is not None and (time.time() - msg_ts) > STALE_SEARCH_AGE_SECONDS:
-                    progress_text = None
+        if book_candidate_items:
+            fetch_books = calibre_fetcher or _fetch_calibre_books
+            try:
+                calibre_books = fetch_books() or []
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                subprocess.SubprocessError,
+                sqlite3.Error,
+                json.JSONDecodeError,
+            ) as exc:
+                logger.warning("Calibre book lookup failed; skipping book sync: %s", exc)
+                calibre_books = []
 
-            msg_id = str(msg.get("id") or "")
-            state_entry: dict[str, Any] = {
-                "status": new_status,
-                "has_active_queue": has_active_queue,
-                "has_progress": bool(progress_text),
-                "updated": False,
-            }
-            if msg_id:
-                summary["tracked_states"][msg_id] = state_entry
-
-            status_changed = new_status.strip().lower() != card["current_status"].strip().lower()
-            norm_new_progress = (progress_text or "").strip()
-            norm_old_progress = (card.get("current_progress") or "").strip()
-            progress_changed = norm_new_progress != norm_old_progress
-
-            if not status_changed and not progress_changed:
-                summary["skipped"] += 1
-                continue
-
-            updated_embed = build_updated_embed(
-                item["embed"],
-                new_status=new_status,
-                new_color=new_color,
-                footer_suffix=footer_suffix,
-                progress_text=progress_text,
+            pending_updates.extend(
+                _resolve_book_candidates(book_candidate_items, calibre_books, summary)
             )
 
-            if not dry_run:
-                wh_id = str(msg.get("webhook_id") or "")
-                wh_token = webhook_tokens.get(wh_id)
-                if not wh_token:
-                    summary["errors"] += 1
-                    continue
-
-                payload_embeds = [
-                    updated_embed if i == item["embed_index"] else _strip_readonly_keys(copy.deepcopy(e))
-                    for i, e in enumerate(msg.get("embeds") or [])
-                ]
-
-                try:
-                    patch_resp = http_client.patch(
-                        f"{DISCORD_API_BASE}/webhooks/{wh_id}/{wh_token}/messages/{msg['id']}",
-                        headers={"Content-Type": "application/json"},
-                        json={"embeds": payload_embeds},
-                        timeout=HTTP_TIMEOUT,
-                    )
-                    patch_resp.raise_for_status()
-                    time.sleep(0.4)
-                except (requests.RequestException, RuntimeError, ValueError) as exc:
-                    logger.warning("Failed patching Discord message %s: %s", msg.get("id"), exc)
-                    summary["errors"] += 1
-                    continue
-
-            state_entry["updated"] = True
-            summary["updated"] += 1
-            summary["changes"].append({
-                "message_id": str(msg.get("id") or ""),
-                "request_id": req.get("id"),
-                "title": card["title"],
-                "media_type": card["media_type"],
-                "old_status": card["current_status"],
-                "new_status": new_status,
-                "progress_updated": progress_changed,
-                "dry_run": dry_run,
-            })
+        _apply_webhook_updates(
+            http_client,
+            discord_token,
+            channel_id,
+            pending_updates,
+            dry_run,
+            summary,
+        )
 
         return summary
     finally:

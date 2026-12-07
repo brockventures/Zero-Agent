@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sqlite3
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1697,3 +1698,399 @@ def test_sync_stale_search_disabled_or_missing_timestamp(monkeypatch):
     assert keep_res["updated"] == 2
     assert keep_res["tracked_states"]["msg-old-no-strip"]["has_progress"] is True
     assert keep_res["tracked_states"]["msg-no-ts"]["has_progress"] is True
+
+
+def _make_shelfmark_embed(
+    title: str = "Book Request Automatically Approved: Cage of Souls (2019)",
+    author: str = "Adrian Tchaikovsky",
+    requested_by: str = "iacoley",
+    status: str = "Processing",
+    progress: str | None = None,
+) -> dict[str, Any]:
+    fields = [
+        {"name": "Author", "value": author, "inline": True},
+        {"name": "Requested By", "value": requested_by, "inline": True},
+        {"name": "Request Status", "value": status, "inline": True},
+    ]
+    if progress is not None:
+        fields.append({"name": "Progress", "value": progress, "inline": False})
+    return {
+        "title": title,
+        "color": scs.COLOR_PROCESSING,
+        "fields": fields,
+    }
+
+
+def test_parse_shelfmark_embed_book_and_audiobook():
+    cage_embed = _make_shelfmark_embed()
+    parsed = scs.parse_shelfmark_embed(
+        cage_embed,
+        message_ts="2026-12-06T20:00:00Z",
+        author_name="Shelfmark",
+    )
+    assert parsed == {
+        "media_type": "book",
+        "request_kind": "book",
+        "title": "Cage of Souls",
+        "year": 2019,
+        "author": "Adrian Tchaikovsky",
+        "requested_by": "iacoley",
+        "current_status": "Processing",
+        "current_progress": "",
+        "requested_seasons": set(),
+        "poster_path": "",
+        "message_ts": "2026-12-06T20:00:00Z",
+    }
+
+    audio_embed = _make_shelfmark_embed(
+        title="Audiobook Request Pending: Project Hail Mary",
+        author="Andy Weir",
+        requested_by="ryan",
+        status="Pending Approval",
+        progress="Queued",
+    )
+    parsed_audio = scs.parse_shelfmark_embed(audio_embed)
+    assert parsed_audio is not None
+    assert parsed_audio["media_type"] == "book"
+    assert parsed_audio["request_kind"] == "audiobook"
+    assert parsed_audio["title"] == "Project Hail Mary"
+    assert parsed_audio["year"] is None
+    assert parsed_audio["author"] == "Andy Weir"
+    assert parsed_audio["current_status"] == "Pending Approval"
+    assert parsed_audio["current_progress"] == "Queued"
+
+    # Non-Shelfmark author or Seerr movie/TV title must be ignored
+    assert scs.parse_shelfmark_embed(cage_embed, author_name="Seerr") is None
+    assert scs.parse_shelfmark_embed(_make_embed("Movie Request Automatically Approved: Dune (2021)")) is None
+
+
+def test_match_book_in_calibre_exact_subtitle_disambiguation_and_non_match():
+    calibre_books = [
+        {"title": "Cage of Souls", "author": "Adrian Tchaikovsky"},
+        {"title": "Project Hail Mary: A Novel", "author": "Andy Weir"},
+        {"title": "The Way of Kings (Stormlight Archive, #1)", "author": "Brandon Sanderson"},
+        {"title": "The Road", "author": "Jack London"},
+        {"title": "The Road", "author": "Cormac McCarthy"},
+        {"title": "Dune Messiah", "author": "Frank Herbert"},
+        {"title": "Star Wars: Dark Force Rising", "author": "Timothy Zahn"},
+    ]
+
+    # Exact match
+    exact = scs.match_book_in_calibre(
+        {"title": "Cage of Souls", "author": "Adrian Tchaikovsky"},
+        calibre_books,
+    )
+    assert exact == {"title": "Cage of Souls", "author": "Adrian Tchaikovsky"}
+
+    # Subtitle-stripped match (card without subtitle -> Calibre with subtitle)
+    sub_match = scs.match_book_in_calibre(
+        {"title": "Project Hail Mary", "author": "Andy Weir"},
+        calibre_books,
+    )
+    assert sub_match == {"title": "Project Hail Mary: A Novel", "author": "Andy Weir"}
+
+    # Subtitle-stripped match (card with subtitle -> Calibre with parenthetical tag)
+    parenthetical_match = scs.match_book_in_calibre(
+        {"title": "The Way of Kings: Book One", "author": "Brandon Sanderson"},
+        calibre_books,
+    )
+    assert parenthetical_match == {
+        "title": "The Way of Kings (Stormlight Archive, #1)",
+        "author": "Brandon Sanderson",
+    }
+
+    # Author disambiguation across duplicate titles + last-name overlap
+    road_match = scs.match_book_in_calibre(
+        {"title": "The Road", "author": "Cormac McCarthy"},
+        calibre_books,
+    )
+    assert road_match == {"title": "The Road", "author": "Cormac McCarthy"}
+
+    initial_match = scs.match_book_in_calibre(
+        {"title": "Cage of Souls", "author": "A. Tchaikovsky"},
+        calibre_books,
+    )
+    assert initial_match == {"title": "Cage of Souls", "author": "Adrian Tchaikovsky"}
+
+    # Non-matches: sequel, sibling subtitle, wrong author, missing title
+    assert scs.match_book_in_calibre({"title": "Dune", "author": "Frank Herbert"}, calibre_books) is None
+    assert (
+        scs.match_book_in_calibre(
+            {"title": "Star Wars: Heir to the Empire", "author": "Timothy Zahn"},
+            calibre_books,
+        )
+        is None
+    )
+    assert (
+        scs.match_book_in_calibre(
+            {"title": "Cage of Souls", "author": "Different Author"},
+            calibre_books,
+        )
+        is None
+    )
+    assert scs.match_book_in_calibre({"title": "Unknown Book", "author": "Anyone"}, calibre_books) is None
+
+
+def test_fetch_calibre_books_ssh_and_local_sqlite_and_soft_fail(tmp_path, monkeypatch):
+    captured: list[tuple[str, str, int]] = []
+
+    def fake_ssh(host: str, cmd: str, timeout: int = 120) -> tuple[int, str, str]:
+        captured.append((host, cmd, timeout))
+        return (
+            0,
+            json.dumps([
+                {"title": "Cage of Souls", "author": "Adrian Tchaikovsky"},
+                {"title": "", "author": "Ignored"},
+            ]),
+            "",
+        )
+
+    monkeypatch.delenv("CALIBRE_METADATA_DB_PATH", raising=False)
+    monkeypatch.setattr(scs.nas_config, "HOST_1_IP", "198.51.100.82")
+    monkeypatch.setattr(scs.nas_config, "run_ssh", fake_ssh)
+
+    books = scs._fetch_calibre_books()
+    assert books == [{"title": "Cage of Souls", "author": "Adrian Tchaikovsky"}]
+    assert len(captured) == 1
+    assert captured[0][0] == "198.51.100.82"
+    assert "docker exec calibre-web-automated python3 -c" in captured[0][1]
+    assert "file:/calibre-library/metadata.db?mode=ro" in captured[0][1]
+
+    # Soft-fail on SSH error, non-zero rc, and invalid JSON
+    assert scs._fetch_calibre_books(ssh_runner=lambda *_a, **_kw: (1, "", "boom")) == []
+    assert scs._fetch_calibre_books(ssh_runner=lambda *_a, **_kw: (0, "not-json", "")) == []
+
+    def raising_ssh(*_a, **_kw):
+        raise RuntimeError("ssh down")
+
+    assert scs._fetch_calibre_books(ssh_runner=raising_ssh) == []
+
+    # Local SQLite DB override (verifies real SQL query against Calibre schema)
+    db_file = tmp_path / "metadata.db"
+    conn = sqlite3.connect(db_file)
+    conn.execute("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, author_sort TEXT)")
+    conn.execute("CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT)")
+    conn.execute("CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER)")
+    conn.execute("INSERT INTO books VALUES (1, 'Cage of Souls', 'Tchaikovsky, Adrian')")
+    conn.execute("INSERT INTO books VALUES (2, 'Fallback Author Book', 'Doe, Jane')")
+    conn.execute("INSERT INTO authors VALUES (10, 'Adrian Tchaikovsky')")
+    conn.execute("INSERT INTO books_authors_link VALUES (1, 1, 10)")
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setenv("CALIBRE_METADATA_DB_PATH", str(db_file))
+    local_books = scs._fetch_calibre_books()
+    assert local_books == [
+        {"title": "Cage of Souls", "author": "Adrian Tchaikovsky"},
+        {"title": "Fallback Author Book", "author": "Doe, Jane"},
+    ]
+
+
+def test_sync_seerr_cards_flips_shelfmark_books_and_skips_available(monkeypatch):
+    monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs.time, "sleep", lambda _sec: None)
+
+    messages = [
+        # Processing Shelfmark card matching Calibre -> should flip to Available
+        {
+            "id": "msg-book-match",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "author": {"username": "Shelfmark"},
+            "timestamp": "2026-12-06T12:00:00Z",
+            "embeds": [
+                _make_shelfmark_embed(
+                    title="Book Request Automatically Approved: Cage of Souls (2019)",
+                    author="Adrian Tchaikovsky",
+                    requested_by="iacoley",
+                    status="Processing",
+                    progress="Searching",
+                )
+            ],
+        },
+        # Processing Shelfmark card NOT in Calibre -> remains untouched
+        {
+            "id": "msg-book-unmatched",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "author": {"username": "Shelfmark"},
+            "timestamp": "2026-12-06T12:05:00Z",
+            "embeds": [
+                _make_shelfmark_embed(
+                    title="Book Request Automatically Approved: Winds of Winter (2027)",
+                    author="George R. R. Martin",
+                    requested_by="ryan",
+                    status="Processing",
+                )
+            ],
+        },
+        # Already Available Shelfmark card -> skipped before Calibre lookup
+        {
+            "id": "msg-book-avail",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "author": {"username": "Shelfmark"},
+            "timestamp": "2026-12-06T11:00:00Z",
+            "embeds": [
+                _make_shelfmark_embed(
+                    title="Book Request Automatically Approved: Dune (1965)",
+                    author="Frank Herbert",
+                    requested_by="ryan",
+                    status="Available",
+                )
+            ],
+        },
+    ]
+    webhooks = [{"id": scs.DEFAULT_WEBHOOK_ID, "token": "wh-secret"}]
+
+    calibre_calls = 0
+
+    def fake_calibre_books() -> list[dict[str, str]]:
+        nonlocal calibre_calls
+        calibre_calls += 1
+        return [{"title": "Cage of Souls", "author": "Adrian Tchaikovsky"}]
+
+    # Dry-run should not patch Discord and should not hit Seerr
+    dry_client = FakeHttpClient(messages, webhooks, [], {})
+    dry_res = scs.sync_seerr_cards(
+        dry_run=True,
+        http_client=dry_client,
+        calibre_fetcher=fake_calibre_books,
+    )
+    assert calibre_calls == 1
+    assert dry_client.patch_calls == []
+    assert not any("/api/v1/" in url for url, _ in dry_client.get_calls)
+    assert dry_res["candidates"] == 2
+    assert dry_res["updated"] == 1
+    assert dry_res["skipped"] == 1
+    assert dry_res["errors"] == 0
+    assert dry_res["changes"] == [
+        {
+            "message_id": "msg-book-match",
+            "request_id": None,
+            "title": "Cage of Souls",
+            "media_type": "book",
+            "old_status": "Processing",
+            "new_status": "Available",
+            "progress_updated": True,
+            "dry_run": True,
+        }
+    ]
+
+    # Live patch flips msg-book-match to Available with Calibre footer and strips Progress
+    live_client = FakeHttpClient(messages, webhooks, [], {})
+    live_res = scs.sync_seerr_cards(
+        dry_run=False,
+        http_client=live_client,
+        calibre_fetcher=fake_calibre_books,
+    )
+    assert live_res["updated"] == 1
+    assert live_res["skipped"] == 1
+    assert live_res["tracked_states"] == {
+        "msg-book-match": {
+            "status": "Available",
+            "has_active_queue": False,
+            "has_progress": False,
+            "updated": True,
+        },
+        "msg-book-unmatched": {
+            "status": "Processing",
+            "has_active_queue": False,
+            "has_progress": False,
+            "updated": False,
+        },
+    }
+    assert len(live_client.patch_calls) == 1
+    patch_url, patch_body = live_client.patch_calls[0]
+    assert patch_url.endswith(f"/webhooks/{scs.DEFAULT_WEBHOOK_ID}/wh-secret/messages/msg-book-match")
+    patched_embed = patch_body["embeds"][0]
+    assert patched_embed["color"] == scs.COLOR_AVAILABLE
+    assert patched_embed["footer"]["text"].startswith("Status synced via Calibre • Available in Calibre (")
+    patched_fields = {f["name"]: f["value"] for f in patched_embed["fields"]}
+    assert patched_fields["Request Status"] == "Available"
+    assert "Progress" not in patched_fields
+
+    # Already-Available book card alone must NOT invoke _fetch_calibre_books
+    avail_only_client = FakeHttpClient([messages[2]], webhooks, [], {})
+    monkeypatch.setattr(
+        scs,
+        "_fetch_calibre_books",
+        lambda: (_ for _ in ()).throw(AssertionError("Calibre should not be called")),
+    )
+    avail_only_res = scs.sync_seerr_cards(dry_run=False, http_client=avail_only_client)
+    assert avail_only_res["candidates"] == 0
+    assert avail_only_res["updated"] == 0
+
+
+def test_sync_seerr_cards_calibre_failure_soft_fails_without_disrupting_seerr(monkeypatch):
+    monkeypatch.setenv("SEERR_BASE_URL", TEST_SEERR_URL)
+    monkeypatch.setenv("SEERR_API_KEY", TEST_SEERR_KEY)
+    monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs, "get_arr_config", lambda _svc: None)
+    monkeypatch.setattr(scs.time, "sleep", lambda _sec: None)
+
+    messages = [
+        {
+            "id": "msg-movie-1",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "author": {"username": "Seerr"},
+            "timestamp": "2026-12-06T12:00:00Z",
+            "embeds": [
+                _make_embed(
+                    "Movie Request Automatically Approved: Dune (2021)",
+                    status="Processing",
+                    requested_by="ryan",
+                    poster_url="https://image.tmdb.org/t/p/w600_and_h900_bestv2/dune.jpg",
+                )
+            ],
+        },
+        {
+            "id": "msg-book-1",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "author": {"username": "Shelfmark"},
+            "timestamp": "2026-12-06T12:00:00Z",
+            "embeds": [_make_shelfmark_embed()],
+        },
+    ]
+    webhooks = [{"id": scs.DEFAULT_WEBHOOK_ID, "token": "wh-secret"}]
+    seerr_pages = [{
+        "pageInfo": {"pages": 1},
+        "results": [
+            {
+                "id": 901,
+                "status": 5,
+                "createdAt": "2026-12-06T12:00:00Z",
+                "requestedBy": {"username": "ryan"},
+                "media": {"mediaType": "movie", "tmdbId": 438631, "status": 5},
+            }
+        ],
+    }]
+    details = {
+        ("movie", "438631"): {"title": "Dune", "releaseDate": "2021-10-22", "posterPath": "/dune.jpg"},
+    }
+
+    # Case 1: Calibre fetcher raises -> movie still syncs, book is skipped without error
+    def raising_calibre() -> list[dict[str, str]]:
+        raise RuntimeError("Host 1 unreachable")
+
+    client_raise = FakeHttpClient(messages, webhooks, seerr_pages, details)
+    res_raise = scs.sync_seerr_cards(
+        dry_run=False,
+        http_client=client_raise,
+        calibre_fetcher=raising_calibre,
+    )
+    assert res_raise["errors"] == 0
+    assert res_raise["updated"] == 1
+    assert res_raise["skipped"] == 1
+    assert res_raise["changes"][0]["message_id"] == "msg-movie-1"
+    assert res_raise["tracked_states"]["msg-book-1"]["updated"] is False
+
+    # Case 2: Calibre fetcher returns empty -> movie still syncs, book is skipped
+    client_empty = FakeHttpClient(messages, webhooks, seerr_pages, details)
+    res_empty = scs.sync_seerr_cards(
+        dry_run=False,
+        http_client=client_empty,
+        calibre_fetcher=list,
+    )
+    assert res_empty["errors"] == 0
+    assert res_empty["updated"] == 1
+    assert res_empty["skipped"] == 1
+    assert res_empty["changes"][0]["message_id"] == "msg-movie-1"
+
