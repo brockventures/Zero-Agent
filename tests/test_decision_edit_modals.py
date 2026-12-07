@@ -18,14 +18,18 @@ import discord
 from tools.forge import (
     OWNER_USER_ID,
     BriefProposalEditModal,
+    BriefProposalPlainEnglishEditModal,
     ForgeDecisionEditModal,
     ForgePlanEditModal,
     PlainEnglishRevisionModal,
     SendMailEditModal,
+    _build_decision_card_components,
     _build_general_revision_wake_prompt,
     _build_plan_revision_wake_prompt,
     _format_modal_label,
     _load_plan_chunks_from_payload,
+    _post_decision_card_rest,
+    _resolve_decision_approve_label,
     _summarize_chunk_for_edit_modal,
     build_decision_edit_modal,
     evaluate_plan_approval_gate,
@@ -675,7 +679,26 @@ def test_build_decision_edit_modal_routing(tmp_path: Path) -> None:
         title="Ignored Title",
         summary="Ignored Summary",
     )
-    assert isinstance(brief_modal, BriefProposalEditModal)
+    assert isinstance(brief_modal, BriefProposalPlainEnglishEditModal)
+    assert brief_modal.on_wake_callback is wake_cb
+    assert brief_modal.channel_id == 1542081375287640084
+    assert brief_modal.card_title == "Ignored Title"
+    assert brief_modal.card_summary == "Ignored Summary"
+
+    # Backward compatibility check for BriefProposalEditModal
+    legacy_brief_modal = BriefProposalEditModal(
+        "dec-brief-legacy",
+        {
+            "action": "calendar.create",
+            "args": {
+                "summary": "Dentist",
+                "start": "2026-12-10T10:00:00-08:00",
+                "end": "2026-12-10T11:00:00-08:00",
+            },
+        },
+        db_path=tmp_path / "f.db",
+    )
+    assert legacy_brief_modal.title == "Edit BRIEF Event"
 
     plan_modal = build_decision_edit_modal(
         "dec-plan",
@@ -905,3 +928,381 @@ def test_execute_approval_card_send_mail_aliases_single_attachment_and_body_fall
         "--attach",
         "/tmp/only_one.bin",
     ]
+
+
+def test_resolve_decision_approve_label_all_actions_and_edge_cases(tmp_path: Path) -> None:
+    # 1. gmail.archive_threads with plural, singular, empty, string, top-level, and GateStore fallback
+    assert (
+        _resolve_decision_approve_label(
+            "brief_proposal",
+            {"action": "gmail.archive_threads", "args": {"thread_ids": ["t1", "t2", "t3", "t4", "t5"]}},
+        )
+        == "Archive 5 Threads"
+    )
+    assert (
+        _resolve_decision_approve_label(
+            "BRIEF_PROPOSAL",
+            {"action": "gmail.archive_threads", "args": {"thread_ids": ["t1"]}},
+        )
+        == "Archive 1 Thread"
+    )
+    assert (
+        _resolve_decision_approve_label(
+            "brief_proposal",
+            {"action": "gmail.archive_threads", "args": {"thread_ids": []}},
+        )
+        == "Archive Threads"
+    )
+    assert (
+        _resolve_decision_approve_label(
+            "brief_proposal",
+            {"action": "gmail.archive_threads", "args": {"thread_ids": "t123456"}},
+        )
+        == "Archive Threads"
+    )
+    assert (
+        _resolve_decision_approve_label(
+            "brief_proposal",
+            {"action": "gmail.archive_threads", "thread_ids": ("t1", "t2")},
+        )
+        == "Archive 2 Threads"
+    )
+
+    from tools.brief.gate import BriefGateStore
+
+    state_dir = tmp_path / "brief_state"
+    state_dir.mkdir(parents=True)
+    gate_store = BriefGateStore(state_dir / "gate.db")
+    gate_store.init_db()
+    gate_store.insert_proposal(
+        proposal_id="prop-gate-3",
+        action="gmail.archive_threads",
+        args_json=json.dumps({"thread_ids": ["a", "b", "c"]}),
+        args_sha256="deadbeef",
+        reason="Batch cleanup",
+        from_session="intake/discord/brief",
+        urgent=False,
+        expires_at=time.time() + 3600,
+        status="staged",
+        source_path=str(tmp_path / "p.json"),
+    )
+    assert (
+        _resolve_decision_approve_label(
+            "brief_proposal",
+            {"proposal_id": "prop-gate-3", "action": "gmail.archive_threads", "state_dir": str(state_dir)},
+        )
+        == "Archive 3 Threads"
+    )
+
+    # 2. Remaining BRIEF actions
+    assert _resolve_decision_approve_label("brief_proposal", {"action": "gmail.archive_thread"}) == "Archive Thread"
+    assert _resolve_decision_approve_label("brief_proposal", {"action": "gmail.create_draft"}) == "Save Draft"
+    assert _resolve_decision_approve_label("brief_proposal", {"action": "calendar.create"}) == "Add to Calendar"
+    assert _resolve_decision_approve_label("brief_proposal", {"action": "calendar.update"}) == "Update Event"
+
+    # 3. Unknown action & non-brief handlers fallback to "Approve"
+    assert _resolve_decision_approve_label("brief_proposal", {"action": "unknown.action"}) == "Approve"
+    assert _resolve_decision_approve_label("brief_proposal", None) == "Approve"
+    for handler in ("shell", "forge_enqueue", "send_mail", "docker_compose", ""):
+        assert _resolve_decision_approve_label(handler, {"action": "gmail.create_draft"}) == "Approve"
+
+
+def test_build_decision_card_components_and_post_rest_approve_label(tmp_path: Path) -> None:
+    # Default label stays "Approve"
+    default_rows = _build_decision_card_components("dec-default", "brief_proposal")
+    assert default_rows[0]["components"][0]["label"] == "Approve"
+    assert [b["label"] for b in default_rows[0]["components"]] == ["Approve", "Edit", "Dismiss"]
+    assert all(not b.get("disabled") for b in default_rows[0]["components"])
+
+    # Custom approve_label + disabled + 80-char cap
+    custom_rows = _build_decision_card_components(
+        "dec-custom",
+        "brief_proposal",
+        disabled=True,
+        approve_label="Archive 5 Threads",
+    )
+    assert [b["label"] for b in custom_rows[0]["components"]] == ["Archive 5 Threads", "Edit", "Dismiss"]
+    assert all(b["disabled"] is True for b in custom_rows[0]["components"])
+
+    long_rows = _build_decision_card_components("dec-long", "brief_proposal", approve_label="X" * 100)
+    assert len(long_rows[0]["components"][0]["label"]) == 80
+
+    # _post_decision_card_rest parses payload and passes resolved approve_label
+    db_file = tmp_path / "forge_post.db"
+    init_forge_db(db_file)
+    staged = stage_decision(
+        category="brief",
+        title="Save Reply Draft",
+        summary="Stage a reply draft to Alice",
+        handler_type="brief_proposal",
+        payload={
+            "proposal_id": "prop-draft-1",
+            "action": "gmail.create_draft",
+            "args": {"to": "alice@example.com", "subject": "Re: Hello", "body": "Sounds good!"},
+        },
+        channel_id=1574655816236269569,
+        db_path=db_file,
+    )
+    mock_resp = MagicMock(status_code=200)
+    mock_resp.json.return_value = {"id": "9988776655"}
+    with (
+        patch("tools.forge._is_live_discord_blocked", return_value=False),
+        patch("tools.forge.requests.post", return_value=mock_resp) as mock_post,
+    ):
+        msg_id = _post_decision_card_rest(staged["decision_id"], db_path=db_file, token="fake-token")
+
+    assert msg_id == 9988776655
+    posted_json = mock_post.call_args.kwargs["json"]
+    buttons = posted_json["components"][0]["components"]
+    assert [b["label"] for b in buttons] == ["Save Draft", "Edit", "Dismiss"]
+
+
+def test_brief_proposal_plain_english_edit_modal_placeholders_and_guards(tmp_path: Path) -> None:
+    db_file = tmp_path / "forge_test.db"
+    init_forge_db(db_file)
+    brief_state = tmp_path / "brief_state"
+
+    archive_modal = BriefProposalPlainEnglishEditModal(
+        "dec-arch",
+        {"proposal_id": "prop-a1", "action": "gmail.archive_threads", "args": {"thread_ids": ["t1", "t2"]}},
+        db_path=db_file,
+    )
+    draft_modal = BriefProposalPlainEnglishEditModal(
+        "dec-draft",
+        {"proposal_id": "prop-d1", "action": "gmail.create_draft", "args": {"to": "a@example.com", "subject": "S", "body": "B"}},
+        db_path=db_file,
+    )
+    cal_modal = BriefProposalPlainEnglishEditModal(
+        "dec-cal",
+        {"proposal_id": "prop-c1", "action": "calendar.create", "args": {"summary": "Lunch"}},
+        db_path=db_file,
+    )
+    fallback_modal = BriefProposalPlainEnglishEditModal(
+        "dec-fb",
+        {"proposal_id": "prop-f1", "action": "other.action"},
+        db_path=db_file,
+    )
+
+    for m in (archive_modal, draft_modal, cal_modal, fallback_modal):
+        assert len(m.title) <= 45
+        assert "dec-" not in m.title
+        assert len(m.children) == 1
+        assert m.changes_input.label == "What would you like to change?"
+        assert m.changes_input.style == discord.TextStyle.paragraph
+        assert m.changes_input.required is True
+        assert len(m.changes_input.placeholder or "") <= 100
+
+    assert archive_modal.changes_input.placeholder != draft_modal.changes_input.placeholder
+    assert draft_modal.changes_input.placeholder != cal_modal.changes_input.placeholder
+    assert archive_modal.changes_input.placeholder != cal_modal.changes_input.placeholder
+
+    staged = stage_decision(
+        category="brief",
+        title="Archive 2 Threads",
+        summary="Archive marketing threads",
+        handler_type="brief_proposal",
+        payload={
+            "proposal_id": "prop-guard-1",
+            "action": "gmail.archive_threads",
+            "args": {"thread_ids": ["t1", "t2"]},
+            "state_dir": str(brief_state),
+        },
+        channel_id=1574655816236269569,
+        db_path=db_file,
+    )
+    dec_id = staged["decision_id"]
+    wake_cb = AsyncMock()
+
+    # Non-owner rejected
+    modal_unauth = BriefProposalPlainEnglishEditModal(
+        dec_id,
+        {"proposal_id": "prop-guard-1", "action": "gmail.archive_threads", "state_dir": str(brief_state)},
+        db_path=db_file,
+        on_wake_callback=wake_cb,
+    )
+    unauth_interaction = _make_interaction(user_id=999999999)
+    asyncio.run(modal_unauth.on_submit(unauth_interaction))
+    unauth_interaction.response.send_message.assert_awaited_once()
+    assert "Only the system owner" in unauth_interaction.response.send_message.call_args.args[0]
+    wake_cb.assert_not_called()
+    assert not (brief_state / "inbox.db").exists()
+
+    # Blank input rejected ephemerally
+    modal_blank = BriefProposalPlainEnglishEditModal(
+        dec_id,
+        {"proposal_id": "prop-guard-1", "action": "gmail.archive_threads", "state_dir": str(brief_state)},
+        db_path=db_file,
+        on_wake_callback=wake_cb,
+    )
+    modal_blank.changes_input._value = "  \n  "
+    blank_interaction = _make_interaction()
+    asyncio.run(modal_blank.on_submit(blank_interaction))
+    blank_interaction.followup.send.assert_awaited_once()
+    assert "what you would like to change" in blank_interaction.followup.send.call_args.args[0].lower()
+    wake_cb.assert_not_called()
+    assert not (brief_state / "inbox.db").exists()
+    with get_db_connection(db_file) as conn:
+        row = conn.execute("SELECT status FROM forge_decisions WHERE id = ?", (dec_id,)).fetchone()
+        assert row["status"] == "pending"
+
+
+def test_brief_proposal_plain_english_edit_modal_submit_enqueues_brief_queue(tmp_path: Path) -> None:
+    from tools.brief.queue import BriefQueue
+
+    db_file = tmp_path / "forge_test.db"
+    init_forge_db(db_file)
+    brief_state = tmp_path / "brief_state"
+    brief_memory = tmp_path / "brief_memory"
+    payload = {
+        "proposal_id": "prop-edit-123",
+        "action": "gmail.archive_threads",
+        "args": {"thread_ids": ["t1", "t2", "t3"]},
+        "state_dir": str(brief_state),
+        "memory_dir": str(brief_memory),
+        "config_path": None,
+    }
+    staged = stage_decision(
+        category="brief",
+        title="Archive 3 Promotional Threads",
+        summary="Archive 3 threads from Inbox.",
+        handler_type="brief_proposal",
+        payload=payload,
+        channel_id=1574655816236269569,
+        db_path=db_file,
+    )
+    dec_id = staged["decision_id"]
+
+    wake_cb = AsyncMock()
+    modal = BriefProposalPlainEnglishEditModal(
+        dec_id,
+        payload,
+        db_path=db_file,
+        on_wake_callback=wake_cb,
+        channel_id=1574655816236269569,
+        title="Archive 3 Promotional Threads",
+        summary="Archive 3 threads from Inbox.",
+    )
+    modal.changes_input._value = "Skip the school email (t2) and archive the rest."
+    interaction = _make_interaction(user_id=OWNER_USER_ID, channel_id=1574655816236269569)
+
+    asyncio.run(modal.on_submit(interaction))
+
+    # BriefQueue enqueue succeeded -> on_wake_callback fallback not needed
+    wake_cb.assert_not_called()
+
+    # Decision updated atomically to edited_approved with exact receipt
+    with get_db_connection(db_file) as conn:
+        row = conn.execute("SELECT * FROM forge_decisions WHERE id = ?", (dec_id,)).fetchone()
+        assert row["status"] == "edited_approved"
+        assert row["receipt_text"] == "Revision requested — BRIEF is updating this proposal..."
+        stored_payload = json.loads(row["payload_json"])
+        assert stored_payload["requested_changes"] == "Skip the school email (t2) and archive the rest."
+
+    # BriefQueue received trusted owner-initiated revision event
+    queue = BriefQueue(brief_state / "inbox.db")
+    ev = queue.claim_next_event()
+    assert ev is not None
+    assert ev["source"] == "discord"
+    assert ev["target_tag"] == "intake/discord/brief"
+    assert ev["trusted"] is True
+    assert "prop-edit-123" in ev["body"]
+    assert "gmail.archive_threads" in ev["body"]
+    assert '"t2"' in ev["body"]
+    assert "Skip the school email (t2) and archive the rest." in ev["body"]
+    assert "supersedes_proposal_id" in ev["body"]
+
+    # Discord card embed finalized with disabled buttons preserving resolved approve label
+    assert interaction.message.edit.await_count >= 1
+    final_kwargs = interaction.message.edit.call_args.kwargs
+    assert "embed" in final_kwargs
+    assert "Approved & Executed (Edited)" in (final_kwargs["embed"].footer.text or "")
+    final_view = final_kwargs["view"]
+    assert len(final_view.children) == 3
+    assert final_view.children[0].label == "Archive 3 Threads"
+    assert all(child.disabled is True for child in final_view.children)
+
+
+def test_brief_proposal_plain_english_edit_modal_fallback_and_already_resolved(tmp_path: Path) -> None:
+    db_file = tmp_path / "forge_test.db"
+    init_forge_db(db_file)
+
+    # 1. Fallback to on_wake_callback when BriefQueue enqueue fails (e.g. missing state_dir/config_path)
+    payload_no_state = {
+        "proposal_id": "prop-fallback-1",
+        "action": "calendar.create",
+        "args": {"summary": "Dentist", "start": "2026-12-10T10:00:00-08:00", "end": "2026-12-10T11:00:00-08:00"},
+    }
+    staged = stage_decision(
+        category="brief",
+        title="Add Dentist Appointment",
+        summary="Dentist at 10 AM",
+        handler_type="brief_proposal",
+        payload=payload_no_state,
+        channel_id=1574655816236269569,
+        db_path=db_file,
+    )
+    dec_id = staged["decision_id"]
+    wake_cb = AsyncMock()
+    modal_fb = BriefProposalPlainEnglishEditModal(
+        dec_id,
+        payload_no_state,
+        db_path=db_file,
+        on_wake_callback=wake_cb,
+        channel_id=1574655816236269569,
+        title="Add Dentist Appointment",
+        summary="Dentist at 10 AM",
+    )
+    modal_fb.changes_input._value = "Move to 3 PM PT."
+    fb_interaction = _make_interaction(user_id=OWNER_USER_ID, channel_id=1574655816236269569)
+
+    asyncio.run(modal_fb.on_submit(fb_interaction))
+
+    wake_cb.assert_awaited_once()
+    wake_prompt, target_cid, cb_dec_id = wake_cb.call_args.args
+    assert cb_dec_id == dec_id
+    assert target_cid == 1574655816236269569
+    assert "prop-fallback-1" in wake_prompt
+    assert "Move to 3 PM PT." in wake_prompt
+    assert "supersedes_proposal_id" in wake_prompt
+
+    # 2. Already resolved decision card must NOT enqueue into BriefQueue or call on_wake_callback
+    brief_state = tmp_path / "brief_state_race"
+    payload_race = {
+        "proposal_id": "prop-race-1",
+        "action": "gmail.create_draft",
+        "args": {"to": "alice@example.com", "subject": "Hi", "body": "Hello"},
+        "state_dir": str(brief_state),
+    }
+    staged_race = stage_decision(
+        category="brief",
+        title="Save Draft",
+        summary="Draft to Alice",
+        handler_type="brief_proposal",
+        payload=payload_race,
+        channel_id=1574655816236269569,
+        db_path=db_file,
+    )
+    race_id = staged_race["decision_id"]
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            "UPDATE forge_decisions SET status = 'dismissed', resolved_at = ? WHERE id = ?",
+            (time.time(), race_id),
+        )
+
+    wake_cb_race = AsyncMock()
+    modal_race = BriefProposalPlainEnglishEditModal(
+        race_id,
+        payload_race,
+        db_path=db_file,
+        on_wake_callback=wake_cb_race,
+        channel_id=1574655816236269569,
+    )
+    modal_race.changes_input._value = "Make it shorter."
+    race_interaction = _make_interaction(user_id=OWNER_USER_ID, channel_id=1574655816236269569)
+
+    asyncio.run(modal_race.on_submit(race_interaction))
+
+    wake_cb_race.assert_not_called()
+    assert not (brief_state / "inbox.db").exists()
+    race_interaction.followup.send.assert_awaited_once()
+    assert "already been resolved" in race_interaction.followup.send.call_args.args[0]

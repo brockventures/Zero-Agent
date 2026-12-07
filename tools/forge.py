@@ -43,7 +43,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15298,16 +15298,54 @@ def _extract_brief_proposal_event_start_ts(payload: Any) -> Optional[float]:
     return None
 
 
+def _resolve_decision_approve_label(
+    handler_type: str,
+    payload: Mapping[str, Any] | None = None,
+) -> str:
+    """Resolve an action-specific primary Approve button label (max 80 chars)."""
+    handler_norm = str(handler_type or "").strip().lower()
+    if handler_norm != "brief_proposal":
+        return "Approve"
+
+    payload_dict = dict(payload) if isinstance(payload, Mapping) else {}
+    action = str(payload_dict.get("action") or "").strip().lower()
+
+    if action == "gmail.archive_threads":
+        args = _resolve_brief_modal_args(payload_dict)
+        thread_ids = args.get("thread_ids")
+        if not isinstance(thread_ids, (list, tuple, set)) or len(thread_ids) == 0:
+            thread_ids = payload_dict.get("thread_ids")
+        if isinstance(thread_ids, (list, tuple, set)) and len(thread_ids) > 0:
+            count = len(thread_ids)
+            label = "Archive 1 Thread" if count == 1 else f"Archive {count} Threads"
+        else:
+            label = "Archive Threads"
+    elif action == "gmail.archive_thread":
+        label = "Archive Thread"
+    elif action == "gmail.create_draft":
+        label = "Save Draft"
+    elif action == "calendar.create":
+        label = "Add to Calendar"
+    elif action == "calendar.update":
+        label = "Update Event"
+    else:
+        label = "Approve"
+
+    return label[:80]
+
+
 def _build_decision_card_components(
     decision_id: str,
     handler_type: str = "",
     *,
     disabled: bool = False,
+    approve_label: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Build Discord action-row button components for a Decision Card, omitting Edit on non-editable handlers."""
     handler_norm = str(handler_type or "").strip().lower()
+    primary_label = (str(approve_label).strip() if approve_label is not None else "") or "Approve"
     buttons: list[dict[str, Any]] = [
-        {"type": 2, "style": 3, "label": "Approve", "custom_id": f"forge_approve:{decision_id}"},
+        {"type": 2, "style": 3, "label": primary_label[:80], "custom_id": f"forge_approve:{decision_id}"},
     ]
     if handler_norm not in _NON_EDITABLE_DECISION_HANDLERS:
         buttons.append(
@@ -15623,20 +15661,23 @@ def _post_decision_card_rest(
     except Exception:
         raw_handler = ""
     handler_type = str(raw_handler or "").strip().lower()
-    if handler_type in ("shell", "shell_cmd", "cmd", "bash"):
+    try:
+        payload_raw = row["payload_json"]
+    except Exception:
+        payload_raw = {}
+    if isinstance(payload_raw, str):
         try:
-            payload_raw = row["payload_json"]
+            payload = json.loads(payload_raw)
         except Exception:
-            payload_raw = {}
-        if isinstance(payload_raw, str):
-            try:
-                payload = json.loads(payload_raw)
-            except Exception:
-                payload = {}
-        elif isinstance(payload_raw, dict):
-            payload = payload_raw
-        else:
             payload = {}
+    elif isinstance(payload_raw, dict):
+        payload = payload_raw
+    else:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+
+    if handler_type in ("shell", "shell_cmd", "cmd", "bash"):
         ok_val, val_err = _validate_decision_shell_payload(handler_type, payload)
         if not ok_val:
             raise ValueError(f"Decision Card {decision_id} has invalid shell payload: {val_err}")
@@ -15656,7 +15697,12 @@ def _post_decision_card_rest(
     if not embed_desc:
         raise ValueError(f"Decision Card {decision_id} rendered an empty embed description.")
 
-    components = _build_decision_card_components(decision_id, handler_type)
+    approve_label = _resolve_decision_approve_label(handler_type, payload)
+    components = _build_decision_card_components(
+        decision_id,
+        handler_type,
+        approve_label=approve_label,
+    )
     headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json"}
     url = f"https://discord.com/api/v10/channels/{row['channel_id']}/messages"
 
@@ -16697,8 +16743,15 @@ def expire_stale_decisions(
                 headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json"}
                 decision_id = r["id"]
                 embed_data = render_decision_card_embed(r)
+                raw_handler = str(r.get("handler_type") or "")
+                try:
+                    raw_payload_obj = json.loads(r.get("payload_json") or "{}")
+                    payload_dict = raw_payload_obj if isinstance(raw_payload_obj, dict) else {}
+                except Exception:
+                    payload_dict = {}
+                approve_label = _resolve_decision_approve_label(raw_handler, payload_dict)
                 components = _build_decision_card_components(
-                    decision_id, str(r.get("handler_type") or ""), disabled=True
+                    decision_id, raw_handler, disabled=True, approve_label=approve_label
                 )
                 url = f"https://discord.com/api/v10/channels/{ch_id}/messages/{msg_id}"
                 if _is_live_discord_blocked(requests.patch):
@@ -17319,25 +17372,88 @@ def _resolve_brief_modal_args(current_payload: dict) -> dict:
     return dict(direct_args) if isinstance(direct_args, dict) else {}
 
 
-async def _disable_decision_card_buttons(message: Optional[discord.Message]) -> None:
+def _build_disabled_decision_card_view(
+    message: Optional[discord.Message],
+    *,
+    decision_id: str = "",
+    handler_type: str = "",
+    approve_label: Optional[str] = None,
+) -> discord.ui.View:
+    """Build a disabled Discord View for a Decision Card, preserving or applying the primary label."""
+    view = discord.ui.View.from_message(message) if message else discord.ui.View()
+    if view.children:
+        approve_cid = f"forge_approve:{decision_id}" if decision_id else ""
+        resolved_label = (str(approve_label).strip() if approve_label is not None else "")[:80]
+        for item in view.children:
+            item.disabled = True
+            if resolved_label and approve_cid and getattr(item, "custom_id", None) == approve_cid:
+                item.label = resolved_label
+        return view
+
+    if decision_id:
+        rows = _build_decision_card_components(
+            decision_id,
+            handler_type,
+            disabled=True,
+            approve_label=approve_label,
+        )
+        style_map = {
+            1: discord.ButtonStyle.primary,
+            2: discord.ButtonStyle.secondary,
+            3: discord.ButtonStyle.success,
+            4: discord.ButtonStyle.danger,
+        }
+        for row in rows:
+            for comp in row.get("components", []):
+                view.add_item(
+                    discord.ui.Button(
+                        style=style_map.get(comp.get("style"), discord.ButtonStyle.secondary),
+                        label=comp.get("label", "Approve"),
+                        custom_id=comp.get("custom_id"),
+                        disabled=True,
+                    )
+                )
+    return view
+
+
+async def _disable_decision_card_buttons(
+    message: Optional[discord.Message],
+    *,
+    decision_id: str = "",
+    handler_type: str = "",
+    approve_label: Optional[str] = None,
+) -> None:
     if not message:
         return
     try:
-        view = discord.ui.View.from_message(message)
-        for item in view.children:
-            item.disabled = True
+        view = _build_disabled_decision_card_view(
+            message,
+            decision_id=decision_id,
+            handler_type=handler_type,
+            approve_label=approve_label,
+        )
         await message.edit(view=view)
     except Exception:
         pass
 
 
-async def _finalize_decision_card_message(message: Optional[discord.Message], res: dict) -> None:
+async def _finalize_decision_card_message(
+    message: Optional[discord.Message],
+    res: dict,
+    *,
+    decision_id: str = "",
+    handler_type: str = "",
+    approve_label: Optional[str] = None,
+) -> None:
     if not message:
         return
     try:
-        view = discord.ui.View.from_message(message)
-        for item in view.children:
-            item.disabled = True
+        view = _build_disabled_decision_card_view(
+            message,
+            decision_id=decision_id,
+            handler_type=handler_type,
+            approve_label=approve_label,
+        )
         if res.get("formatted_embed"):
             embed = discord.Embed.from_dict(res["formatted_embed"])
             await message.edit(content="", embed=embed, view=view)
@@ -17475,6 +17591,337 @@ class BriefProposalEditModal(discord.ui.Modal):
                 f"⚠️ Could not execute edited BRIEF proposal: {res.get('error', 'unknown error')}",
                 ephemeral=True,
             )
+
+
+def _brief_edit_modal_placeholder(action: str) -> str:
+    """Return action-aware plain-English placeholder text (<= 100 chars) for BRIEF Edit modal."""
+    act = str(action or "").strip().lower()
+    if act in ("gmail.archive_threads", "gmail.archive_thread"):
+        return "e.g. Skip the school email and archive the rest"
+    if act == "gmail.create_draft":
+        return "e.g. Make the tone warmer and mention Friday at 2 PM"
+    if act in ("calendar.create", "calendar.update"):
+        return "e.g. Move to 3 PM PT, shorten to 30 min, or add Zoom link"
+    return "e.g. Skip the school email and archive the rest, or move to 3 PM PT"
+
+
+def _build_brief_proposal_revision_prompt(
+    decision_id: str,
+    *,
+    proposal_id: str,
+    action: str,
+    current_args: Mapping[str, Any] | None,
+    requested_changes: str,
+    title: str = "",
+    summary: str = "",
+    state_dir: str = "",
+) -> str:
+    """Build the owner-initiated revision prompt/event body for BRIEF to supersede a proposal."""
+    clean_proposal_id = str(proposal_id or "").strip() or "(unknown)"
+    clean_action = str(action or "").strip() or "(unknown)"
+    clean_changes = str(requested_changes or "").strip()
+    clean_title = str(title or "").strip()
+    clean_summary = str(summary or "").strip()
+    clean_state_dir = str(state_dir or "").strip()
+
+    try:
+        serialized_args = json.dumps(
+            dict(current_args) if isinstance(current_args, Mapping) else {},
+            indent=2,
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+    except Exception:
+        serialized_args = str(current_args or {})
+
+    header_lines = [
+        "Author: Ryan (via BRIEF Proposal Edit modal)",
+        "",
+        f"[BRIEF PROPOSAL REVISION REQUEST] Decision `{decision_id}` was edited by Ryan.",
+        f"proposal_id: {clean_proposal_id}",
+        f"action: {clean_action}",
+    ]
+    if clean_title:
+        header_lines.append(f"card_title: {clean_title[:200]}")
+    if clean_summary:
+        header_lines.append(f"card_summary: {clean_summary[:400]}")
+    if clean_state_dir:
+        header_lines.append(f"state_dir: {clean_state_dir}")
+
+    state_flag = f" --state-dir {shlex.quote(clean_state_dir)}" if clean_state_dir else ""
+    sup_flag = (
+        f" --supersedes {shlex.quote(clean_proposal_id)}"
+        if clean_proposal_id != "(unknown)"
+        else ""
+    )
+    footer_lines = [
+        "",
+        f"Requested Changes (Plain English):\n{clean_changes[:1500]}",
+        "",
+        "Mandatory Instructions for BRIEF:",
+        "1. Apply Ryan's requested changes to the staged proposal arguments above.",
+        (
+            "2. Write a replacement proposal using `supersedes_proposal_id` "
+            f"(`{clean_proposal_id}`) via `python3 -m tools.brief.cli propose "
+            f"--action {clean_action} --args-json '<revised_json>' "
+            f"--reason '<concise rationale>' --from-session 'intake/discord/brief'"
+            f"{sup_flag}{state_flag}` so the BRIEF Approval Gate posts the updated Decision Card."
+        ),
+        "3. Keep all Gmail and Calendar writes strictly inside the BRIEF Approval Gate (do NOT execute directly).",
+    ]
+
+    overhead = sum(len(line) + 1 for line in header_lines + footer_lines) + 28
+    args_budget = max(200, min(2200, 3900 - overhead))
+    if len(serialized_args) > args_budget:
+        serialized_args = serialized_args[: args_budget - 3].rstrip() + "..."
+
+    lines = [
+        *header_lines,
+        "",
+        f"Current Args:\n```json\n{serialized_args}\n```",
+        *footer_lines,
+    ]
+    prompt = "\n".join(lines).strip()
+    if len(prompt) > 3900:
+        prompt = prompt[:3897].rstrip() + "..."
+    return prompt
+
+
+def _apply_brief_proposal_revision_in_db(
+    decision_id: str,
+    *,
+    requested_changes: str,
+    title: str,
+    summary: str,
+    current_payload: dict,
+    resolved_args: dict,
+    db_path: Path | str,
+) -> dict:
+    """Atomically transition a pending brief_proposal Decision Card to edited_approved."""
+    meta: dict[str, Any] = {}
+
+    def _effective_payload(payload_obj: dict) -> dict:
+        merged = dict(payload_obj or {})
+        if isinstance(current_payload, dict):
+            for k, v in current_payload.items():
+                if k not in merged or merged[k] in (None, "", {}):
+                    merged[k] = v
+        return merged
+
+    def _build_wake(row: sqlite3.Row, payload_obj: dict) -> str:
+        eff_payload = _effective_payload(payload_obj)
+        proposal_id = str(eff_payload.get("proposal_id") or "").strip()
+        action = str(eff_payload.get("action") or "").strip()
+        args = resolved_args or _resolve_brief_modal_args(eff_payload)
+        meta["proposal_id"] = proposal_id
+        meta["action"] = action
+        meta["payload"] = eff_payload
+        return _build_brief_proposal_revision_prompt(
+            decision_id,
+            proposal_id=proposal_id,
+            action=action,
+            current_args=args,
+            requested_changes=requested_changes,
+            title=title or str(row["title"] or "").strip(),
+            summary=summary or str(row["summary"] or "").strip(),
+            state_dir=str(eff_payload.get("state_dir") or "").strip(),
+        )
+
+    def _update_payload(payload_obj: dict) -> dict:
+        payload_obj["requested_changes"] = requested_changes
+        return payload_obj
+
+    res = _transition_decision_to_edited_approved(
+        decision_id,
+        receipt_text="Revision requested — BRIEF is updating this proposal...",
+        payload_updater=_update_payload,
+        wake_prompt_builder=_build_wake,
+        db_path=db_path,
+    )
+    if res.get("ok"):
+        res.update(meta)
+    return res
+
+
+def _enqueue_brief_proposal_revision_event(
+    payload: Mapping[str, Any] | None,
+    *,
+    decision_id: str,
+    proposal_id: str,
+    action: str,
+    revision_body: str,
+) -> int | None:
+    """Enqueue an owner-initiated revision request into BRIEF's BriefQueue."""
+    payload_dict = dict(payload) if isinstance(payload, Mapping) else {}
+    raw_state_dir = str(payload_dict.get("state_dir") or "").strip()
+    raw_memory_dir = str(payload_dict.get("memory_dir") or "").strip()
+    raw_config_path = str(payload_dict.get("config_path") or "").strip()
+
+    if not raw_state_dir and not raw_config_path:
+        raise ValueError("Missing state_dir/config_path in brief_proposal payload.")
+
+    state_dir: Optional[Path] = Path(raw_state_dir) if raw_state_dir else None
+    memory_dir: Optional[Path] = Path(raw_memory_dir) if raw_memory_dir else None
+    cfg_path: Optional[Path] = None
+    if raw_config_path:
+        cand = Path(raw_config_path)
+        if cand.is_file():
+            cfg_path = cand
+        elif state_dir is None:
+            raise FileNotFoundError(f"BRIEF config file not found: {cand}")
+
+    from tools.brief.config import BriefConfig
+    from tools.brief.queue import BriefQueue
+
+    cfg = BriefConfig.load(
+        config_path=cfg_path,
+        state_dir=state_dir,
+        memory_dir=memory_dir,
+    )
+    allowlisted = list(cfg.allowlisted_emails or []) or ["owner@localhost"]
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=allowlisted)
+    queue.init_db()
+    sender = cfg.allowlisted_emails[0] if cfg.allowlisted_emails else "owner@localhost"
+    ext_prop = str(proposal_id or "").strip() or "none"
+    external_id = (
+        f"brief_edit:{decision_id}:{ext_prop}:{int(time.time() * 1000)}:{secrets.token_hex(3)}"
+    )
+    return queue.enqueue_event(
+        source="discord",
+        key="brief",
+        target_tag="intake/discord/brief",
+        external_id=external_id,
+        sender=sender,
+        body=revision_body,
+        received_at=time.time(),
+    )
+
+
+class BriefProposalPlainEnglishEditModal(discord.ui.Modal):
+    """Plain-English Discord Modal that wakes BRIEF to revise a staged proposal."""
+
+    def __init__(
+        self,
+        decision_id: str,
+        current_payload: dict,
+        *,
+        db_path: Path | str = FORGE_DB_PATH,
+        on_wake_callback: Optional[Callable[[str, int, str], Awaitable[Any]]] = None,
+        channel_id: Optional[int] = None,
+        title: str = "",
+        summary: str = "",
+    ):
+        super().__init__(title="Edit BRIEF Proposal")
+        self.decision_id = decision_id
+        self.current_payload = dict(current_payload or {})
+        self.db_path = db_path
+        self.on_wake_callback = on_wake_callback
+        self.channel_id = channel_id
+        self.card_title = str(title or "").strip()
+        self.card_summary = str(summary or "").strip()
+        self._action = str(self.current_payload.get("action") or "").strip()
+        self._proposal_id = str(self.current_payload.get("proposal_id") or "").strip()
+        self._base_args = _resolve_brief_modal_args(self.current_payload)
+        approve_payload = (
+            {**self.current_payload, "args": self._base_args}
+            if self._base_args
+            else self.current_payload
+        )
+        self._approve_label = _resolve_decision_approve_label("brief_proposal", approve_payload)
+
+        self.changes_input = discord.ui.TextInput(
+            label="What would you like to change?",
+            style=discord.TextStyle.paragraph,
+            required=True,
+            max_length=2000,
+            placeholder=_brief_edit_modal_placeholder(self._action),
+        )
+        self.add_item(self.changes_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if int(interaction.user.id) != OWNER_USER_ID:
+            await interaction.response.send_message(
+                "⛔ Only the system owner may edit and approve FORGE Decision Cards.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer()
+
+        requested_changes = (self.changes_input.value or "").strip()
+        if not requested_changes:
+            await interaction.followup.send(
+                "⚠️ Please describe what you would like to change before submitting.",
+                ephemeral=True,
+            )
+            return
+
+        await _disable_decision_card_buttons(
+            interaction.message,
+            decision_id=self.decision_id,
+            handler_type="brief_proposal",
+            approve_label=self._approve_label,
+        )
+
+        db_res = await asyncio.to_thread(
+            _apply_brief_proposal_revision_in_db,
+            self.decision_id,
+            requested_changes=requested_changes,
+            title=self.card_title,
+            summary=self.card_summary,
+            current_payload=self.current_payload,
+            resolved_args=self._base_args,
+            db_path=self.db_path,
+        )
+        if not db_res.get("ok"):
+            if db_res.get("already_resolved"):
+                await _finalize_decision_card_message(
+                    interaction.message,
+                    db_res,
+                    decision_id=self.decision_id,
+                    handler_type="brief_proposal",
+                    approve_label=self._approve_label,
+                )
+            await interaction.followup.send(
+                f"⚠️ {db_res.get('error', 'Could not apply requested changes.')}",
+                ephemeral=True,
+            )
+            return
+
+        enqueued = False
+        try:
+            enq_id = await asyncio.to_thread(
+                _enqueue_brief_proposal_revision_event,
+                db_res.get("payload") or self.current_payload,
+                decision_id=self.decision_id,
+                proposal_id=db_res.get("proposal_id") or self._proposal_id,
+                action=db_res.get("action") or self._action,
+                revision_body=db_res["wake_prompt"],
+            )
+            enqueued = enq_id is not None
+        except Exception as exc:
+            print(
+                f"[FORGE] Warning: BriefQueue enqueue failed for revised proposal {self.decision_id}: {exc}"
+            )
+            enqueued = False
+
+        if not enqueued:
+            await _dispatch_modal_wake(
+                self.on_wake_callback,
+                db_res["wake_prompt"],
+                self.channel_id,
+                db_res,
+                interaction,
+                self.decision_id,
+            )
+
+        await _finalize_decision_card_message(
+            interaction.message,
+            db_res,
+            decision_id=self.decision_id,
+            handler_type="brief_proposal",
+            approve_label=self._approve_label,
+        )
 
 
 class BriefProposalDismissModal(discord.ui.Modal):
@@ -17810,7 +18257,15 @@ def build_decision_edit_modal(
     """Route a Decision Card Edit click to the appropriate plain-English Discord Modal."""
     normalized_handler = str(handler_type or "").strip().lower()
     if normalized_handler == "brief_proposal":
-        return BriefProposalEditModal(decision_id, current_payload, db_path=db_path)
+        return BriefProposalPlainEnglishEditModal(
+            decision_id,
+            current_payload,
+            db_path=db_path,
+            on_wake_callback=on_wake_callback,
+            channel_id=channel_id,
+            title=title,
+            summary=summary,
+        )
     if normalized_handler == "forge_enqueue":
         return ForgePlanEditModal(
             decision_id,
