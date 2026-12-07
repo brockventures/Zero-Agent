@@ -3,13 +3,13 @@
 """
 Tool Batching Safety Guard (Antigravity PreToolUse Hook)
 Enforces the Tool Roundtrip Minimization & Batch Execution Invariant using strictly
-CONSECUTIVE anti-pattern counters and 90-second FORGE Tier 1/2/3 gates:
+CONSECUTIVE anti-pattern counters and 120-second FORGE Tier 1/2/3 gates:
 1. Consecutive single-line shell inspection commands (run_command), including sed/awk/wc slicing.
 2. Consecutive inline Python heredoc / -c probing loops (MAX_CONSECUTIVE_INLINE_PYTHON = 2).
 3. Consecutive repetitive file reading / narrow line slicing (view_file / read_file), with wide-slice (>=350 lines) allowance.
 4. Consecutive unverified single-file replacements (replace_file_content / edit_file).
 5. Consecutive unbatched git lifecycle commands (git add / commit / push / gh pr create).
-6. 90-second FORGE Tier 1/2/3 inline calibration & multi-file production mutation gates.
+6. 120-second FORGE Tier 1/2/3 inline calibration & multi-file production mutation gates.
 7. Self-preservation AST syntax validation on hook edits and Decision Card file deletion gate.
 """
 import ast
@@ -167,10 +167,14 @@ MAX_CONSECUTIVE_GIT_CMDS = 2
 MAX_VERSIONED_SCRATCH_SWEEPS = 3
 MAX_SAME_SCRATCH_SCRIPT_RUNS = 3
 MAX_INLINE_PRODUCTION_FILES = 3
-FORGE_TIER1_INLINE_SECONDS = 90.0
-MAX_CALIBRATION_SCRATCH_RUNS_AFTER_90S = 2
-MAX_DIAGNOSTIC_SCRATCH_RUNS_AFTER_90S = 8
-MAX_INLINE_RUN_COMMANDS_AFTER_90S = 15
+FORGE_TIER1_INLINE_SECONDS = 120.0
+MAX_CALIBRATION_SCRATCH_RUNS_AFTER_120S = 2
+MAX_DIAGNOSTIC_SCRATCH_RUNS_AFTER_120S = 8
+MAX_INLINE_RUN_COMMANDS_AFTER_120S = 15
+# Backward-compatible aliases for legacy imports
+MAX_CALIBRATION_SCRATCH_RUNS_AFTER_90S = MAX_CALIBRATION_SCRATCH_RUNS_AFTER_120S
+MAX_DIAGNOSTIC_SCRATCH_RUNS_AFTER_90S = MAX_DIAGNOSTIC_SCRATCH_RUNS_AFTER_120S
+MAX_INLINE_RUN_COMMANDS_AFTER_90S = MAX_INLINE_RUN_COMMANDS_AFTER_120S
 TURN_RESET_IDLE_SECONDS = 45.0
 TURN_STATE_EXPIRY_SECONDS = 900.0
 
@@ -3247,7 +3251,7 @@ def _check_inline_production_edit_gate(
     state_file: str,
     now: float = 0.0,
 ) -> tuple[bool, str]:
-    """Enforce FORGE Tier 2/3 Gate: block interactive turns outside FORGE worktrees from mutating >3 production files inline or mutating after >90s calibration."""
+    """Enforce FORGE Tier 2/3 Gate: block interactive turns outside FORGE worktrees from mutating >3 production files inline or mutating after >120s calibration."""
     if os.environ.get("FORGE_APPROVED_CARD_EXECUTION") == "1":
         return True, ""
     if is_forge_worktree_or_exempt_path(target_file, cwd=cwd):
@@ -3255,7 +3259,7 @@ def _check_inline_production_edit_gate(
     norm_cwd = os.path.abspath(cwd or "/workspace").replace("\\", "/")
     norm_target = os.path.abspath(os.path.join(norm_cwd, target_file)).replace("\\", "/")
 
-    # 90-second calibration coupling: if turn has spent >90s running >=2 calibration scripts (or >=8 diagnostic scripts),
+    # 120-second calibration coupling: if turn has spent >120s running >=2 calibration scripts (or >=8 diagnostic scripts),
     # inline production mutations are closed and must be enqueued via FORGE.
     cur_now = now or time.time()
     turn_start = float(state.get("turn_start_time", cur_now) or cur_now)
@@ -3263,14 +3267,14 @@ def _check_inline_production_edit_gate(
     total_scratch = int(state.get("total_scratch_runs", 0))
     calib_scratch = int(state.get("calibration_scratch_runs", 0))
     if turn_elapsed > FORGE_TIER1_INLINE_SECONDS and (
-        calib_scratch >= MAX_CALIBRATION_SCRATCH_RUNS_AFTER_90S
-        or total_scratch >= MAX_DIAGNOSTIC_SCRATCH_RUNS_AFTER_90S
+        calib_scratch >= MAX_CALIBRATION_SCRATCH_RUNS_AFTER_120S
+        or total_scratch >= MAX_DIAGNOSTIC_SCRATCH_RUNS_AFTER_120S
     ):
         save_state(state, state_file)
         return False, (
-            f"FORGE 90s Tier 2/3 Gate Triggered: Interactive turn has already spent {int(turn_elapsed)}s "
+            f"FORGE 120s Tier 2/3 Gate Triggered: Interactive turn has already spent {int(turn_elapsed)}s "
             f"(>{int(FORGE_TIER1_INLINE_SECONDS)}s Tier 1 ceiling) running {total_scratch} inline calibration/scratch scripts "
-            f"before mutating '{os.path.basename(norm_target)}'. Tasks requiring >90s of calibration must be packaged into a "
+            f"before mutating '{os.path.basename(norm_target)}'. Tasks requiring >120s of calibration must be packaged into a "
             "validated ForgePlan JSON (with your calibrated parameters in shared_context) and staged via an inline Decision Card "
             "('python3 /workspace/tools/forge.py stage-decision --handler forge_enqueue ... --post') or enqueued directly via "
             "'python3 /workspace/tools/forge.py enqueue scratch/forge_plan.json' so #forge workers execute and verify them in isolated git worktrees."
@@ -3323,7 +3327,7 @@ def check_inline_production_shell_mutation(
             continue
         return False, (
             f"FORGE Shell Mutation Bypass Blocked: Direct shell/python mutation of production source file '{prod_path}' "
-            "via 'run_command' is prohibited. Use 'edit_file' for Tier 1 (<90s, <= 3 files) edits, or enqueue a ForgePlan via "
+            "via 'run_command' is prohibited. Use 'edit_file' for Tier 1 (<120s, <= 3 files) edits, or enqueue a ForgePlan via "
             "'python3 /workspace/tools/forge.py enqueue scratch/forge_plan.json' for Tier 2/3 builds."
         )
     return True, ""
@@ -4500,7 +4504,7 @@ def check_tool_use(
                 "to avoid multi-minute turn latency. Let GitHub Actions CI run the full regression suite in the cloud."
             )
 
-        # A00b. Repeated Same-Scratch-Script, Inline Heredoc & >90s Calibration / Command Loop Gate
+        # A00b. Repeated Same-Scratch-Script, Inline Heredoc & >120s Calibration / Command Loop Gate
         if os.environ.get("FORGE_WORKER_ACTIVE") != "1" and not _is_forge_worktree_path(os.path.abspath(cwd or "/workspace").replace("\\", "/")):
             if (
                 "forge.py" not in cmd
@@ -4526,7 +4530,7 @@ def check_tool_use(
                     is_calib_script = is_calibration_scratch_script(norm_script)
                     if is_calib_script:
                         calib_runs = int(state.get("calibration_scratch_runs", 0)) + 1
-                        if total_scratch > MAX_CALIBRATION_SCRATCH_RUNS_AFTER_90S:
+                        if total_scratch > MAX_CALIBRATION_SCRATCH_RUNS_AFTER_120S:
                             calib_runs = max(calib_runs, total_scratch)
                         state["calibration_scratch_runs"] = calib_runs
 
@@ -4541,12 +4545,12 @@ def check_tool_use(
                         )
 
                     if turn_elapsed > FORGE_TIER1_INLINE_SECONDS and (
-                        (is_calib_script and total_scratch > MAX_CALIBRATION_SCRATCH_RUNS_AFTER_90S)
-                        or total_scratch > MAX_DIAGNOSTIC_SCRATCH_RUNS_AFTER_90S
+                        (is_calib_script and total_scratch > MAX_CALIBRATION_SCRATCH_RUNS_AFTER_120S)
+                        or total_scratch > MAX_DIAGNOSTIC_SCRATCH_RUNS_AFTER_120S
                     ):
                         save_state(state, state_file)
                         return False, (
-                            f"FORGE 90s Calibration Offload Gate Triggered: Interactive turn has been running for {int(turn_elapsed)}s "
+                            f"FORGE 120s Calibration Offload Gate Triggered: Interactive turn has been running for {int(turn_elapsed)}s "
                             f"(>{int(FORGE_TIER1_INLINE_SECONDS)}s Tier 1 ceiling) and executed {total_scratch} scratch/tmp scripts "
                             f"(latest: '{os.path.basename(norm_script)}'). Do not run multi-minute iterative script sweeps inline by renaming scripts "
                             "or moving them to /tmp/. Launch genuine long calibration/benchmark jobs (>90s) via:\n"
@@ -4557,25 +4561,25 @@ def check_tool_use(
                     total_scratch = int(state.get("total_scratch_runs", 0)) + 1
                     state["total_scratch_runs"] = total_scratch
                     calib_runs = int(state.get("calibration_scratch_runs", 0)) + 1
-                    if total_scratch > MAX_CALIBRATION_SCRATCH_RUNS_AFTER_90S:
+                    if total_scratch > MAX_CALIBRATION_SCRATCH_RUNS_AFTER_120S:
                         calib_runs = max(calib_runs, total_scratch)
                     state["calibration_scratch_runs"] = calib_runs
-                    if turn_elapsed > FORGE_TIER1_INLINE_SECONDS and calib_runs > MAX_CALIBRATION_SCRATCH_RUNS_AFTER_90S:
+                    if turn_elapsed > FORGE_TIER1_INLINE_SECONDS and calib_runs > MAX_CALIBRATION_SCRATCH_RUNS_AFTER_120S:
                         save_state(state, state_file)
                         return False, (
-                            f"FORGE 90s Calibration Offload Gate Triggered: Interactive turn has been running for {int(turn_elapsed)}s "
+                            f"FORGE 120s Calibration Offload Gate Triggered: Interactive turn has been running for {int(turn_elapsed)}s "
                             f"(>{int(FORGE_TIER1_INLINE_SECONDS)}s Tier 1 ceiling) and executed {total_scratch} inline Python / scratch probes. "
                             "Do not run multi-minute iterative heredoc or SSH loops inline in chat. For genuine long jobs (>90s), package the task into a script and launch via:\n"
                             "python3 /workspace/tools/forge.py job start --name \"<Job Name>\" --command \"python3 /workspace/scratch/<script>.py\"\n"
                             "(or enqueue a multi-chunk ForgePlan via 'python3 /workspace/tools/forge.py enqueue <plan.json>')."
                         )
 
-                if turn_elapsed > FORGE_TIER1_INLINE_SECONDS and turn_cmds > MAX_INLINE_RUN_COMMANDS_AFTER_90S:
+                if turn_elapsed > FORGE_TIER1_INLINE_SECONDS and turn_cmds > MAX_INLINE_RUN_COMMANDS_AFTER_120S:
                     save_state(state, state_file)
                     return False, (
-                        f"FORGE 90s Command Budget Gate Triggered: Interactive turn has been running for {int(turn_elapsed)}s "
+                        f"FORGE 120s Command Budget Gate Triggered: Interactive turn has been running for {int(turn_elapsed)}s "
                         f"(>{int(FORGE_TIER1_INLINE_SECONDS)}s Tier 1 ceiling) and executed {turn_cmds} inline shell commands "
-                        f"(limit after 90s: {MAX_INLINE_RUN_COMMANDS_AFTER_90S}). Long-running multi-step builds, remote patches, and "
+                        f"(limit after 120s: {MAX_INLINE_RUN_COMMANDS_AFTER_120S}). Long-running multi-step builds, remote patches, and "
                         "iterative debugging must be offloaded to #forge via:\n"
                         "python3 /workspace/tools/forge.py job start --name \"<Job Name>\" --command \"python3 /workspace/scratch/<script>.py\"\n"
                         "(or 'python3 /workspace/tools/forge.py enqueue <plan.json>')."

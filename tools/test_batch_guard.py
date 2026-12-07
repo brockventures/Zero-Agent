@@ -423,7 +423,7 @@ class TestBatchGuard(unittest.TestCase):
             )[0]
         )
 
-    def test_tmp_versioned_sweep_and_90s_calibration_offload_gate(self):
+    def test_tmp_versioned_sweep_and_120s_calibration_offload_gate(self):
         from unittest.mock import patch
         # 1. /tmp/v1.py .. /tmp/v4.py versioned sweep loop blocked
         for v in range(1, 4):
@@ -432,7 +432,7 @@ class TestBatchGuard(unittest.TestCase):
         self.assertFalse(allowed)
         self.assertIn("Modal Offload Invariant Triggered", reason)
 
-        # 2. 90s Calibration Offload Gate blocks renamed scratch/tmp scripts once turn exceeds 90s
+        # 2. 120s Calibration Offload Gate allows +100s under ceiling and blocks renamed scratch/tmp scripts once turn exceeds 120s
         if os.path.exists(STATE_FILE):
             os.remove(STATE_FILE)
         base_now = 1_800_100_000.0
@@ -440,18 +440,25 @@ class TestBatchGuard(unittest.TestCase):
             self.assertTrue(check_batching("python3 /workspace/scratch/diag_1.py")[0])
             self.assertTrue(check_batching("python3 /tmp/diag_2.py")[0])
 
-        # At +100s (>90s Tier 1 ceiling), 3rd distinct calibration script is blocked
+        # At +100s (<120s Tier 1 ceiling), calibration script is still allowed
         with patch("time.time", return_value=base_now + 100.0):
+            allowed_100, reason_100 = check_batching("python3 /workspace/scratch/opt_renamed_under_cap.py")
+            self.assertTrue(allowed_100, f"Expected +100s to remain under 120s ceiling, got: {reason_100}")
+
+        # At +130s (>120s Tier 1 ceiling), distinct calibration script is blocked
+        with patch("time.time", return_value=base_now + 130.0):
             allowed, reason = check_batching("python3 /workspace/scratch/opt_renamed_3.py")
             self.assertFalse(allowed)
-            self.assertIn("FORGE 90s Calibration Offload Gate Triggered", reason)
+            self.assertIn("FORGE 120s Calibration Offload Gate Triggered", reason)
+            self.assertIn(">120s Tier 1 ceiling", reason)
 
-            # And inline production file edit is also gated because >90s calibration occurred
+            # And inline production file edit is also gated because >120s calibration occurred
             allowed_edit, edit_reason = check_tool_use(
                 "edit_file", {"Path": "/baseball/big-projections/hitter_components.py"}
             )
             self.assertFalse(allowed_edit)
-            self.assertIn("FORGE 90s Tier 2/3 Gate Triggered", edit_reason)
+            self.assertIn("FORGE 120s Tier 2/3 Gate Triggered", edit_reason)
+            self.assertIn(">120s Tier 1 ceiling", edit_reason)
 
     def test_shell_production_mutation_bypass_blocked(self):
         bypass_cmds = [
@@ -465,7 +472,7 @@ class TestBatchGuard(unittest.TestCase):
             self.assertFalse(allowed, f"Expected shell mutation bypass to be blocked: {cmd}")
             self.assertIn("FORGE Shell Mutation Bypass Blocked", reason)
 
-    def test_inline_heredoc_and_command_budget_gated_after_90s(self):
+    def test_inline_heredoc_and_command_budget_gated_after_120s(self):
         from unittest.mock import patch
         base_now = 1_800_200_000.0
         with patch("time.time", return_value=base_now):
@@ -474,41 +481,51 @@ class TestBatchGuard(unittest.TestCase):
             self.assertTrue(check_batching("python3 - << 'EOF'\nprint(2)\nEOF")[0])
             self.assertTrue(check_batching("curl -s http://127.0.0.1:8769/health && echo ok")[0])
 
-        # At +100s (>90s Tier 1 ceiling), 3rd inline Python probe is blocked by 90s Calibration Offload Gate
+        # At +100s (<120s Tier 1 ceiling), 3rd inline Python probe is still allowed
         with patch("time.time", return_value=base_now + 100.0):
-            allowed, reason = check_batching("python3 - << 'EOF'\nprint(3)\nEOF")
-            self.assertFalse(allowed)
-            self.assertIn("FORGE 90s Calibration Offload Gate Triggered", reason)
+            allowed_100, reason_100 = check_batching("python3 - << 'EOF'\nprint(3)\nEOF")
+            self.assertTrue(allowed_100, f"Expected +100s inline probe to remain under 120s ceiling, got: {reason_100}")
+            self.assertTrue(check_batching("curl -s http://127.0.0.1:8769/health && echo reset")[0])
 
-        # Command budget gate: >15 non-probe run_command steps after 90s are blocked
+        # At +130s (>120s Tier 1 ceiling), inline Python probe is blocked by 120s Calibration Offload Gate
+        with patch("time.time", return_value=base_now + 130.0):
+            allowed, reason = check_batching("python3 - << 'EOF'\nprint(4)\nEOF")
+            self.assertFalse(allowed)
+            self.assertIn("FORGE 120s Calibration Offload Gate Triggered", reason)
+
+        # Command budget gate: >15 non-probe run_command steps are allowed at +100s and blocked after 120s
         if os.path.exists(STATE_FILE):
             os.remove(STATE_FILE)
         with patch("time.time", return_value=base_now):
             for i in range(15):
                 self.assertTrue(check_batching(f"curl -s http://127.0.0.1:8769/health && echo {i}")[0])
         with patch("time.time", return_value=base_now + 100.0):
-            allowed, reason = check_batching("curl -s http://127.0.0.1:8769/health && echo 16")
+            allowed_100, reason_100 = check_batching("curl -s http://127.0.0.1:8769/health && echo 16")
+            self.assertTrue(allowed_100, f"Expected +100s command to remain under 120s ceiling, got: {reason_100}")
+        with patch("time.time", return_value=base_now + 130.0):
+            allowed, reason = check_batching("curl -s http://127.0.0.1:8769/health && echo 17")
             self.assertFalse(allowed)
-            self.assertIn("FORGE 90s Command Budget Gate Triggered", reason)
+            self.assertIn("FORGE 120s Command Budget Gate Triggered", reason)
+            self.assertIn("limit after 120s: 15", reason)
             self.assertNotIn("--no-synthesize", reason)
 
-    def test_diagnostic_scratch_scripts_allowed_up_to_8_after_90s_while_calibration_gated_at_3(self):
+    def test_diagnostic_scratch_scripts_allowed_up_to_8_after_120s_while_calibration_gated_at_3(self):
         from unittest.mock import patch
         if os.path.exists(STATE_FILE):
             os.remove(STATE_FILE)
         base_now = 1_800_250_000.0
         with patch("time.time", return_value=base_now):
             self.assertTrue(check_batching("python3 /workspace/scratch/diag_1.py")[0])
-        with patch("time.time", return_value=base_now + 100.0):
-            # Up to 8 diagnostic scratch scripts are permitted after 90s without triggering the calibration gate
+        with patch("time.time", return_value=base_now + 130.0):
+            # Up to 8 diagnostic scratch scripts are permitted after 120s without triggering the calibration gate
             for i in range(2, 9):
                 allowed, reason = check_batching(f"python3 /workspace/scratch/diag_{i}.py")
-                self.assertTrue(allowed, f"Diagnostic script diag_{i}.py should be allowed after 90s, got: {reason}")
+                self.assertTrue(allowed, f"Diagnostic script diag_{i}.py should be allowed after 120s, got: {reason}")
 
-            # 9th diagnostic script after 90s triggers the 90s Calibration Offload Gate
+            # 9th diagnostic script after 120s triggers the 120s Calibration Offload Gate
             allowed_9, reason_9 = check_batching("python3 /workspace/scratch/diag_9.py")
             self.assertFalse(allowed_9)
-            self.assertIn("FORGE 90s Calibration Offload Gate Triggered", reason_9)
+            self.assertIn("FORGE 120s Calibration Offload Gate Triggered", reason_9)
             self.assertNotIn("--no-synthesize", reason_9)
 
         # Reset and verify that a 3rd script matching calibration naming (opt_renamed_3.py) still triggers at 3
@@ -517,15 +534,15 @@ class TestBatchGuard(unittest.TestCase):
         with patch("time.time", return_value=base_now):
             self.assertTrue(check_batching("python3 /workspace/scratch/diag_1.py")[0])
             self.assertTrue(check_batching("python3 /workspace/scratch/diag_2.py")[0])
-        with patch("time.time", return_value=base_now + 100.0):
+        with patch("time.time", return_value=base_now + 130.0):
             allowed_cal, reason_cal = check_batching("python3 /workspace/scratch/opt_renamed_3.py")
             self.assertFalse(allowed_cal)
-            self.assertIn("FORGE 90s Calibration Offload Gate Triggered", reason_cal)
+            self.assertIn("FORGE 120s Calibration Offload Gate Triggered", reason_cal)
             allowed_edit, edit_reason = check_tool_use(
                 "edit_file", {"Path": "/baseball/big-projections/hitter_components.py"}
             )
             self.assertFalse(allowed_edit)
-            self.assertIn("FORGE 90s Tier 2/3 Gate Triggered", edit_reason)
+            self.assertIn("FORGE 120s Tier 2/3 Gate Triggered", edit_reason)
 
     def test_hook_self_preservation_syntax_guard(self):
         allowed, reason = check_tool_use(
@@ -588,7 +605,7 @@ class TestBatchGuard(unittest.TestCase):
         pid = _get_agy_ancestor_pid()
         self.assertGreater(pid, 1)
 
-    def test_per_turn_in_flight_reset_clears_90s_calibration_and_offload_lock(self):
+    def test_per_turn_in_flight_reset_clears_120s_calibration_and_offload_lock(self):
         import json
         import tempfile
         from unittest.mock import patch
@@ -644,7 +661,7 @@ class TestBatchGuard(unittest.TestCase):
                 self.assertFalse(allowed_same)
                 self.assertIn("FORGE Post-Offload Turn Lock Triggered", reason_same)
 
-            # Turn 2 arrives 120s later (<15m expiry, >90s from Turn 1 start):
+            # Turn 2 arrives 130s later (<15m expiry, >120s from Turn 1 start):
             # New status_msg_id / prompt in in_flight_turn.json resets turn_start_time, scratch counts, and offload lock!
             with open(in_flight_path, "w") as f:
                 json.dump(
@@ -654,12 +671,12 @@ class TestBatchGuard(unittest.TestCase):
                         "status_msg_id": 1002,
                         "attempts": 1,
                         "prompt": "Second turn prompt",
-                        "ts": base_now + 120.0,
+                        "ts": base_now + 130.0,
                     },
                     f,
                 )
 
-            with patch("time.time", return_value=base_now + 120.0):
+            with patch("time.time", return_value=base_now + 130.0):
                 allowed_t2, reason_t2 = check_tool_use(
                     "run_command",
                     {"CommandLine": "python3 /workspace/scratch/diag_c.py"},
@@ -670,7 +687,7 @@ class TestBatchGuard(unittest.TestCase):
                 self.assertEqual(st["total_scratch_runs"], 1)
                 self.assertEqual(st["turn_run_commands"], 1)
                 self.assertFalse(st["offload_dispatched"])
-                self.assertEqual(st["turn_start_time"], base_now + 120.0)
+                self.assertEqual(st["turn_start_time"], base_now + 130.0)
 
 
 if __name__ == "__main__":
@@ -4067,9 +4084,13 @@ def test_forge_main_clears_offload_lock_on_argparse_and_stage_decision_errors(tm
 def test_tier1_three_file_wording_in_batch_guard():
     import batch_guard
 
+    assert batch_guard.FORGE_TIER1_INLINE_SECONDS == 120.0
+    assert batch_guard.MAX_INLINE_PRODUCTION_FILES == 3
+
     doc = batch_guard._check_inline_production_edit_gate.__doc__ or ""
     assert ">3 production files" in doc
     assert ">2 production files" not in doc
+    assert ">120s calibration" in doc
 
     ok, reason = batch_guard.check_inline_production_shell_mutation(
         'python3 -c \'open("/workspace/tools/bridge.py", "w").write("x")\'',
@@ -4078,8 +4099,10 @@ def test_tier1_three_file_wording_in_batch_guard():
         state_file="/tmp/unused_bg_state.json",
     )
     assert ok is False
+    assert "<120s, <= 3 files" in reason
     assert "<= 3 files" in reason
     assert "<=2 files" not in reason
+    assert "<90s" not in reason
 
 
 def test_interactive_investigation_gate_readonly_grace_and_research_subagent(tmp_path):

@@ -36,10 +36,10 @@ FORGE unifies three previously fragmented subsystems into a single SQLite state 
 
 ### 3.1 Complexity Routing Tiers (When to Use FORGE)
 - **Tier 1 (Inline Fast-Path — Current Channel Turn):**
-  - Single-file edits, config tweaks, small bug fixes (<50 lines changed), or quick diagnostics expected to finish in **<90 seconds**.
-  - *Auto-Promotion Guard:* If an inline shell command or SDK task exceeds 90s, the bridge automatically registers it as a tracked background job in `forge.db` and posts a status card in `#forge`.
+  - Focused fixes touching at most **1 production source file + its matching test file** (under **~100 lines** changed), when **no other FORGE build is active on that repo**, local lint/unit tests take **`< 15s`**, and the edit + test + commit/PR finishes in **`<= 6 tool steps` (`< 120s` / 2 minutes)** with an activity-renewed progress lease.
+  - *Auto-Promotion Guard:* If an inline shell command exceeds 90s (ad-hoc non-PR background shell jobs) or an inline coding flow breaches the `120s` Tier 1 ceiling, the bridge registers/gates it via `forge.db` and routes multi-step work to `#forge`.
 - **Tier 2 (Single-Chunk FORGE Build — 1 Atomic PR):**
-  - Feature additions, refactors touching 2–4 files, or test suites taking **2 to 15 minutes**.
+  - Multi-file changes (`> 1` production source file), new features, core bridge or daemon updates (`tools/bridge_*.py`, BRIEF/background daemons, so automatic idle-gated reloads stay coordinated), compiled toolchains, hardware/OTA flash, Docker builds, CAD renders, `> 15s` benchmark/test sweeps, `> 100 lines` / `> 6 tool steps` / `> 120s` loops, or any change arriving while another FORGE build is active on that repo (enqueued with `serialize_repo: true`).
 - **Tier 3 (Multi-Chunk FORGE Pipeline — N Ordered PRs):**
   - New subsystems, cross-module refactors, or multi-repo changes decomposed into $N$ ordered TDD chunks (`1 chunk = 1 PR`).
 
