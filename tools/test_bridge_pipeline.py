@@ -1589,10 +1589,10 @@ class TestHomeUnseenDeltaIntegration(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    def test_resumed_external_prompt_references_90s_tier1_limit(self):
-        """Verify resumed external prompt uses <90s Tier 1 inline window rather than stale <45s."""
+    def test_resumed_external_prompt_references_120s_tier1_limit(self):
+        """Verify resumed external prompt uses <120s Tier 1 inline window rather than stale <90s or <45s."""
         with patch("tools.channel_history.format_channel_context", return_value=""), \
-             patch("tools.bridge_pipeline.get_channel_session_id", return_value="conv-ext-90s"), \
+             patch("tools.bridge_pipeline.get_channel_session_id", return_value="conv-ext-120s"), \
              patch("tools.bridge_state.get_reset_session_keys", return_value=set()), \
              patch("tools.bridge_stream.get_latest_transcript_step_index", return_value=2):
             prompt = prepare_turn_prompt(
@@ -1602,7 +1602,9 @@ class TestHomeUnseenDeltaIntegration(unittest.IsolatedAsyncioTestCase):
                 sess_key="1534452820995080192",
                 author_name="Mike",
             )
-        self.assertIn("(<90s)", prompt)
+        self.assertIn("(<120s)", prompt)
+        self.assertIn("<=6 tool steps", prompt)
+        self.assertNotIn("(<90s)", prompt)
         self.assertNotIn("(<45s)", prompt)
 
 
