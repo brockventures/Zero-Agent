@@ -37,7 +37,6 @@ from tools.bridge_engine import (
     steering_channels,
 )
 from tools.bridge_pipeline import TurnTimer
-from tools.bridge_state import TARGET_CHANNEL_ID
 from tools.bridge_stream import AgyStreamParser
 
 
@@ -117,6 +116,18 @@ def _make_stream_reader(lines: list[bytes]) -> asyncio.StreamReader:
     return reader
 
 
+def _make_fast_retry_sleep():
+    real_sleep = asyncio.sleep
+
+    async def _fast_sleep(delay, *args, **kwargs):
+        # Skip multi-second retry backoff without starving ChecklistCardController._tick_loop(5.0).
+        if delay in (0.2, 2.0, 4.0):
+            return await real_sleep(0)
+        return await real_sleep(delay, *args, **kwargs)
+
+    return _fast_sleep
+
+
 class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_stream_loop_posts_and_updates_card_with_ticker_disabled(self):
         card_msg = MagicMock()
@@ -191,17 +202,22 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertIn("Checklist integration completed cleanly.", output)
-        # Card posted via V2 LayoutView (no plain content) and replaced status_msg
+        # Card posted via plain-text push preview then upgraded in-place to V2 LayoutView
         reply_target.reply.assert_awaited_once()
-        self.assertIn("view", reply_target.reply.call_args.kwargs)
-        self.assertNotIn("content", reply_target.reply.call_args.kwargs)
-        self.assertIsInstance(reply_target.reply.call_args.kwargs["view"], discord.ui.LayoutView)
+        self.assertEqual(
+            reply_target.reply.call_args.args,
+            ("Working on: Inspect engine (2 steps)",),
+        )
+        self.assertEqual(reply_target.reply.call_args.kwargs, {})
+        first_edit_kw = card_msg.edit.call_args_list[0].kwargs
+        self.assertIsNone(first_edit_kw.get("content"))
+        self.assertIsInstance(first_edit_kw["view"], discord.ui.LayoutView)
 
         status_msg.delete.assert_awaited_once()
         status_msg.edit.assert_not_called()
         self.assertIsNone(coord.status_msg)
         self.assertIs(coord.checklist_controller.message, card_msg)
-        self.assertGreaterEqual(card_msg.edit.await_count, 2)
+        self.assertGreaterEqual(card_msg.edit.await_count, 3)
 
         # Finalize card and verify all-done presentation
         finalized = await coord.finalize_checklist_card()
@@ -210,7 +226,7 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
         joined = "\n".join(_extract_view_texts(final_view))
         self.assertNotIn("## ", joined)
-        self.assertRegex(joined, r"-# Completed · 2/2 · Finished <t:\d+:t> · Duration ")
+        self.assertRegex(joined, r"-# Completed · 2/2 · \d+s · <t:\d+:t>")
         self.assertNotIn(":R>", joined)
         card_msg.delete.assert_not_called()
 
@@ -379,9 +395,14 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         reply_target.reply = AsyncMock(side_effect=[root_card_msg, MagicMock()])
         reply_target.create_thread = AsyncMock(return_value=mock_thread)
 
-        with patch("tools.bridge_engine.get_runtime_rules", return_value={}):
+        root_home_channel_id = 1542081375287640084
+
+        with (
+            patch("tools.bridge_engine.TARGET_CHANNEL_ID", root_home_channel_id),
+            patch("tools.bridge_engine.get_runtime_rules", return_value={}),
+        ):
             coord = TurnCoordinator(
-                channel_id=TARGET_CHANNEL_ID,
+                channel_id=root_home_channel_id,
                 prompt="Run long multi-step verification across subsystems",
                 mode="home",
                 reply_target=reply_target,
@@ -390,66 +411,70 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
                 turn_start_time=time.time() - 200.0,
             )
 
-        # Initial update_steps posts live card in root channel
-        ev1 = json.loads(
-            _make_update_steps_line(
-                [
-                    {"title": "Stage 1", "status": "done"},
-                    {"title": "Stage 2", "status": "in_progress"},
-                ]
-            ).decode("utf-8")
-        )
-        coord.process_stream_event(ev1)
-        self.assertTrue(await coord.sync_checklist_card())
-        self.assertIs(coord.checklist_controller.message, root_card_msg)
+            # Initial update_steps posts live card in root channel
+            ev1 = json.loads(
+                _make_update_steps_line(
+                    [
+                        {"title": "Stage 1", "status": "done"},
+                        {"title": "Stage 2", "status": "in_progress"},
+                    ]
+                ).decode("utf-8")
+            )
+            coord.process_stream_event(ev1)
+            self.assertTrue(await coord.sync_checklist_card())
+            self.assertIs(coord.checklist_controller.message, root_card_msg)
 
-        # Escalate to thread
-        escalated = await coord.check_thread_escalation(
-            proc=None,
-            escalation_enabled=True,
-            escalation_seconds=180.0,
-        )
-        self.assertTrue(escalated)
-        self.assertTrue(coord.escalated_to_thread)
-        self.assertIs(coord.delivery_target, mock_thread)
+            # Escalate to thread
+            escalated = await coord.check_thread_escalation(
+                proc=None,
+                escalation_enabled=True,
+                escalation_seconds=180.0,
+            )
+            self.assertTrue(escalated)
+            self.assertTrue(coord.escalated_to_thread)
+            self.assertIs(coord.delivery_target, mock_thread)
 
-        # Root card edited to migrated state, tracker stays active (NOT finalized), message cleared
-        root_card_msg.edit.assert_awaited_once()
-        migrated_view = root_card_msg.edit.call_args.kwargs["view"]
-        self.assertEqual(_extract_accent_color(migrated_view), ACCENT_COLOR_MIGRATED)
-        migrated_text = "\n".join(_extract_view_texts(migrated_view))
-        self.assertIn("Continued in Thread", migrated_text)
-        self.assertIn("⏸️ **Stage 2**", migrated_text)
-        self.assertFalse(coord.checklist_controller.tracker.finalized)
-        self.assertIsNone(coord.checklist_controller.message)
-        self.assertEqual(coord.checklist_controller.last_edit_time, 0.0)
+            # Root card edited to migrated state (after initial push-preview upgrade), tracker stays active
+            self.assertEqual(root_card_msg.edit.await_count, 2)
+            migrated_view = root_card_msg.edit.call_args_list[1].kwargs["view"]
+            self.assertEqual(_extract_accent_color(migrated_view), ACCENT_COLOR_MIGRATED)
+            migrated_text = "\n".join(_extract_view_texts(migrated_view))
+            self.assertIn("Continued in Thread", migrated_text)
+            self.assertIn("⏸️ **Stage 2**", migrated_text)
+            self.assertFalse(coord.checklist_controller.tracker.finalized)
+            self.assertIsNone(coord.checklist_controller.message)
+            self.assertEqual(coord.checklist_controller.last_edit_time, 0.0)
 
-        # Subsequent update_steps immediately posts fresh live card in thread
-        ev2 = json.loads(
-            _make_update_steps_line(
-                [
-                    {"title": "Stage 1", "status": "done"},
-                    {"title": "Stage 2", "status": "done"},
-                    {"title": "Stage 3", "status": "in_progress"},
-                ]
-            ).decode("utf-8")
-        )
-        coord.process_stream_event(ev2)
-        self.assertTrue(await coord.sync_checklist_card())
-        mock_thread.send.assert_awaited_once()
-        self.assertIs(coord.checklist_controller.message, thread_card_msg)
-        thread_view = mock_thread.send.call_args.kwargs["view"]
-        self.assertEqual(_extract_accent_color(thread_view), ACCENT_COLOR_ACTIVE)
+            # Subsequent update_steps immediately posts fresh live card in thread
+            ev2 = json.loads(
+                _make_update_steps_line(
+                    [
+                        {"title": "Stage 1", "status": "done"},
+                        {"title": "Stage 2", "status": "done"},
+                        {"title": "Stage 3", "status": "in_progress"},
+                    ]
+                ).decode("utf-8")
+            )
+            coord.process_stream_event(ev2)
+            self.assertTrue(await coord.sync_checklist_card())
+            mock_thread.send.assert_awaited_once()
+            self.assertEqual(
+                mock_thread.send.call_args.args,
+                ("Working on: Stage 3 (3 steps)",),
+            )
+            self.assertIs(coord.checklist_controller.message, thread_card_msg)
+            thread_view = thread_card_msg.edit.call_args_list[0].kwargs["view"]
+            self.assertEqual(_extract_accent_color(thread_view), ACCENT_COLOR_ACTIVE)
 
-        # Finalizing updates only the thread card, leaving root card untouched
-        self.assertTrue(await coord.finalize_checklist_card())
-        thread_card_msg.edit.assert_awaited_once()
-        final_thread_view = thread_card_msg.edit.call_args.kwargs["view"]
-        self.assertEqual(_extract_accent_color(final_thread_view), ACCENT_COLOR_DONE)
-        final_thread_text = "\n".join(_extract_view_texts(final_thread_view))
-        self.assertRegex(final_thread_text, r"-# Completed · 3/3 · Finished <t:\d+:t> · Duration ")
-        self.assertNotIn(":R>", final_thread_text)
-        self.assertEqual(root_card_msg.edit.await_count, 1)
+            # Finalizing updates only the thread card, leaving root card untouched
+            self.assertTrue(await coord.finalize_checklist_card())
+            self.assertEqual(thread_card_msg.edit.await_count, 2)
+            final_thread_view = thread_card_msg.edit.call_args_list[1].kwargs["view"]
+            self.assertEqual(_extract_accent_color(final_thread_view), ACCENT_COLOR_DONE)
+            final_thread_text = "\n".join(_extract_view_texts(final_thread_view))
+            self.assertRegex(final_thread_text, r"-# Completed · 3/3 · \d+m(?: \d+s)? · <t:\d+:t>")
+            self.assertNotIn(":R>", final_thread_text)
+            self.assertEqual(root_card_msg.edit.await_count, 2)
 
     async def test_multi_step_tool_calls_auto_trigger_card_with_avatar_and_explicit_override(self):
         card_msg = MagicMock()
@@ -580,14 +605,19 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(coord2.checklist_controller.tracker.explicit_mode)
         self.assertTrue(await coord2.sync_checklist_card())
         reply_target2.reply.assert_awaited_once()
-        posted_view = reply_target2.reply.call_args.kwargs["view"]
+        self.assertEqual(
+            reply_target2.reply.call_args.args,
+            ("Working on: Planned step 2 (3 steps)",),
+        )
+        card_msg2.edit.assert_awaited_once()
+        posted_view = card_msg2.edit.call_args.kwargs["view"]
         self.assertEqual(_extract_accent_color(posted_view), ACCENT_COLOR_ACTIVE)
         thumbs = [item for item in posted_view.walk_children() if isinstance(item, discord.ui.Thumbnail)]
         self.assertEqual(thumbs, [])
         sections = [item for item in posted_view.walk_children() if isinstance(item, discord.ui.Section)]
         self.assertEqual(sections, [])
         seps = [item for item in posted_view.walk_children() if isinstance(item, discord.ui.Separator)]
-        self.assertEqual(len(seps), 3)  # 1 footer boundary + 2 inter-step dividers
+        self.assertEqual(len(seps), 1)  # 1 footer boundary separator (compact layout)
         posted_text = "\n".join(_extract_view_texts(posted_view))
         self.assertNotIn("## ", posted_text)
         self.assertNotIn("Updating task checklist", posted_text)
@@ -615,7 +645,7 @@ class TestTurnCoordinatorChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
         final_text = "\n".join(_extract_view_texts(final_view))
         self.assertNotIn("Searching:", final_text)
-        self.assertRegex(final_text, r"-# Completed · 3/3 · Finished <t:\d+:t> · Duration ")
+        self.assertRegex(final_text, r"-# Completed · 3/3 · \d+s · <t:\d+:t>")
         self.assertNotIn(":R>", final_text)
 
     async def test_silent_envelope_prompts_disable_card_and_sanitize_titles(self):
@@ -800,7 +830,7 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
         final_text = "\n".join(_extract_view_texts(final_view))
         self.assertNotIn("## ", final_text)
-        self.assertRegex(final_text, r"-# Completed · 2/2 · Finished <t:\d+:t> · Duration ")
+        self.assertRegex(final_text, r"-# Completed · 2/2 · \d+s · <t:\d+:t>")
         self.assertNotIn(":R>", final_text)
         self.assertNotIn("🔄", final_text)
 
@@ -861,13 +891,13 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(coord.checklist_controller.tracker.finalized)
         self.assertEqual(coord.checklist_controller.tracker.final_state, "timed_out")
         self.assertEqual(coord.checklist_controller.tracker.steps[0].status, "failed")
-        card_msg.edit.assert_awaited_once()
+        self.assertEqual(card_msg.edit.await_count, 2)
         fail_view = card_msg.edit.call_args.kwargs["view"]
         self.assertEqual(_extract_accent_color(fail_view), ACCENT_COLOR_FAILED)
         fail_text = "\n".join(_extract_view_texts(fail_view))
         self.assertNotIn("## ", fail_text)
         self.assertNotIn("/1", fail_text)
-        self.assertRegex(fail_text, r"-# Timed Out · Finished <t:\d+:t> · Duration ")
+        self.assertRegex(fail_text, r"-# Timed Out · \d+s · <t:\d+:t>")
         self.assertNotIn(":R>", fail_text)
 
         # Verify Discord edit errors during finalize NEVER mask original exception
@@ -994,7 +1024,7 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
                     attachments=[],
                 )
             self.assertIsNone(ret)
-            card_msg2.edit.assert_awaited_once()
+            self.assertEqual(card_msg2.edit.await_count, 2)
             paused_view = card_msg2.edit.call_args.kwargs["view"]
             self.assertEqual(_extract_accent_color(paused_view), ACCENT_COLOR_ACTIVE)
             paused_text = "\n".join(_extract_view_texts(paused_view))
@@ -1090,7 +1120,7 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
         final_text = "\n".join(_extract_view_texts(final_view))
         self.assertNotIn("## ", final_text)
-        self.assertRegex(final_text, r"-# Completed · 2/2 · Finished <t:\d+:t> · Duration ")
+        self.assertRegex(final_text, r"-# Completed · 2/2 · \d+s · <t:\d+:t>")
         self.assertNotIn(":R>", final_text)
 
         deliver_mock.assert_awaited_once()
@@ -1148,7 +1178,7 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
                     "tools.bridge_runner.asyncio.create_subprocess_exec",
                     AsyncMock(side_effect=[proc1, proc2]),
                 ),
-                patch("tools.bridge_runner.asyncio.sleep", AsyncMock()),
+                patch("tools.bridge_runner.asyncio.sleep", side_effect=_make_fast_retry_sleep()),
                 patch("tools.bridge_runner.kill_process_tree"),
                 patch("tools.bridge_runner.sync_credentials"),
                 patch("tools.bridge_runner.get_channel_session_id", return_value=None),
@@ -1177,22 +1207,22 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
                 channel_id=920002,
             )
 
-        # Attempt 1 card was posted, deleted status_msg, paused to Retrying, then finalized in-place as Completed on Attempt 2
+        # Attempt 1 card was posted via push preview, upgraded to V2, deleted status_msg, paused to Retrying, then finalized in-place as Completed on Attempt 2
         reply_target.reply.assert_awaited_once()
         status_msg.delete.assert_awaited_once()
         status_msg.edit.assert_not_called()
-        self.assertEqual(card_msg.edit.await_count, 2)
+        self.assertEqual(card_msg.edit.await_count, 3)
 
-        retry_view = card_msg.edit.call_args_list[0].kwargs["view"]
+        retry_view = card_msg.edit.call_args_list[1].kwargs["view"]
         self.assertEqual(_extract_accent_color(retry_view), ACCENT_COLOR_RETRY)
         retry_text = "\n".join(_extract_view_texts(retry_view))
         self.assertIn("-# Retrying", retry_text)
         self.assertIn("⏸️ **Connect upstream**", retry_text)
 
-        final_view = card_msg.edit.call_args_list[1].kwargs["view"]
+        final_view = card_msg.edit.call_args_list[2].kwargs["view"]
         self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
         final_text = "\n".join(_extract_view_texts(final_view))
-        self.assertRegex(final_text, r"-# Completed · Finished <t:\d+:t> · Duration ")
+        self.assertRegex(final_text, r"-# Completed · \d+s · <t:\d+:t>")
         self.assertNotIn(":R>", final_text)
         deliver_mock.assert_awaited_once()
         self.assertIsNone(deliver_mock.call_args.kwargs["status_msg"])
@@ -1200,6 +1230,7 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_steering_in_place_handoff_with_and_without_new_steps(self):
         # Part A: Steered turn WITH new update_steps adopts card, deletes new status_msg, edits in-place
         ch_a = 910010
+        ch_b = 910011
         worker_a = self._make_worker(channel_id=ch_a)
         worker_a.proc = self._make_fake_proc([])
         card_msg_a = MagicMock()
@@ -1296,8 +1327,8 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
             reply_a2.reply.assert_not_called()
             status_msg_a2.delete.assert_awaited_once()
             self.assertIsNone(deliver_a2.call_args.kwargs["status_msg"])
-            # 1 edit from Updating Plan + 1 from adopted sync + 1 from finalization
-            self.assertEqual(card_msg_a.edit.await_count, 3)
+            # 1 push-preview upgrade + 1 Updating Plan + 1 adopted sync + 1 finalization
+            self.assertEqual(card_msg_a.edit.await_count, 4)
             final_a_view = card_msg_a.edit.call_args_list[-1].kwargs["view"]
             self.assertEqual(_extract_accent_color(final_a_view), ACCENT_COLOR_DONE)
             final_a_text = "\n".join(_extract_view_texts(final_a_view))
@@ -1305,7 +1336,6 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Completed", final_a_text)
 
             # Part B: Steered turn WITHOUT new update_steps still deletes status_msg and finalizes inherited steps
-            ch_b = 910011
             card_msg_b = MagicMock()
             card_msg_b.id = 70002
             card_msg_b.edit = AsyncMock()
@@ -1360,7 +1390,7 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
             final_b_view = card_msg_b.edit.call_args_list[-1].kwargs["view"]
             self.assertEqual(_extract_accent_color(final_b_view), ACCENT_COLOR_DONE)
             final_b_text = "\n".join(_extract_view_texts(final_b_view))
-            self.assertRegex(final_b_text, r"-# Completed · 2/2 · Finished <t:\d+:t> · Duration ")
+            self.assertRegex(final_b_text, r"-# Completed · 2/2 · \d+s · <t:\d+:t>")
             self.assertIn("Step 2", final_b_text)
 
             # Part C: Stale (>300s) stashed card is discarded
@@ -1433,7 +1463,7 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
                     "tools.bridge_runner.asyncio.create_subprocess_exec",
                     AsyncMock(side_effect=[proc1, proc2]),
                 ),
-                patch("tools.bridge_runner.asyncio.sleep", AsyncMock()),
+                patch("tools.bridge_runner.asyncio.sleep", side_effect=_make_fast_retry_sleep()),
                 patch("tools.bridge_runner.kill_process_tree"),
                 patch("tools.bridge_runner.sync_credentials"),
                 patch("tools.bridge_runner.get_channel_session_id", return_value=None),
@@ -1464,10 +1494,10 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
             )
 
         reply_target.reply.assert_awaited_once()
-        # 1 Retrying + 1 Adopted sync + 1 Finalized Completed
-        self.assertEqual(card_msg.edit.await_count, 3)
+        # 1 push-preview upgrade + 1 Retrying + 1 Adopted sync + 1 Finalized Completed
+        self.assertEqual(card_msg.edit.await_count, 4)
         self.assertEqual(
-            _extract_accent_color(card_msg.edit.call_args_list[0].kwargs["view"]),
+            _extract_accent_color(card_msg.edit.call_args_list[1].kwargs["view"]),
             ACCENT_COLOR_RETRY,
         )
         final_view = card_msg.edit.call_args_list[-1].kwargs["view"]
@@ -1684,7 +1714,7 @@ class TestDaemonAndRunnerChecklistIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_extract_accent_color(final_view), ACCENT_COLOR_DONE)
         final_text = "\n".join(_extract_view_texts(final_view))
         self.assertIn("Flush EOF line", final_text)
-        self.assertRegex(final_text, r"-# Completed · 2/2 · Finished <t:\d+:t> · Duration ")
+        self.assertRegex(final_text, r"-# Completed · 2/2 · \d+s · <t:\d+:t>")
         deliver_mock.assert_awaited_once()
 
     async def test_in_flight_checklist_persistence_and_startup_recovery(self):
