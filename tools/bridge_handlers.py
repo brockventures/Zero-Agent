@@ -943,6 +943,14 @@ async def recover_in_flight_turns_on_ready(bot: Any) -> tuple[str | None, int]:
     return interrupted_prompt, interrupted_attempts
 
 
+def _should_suppress_startup_checkin(restart_initiator: str, interrupted_prompt: str | None) -> bool:
+    """Return True when a clean auto-reload should skip posting the startup online check-in."""
+    return (
+        str(restart_initiator or "").strip().lower() == "auto-reload"
+        and not str(interrupted_prompt or "").strip()
+    )
+
+
 async def handle_on_ready(
     bot: discord.Client,
     turn_queue,
@@ -1151,13 +1159,16 @@ async def handle_on_ready(
         
         # Check restart context
         restart_reason = "System startup / container boot"
+        restart_initiator = ""
         is_intentional = False
         is_oom_crash = False
         if RESTART_INTENT_FILE.exists():
             try:
                 with open(RESTART_INTENT_FILE) as f:
                     r_data = json.load(f)
+                if isinstance(r_data, dict):
                     restart_reason = r_data.get("reason", restart_reason)
+                    restart_initiator = str(r_data.get("initiator") or "").strip().lower()
                     is_intentional = True
                 RESTART_INTENT_FILE.unlink()
             except Exception:
@@ -1171,51 +1182,54 @@ async def handle_on_ready(
             except Exception:
                 pass
 
-        default_agent_name = "Vulcan" if active_role == "vulcan" else ("Ivy" if active_role == "ivy" else "Zero")
-        agent_name = os.environ.get("AGENT_NAME", default_agent_name).strip() or default_agent_name
-        target_ch_name = "#forge" if active_role == "vulcan" else ("#baseball" if active_role == "ivy" else "#zero-chat")
+        if _should_suppress_startup_checkin(restart_initiator, interrupted_prompt):
+            print(f"[Bridge] Suppressing startup online check-in after clean auto-reload (reason={restart_reason})")
+        else:
+            default_agent_name = "Vulcan" if active_role == "vulcan" else ("Ivy" if active_role == "ivy" else "Zero")
+            agent_name = os.environ.get("AGENT_NAME", default_agent_name).strip() or default_agent_name
+            target_ch_name = "#forge" if active_role == "vulcan" else ("#baseball" if active_role == "ivy" else "#zero-chat")
 
-        host_name = os.environ.get("NAS_HOST_2_NAME", "Host2")
-        reason_tag = (
-            "(Planned Feature Deploy/Update)"
-            if is_intentional
-            else ("(Unplanned Container OOM Restart)" if is_oom_crash else "(System/Container Boot)")
-        )
-        startup_prompt = (
-            "[SYSTEM REBOOT & STARTUP EVENT]\n"
-            f"You ({agent_name}) just completed a reboot/reload on {host_name}.\n"
-            f"• Restart Reason: {restart_reason} {reason_tag}\n"
-        )
+            host_name = os.environ.get("NAS_HOST_2_NAME", "Host2")
+            reason_tag = (
+                "(Planned Feature Deploy/Update)"
+                if is_intentional
+                else ("(Unplanned Container OOM Restart)" if is_oom_crash else "(System/Container Boot)")
+            )
+            startup_prompt = (
+                "[SYSTEM REBOOT & STARTUP EVENT]\n"
+                f"You ({agent_name}) just completed a reboot/reload on {host_name}.\n"
+                f"• Restart Reason: {restart_reason} {reason_tag}\n"
+            )
 
-        if interrupted_prompt:
-            if interrupted_attempts >= 2:
-                startup_prompt += f"• Interrupted Task Prior to Reboot: \"{interrupted_prompt[:150]}\" (cleared after {interrupted_attempts} attempts to prevent hang loop)\n"
-            else:
-                startup_prompt += f"• Interrupted Task Prior to Reboot: \"{interrupted_prompt[:150]}\"\n"
+            if interrupted_prompt:
+                if interrupted_attempts >= 2:
+                    startup_prompt += f"• Interrupted Task Prior to Reboot: \"{interrupted_prompt[:150]}\" (cleared after {interrupted_attempts} attempts to prevent hang loop)\n"
+                else:
+                    startup_prompt += f"• Interrupted Task Prior to Reboot: \"{interrupted_prompt[:150]}\"\n"
 
-        startup_prompt += (
-            f"\nDeliver a brief, direct restart check-in to Ryan in {target_ch_name} (1–2 sentences max):\n"
-            "1. MUST start your message with the exact standard status header:\n"
-            f"🟢 **{agent_name} is online and ready.**\n\n"
-            "2. State concisely why you restarted in plain language (do NOT mention git commit hashes, test counts, or internal sync details).\n"
-            "3. Do NOT invent filler next-step menus or artificial [CHOICES: ...] buttons, and NEVER prompt Ryan to merge, commit, or run routine git housekeeping (land any autonomous git cleanup silently before replying). Only include [CHOICES: ...] if an interrupted user task or genuine architectural decision actively requires Ryan\x27s approval."
-        )
+            startup_prompt += (
+                f"\nDeliver a brief, direct restart check-in to Ryan in {target_ch_name} (1–2 sentences max):\n"
+                "1. MUST start your message with the exact standard status header:\n"
+                f"🟢 **{agent_name} is online and ready.**\n\n"
+                "2. State concisely why you restarted in plain language (do NOT mention git commit hashes, test counts, or internal sync details).\n"
+                "3. Do NOT invent filler next-step menus or artificial [CHOICES: ...] buttons, and NEVER prompt Ryan to merge, commit, or run routine git housekeeping (land any autonomous git cleanup silently before replying). Only include [CHOICES: ...] if an interrupted user task or genuine architectural decision actively requires Ryan\x27s approval."
+            )
 
-        if ch:
-            try:
-                await turn_queue.put({
-                    "prompt": startup_prompt,
-                    "status_msg": None,
-                    "reply_target": ch,
-                    "attachments": [],
-                    "is_steer": False,
-                    "mode": "home",
-                    "channel_id": primary_ch_id,
-                    "queued_at": time.perf_counter(),
-                })
-                print("[Bridge] Successfully queued agentic reboot briefing turn.")
-            except Exception as e:
-                print(f"[Bridge] Failed to queue startup briefing: {e}")
+            if ch:
+                try:
+                    await turn_queue.put({
+                        "prompt": startup_prompt,
+                        "status_msg": None,
+                        "reply_target": ch,
+                        "attachments": [],
+                        "is_steer": False,
+                        "mode": "home",
+                        "channel_id": primary_ch_id,
+                        "queued_at": time.perf_counter(),
+                    })
+                    print("[Bridge] Successfully queued agentic reboot briefing turn.")
+                except Exception as e:
+                    print(f"[Bridge] Failed to queue startup briefing: {e}")
 
     # Warm channel history for active sessions and all home domain channels so Zero starts with recent context
     channels_to_warm = set()
