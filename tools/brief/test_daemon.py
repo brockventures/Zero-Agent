@@ -26,22 +26,27 @@ from tools.brief.config import (
 )
 from tools.brief.daemon import (
     BRIEF_EMBED_COLORS,
+    BRIEF_RELOAD_REQUESTS_FILENAME,
     BriefDaemonRunner,
     BriefDeliveryGate,
     _format_discord_message,
     build_brief_discord_embed,
+    build_brief_reload_argv,
     classify_brief_category,
     deferred_deliveries_path,
     delivery_budget_path,
     drain_outbox_spool,
     get_daemon_pid,
     get_daemon_status,
+    get_pending_brief_reload_request,
     ingest_pending_receipts,
     is_quiet_hours,
     is_quiet_hours_bypass_eligible,
     lock_file_path,
     log_file_path,
+    mark_brief_reload_applied,
     pid_file_path,
+    queue_brief_reload_request,
     run_daemon_loop,
     should_deliver_response,
     start_daemon_background,
@@ -51,7 +56,11 @@ from tools.brief.queue import BriefQueue
 from tools.brief.router import BriefRouter
 from tools.brief.watchdog import clear_webhook_cache
 from tools.brief.watchers import CursorStore
-from tools.daemon_singleton import acquire_singleton_lock, release_singleton_lock
+from tools.daemon_singleton import (
+    acquire_singleton_lock,
+    is_lock_held,
+    release_singleton_lock,
+)
 
 _PT = ZoneInfo("America/Los_Angeles")
 
@@ -3124,6 +3133,326 @@ def test_delivery_gate_attaches_fyi_components_on_live_and_deferred_flush_and_re
         assert resolved["external_id"] == "msg-lookup-1"
     finally:
         clear_webhook_cache()
+
+
+def test_brief_reload_ledger_queue_applied_ttl_and_circuit_breaker(tmp_path: Path) -> None:
+    state_dir = tmp_path / "brief_state"
+
+    # Invalid / empty modes returns queued=False without creating ledger.
+    empty_res = queue_brief_reload_request([], state_dir=state_dir)
+    assert empty_res["queued"] is False
+    assert empty_res["request_id"] is None
+    assert empty_res["modes"] == []
+    assert empty_res["ledger_path"] is None
+    assert not (state_dir / BRIEF_RELOAD_REQUESTS_FILENAME).exists()
+
+    # Queue for reader only -> reader sees it, gate does not, all sees it.
+    res_reader = queue_brief_reload_request(
+        ("reader",),
+        reason="Reader patch",
+        build_id="fg-100",
+        initiator="forge",
+        state_dir=state_dir,
+    )
+    assert res_reader["queued"] is True
+    assert res_reader["modes"] == ["reader"]
+    assert res_reader["request_id"]
+    req_reader = get_pending_brief_reload_request(
+        "reader",
+        boot_time=res_reader["requested_at"],
+        state_dir=state_dir,
+        now_ts=res_reader["requested_at"] + 1.0,
+    )
+    assert req_reader is not None
+    assert req_reader["request_id"] == res_reader["request_id"]
+    assert req_reader["build_id"] == "fg-100"
+    assert (
+        get_pending_brief_reload_request(
+            "gate",
+            boot_time=res_reader["requested_at"],
+            state_dir=state_dir,
+            now_ts=res_reader["requested_at"] + 1.0,
+        )
+        is None
+    )
+    assert (
+        get_pending_brief_reload_request(
+            "all",
+            boot_time=res_reader["requested_at"],
+            state_dir=state_dir,
+            now_ts=res_reader["requested_at"] + 1.0,
+        )
+        is not None
+    )
+
+    # Queue for gate only -> preserves existing reader request entry monotonically.
+    res_gate = queue_brief_reload_request(
+        ("gate",),
+        reason="Gate patch",
+        build_id="fg-101",
+        state_dir=state_dir,
+    )
+    assert res_gate["queued"] is True
+    ledger_data = json.loads((state_dir / BRIEF_RELOAD_REQUESTS_FILENAME).read_text(encoding="utf-8"))
+    assert ledger_data["version"] == 1
+    assert ledger_data["modes"]["reader"]["request_id"] == res_reader["request_id"]
+    assert ledger_data["modes"]["gate"]["request_id"] == res_gate["request_id"]
+
+    # 'all' expands to ('gate', 'reader', 'all').
+    res_all = queue_brief_reload_request("all", reason="Reload all", state_dir=state_dir)
+    assert res_all["queued"] is True
+    assert res_all["modes"] == ["gate", "reader", "all"]
+
+    # TTL check: boot_time - 600s is inclusive boundary; older than 600s before boot_time is ignored.
+    req_ts = float(res_all["requested_at"])
+    assert (
+        get_pending_brief_reload_request(
+            "gate",
+            boot_time=req_ts + 599.0,
+            state_dir=state_dir,
+            now_ts=req_ts + 600.0,
+        )
+        is not None
+    )
+    assert (
+        get_pending_brief_reload_request(
+            "gate",
+            boot_time=req_ts + 601.0,
+            state_dir=state_dir,
+            now_ts=req_ts + 602.0,
+        )
+        is None
+    )
+
+    # Marking applied suppresses that request_id for the mode while leaving other modes pending.
+    applied_res = mark_brief_reload_applied(
+        "gate",
+        str(res_all["request_id"]),
+        auto=True,
+        state_dir=state_dir,
+        now_ts=req_ts + 1.0,
+    )
+    assert applied_res["mode"] == "gate"
+    assert len(applied_res["entries"]) == 1
+    assert (
+        get_pending_brief_reload_request(
+            "gate",
+            boot_time=req_ts,
+            state_dir=state_dir,
+            now_ts=req_ts + 2.0,
+        )
+        is None
+    )
+    assert (
+        get_pending_brief_reload_request(
+            "reader",
+            boot_time=req_ts,
+            state_dir=state_dir,
+            now_ts=req_ts + 2.0,
+        )
+        is not None
+    )
+
+    # Manual (auto=False) entries do not trip the 3-in-180s auto-reload circuit breaker.
+    for idx in range(5):
+        mark_brief_reload_applied(
+            "reader",
+            f"manual-{idx}",
+            auto=False,
+            state_dir=state_dir,
+            now_ts=req_ts + 3.0 + idx,
+        )
+    assert (
+        get_pending_brief_reload_request(
+            "reader",
+            boot_time=req_ts,
+            state_dir=state_dir,
+            now_ts=req_ts + 10.0,
+        )
+        is not None
+    )
+
+    # 3 auto=True reloads within 180s trips circuit breaker for that mode.
+    for idx in range(3):
+        mark_brief_reload_applied(
+            "reader",
+            f"auto-{idx}",
+            auto=True,
+            state_dir=state_dir,
+            now_ts=req_ts + 20.0 + idx,
+        )
+    assert (
+        get_pending_brief_reload_request(
+            "reader",
+            boot_time=req_ts,
+            state_dir=state_dir,
+            now_ts=req_ts + 30.0,
+        )
+        is None
+    )
+    # Once the 180s window expires, pending request becomes eligible again.
+    assert (
+        get_pending_brief_reload_request(
+            "reader",
+            boot_time=req_ts,
+            state_dir=state_dir,
+            now_ts=req_ts + 205.0,
+        )
+        is not None
+    )
+
+    # Applied ledger is capped at 64 entries.
+    for idx in range(70):
+        last_applied = mark_brief_reload_applied(
+            "all",
+            f"cap-{idx}",
+            auto=False,
+            state_dir=state_dir,
+            now_ts=req_ts + idx,
+        )
+    assert len(last_applied["entries"]) == 64
+    assert last_applied["entries"][0]["request_id"] == "cap-6"
+    assert last_applied["entries"][-1]["request_id"] == "cap-69"
+
+
+def test_build_brief_reload_argv_variants(tmp_path: Path) -> None:
+    cfg_all = _make_cfg(tmp_path / "all", runtime_mode="all", dry_run=False)
+    argv_all = build_brief_reload_argv(cfg_all, "all")
+    assert argv_all == [
+        sys.executable,
+        str(Path(daemon.__file__).resolve()),
+        "run",
+        "--state-dir",
+        str(cfg_all.state_dir),
+        "--memory-dir",
+        str(cfg_all.memory_dir),
+    ]
+
+    cfg_reader = _make_cfg(tmp_path / "reader", runtime_mode="reader", dry_run=True)
+    cfg_reader.config_path = tmp_path / "brief.toml"
+    argv_reader = build_brief_reload_argv(cfg_reader, "reader")
+    assert argv_reader == [
+        sys.executable,
+        str(Path(daemon.__file__).resolve()),
+        "run",
+        "--state-dir",
+        str(cfg_reader.state_dir),
+        "--memory-dir",
+        str(cfg_reader.memory_dir),
+        "--config",
+        str(tmp_path / "brief.toml"),
+        "--mode",
+        "reader",
+        "--dry-run",
+    ]
+
+
+def test_run_daemon_loop_between_tick_auto_reload_releases_lock_and_respects_max_ticks(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    cfg = _make_cfg(tmp_path, runtime_mode="reader", dry_run=True)
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_file_path(cfg, mode="reader")
+    pid_path = pid_file_path(cfg, mode="reader")
+
+    class _TickRunner:
+        def __init__(self, *, stop_on_tick: threading.Event | None = None) -> None:
+            self.ticks = 0
+            self.stop_on_tick = stop_on_tick
+            self.lock_held_during_tick: list[bool] = []
+
+        def run_tick(self) -> dict[str, Any]:
+            self.ticks += 1
+            self.lock_held_during_tick.append(is_lock_held(lock_path))
+            if self.stop_on_tick is not None:
+                self.stop_on_tick.set()
+            return {"paused": False}
+
+    # 1. max_ticks=1 must never trigger os.execv even with a pending reload request.
+    queued = queue_brief_reload_request(("reader",), reason="Test reload", state_dir=cfg.state_dir)
+    assert queued["queued"] is True
+    exec_calls: list[tuple[str, list[str]]] = []
+
+    runner_max1 = _TickRunner()
+    ok_max1 = run_daemon_loop(
+        cfg,
+        max_ticks=1,
+        mode="reader",
+        runner=runner_max1,  # type: ignore[arg-type]
+        boot_time=float(queued["requested_at"]),
+        execv_fn=lambda exe, argv: exec_calls.append((exe, argv)),
+    )
+    assert ok_max1 is True
+    assert runner_max1.ticks == 1
+    assert runner_max1.lock_held_during_tick == [True]
+    assert exec_calls == []
+
+    # 2. enable_auto_reload=False skips execv even when max_ticks=None.
+    stop_disabled = threading.Event()
+    runner_disabled = _TickRunner(stop_on_tick=stop_disabled)
+    ok_disabled = run_daemon_loop(
+        cfg,
+        max_ticks=None,
+        mode="reader",
+        runner=runner_disabled,  # type: ignore[arg-type]
+        stop_event=stop_disabled,
+        tick_sleep_seconds=0.05,
+        enable_auto_reload=False,
+        boot_time=float(queued["requested_at"]),
+        execv_fn=lambda exe, argv: exec_calls.append((exe, argv)),
+    )
+    assert ok_disabled is True
+    assert runner_disabled.ticks == 1
+    assert exec_calls == []
+
+    # 3. max_ticks=None + enable_auto_reload=True runs tick, records applied ledger,
+    #    releases lock & pid file BEFORE invoking execv_fn, and exits cleanly.
+    observed_inside_execv: dict[str, Any] = {}
+    runner_auto = _TickRunner()
+
+    def _fake_execv(exe: str, argv: list[str]) -> None:
+        observed_inside_execv["exe"] = exe
+        observed_inside_execv["argv"] = list(argv)
+        observed_inside_execv["lock_held"] = is_lock_held(lock_path)
+        observed_inside_execv["pid_exists"] = pid_path.exists()
+        applied_path = cfg.state_dir / "brief_reload_applied_reader.json"
+        observed_inside_execv["applied_exists"] = applied_path.exists()
+        observed_inside_execv["applied_data"] = json.loads(applied_path.read_text(encoding="utf-8"))
+
+    ok_auto = run_daemon_loop(
+        cfg,
+        max_ticks=None,
+        mode="reader",
+        runner=runner_auto,  # type: ignore[arg-type]
+        tick_sleep_seconds=0.05,
+        enable_auto_reload=True,
+        boot_time=float(queued["requested_at"]),
+        execv_fn=_fake_execv,
+    )
+    assert ok_auto is True
+    assert runner_auto.ticks == 1
+    assert runner_auto.lock_held_during_tick == [True]
+    assert observed_inside_execv["exe"] == sys.executable
+    assert observed_inside_execv["argv"] == build_brief_reload_argv(cfg, "reader")
+    assert observed_inside_execv["lock_held"] is False
+    assert observed_inside_execv["pid_exists"] is False
+    assert observed_inside_execv["applied_exists"] is True
+    entries = observed_inside_execv["applied_data"]["entries"]
+    assert len(entries) == 1
+    assert entries[0]["request_id"] == queued["request_id"]
+    assert entries[0]["auto"] is True
+    assert not is_lock_held(lock_path)
+    assert not pid_path.exists()
+    assert (
+        get_pending_brief_reload_request(
+            "reader",
+            boot_time=float(queued["requested_at"]),
+            state_dir=cfg.state_dir,
+        )
+        is None
+    )
 
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from tools.brief.config import (
     DEFAULT_SECRETS_PATH,
+    DEFAULT_STATE_DIR,
     VALID_RUNTIME_MODES,
     BriefConfig,
     _normalize_email,
@@ -68,6 +70,14 @@ from tools.daemon_singleton import (
 )
 
 logger = logging.getLogger(__name__)
+
+_PROCESS_BOOT_TIME: float = time.time()
+BRIEF_RELOAD_REQUESTS_FILENAME = "brief_reload_requests.json"
+_VALID_BRIEF_RELOAD_MODES: tuple[str, ...] = ("gate", "reader", "all")
+_BRIEF_AUTO_RELOAD_MAX_AGE_SECONDS: float = 600.0
+_BRIEF_AUTO_RELOAD_CB_LIMIT: int = 3
+_BRIEF_AUTO_RELOAD_CB_WINDOW_SECONDS: float = 180.0
+_BRIEF_AUTO_RELOAD_APPLIED_MAX: int = 64
 
 _MAX_DISCORD_CHARS = 1950
 _WATCHDOG_INTERVAL_SECONDS = 900.0
@@ -2507,6 +2517,275 @@ def ensure_brief_daemon_running(
     return start_daemon_background(resolved, mode=resolved_mode)
 
 
+def _normalize_brief_reload_mode(mode: str | None) -> str:
+    """Normalize a single BRIEF reload mode to 'gate', 'reader', or 'all'."""
+    normalized = str(mode or "").strip().lower()
+    if normalized not in _VALID_BRIEF_RELOAD_MODES:
+        raise ValueError(
+            f"Invalid BRIEF reload mode {mode!r}; expected one of {_VALID_BRIEF_RELOAD_MODES}"
+        )
+    return normalized
+
+
+def _normalize_brief_reload_modes(
+    modes: str | Sequence[str] | set[str],
+) -> list[str]:
+    """Normalize target BRIEF reload modes, expanding 'all' to ('gate', 'reader', 'all')."""
+    if isinstance(modes, str):
+        raw_items = [tok.strip().lower() for tok in modes.split(",") if tok.strip()]
+    else:
+        raw_items = [str(tok).strip().lower() for tok in (modes or ()) if str(tok).strip()]
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        expanded = _VALID_BRIEF_RELOAD_MODES if item == "all" else (item,)
+        for mode in expanded:
+            if mode in _VALID_BRIEF_RELOAD_MODES and mode not in seen:
+                seen.add(mode)
+                result.append(mode)
+    return result
+
+
+def _brief_reload_requests_path(state_dir: Path | str = DEFAULT_STATE_DIR) -> Path:
+    return Path(state_dir) / BRIEF_RELOAD_REQUESTS_FILENAME
+
+
+def _brief_applied_ledger_path(mode: str, state_dir: Path | str = DEFAULT_STATE_DIR) -> Path:
+    norm_mode = _normalize_brief_reload_mode(mode)
+    return Path(state_dir) / f"brief_reload_applied_{norm_mode}.json"
+
+
+def _read_json_dict_safe(path: Path) -> dict[str, Any] | None:
+    """Safely read a JSON dictionary without raising on missing or corrupt files."""
+    try:
+        if not path.exists():
+            return None
+        raw = path.read_text(encoding="utf-8")
+        if not raw.strip():
+            return {}
+        loaded = json.loads(raw)
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _locked_update_json_dict(
+    path: Path,
+    updater: Callable[[dict[str, Any]], dict[str, Any]],
+) -> dict[str, Any]:
+    """Atomically read-modify-write a JSON dictionary using flock and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            current = _read_json_dict_safe(path)
+            if current is None:
+                current = {}
+            updated = updater(dict(current))
+            tmp_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_path, path)
+            return updated
+        finally:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def queue_brief_reload_request(
+    modes: str | Sequence[str] | set[str] = ("gate", "reader"),
+    *,
+    reason: str = "BRIEF reload requested",
+    build_id: str | None = None,
+    initiator: str = "forge",
+    state_dir: Path | str = DEFAULT_STATE_DIR,
+) -> dict[str, Any]:
+    """Atomically record a monotonic reload request per BRIEF mode in brief_reload_requests.json."""
+    target_modes = _normalize_brief_reload_modes(modes)
+    if not target_modes:
+        return {
+            "queued": False,
+            "request_id": None,
+            "requested_at": 0.0,
+            "modes": [],
+            "ledger_path": None,
+        }
+
+    now_ts = time.time()
+    request_id = f"{int(now_ts * 1000)}-{uuid.uuid4().hex[:8]}"
+    ledger_path = _brief_reload_requests_path(state_dir)
+
+    def _updater(data: dict[str, Any]) -> dict[str, Any]:
+        modes_map = data.get("modes")
+        if not isinstance(modes_map, dict):
+            modes_map = {}
+        for target_mode in target_modes:
+            modes_map[target_mode] = {
+                "request_id": request_id,
+                "requested_at": now_ts,
+                "reason": str(reason or "BRIEF reload requested"),
+                "build_id": build_id,
+                "initiator": str(initiator or "forge"),
+            }
+        data["version"] = 1
+        data["updated_at"] = now_ts
+        data["modes"] = modes_map
+        return data
+
+    updated = _locked_update_json_dict(ledger_path, _updater)
+    return {
+        "queued": bool(updated),
+        "request_id": request_id,
+        "requested_at": now_ts,
+        "modes": target_modes,
+        "ledger_path": str(ledger_path),
+    }
+
+
+def mark_brief_reload_applied(
+    mode: str,
+    request_id: str,
+    *,
+    auto: bool = True,
+    state_dir: Path | str = DEFAULT_STATE_DIR,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Persist an applied reload request_id into the per-mode BRIEF applied ledger."""
+    norm_mode = _normalize_brief_reload_mode(mode)
+    applied_path = _brief_applied_ledger_path(norm_mode, state_dir=state_dir)
+    req_id_str = str(request_id or "").strip()
+    effective_now = time.time() if now_ts is None else float(now_ts)
+
+    def _updater(data: dict[str, Any]) -> dict[str, Any]:
+        raw_entries = data.get("entries")
+        entries = (
+            [e for e in raw_entries if isinstance(e, dict) and e.get("request_id")]
+            if isinstance(raw_entries, list)
+            else []
+        )
+        if req_id_str and not any(str(e.get("request_id")) == req_id_str for e in entries):
+            entries.append(
+                {
+                    "request_id": req_id_str,
+                    "applied_at": effective_now,
+                    "auto": bool(auto),
+                }
+            )
+        entries = entries[-_BRIEF_AUTO_RELOAD_APPLIED_MAX:]
+        data["version"] = 1
+        data["mode"] = norm_mode
+        data["updated_at"] = effective_now
+        data["entries"] = entries
+        return data
+
+    return _locked_update_json_dict(applied_path, _updater)
+
+
+def get_pending_brief_reload_request(
+    mode: str,
+    *,
+    boot_time: float | None = None,
+    state_dir: Path | str = DEFAULT_STATE_DIR,
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """Return the newest unapplied BRIEF reload request for `mode`, respecting TTL and circuit breaker."""
+    norm_mode = _normalize_brief_reload_mode(mode)
+    effective_boot_time = _PROCESS_BOOT_TIME if boot_time is None else float(boot_time)
+    effective_now = time.time() if now_ts is None else float(now_ts)
+
+    applied_data = _read_json_dict_safe(_brief_applied_ledger_path(norm_mode, state_dir=state_dir)) or {}
+    raw_entries = applied_data.get("entries")
+    entries = [e for e in raw_entries if isinstance(e, dict)] if isinstance(raw_entries, list) else []
+
+    applied_ids: set[str] = set()
+    recent_auto_count = 0
+    for entry in entries:
+        req_id = str(entry.get("request_id") or "").strip()
+        if req_id:
+            applied_ids.add(req_id)
+        if bool(entry.get("auto")):
+            try:
+                applied_at = float(entry.get("applied_at", 0.0))
+            except (TypeError, ValueError):
+                applied_at = 0.0
+            if applied_at > 0 and (effective_now - applied_at) <= _BRIEF_AUTO_RELOAD_CB_WINDOW_SECONDS:
+                recent_auto_count += 1
+
+    if recent_auto_count >= _BRIEF_AUTO_RELOAD_CB_LIMIT:
+        logger.warning(
+            "BRIEF auto-reload circuit breaker active for %s: %d auto-reloads in the last %ds; suppressing pending reload.",
+            norm_mode,
+            recent_auto_count,
+            int(_BRIEF_AUTO_RELOAD_CB_WINDOW_SECONDS),
+        )
+        return None
+
+    ledger = _read_json_dict_safe(_brief_reload_requests_path(state_dir))
+    if not ledger:
+        return None
+
+    modes_map = ledger.get("modes")
+    lookup_modes: tuple[str, ...] = ("all", "gate", "reader") if norm_mode == "all" else (norm_mode, "all")
+    min_requested_at = effective_boot_time - _BRIEF_AUTO_RELOAD_MAX_AGE_SECONDS
+    candidates: list[dict[str, Any]] = []
+
+    for target_mode in lookup_modes:
+        entry = None
+        if isinstance(modes_map, dict) and isinstance(modes_map.get(target_mode), dict):
+            entry = modes_map.get(target_mode)
+        elif isinstance(ledger.get(target_mode), dict):
+            entry = ledger.get(target_mode)
+        if not isinstance(entry, dict):
+            continue
+
+        req_id = str(entry.get("request_id") or "").strip()
+        if not req_id or req_id in applied_ids:
+            continue
+        try:
+            requested_at = float(entry.get("requested_at", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if requested_at <= 0.0 or requested_at < min_requested_at:
+            continue
+
+        cand = dict(entry)
+        cand["request_id"] = req_id
+        cand["requested_at"] = requested_at
+        candidates.append(cand)
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda item: (float(item["requested_at"]), str(item["request_id"])))
+    return candidates[-1]
+
+
+def build_brief_reload_argv(cfg: BriefConfig, mode: str) -> list[str]:
+    """Build deterministic argv for in-place os.execv reload of the BRIEF daemon."""
+    resolved_mode = _resolve_mode(cfg, mode)
+    argv = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "run",
+        "--state-dir",
+        str(cfg.state_dir),
+        "--memory-dir",
+        str(cfg.memory_dir),
+    ]
+    if cfg.config_path is not None:
+        argv.extend(["--config", str(cfg.config_path)])
+    if resolved_mode != "all":
+        argv.extend(["--mode", resolved_mode])
+    if cfg.dry_run:
+        argv.append("--dry-run")
+    return argv
+
+
 def run_daemon_loop(
     cfg: BriefConfig | None = None,
     max_ticks: int | None = None,
@@ -2516,10 +2795,14 @@ def run_daemon_loop(
     stop_event: threading.Event | None = None,
     acquire_lock: bool = True,
     tick_sleep_seconds: float | None = None,
+    enable_auto_reload: bool = True,
+    boot_time: float | None = None,
+    execv_fn: Callable[[str, list[str]], Any] | None = None,
 ) -> bool:
     """Acquire singleton lock and run the BRIEF daemon loop until signaled or `max_ticks`."""
     resolved = _resolve_cfg(cfg)
     resolved_mode = _resolve_mode(resolved, mode)
+    loop_boot_time = time.time() if boot_time is None else float(boot_time)
     lock_handle = None
     pid_path = pid_file_path(resolved, mode=resolved_mode)
     lock_path = lock_file_path(resolved, mode=resolved_mode)
@@ -2576,18 +2859,54 @@ def run_daemon_loop(
             if max_ticks is not None and ticks >= max_ticks:
                 break
 
+            if enable_auto_reload and max_ticks is None and not local_stop.is_set():
+                pending = get_pending_brief_reload_request(
+                    resolved_mode,
+                    boot_time=loop_boot_time,
+                    state_dir=resolved.state_dir,
+                )
+                if pending is not None:
+                    req_id = str(pending["request_id"])
+                    logger.info(
+                        "BRIEF daemon (%s) applying pending auto-reload request %s (%s).",
+                        resolved_mode,
+                        req_id,
+                        pending.get("reason") or "reload requested",
+                    )
+                    mark_brief_reload_applied(
+                        resolved_mode,
+                        req_id,
+                        auto=True,
+                        state_dir=resolved.state_dir,
+                    )
+                    if acquire_lock and lock_handle is not None:
+                        try:
+                            pid_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        release_singleton_lock(lock_handle)
+                        lock_handle = None
+                    with contextlib.suppress(OSError):
+                        sys.stdout.flush()
+                    with contextlib.suppress(OSError):
+                        sys.stderr.flush()
+                    reload_argv = build_brief_reload_argv(resolved, resolved_mode)
+                    (execv_fn or os.execv)(sys.executable, reload_argv)
+                    break
+
             local_stop.wait(timeout=sleep_step)
     finally:
         if installed_signals:
             with contextlib.suppress(Exception):
                 signal.signal(signal.SIGTERM, prev_sigterm)
                 signal.signal(signal.SIGINT, prev_sigint)
-        if acquire_lock:
+        if acquire_lock and lock_handle is not None:
             try:
                 pid_path.unlink(missing_ok=True)
             except OSError:
                 pass
             release_singleton_lock(lock_handle)
+            lock_handle = None
 
     return True
 
