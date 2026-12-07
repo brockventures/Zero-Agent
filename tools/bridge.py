@@ -661,7 +661,7 @@ async def slash_quota_autocomplete(interaction: discord.Interaction, current: st
     name="reload",
     description=f"Reload {_get_default_agent_display_name()} bridge in-place or restart the Docker container",
 )
-@app_commands.describe(mode="in-place (fast execv reload), all (Zero, Vulcan & Ivy), or container (full Docker restart)")
+@app_commands.describe(mode="in-place (fast execv reload), all (Zero, Vulcan & Ivy + BRIEF), or container (full Docker restart)")
 async def slash_reload(interaction: discord.Interaction, mode: str = "in-place"):
     ok, err = _check_slash_authorized(interaction)
     if not ok:
@@ -699,6 +699,20 @@ async def slash_reload(interaction: discord.Interaction, mode: str = "in-place")
         except Exception as q_err:
             print(f"[Bridge] Warning queueing /reload all ledger request on {current_role}: {q_err}")
 
+        brief_queued_ok = False
+        try:
+            from tools.brief.daemon import queue_brief_reload_request
+
+            b_res = queue_brief_reload_request(
+                ["gate", "reader"],
+                reason=f"Slash command /reload all from {initiator_name}",
+                initiator=initiator_name,
+                state_dir=Path(DATA_DIR) / "brief",
+            )
+            brief_queued_ok = bool(isinstance(b_res, dict) and b_res.get("queued"))
+        except Exception as b_err:
+            print(f"[Bridge] Warning queueing /reload all BRIEF ledger request on {current_role}: {b_err}")
+
         if req_id:
             try:
                 m_kwargs = {"auto": False}
@@ -709,12 +723,14 @@ async def slash_reload(interaction: discord.Interaction, mode: str = "in-place")
                 print(f"[Bridge] Warning marking /reload all request applied on {current_role}: {m_err}")
 
         if queued_ok:
+            brief_suffix = " & BRIEF (Gate, Reader)" if brief_queued_ok else ""
             await interaction.followup.send(
-                f"🔄 Reloading {agent_name} bridge in-place and queued idle-gated reloads for {peer_labels}..."
+                f"🔄 Reloading {agent_name} bridge in-place and queued idle-gated reloads for {peer_labels}{brief_suffix}..."
             )
         else:
+            brief_suffix = " (queued BRIEF Gate & Reader)" if brief_queued_ok else ""
             await interaction.followup.send(
-                f"🔄 Reloading {agent_name} bridge in-place (shared reload ledger unavailable/read-only from {agent_name}; peer agents {peer_labels} were not queued)..."
+                f"🔄 Reloading {agent_name} bridge in-place (shared reload ledger unavailable/read-only from {agent_name}; peer agents {peer_labels} were not queued){brief_suffix}..."
             )
         await _execute_reload(
             channel=interaction.channel,
@@ -733,7 +749,7 @@ async def slash_reload(interaction: discord.Interaction, mode: str = "in-place")
 async def slash_reload_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
     options = [
         ("in-place (Fast zero-downtime process execv reload)", "in-place"),
-        ("all (Idle-gated in-place reload of Zero, Vulcan & Ivy together)", "all"),
+        ("all (Idle-gated in-place reload of Zero, Vulcan & Ivy + BRIEF together)", "all"),
         ("container (Full Docker container restart on Host 2)", "container"),
     ]
     cur = current.lower().strip()

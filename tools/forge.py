@@ -4551,6 +4551,18 @@ _SHARED_LIVE_EXACT_MODULES = frozenset({
     "forge.py",
 })
 _RELOAD_AGENT_ORDER = ("zero", "vulcan", "ivy")
+_BRIEF_GATE_ONLY_MODULES = frozenset({"actions.py", "gate.py", "watchdog.py"})
+_BRIEF_READER_ONLY_MODULES = frozenset({
+    "watchers.py",
+    "router.py",
+    "harness.py",
+    "tasks.py",
+    "timer_runner.py",
+    "replay.py",
+    "cli.py",
+})
+_BRIEF_SHARED_MODULES = frozenset({"daemon.py", "config.py", "queue.py", "__init__.py"})
+_BRIEF_RELOAD_MODE_ORDER = ("gate", "reader")
 _BRIDGE_RELOAD_SUMMARIES = {
     "zero": "**Approve Action:** Reloads the Zero Discord bridge in-place to activate the update.",
     "vulcan": "**Approve Action:** Reloads the Vulcan FORGE bridge in-place to activate the update.",
@@ -4666,6 +4678,75 @@ def _detect_build_reload_agents(
             detected.add(agent)
 
     return [agent for agent in _RELOAD_AGENT_ORDER if agent in detected]
+
+
+def _detect_brief_reload_modes(
+    build: sqlite3.Row | dict,
+    chunks: list[sqlite3.Row | dict] | tuple[sqlite3.Row | dict, ...],
+) -> list[str]:
+    """Resolve affected BRIEF daemon modes ['gate', 'reader'] for a persisted build and its chunks."""
+    plan_meta = _parse_json_value(_row_get(build, "plan_json"), {})
+    if isinstance(plan_meta, dict) and bool(plan_meta.get("skip_auto_reload")):
+        return []
+
+    chunk_list = list(chunks or [])
+    merged_chunks = [
+        c for c in chunk_list if str(_row_get(c, "status") or "").strip().lower() == "merged"
+    ]
+    target_chunks = merged_chunks if merged_chunks else chunk_list
+    build_repo = str(_row_get(build, "repo") or WORKSPACE_DIR).strip()
+
+    detected: set[str] = set()
+    for ch in target_chunks:
+        ch_repo = str(_row_get(ch, "repo") or build_repo).strip()
+        repo_base = _normalize_repo_basename(ch_repo)
+        is_zero_vulcan_repo = (
+            not repo_base
+            or repo_base in _ZERO_VULCAN_REPO_BASENAMES
+            or repo_base.startswith("forge-wt-")
+        )
+        if not is_zero_vulcan_repo:
+            continue
+
+        raw_files = _parse_json_value(_row_get(ch, "target_files_json"), None)
+        if raw_files is None:
+            raw_files = _row_get(ch, "target_files") or []
+        ch_files = _normalize_file_list(raw_files)
+
+        for tf in ch_files:
+            norm = str(tf or "").strip().replace("\\", "/")
+            if not norm:
+                continue
+            clean_norm = norm.lstrip("./")
+            lower_norm = clean_norm.lower()
+            if lower_norm.startswith("repos/ivy-agent/") or "/repos/ivy-agent/" in f"/{lower_norm}":
+                continue
+            if lower_norm.startswith("tests/") or "/tests/" in f"/{lower_norm}":
+                continue
+            name = Path(clean_norm).name.lower()
+            if not name.endswith(".py"):
+                continue
+            if name.startswith("test_") or name.endswith("_test.py"):
+                continue
+
+            if lower_norm == "tools/daemon_singleton.py" or lower_norm.endswith("/tools/daemon_singleton.py"):
+                detected.add("gate")
+                detected.add("reader")
+                continue
+
+            if lower_norm.startswith("tools/brief/") or "/tools/brief/" in f"/{lower_norm}":
+                if name in _BRIEF_GATE_ONLY_MODULES:
+                    detected.add("gate")
+                elif name in _BRIEF_READER_ONLY_MODULES:
+                    detected.add("reader")
+                elif name in _BRIEF_SHARED_MODULES:
+                    detected.add("gate")
+                    detected.add("reader")
+                else:
+                    detected.add("gate")
+                    detected.add("reader")
+
+    return [mode for mode in _BRIEF_RELOAD_MODE_ORDER if mode in detected]
 
 
 def _detect_touches_core_bridge(plan: dict) -> bool:
@@ -9673,6 +9754,14 @@ def format_origin_completion_envelope(
             )
     else:
         reload_note = ""
+    brief_modes = _detect_brief_reload_modes(build, chunks)
+    brief_reload_note = ""
+    if brief_modes and _is_auto_reload_on_bridge_merge_enabled(build):
+        brief_labels = " and ".join(f"BRIEF {m.title()}" for m in brief_modes)
+        brief_reload_note = (
+            f"\nIdle-gated automatic in-place reload has been queued for {brief_labels} "
+            "(each daemon will reload cleanly between ticks)."
+        )
     autodeploy_note = ""
     if isinstance(autodeploy_result, dict):
         ad_status = autodeploy_result.get("status")
@@ -9709,6 +9798,7 @@ def format_origin_completion_envelope(
         "internal variable names, FORGE build IDs, commit SHAs, or unit test pass counts unless Ryan explicitly asked where something lives in the code."
         + papercut_note
         + reload_note
+        + brief_reload_note
         + autodeploy_note
     )
     return "\n".join(lines)
@@ -10101,6 +10191,20 @@ def dispatch_build_completion_to_origin(build_id: str, db_path: Path | str = FOR
                     post_pending_decision_cards(channel_id=target_cid, db_path=db_path)
             except Exception as de:
                 print(f"[FORGE] Warning staging bridge_reload decision card for {build_id}: {de}")
+    brief_modes = _detect_brief_reload_modes(build, chunks)
+    if brief_modes and _is_auto_reload_on_bridge_merge_enabled(build):
+        try:
+            from tools.brief.daemon import queue_brief_reload_request
+
+            queue_brief_reload_request(
+                brief_modes,
+                reason=f"FORGE build {build_id} ({build['title']})",
+                build_id=build_id,
+                initiator="forge",
+                state_dir=DATA_DIR / "brief",
+            )
+        except Exception as br_err:
+            print(f"[FORGE] Warning queueing BRIEF auto-reload for {build_id}: {br_err}")
     try:
         from tools.outbox import queue_outbox_message
         queue_outbox_message(

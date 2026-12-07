@@ -10067,5 +10067,305 @@ def test_push_with_rebase_retry_paths_and_guards(tmp_path, monkeypatch):
     assert not any("rebase" in c for c in seen_cmds)
 
 
+def test_brief_reload_detect_modes_matrix(tmp_path):
+    """_detect_brief_reload_modes classifies gate-only, reader-only, shared, fallback, and exclusions."""
+    base_build = {"repo": "/workspace", "plan_json": "{}"}
+
+    assert forge_mod._RELOAD_AGENT_ORDER == ("zero", "vulcan", "ivy")
+
+    # Gate-only (including backslash and leading ./ normalization)
+    for path in (
+        "tools/brief/actions.py",
+        "./tools/brief/gate.py",
+        "tools\\brief\\watchdog.py",
+    ):
+        chunks = [{"status": "merged", "target_files_json": json.dumps([path])}]
+        assert forge_mod._detect_brief_reload_modes(base_build, chunks) == ["gate"]
+        assert forge_mod._detect_build_reload_agents(base_build, chunks) == []
+
+    # Reader-only
+    for mod in ("watchers.py", "router.py", "harness.py", "tasks.py", "timer_runner.py", "replay.py", "cli.py"):
+        chunks = [{"status": "merged", "target_files_json": json.dumps([f"tools/brief/{mod}"])}]
+        assert forge_mod._detect_brief_reload_modes(base_build, chunks) == ["reader"]
+        assert forge_mod._detect_build_reload_agents(base_build, chunks) == []
+
+    # Shared BRIEF modules + daemon_singleton.py
+    for path in (
+        "tools/brief/daemon.py",
+        "tools/brief/config.py",
+        "tools/brief/queue.py",
+        "tools/brief/__init__.py",
+        "tools/daemon_singleton.py",
+        "/workspace/tools/daemon_singleton.py",
+    ):
+        chunks = [{"status": "merged", "target_files_json": json.dumps([path])}]
+        assert forge_mod._detect_brief_reload_modes(base_build, chunks) == ["gate", "reader"]
+
+    # Unknown tools/brief/*.py fallback -> both modes
+    assert forge_mod._detect_brief_reload_modes(
+        base_build,
+        [{"status": "merged", "target_files_json": json.dumps(["tools/brief/new_helper.py"])}],
+    ) == ["gate", "reader"]
+
+    # Test files, /tests/, and non-.py exclusions
+    assert forge_mod._detect_brief_reload_modes(
+        base_build,
+        [
+            {
+                "status": "merged",
+                "target_files_json": json.dumps([
+                    "tools/brief/test_daemon.py",
+                    "tools/brief/daemon_test.py",
+                    "tools/brief/tests/helper.py",
+                    "tests/tools/brief/daemon.py",
+                    "tools/brief/README.md",
+                ]),
+            }
+        ],
+    ) == []
+
+    # Non-Zero repo and repos/ivy-agent/ path exclusion
+    assert forge_mod._detect_brief_reload_modes(
+        {"repo": "/workspace/repos/ivy-agent", "plan_json": "{}"},
+        [{"status": "merged", "target_files_json": json.dumps(["tools/brief/daemon.py"])}],
+    ) == []
+    assert forge_mod._detect_brief_reload_modes(
+        base_build,
+        [{"status": "merged", "target_files_json": json.dumps(["repos/ivy-agent/tools/brief/daemon.py"])}],
+    ) == []
+
+    # Worktree repo name is accepted
+    assert forge_mod._detect_brief_reload_modes(
+        {"repo": "/workspace/data/forge-worktrees/forge-wt-1234", "plan_json": "{}"},
+        [{"status": "merged", "target_files_json": json.dumps(["tools/brief/actions.py"])}],
+    ) == ["gate"]
+
+    # skip_auto_reload suppresses detection
+    assert forge_mod._detect_brief_reload_modes(
+        {"repo": "/workspace", "plan_json": json.dumps({"skip_auto_reload": True})},
+        [{"status": "merged", "target_files_json": json.dumps(["tools/brief/daemon.py"])}],
+    ) == []
+
+    # Merged chunks take precedence over unmerged chunks
+    assert forge_mod._detect_brief_reload_modes(
+        base_build,
+        [
+            {"status": "merged", "target_files_json": json.dumps(["tools/brief/actions.py"])},
+            {"status": "failed", "target_files_json": json.dumps(["tools/brief/router.py"])},
+        ],
+    ) == ["gate"]
+
+
+def test_brief_reload_completion_envelope_standalone_and_combined(tmp_path, monkeypatch):
+    """Completion envelope reports BRIEF reloads cleanly for BRIEF-only and combined builds."""
+    db_path = tmp_path / "forge_brief_env.db"
+    forge_mod.init_forge_db(db_path)
+    monkeypatch.setattr(forge_mod, "_is_auto_reload_on_bridge_merge_enabled", lambda *a, **kw: True)
+    monkeypatch.setattr(forge_mod, "detect_skill_and_rule_drift", lambda *a, **kw: [])
+
+    now = time.time()
+    with forge_mod.get_db_connection(db_path) as conn:
+        # 1. BRIEF-only build (touches_core_bridge=0)
+        conn.execute(
+            """
+            INSERT INTO forge_builds (
+                id, title, repo, origin_channel_id, origin_thread_id,
+                touches_core_bridge, status, plan_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, NULL, 0, 'completed', '{}', ?, ?)
+            """,
+            ("fg-brief-only-1", "Update BRIEF Gate", "/workspace", forge_mod.ZERO_OPS_CHANNEL_ID, now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_chunks (
+                id, build_id, chunk_index, title, target_files_json, target_symbols_json,
+                prohibited_files_json, instructions, verification_cmd, status
+            ) VALUES (?, ?, 0, 'Chunk 0', ?, '[]', '[]', 'Do work', 'true', 'merged')
+            """,
+            ("fg-brief-only-1-c0", "fg-brief-only-1", json.dumps(["tools/brief/actions.py"])),
+        )
+
+        # 2. Combined build (forge.py + tools/brief/router.py)
+        conn.execute(
+            """
+            INSERT INTO forge_builds (
+                id, title, repo, origin_channel_id, origin_thread_id,
+                touches_core_bridge, status, plan_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, NULL, 1, 'completed', '{}', ?, ?)
+            """,
+            ("fg-brief-comb-1", "Update FORGE and BRIEF Reader", "/workspace", forge_mod.ZERO_OPS_CHANNEL_ID, now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_chunks (
+                id, build_id, chunk_index, title, target_files_json, target_symbols_json,
+                prohibited_files_json, instructions, verification_cmd, status
+            ) VALUES (?, ?, 0, 'Chunk 0', ?, '[]', '[]', 'Do work', 'true', 'merged')
+            """,
+            ("fg-brief-comb-1-c0", "fg-brief-comb-1", json.dumps(["tools/forge.py", "tools/brief/router.py"])),
+        )
+
+    env_brief = forge_mod.format_origin_completion_envelope("fg-brief-only-1", db_path=db_path)
+    assert "BRIEF Gate" in env_brief
+    assert "reload cleanly between ticks" in env_brief
+    assert "touches_core_bridge=true" not in env_brief
+
+    env_comb = forge_mod.format_origin_completion_envelope("fg-brief-comb-1", db_path=db_path)
+    assert "touches_core_bridge=true" in env_comb
+    assert "Zero, Vulcan" in env_comb
+    assert "BRIEF Reader" in env_comb
+
+
+def test_brief_reload_post_merge_queueing_and_opt_out(tmp_path, monkeypatch):
+    """dispatch_build_completion_to_origin queues BRIEF reloads under DATA_DIR / 'brief' unless opted out."""
+    db_path = tmp_path / "forge_brief_queue.db"
+    forge_mod.init_forge_db(db_path)
+
+    custom_data_dir = tmp_path / "data"
+    custom_data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(forge_mod, "DATA_DIR", custom_data_dir)
+    monkeypatch.setattr(forge_mod, "_maybe_trigger_post_merge_autodeploy", lambda *a, **kw: None)
+    monkeypatch.setattr("tools.outbox.queue_outbox_message", lambda **kw: {"ok": True})
+
+    now = time.time()
+    with forge_mod.get_db_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO forge_builds (
+                id, title, repo, origin_channel_id, origin_thread_id,
+                touches_core_bridge, status, plan_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, NULL, 0, 'completed', '{}', ?, ?)
+            """,
+            ("fg-brief-q-1", "Update BRIEF Daemon", "/workspace", forge_mod.ZERO_OPS_CHANNEL_ID, now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_chunks (
+                id, build_id, chunk_index, title, target_files_json, target_symbols_json,
+                prohibited_files_json, instructions, verification_cmd, status
+            ) VALUES (?, ?, 0, 'Chunk 0', ?, '[]', '[]', 'Do work', 'true', 'merged')
+            """,
+            ("fg-brief-q-1-c0", "fg-brief-q-1", json.dumps(["tools/brief/daemon.py"])),
+        )
+
+        # Disabled / opted-out build
+        conn.execute(
+            """
+            INSERT INTO forge_builds (
+                id, title, repo, origin_channel_id, origin_thread_id,
+                touches_core_bridge, status, plan_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, NULL, 0, 'completed', ?, ?, ?)
+            """,
+            (
+                "fg-brief-q-skip",
+                "Skipped BRIEF Reload",
+                "/workspace",
+                forge_mod.ZERO_OPS_CHANNEL_ID,
+                json.dumps({"skip_auto_reload": True}),
+                now,
+                now,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_chunks (
+                id, build_id, chunk_index, title, target_files_json, target_symbols_json,
+                prohibited_files_json, instructions, verification_cmd, status
+            ) VALUES (?, ?, 0, 'Chunk 0', ?, '[]', '[]', 'Do work', 'true', 'merged')
+            """,
+            ("fg-brief-q-skip-c0", "fg-brief-q-skip", json.dumps(["tools/brief/actions.py"])),
+        )
+
+    monkeypatch.setattr(forge_mod, "_is_auto_reload_on_bridge_merge_enabled", lambda b=None: not bool(b and json.loads(b["plan_json"] or "{}").get("skip_auto_reload")))
+
+    calls: list[tuple[tuple, dict]] = []
+    import tools.brief.daemon as brief_daemon
+
+    orig_queue = brief_daemon.queue_brief_reload_request
+
+    def _spy_queue(*args, **kwargs):
+        calls.append((args, kwargs))
+        return orig_queue(*args, **kwargs)
+
+    monkeypatch.setattr(brief_daemon, "queue_brief_reload_request", _spy_queue)
+
+    assert forge_mod.dispatch_build_completion_to_origin("fg-brief-q-skip", db_path=db_path) is True
+    assert calls == []
+
+    assert forge_mod.dispatch_build_completion_to_origin("fg-brief-q-1", db_path=db_path) is True
+    assert len(calls) == 1
+    assert calls[0][0][0] == ["gate", "reader"]
+    assert calls[0][1]["build_id"] == "fg-brief-q-1"
+    assert calls[0][1]["initiator"] == "forge"
+    assert calls[0][1]["state_dir"] == custom_data_dir / "brief"
+
+    ledger_path = custom_data_dir / "brief" / "brief_reload_requests.json"
+    assert ledger_path.exists()
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert ledger["modes"]["gate"]["build_id"] == "fg-brief-q-1"
+    assert ledger["modes"]["reader"]["build_id"] == "fg-brief-q-1"
+
+
+def test_brief_reload_slash_reload_all_and_resilience(tmp_path, monkeypatch):
+    """/reload all queues BRIEF Gate & Reader in DATA_DIR / 'brief', updates autocomplete, and survives BRIEF errors."""
+    import asyncio
+    from unittest.mock import AsyncMock
+    import tools.bridge as bridge
+    import tools.bridge_commands as bc
+    import tools.bridge_state as bridge_state
+    import tools.brief.daemon as brief_daemon
+
+    async def _run():
+        choices = await bridge.slash_reload_autocomplete(MagicMock(), "")
+        all_choice = next(c for c in choices if c.value == "all")
+        assert "BRIEF" in all_choice.name
+        assert "Zero, Vulcan & Ivy" in all_choice.name
+
+        fake_data_dir = tmp_path / "rw_data"
+        fake_data_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(bridge, "DATA_DIR", fake_data_dir)
+        monkeypatch.setattr(bc, "DATA_DIR", fake_data_dir)
+        monkeypatch.setattr(bridge_state, "DATA_DIR", fake_data_dir)
+        monkeypatch.setattr(bridge, "get_active_agent_role", lambda: "zero")
+        monkeypatch.setattr(bc, "get_active_agent_role", lambda: "zero")
+        monkeypatch.setattr(bridge, "_check_slash_authorized", lambda inter: (True, ""))
+        monkeypatch.delenv("AGENT_NAME", raising=False)
+
+        reload_mock = AsyncMock()
+        monkeypatch.setattr(bridge, "_execute_reload", reload_mock)
+
+        interaction = MagicMock()
+        interaction.user = MagicMock()
+        interaction.user.id = bridge.OWNER_USER_ID
+        interaction.user.display_name = "Ryan"
+        interaction.channel = MagicMock()
+        interaction.response = MagicMock()
+        interaction.response.defer = AsyncMock()
+        interaction.followup = MagicMock()
+        interaction.followup.send = AsyncMock()
+
+        await bridge.slash_reload.callback(interaction, mode="all")
+        reload_mock.assert_awaited_once()
+        sent_msg = interaction.followup.send.call_args.args[0]
+        assert "BRIEF" in sent_msg
+
+        brief_state_dir = fake_data_dir / "brief"
+        assert brief_daemon.get_pending_brief_reload_request("gate", boot_time=0.0, state_dir=brief_state_dir) is not None
+        assert brief_daemon.get_pending_brief_reload_request("reader", boot_time=0.0, state_dir=brief_state_dir) is not None
+
+        # Failing BRIEF queue must not break /reload all
+        monkeypatch.setattr(
+            brief_daemon,
+            "queue_brief_reload_request",
+            MagicMock(side_effect=PermissionError("Read-only BRIEF state")),
+        )
+        reload_mock.reset_mock()
+        interaction.followup.send.reset_mock()
+        await bridge.slash_reload.callback(interaction, mode="all")
+        reload_mock.assert_awaited_once()
+
+    asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()
