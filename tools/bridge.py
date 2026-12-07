@@ -128,6 +128,7 @@ from tools.bridge_handlers import (  # noqa: F401
     warm_channel_history,
     handle_button_choice,
     handle_brief_fyi_button_interaction,
+    handle_brief_next_step_button_interaction,
     run_thread_turn_worker,
     queue_worker,
     external_queue_worker,
@@ -1180,7 +1181,7 @@ async def slash_queue(interaction: discord.Interaction):
 async def on_button_interaction(interaction: discord.Interaction):
     if interaction.type == discord.InteractionType.component:
         cid = (interaction.data or {}).get("custom_id", "")
-        if cid.startswith(("choice:", "forge_approve:", "forge_dismiss:", "forge_edit:", "brief_fyi:")):
+        if cid.startswith(("choice:", "forge_approve:", "forge_dismiss:", "forge_edit:", "brief_fyi:", "brief_next:")):
             user = getattr(interaction, "user", None)
             if getattr(user, "id", None) != OWNER_USER_ID:
                 await _send_ephemeral_denial(
@@ -1430,6 +1431,8 @@ async def on_button_interaction(interaction: discord.Interaction):
                             print(f"[Bridge] Error dispatching wake_prompt for Decision Card {decision_id}: {wake_err}")
         elif cid.startswith("brief_fyi:"):
             await handle_brief_fyi_button_interaction(interaction, bot)
+        elif cid.startswith("brief_next:"):
+            await handle_brief_next_step_button_interaction(interaction, bot)
 
 
 @bot.event

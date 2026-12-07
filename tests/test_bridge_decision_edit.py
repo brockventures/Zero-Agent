@@ -244,3 +244,271 @@ def test_dispatch_decision_edit_wake_deduplicates_evicts_and_retries_on_error() 
     finally:
         bridge._DISPATCHED_DECISION_WAKES.clear()
         bridge._DISPATCHED_DECISION_WAKES.update(original_wakes)
+
+
+def _write_brief_test_config(
+    tmp_path: Path,
+    *,
+    kill_switch: bool = False,
+) -> tuple[Path, Path, Path]:
+    state_dir = tmp_path / "brief_state"
+    memory_dir = tmp_path / "brief_memory"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    if kill_switch:
+        (state_dir / "kill_switch.flag").write_text("paused\n", encoding="utf-8")
+    cfg_path = memory_dir / "config.toml"
+    cfg_path.write_text(
+        '[channel]\nchannel_id = 1574655816236269569\n\n[owner]\nallowlisted_emails = ["owner@example.com"]\n',
+        encoding="utf-8",
+    )
+    return cfg_path, state_dir, memory_dir
+
+
+def _make_brief_next_interaction(
+    custom_id: str,
+    *,
+    user_id: int | None = None,
+    interaction_id: int | str = 8800112233,
+    components: list | None = None,
+    embed_title: str = "Morning Digest",
+    embed_desc: str = "5 unread threads need triage.",
+    content: str = "",
+) -> MagicMock:
+    interaction = MagicMock()
+    interaction.id = interaction_id
+    interaction.type = discord.InteractionType.component
+    interaction.data = {"custom_id": custom_id}
+    interaction.user = MagicMock()
+    interaction.user.id = bridge.OWNER_USER_ID if user_id is None else user_id
+    interaction.channel_id = 1574655816236269569
+    interaction.message = MagicMock()
+    interaction.message.components = [] if components is None else components
+    embed = MagicMock()
+    embed.title = embed_title
+    embed.description = embed_desc
+    interaction.message.embeds = [embed] if (embed_title or embed_desc) else []
+    interaction.message.content = content
+    interaction.message.edit = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
+    interaction.response = MagicMock()
+    interaction.response.is_done = MagicMock(return_value=False)
+    interaction.response.send_message = AsyncMock()
+    interaction.response.defer = AsyncMock()
+    interaction.followup = MagicMock()
+    interaction.followup.send = AsyncMock()
+    return interaction
+
+
+def test_parse_brief_next_custom_id_validates_format() -> None:
+    from tools.bridge_handlers import parse_brief_next_custom_id
+
+    assert parse_brief_next_custom_id("brief_next:0:abc12345") == (0, "abc12345")
+    assert parse_brief_next_custom_id("brief_next:14:n_o-nCe9") == (14, "n_o-nCe9")
+
+    invalid_ids = [
+        "",
+        "brief_fyi:archive:t123",
+        "brief_next:0",
+        "brief_next:0:abc:extra",
+        "brief_next:-1:abc123",
+        "brief_next:abc:abc123",
+        "brief_next:²:abc123",
+        "brief_next:0:",
+        "brief_next:0:" + ("a" * 33),
+        "brief_next:0:bad!nonce",
+    ]
+    for bad in invalid_ids:
+        assert parse_brief_next_custom_id(bad) is None
+    assert parse_brief_next_custom_id(None) is None  # type: ignore[arg-type]
+
+
+def test_find_clicked_brief_button_label_supports_objects_and_dicts() -> None:
+    from discord.components import _component_factory
+
+    from tools.bridge_handlers import _find_clicked_brief_button_label
+
+    row_obj = _component_factory(
+        {
+            "type": 1,
+            "components": [
+                {"type": 2, "style": 5, "label": "Open in Gmail", "url": "https://mail.google.com/mail/u/0/#all/t1"},
+                {"type": 2, "style": 2, "label": "Draft Reply to Principal", "custom_id": "brief_next:0:deadbeef"},
+            ],
+        }
+    )
+    msg_obj = type("Msg", (), {"components": [row_obj]})()
+    assert _find_clicked_brief_button_label(msg_obj, "brief_next:0:deadbeef") == "Draft Reply to Principal"
+    assert _find_clicked_brief_button_label(msg_obj, "brief_next:1:deadbeef") == ""
+
+    msg_dict = type(
+        "Msg",
+        (),
+        {
+            "components": [
+                {
+                    "type": 1,
+                    "components": [
+                        {"type": 2, "style": 2, "label": "Check Friday Availability", "custom_id": "brief_next:1:cafebabe"}
+                    ],
+                }
+            ]
+        },
+    )()
+    assert _find_clicked_brief_button_label(msg_dict, "brief_next:1:cafebabe") == "Check Friday Availability"
+    assert _find_clicked_brief_button_label(None, "brief_next:1:cafebabe") == ""
+
+
+def test_handle_brief_next_step_rejects_non_owner_before_defer_or_mutation(tmp_path: Path) -> None:
+    from discord.components import _component_factory
+
+    from tools.bridge_handlers import handle_brief_next_step_button_interaction
+
+    cfg_path, state_dir, memory_dir = _write_brief_test_config(tmp_path)
+    row = _component_factory(
+        {
+            "type": 1,
+            "components": [
+                {"type": 2, "style": 2, "label": "Archive 5 Threads", "custom_id": "brief_next:0:abc12345"},
+            ],
+        }
+    )
+    interaction = _make_brief_next_interaction(
+        "brief_next:0:abc12345",
+        user_id=bridge.OWNER_USER_ID + 1,
+        components=[row],
+    )
+
+    result = asyncio.run(
+        handle_brief_next_step_button_interaction(
+            interaction,
+            None,
+            brief_config_path=cfg_path,
+            brief_state_dir=state_dir,
+            brief_memory_dir=memory_dir,
+            brief_secrets_path=None,
+        )
+    )
+
+    assert result == {"ok": False, "error": "unauthorized"}
+    interaction.response.defer.assert_not_awaited()
+    interaction.edit_original_response.assert_not_awaited()
+    interaction.message.edit.assert_not_awaited()
+    interaction.response.send_message.assert_awaited_once()
+    assert interaction.response.send_message.call_args.kwargs.get("ephemeral") is True
+
+
+def test_handle_brief_next_step_disables_clicked_button_and_enqueues_brief_event(tmp_path: Path) -> None:
+    from discord.components import _component_factory
+
+    from tools.bridge_handlers import handle_brief_next_step_button_interaction
+    from tools.brief.config import BriefConfig
+    from tools.brief.queue import BriefQueue
+
+    cfg_path, state_dir, memory_dir = _write_brief_test_config(tmp_path)
+    row = _component_factory(
+        {
+            "type": 1,
+            "components": [
+                {"type": 2, "style": 5, "label": "Open in Gmail", "url": "https://mail.google.com/mail/u/0/#all/t999"},
+                {"type": 2, "style": 2, "label": "Archive 5 Newsletter Threads", "custom_id": "brief_next:0:abc12345"},
+                {"type": 2, "style": 2, "label": "Keep in Inbox", "custom_id": "brief_next:1:abc12345"},
+            ],
+        }
+    )
+    interaction = _make_brief_next_interaction(
+        "brief_next:0:abc12345",
+        interaction_id=99001122,
+        components=[row],
+        embed_title="Inbox Triage Digest",
+        embed_desc="5 school & community newsletters ready to archive.",
+    )
+
+    result = asyncio.run(
+        handle_brief_next_step_button_interaction(
+            interaction,
+            None,
+            brief_config_path=cfg_path,
+            brief_state_dir=state_dir,
+            brief_memory_dir=memory_dir,
+            brief_secrets_path=None,
+        )
+    )
+
+    assert result["ok"] is True
+    assert result["index"] == 0
+    assert result["nonce"] == "abc12345"
+    assert result["label"] == "Archive 5 Newsletter Threads"
+    assert result["external_id"] == "brief_next:0:abc12345:99001122"
+
+    interaction.response.defer.assert_awaited_once()
+    interaction.edit_original_response.assert_awaited_once()
+    edited_view = interaction.edit_original_response.call_args.kwargs["view"]
+    children = list(edited_view.children)
+    assert children[0].label == "Open in Gmail"
+    assert children[0].disabled is False
+    assert children[1].label == "✓ Archive 5 Newsletter Threads"
+    assert children[1].disabled is True
+    assert children[2].label == "Keep in Inbox"
+    assert children[2].disabled is False
+
+    interaction.followup.send.assert_awaited_once()
+    assert interaction.followup.send.call_args.args[0] == "Sent to BRIEF: Archive 5 Newsletter Threads"
+    assert interaction.followup.send.call_args.kwargs.get("ephemeral") is True
+
+    cfg = BriefConfig.load(
+        config_path=cfg_path,
+        state_dir=state_dir,
+        memory_dir=memory_dir,
+        secrets_path=None,
+    )
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    claimed = queue.claim_next_event()
+    assert claimed is not None
+    assert claimed["source"] == "discord"
+    assert claimed["target_tag"] == "intake/discord/brief"
+    assert claimed["trusted"] is True
+    assert claimed["external_id"] == "brief_next:0:abc12345:99001122"
+    assert "[NEXT-STEP BUTTON CLICKED]: Archive 5 Newsletter Threads" in claimed["body"]
+    assert "[ORIGINAL BRIEF CARD CONTEXT]:\nInbox Triage Digest\n5 school & community newsletters ready to archive." in claimed["body"]
+
+
+def test_handle_brief_next_step_respects_kill_switch(tmp_path: Path) -> None:
+    from tools.bridge_handlers import handle_brief_next_step_button_interaction
+
+    cfg_path, state_dir, memory_dir = _write_brief_test_config(tmp_path, kill_switch=True)
+    interaction = _make_brief_next_interaction("brief_next:0:abc12345")
+
+    result = asyncio.run(
+        handle_brief_next_step_button_interaction(
+            interaction,
+            None,
+            brief_config_path=cfg_path,
+            brief_state_dir=state_dir,
+            brief_memory_dir=memory_dir,
+            brief_secrets_path=None,
+        )
+    )
+
+    assert result["ok"] is False
+    assert result["error"] == "kill_switch_active"
+    interaction.edit_original_response.assert_not_awaited()
+    interaction.followup.send.assert_awaited_once()
+    assert "kill switch" in interaction.followup.send.call_args.args[0].lower()
+
+
+def test_bridge_on_button_interaction_routes_and_gates_brief_next() -> None:
+    non_owner_interaction = _make_brief_next_interaction(
+        "brief_next:0:abc12345",
+        user_id=bridge.OWNER_USER_ID + 99,
+    )
+    with patch.object(bridge, "handle_brief_next_step_button_interaction", AsyncMock()) as mock_handler:
+        asyncio.run(bridge.on_button_interaction(non_owner_interaction))
+        mock_handler.assert_not_awaited()
+        non_owner_interaction.response.send_message.assert_awaited_once()
+        assert non_owner_interaction.response.send_message.call_args.kwargs.get("ephemeral") is True
+
+    owner_interaction = _make_brief_next_interaction("brief_next:0:abc12345")
+    with patch.object(bridge, "handle_brief_next_step_button_interaction", AsyncMock()) as mock_handler:
+        asyncio.run(bridge.on_button_interaction(owner_interaction))
+        mock_handler.assert_awaited_once_with(owner_interaction, bridge.bot)

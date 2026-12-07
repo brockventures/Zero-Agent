@@ -2096,6 +2096,198 @@ async def handle_brief_fyi_button_interaction(
     }
 
 
+_BRIEF_NEXT_IDX_RE = re.compile(r"^[0-9]+$")
+_BRIEF_NEXT_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
+def parse_brief_next_custom_id(raw_cid: str) -> tuple[int, str] | None:
+    """Parse `brief_next:<idx>:<nonce>` into `(idx, nonce)`, or None if invalid."""
+    if not isinstance(raw_cid, str):
+        return None
+    parts = raw_cid.split(":")
+    if len(parts) != 3:
+        return None
+    prefix, idx_raw, nonce = parts
+    if prefix != "brief_next":
+        return None
+    if not _BRIEF_NEXT_IDX_RE.fullmatch(idx_raw):
+        return None
+    if not _BRIEF_NEXT_NONCE_RE.fullmatch(nonce):
+        return None
+    return int(idx_raw), nonce
+
+
+def _find_clicked_brief_button_label(message: Any, target_cid: str) -> str:
+    """Walk `message.components` (discord.py objects or raw dicts) to return the label for `target_cid`."""
+    if message is None or not isinstance(target_cid, str) or not target_cid:
+        return ""
+    rows = getattr(message, "components", None) or ()
+    for row in rows:
+        row_cid = row.get("custom_id") if isinstance(row, dict) else getattr(row, "custom_id", None)
+        if row_cid == target_cid:
+            row_label = row.get("label") if isinstance(row, dict) else getattr(row, "label", None)
+            if isinstance(row_label, str) and row_label.strip():
+                return row_label.strip()
+        if isinstance(row, dict):
+            children = row.get("components") or row.get("children") or ()
+        else:
+            children = getattr(row, "children", None) or getattr(row, "components", None) or ()
+        for child in children:
+            cid = child.get("custom_id") if isinstance(child, dict) else getattr(child, "custom_id", None)
+            if cid != target_cid:
+                continue
+            label = child.get("label") if isinstance(child, dict) else getattr(child, "label", None)
+            if isinstance(label, str) and label.strip():
+                return label.strip()
+    return ""
+
+
+async def _send_brief_ephemeral_early(interaction: Any, content: str) -> None:
+    """Send an ephemeral reply prior to deferring, falling back to followup if already acknowledged."""
+    try:
+        resp = getattr(interaction, "response", None)
+        if resp is not None:
+            is_done = resp.is_done()
+            if asyncio.iscoroutine(is_done):
+                is_done = await is_done
+            if is_done is True:
+                followup = getattr(interaction, "followup", None)
+                send_fn = getattr(followup, "send", None) if followup is not None else None
+                if callable(send_fn):
+                    await send_fn(content, ephemeral=True)
+                    return
+            send_msg = getattr(resp, "send_message", None)
+            if callable(send_msg):
+                await send_msg(content, ephemeral=True)
+                return
+        followup = getattr(interaction, "followup", None)
+        send_fn = getattr(followup, "send", None) if followup is not None else None
+        if callable(send_fn):
+            await send_fn(content, ephemeral=True)
+    except Exception:
+        pass
+
+
+async def handle_brief_next_step_button_interaction(
+    interaction: Any,
+    bot: Any = None,
+    *,
+    brief_config_path: Path | str | None = None,
+    brief_state_dir: Path | str | None = None,
+    brief_memory_dir: Path | str | None = None,
+    brief_secrets_path: Any = _UNSET,
+) -> dict[str, Any]:
+    """Handle owner-gated `brief_next:<idx>:<nonce>` next-step button clicks on BRIEF updates/digests."""
+    del bot
+    user = getattr(interaction, "user", None)
+    if getattr(user, "id", None) != OWNER_USER_ID:
+        await _send_brief_ephemeral_early(
+            interaction,
+            "🔒 Unauthorized: interactive controls are restricted to the bot owner.",
+        )
+        return {"ok": False, "error": "unauthorized"}
+
+    raw_cid = str((getattr(interaction, "data", None) or {}).get("custom_id") or "")
+    parsed = parse_brief_next_custom_id(raw_cid)
+    await _defer_brief_interaction(interaction)
+    if parsed is None:
+        await _send_brief_followup(interaction, "⚠️ Invalid BRIEF next-step button payload.")
+        return {"ok": False, "error": "invalid_custom_id"}
+
+    idx, nonce = parsed
+    message = getattr(interaction, "message", None)
+    clicked_label = _find_clicked_brief_button_label(message, raw_cid) or "Selected next step"
+
+    cfg_path = Path(brief_config_path) if brief_config_path is not None else BRIEF_CONFIG_PATH
+    state_dir = Path(brief_state_dir) if brief_state_dir is not None else BRIEF_STATE_DIR
+    memory_dir = Path(brief_memory_dir) if brief_memory_dir is not None else BRIEF_MEMORY_DIR
+    raw_secrets = BRIEF_SECRETS_PATH if brief_secrets_path is _UNSET else brief_secrets_path
+    secrets_path = Path(raw_secrets) if raw_secrets is not None else None
+
+    if not cfg_path.is_file():
+        await _send_brief_followup(
+            interaction,
+            "⚠️ BRIEF is not configured (missing config file).",
+        )
+        return {"ok": False, "index": idx, "nonce": nonce, "error": "missing_config"}
+
+    from tools.brief.config import BriefConfig, is_kill_switch_active
+
+    cfg = await asyncio.to_thread(
+        BriefConfig.load,
+        config_path=cfg_path,
+        state_dir=state_dir,
+        memory_dir=memory_dir,
+        secrets_path=secrets_path,
+    )
+    if is_kill_switch_active(cfg):
+        await _send_brief_followup(
+            interaction,
+            "⏸️ BRIEF is currently paused by the kill switch.",
+        )
+        return {"ok": False, "index": idx, "nonce": nonce, "error": "kill_switch_active"}
+
+    await _apply_brief_button_disabled_state(
+        interaction,
+        raw_cid,
+        f"✓ {clicked_label}"[:80],
+    )
+
+    card_ctx = _extract_brief_card_context(message)
+    raw_inter_id = getattr(interaction, "id", None)
+    inter_id_str = (
+        str(raw_inter_id).strip()
+        if isinstance(raw_inter_id, (int, str)) and str(raw_inter_id).strip()
+        else ""
+    )
+    external_id = (
+        f"brief_next:{idx}:{nonce}:{inter_id_str}"
+        if inter_id_str
+        else f"brief_next:{idx}:{nonce}:{int(time.time() * 1000)}:{uuid.uuid4().hex[:6]}"
+    )
+
+    body_lines = [
+        "Author: Ryan (via BRIEF Next-Step button)",
+        "",
+        f"[NEXT-STEP BUTTON CLICKED]: {clicked_label}",
+        "",
+        "[ORIGINAL BRIEF CARD CONTEXT]:",
+        card_ctx if card_ctx else "(none)",
+    ]
+
+    try:
+        event_id = await asyncio.to_thread(
+            _enqueue_trusted_brief_queue_event,
+            cfg,
+            body="\n".join(body_lines),
+            external_id=external_id,
+            received_at=time.time(),
+            fallback_sender="owner",
+        )
+    except Exception as exc:
+        await _send_brief_followup(
+            interaction,
+            f"⚠️ Failed to queue BRIEF next step `{clicked_label}`: {exc}",
+        )
+        return {
+            "ok": False,
+            "index": idx,
+            "nonce": nonce,
+            "label": clicked_label,
+            "error": str(exc),
+        }
+
+    await _send_brief_followup(interaction, f"Sent to BRIEF: {clicked_label}")
+    return {
+        "ok": True,
+        "index": idx,
+        "nonce": nonce,
+        "label": clicked_label,
+        "event_id": event_id,
+        "external_id": external_id,
+    }
+
+
 async def _maybe_route_brief_channel_message(
     msg: discord.Message,
     bot: discord.Client,
