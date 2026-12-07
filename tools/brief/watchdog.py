@@ -271,12 +271,16 @@ def resolve_or_create_brief_webhook(
     return webhook_url
 
 
-def _append_wait_true(webhook_url: str) -> str:
-    if "?" not in webhook_url:
-        return f"{webhook_url}?wait=true"
-    if "wait=" in webhook_url:
-        return webhook_url
-    return f"{webhook_url}&wait=true"
+def _append_wait_true(webhook_url: str, *, with_components: bool = False) -> str:
+    url = webhook_url
+    if "?" not in url:
+        url = f"{url}?wait=true"
+    elif "wait=" not in url:
+        url = f"{url}&wait=true"
+    if with_components and "with_components=" not in url:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}with_components=true"
+    return url
 
 
 def _post_discord_webhook_message(
@@ -285,8 +289,9 @@ def _post_discord_webhook_message(
     *,
     timeout: float = 15.0,
 ) -> tuple[bool, int | None]:
+    has_components = bool(payload.get("components"))
     req = urllib.request.Request(
-        _append_wait_true(webhook_url),
+        _append_wait_true(webhook_url, with_components=has_components),
         data=json.dumps(dict(payload)).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
@@ -477,6 +482,7 @@ def _post_discord_bot_message(
     *,
     bot_token: str,
     embeds: Sequence[Mapping[str, Any]] | None = None,
+    components: Sequence[Mapping[str, Any]] | None = None,
     timeout: float = 15.0,
 ) -> bool:
     if not bot_token:
@@ -484,11 +490,14 @@ def _post_discord_bot_message(
         return False
     url = f"{_DISCORD_API_BASE}/channels/{int(channel_id)}/messages"
     embed_list = [dict(e) for e in embeds] if embeds else []
+    component_list = [dict(c) for c in components] if components else []
     payload: dict[str, Any] = {}
     if content or not embed_list:
         payload["content"] = content
     if embed_list:
         payload["embeds"] = embed_list
+    if component_list:
+        payload["components"] = component_list
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -518,6 +527,7 @@ def dispatch_brief_discord_message(
     webhook_name: str = "BRIEF",
     webhook_avatar_url: str = "",
     embeds: Sequence[Mapping[str, Any]] | None = None,
+    components: Sequence[Mapping[str, Any]] | None = None,
     timeout: float = 15.0,
 ) -> bool:
     """Post a message to #brief via dedicated webhook with bot-token fallback."""
@@ -528,12 +538,14 @@ def dispatch_brief_discord_message(
             content,
             bot_token=bot_token,
             embeds=embeds,
+            components=components,
             timeout=timeout,
         )
 
     clean_name = str(webhook_name or "").strip() or "BRIEF"
     clean_avatar = str(webhook_avatar_url or "").strip()
     embed_list = [dict(e) for e in embeds] if embeds else []
+    component_list = [dict(c) for c in components] if components else []
     payload: dict[str, Any] = {
         "username": clean_name,
     }
@@ -541,6 +553,8 @@ def dispatch_brief_discord_message(
         payload["content"] = content
     if embed_list:
         payload["embeds"] = embed_list
+    if component_list:
+        payload["components"] = component_list
     if clean_avatar:
         payload["avatar_url"] = clean_avatar
 
@@ -599,6 +613,7 @@ def dispatch_brief_discord_message(
         content,
         bot_token=bot_token,
         embeds=embeds,
+        components=components,
         timeout=timeout,
     )
 

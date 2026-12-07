@@ -2667,3 +2667,176 @@ def test_enqueue_marketing_sweep_filtering_state_and_biweekly_idempotency(
     assert rc == 0
     assert json.loads(capsys.readouterr().out) == {"marketing_sweep": None}
 
+
+def test_dispatch_brief_discord_message_components_and_400_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import urllib.error
+
+    clear_webhook_cache()
+    monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-bot-token")
+
+    assert (
+        watchdog._append_wait_true("https://discord.com/api/webhooks/1/tok")
+        == "https://discord.com/api/webhooks/1/tok?wait=true"
+    )
+    assert (
+        watchdog._append_wait_true(
+            "https://discord.com/api/webhooks/1/tok",
+            with_components=True,
+        )
+        == "https://discord.com/api/webhooks/1/tok?wait=true&with_components=true"
+    )
+    assert (
+        watchdog._append_wait_true(
+            "https://discord.com/api/webhooks/1/tok?wait=true&with_components=true",
+            with_components=True,
+        )
+        == "https://discord.com/api/webhooks/1/tok?wait=true&with_components=true"
+    )
+
+    sample_components = [
+        {
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": 5,
+                    "label": "Open in Gmail",
+                    "url": "https://mail.google.com/mail/u/0/#all/18f123456789abcd",
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "Archive",
+                    "custom_id": "brief_fyi:archive:18f123456789abcd",
+                },
+            ],
+        }
+    ]
+    sample_embeds = [{"title": "Inbox", "description": "Hello", "color": 0x8B5CF6}]
+
+    class _FakeResp:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(self._payload).encode("utf-8")
+
+    try:
+        # 1. Webhook POST with components appends with_components=true; empty components omits it.
+        calls_1: list[dict[str, Any]] = []
+
+        def _urlopen_ok(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            calls_1.append({"method": req.get_method(), "url": req.full_url, "body": body})
+            if req.get_method() == "GET":
+                return _FakeResp([{"id": "wh-comp", "type": 1, "name": "BRIEF", "token": "tok-comp"}])
+            return _FakeResp({"id": "msg-comp"})
+
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_ok)
+        assert (
+            dispatch_brief_discord_message(
+                12345,
+                "",
+                secrets_path=None,
+                embeds=sample_embeds,
+                components=sample_components,
+            )
+            is True
+        )
+        assert (
+            dispatch_brief_discord_message(
+                12345,
+                "",
+                secrets_path=None,
+                embeds=sample_embeds,
+                components=[],
+            )
+            is True
+        )
+        assert calls_1[1]["url"] == (
+            "https://discord.com/api/v10/webhooks/wh-comp/tok-comp?wait=true&with_components=true"
+        )
+        assert calls_1[1]["body"]["components"] == sample_components
+        assert calls_1[2]["url"] == "https://discord.com/api/v10/webhooks/wh-comp/tok-comp?wait=true"
+        assert "components" not in calls_1[2]["body"]
+
+        # 2. HTTP 400 from webhook falls back to bot message API with components attached.
+        calls_2: list[dict[str, Any]] = []
+
+        def _urlopen_400(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            calls_2.append(
+                {
+                    "method": req.get_method(),
+                    "url": req.full_url,
+                    "headers": {k.lower(): v for k, v in req.header_items()},
+                    "body": body,
+                }
+            )
+            if "/webhooks/" in req.full_url:
+                raise urllib.error.HTTPError(
+                    req.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"code": 50035}')
+                )
+            return _FakeResp({"id": "msg-bot-400"})
+
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_400)
+        assert (
+            dispatch_brief_discord_message(
+                12345,
+                "",
+                secrets_path=None,
+                embeds=sample_embeds,
+                components=sample_components,
+            )
+            is True
+        )
+        assert len(calls_2) == 2
+        assert calls_2[0]["url"].endswith("?wait=true&with_components=true")
+        assert calls_2[1]["url"] == "https://discord.com/api/v10/channels/12345/messages"
+        assert calls_2[1]["headers"]["authorization"] == "Bot test-bot-token"
+        assert calls_2[1]["body"]["embeds"] == sample_embeds
+        assert calls_2[1]["body"]["components"] == sample_components
+
+        # 3. use_webhook=False forwards components directly to bot message API.
+        calls_3: list[dict[str, Any]] = []
+
+        def _urlopen_bot_only(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            calls_3.append({"url": req.full_url, "body": body})
+            return _FakeResp({"id": "msg-bot-direct"})
+
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_bot_only)
+        assert (
+            dispatch_brief_discord_message(
+                12345,
+                "",
+                secrets_path=None,
+                use_webhook=False,
+                embeds=sample_embeds,
+                components=sample_components,
+            )
+            is True
+        )
+        assert calls_3 == [
+            {
+                "url": "https://discord.com/api/v10/channels/12345/messages",
+                "body": {"embeds": sample_embeds, "components": sample_components},
+            }
+        ]
+    finally:
+        clear_webhook_cache()
+
+

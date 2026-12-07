@@ -138,6 +138,35 @@ _CALENDAR_START_LINE_RE = re.compile(
     r"^Start:\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\b",
     re.MULTILINE,
 )
+_GMAIL_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
+_MONTH_NAME_PATTERN = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+)
+_WEEKDAY_FULL_RE = re.compile(
+    r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+    re.IGNORECASE,
+)
+_WEEKDAY_ABBR_RE = re.compile(
+    r"\b(?:Mon|Tue|Tues|Wed|Thu|Thur|Thurs|Fri|Sat|Sun|MON|TUE|WED|THU|FRI|SAT|SUN)\.?(?=\W|$)"
+)
+_MONTH_DAY_RE = re.compile(
+    rf"\b{_MONTH_NAME_PATTERN}\.?\s+(?:3[01]|[12]\d|0?[1-9])(?:st|nd|rd|th)?\b",
+    re.IGNORECASE,
+)
+_NUMERIC_DATE_RE = re.compile(
+    r"(?<![/\d.])(?:1[0-2]|0?[1-9])/(?:3[01]|[12]\d|0?[1-9])(?:/(?:\d{2}|\d{4}))?(?![/\d])"
+    r"|\b\d{4}-(?:1[0-2]|0[1-9])-(?:3[01]|[12]\d|0[1-9])\b"
+)
+_RELATIVE_DAY_RE = re.compile(
+    r"\b(?:today|tomorrow|tonight|next\s+week)\b",
+    re.IGNORECASE,
+)
+_TIME_WINDOW_RE = re.compile(
+    r"\b(?:morning|afternoon|evening|noon)\b"
+    r"|\b(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*(?:a\.?m|p\.?m)\.?(?=\W|$)",
+    re.IGNORECASE,
+)
 
 
 def _resolve_cfg(
@@ -479,6 +508,130 @@ def build_brief_discord_embed(
     }
 
 
+def _normalize_gmail_thread_id(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    candidate = str(raw).strip()
+    if not candidate:
+        return None
+    lower = candidate.lower()
+    if lower.startswith("gmail:"):
+        candidate = candidate[6:].strip()
+    elif lower.startswith("thread:"):
+        candidate = candidate[7:].strip()
+    if not candidate or "@" in candidate:
+        return None
+    if not _GMAIL_THREAD_ID_RE.fullmatch(candidate):
+        return None
+    return candidate
+
+
+def extract_gmail_thread_id(
+    *,
+    tag: str = "",
+    event: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Extract a validated Gmail thread ID strictly from trusted metadata fields."""
+    ev = event or {}
+    source = str(ev.get("source") or "").strip().lower()
+
+    tid = _normalize_gmail_thread_id(ev.get("thread_id"))
+    if tid is not None:
+        return tid
+
+    clean_tag = str(tag or "").strip()
+    if clean_tag.lower().startswith("intake/gmail/"):
+        leaf = clean_tag[len("intake/gmail/") :].strip().rsplit("/", 1)[-1].strip()
+        if leaf.lower() != "all":
+            tid = _normalize_gmail_thread_id(leaf)
+            if tid is not None:
+                return tid
+
+    if source == "gmail":
+        for field in ("key", "external_id"):
+            tid = _normalize_gmail_thread_id(ev.get(field))
+            if tid is not None:
+                return tid
+
+    return None
+
+
+def _has_calendar_time_signal(
+    text: str,
+    event: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when the formatted card or structured schedule metadata mentions a date/time."""
+    ev = event or {}
+    if any(ev.get(k) is not None for k in ("start", "starts_at", "start_ts")):
+        return True
+    sample = str(text or "").strip()
+    if not sample:
+        return False
+    return bool(
+        _WEEKDAY_FULL_RE.search(sample)
+        or _WEEKDAY_ABBR_RE.search(sample)
+        or _MONTH_DAY_RE.search(sample)
+        or _NUMERIC_DATE_RE.search(sample)
+        or _RELATIVE_DAY_RE.search(sample)
+        or _TIME_WINDOW_RE.search(sample)
+    )
+
+
+def build_brief_fyi_components(
+    formatted_text: str,
+    *,
+    tag: str = "",
+    event: Mapping[str, Any] | None = None,
+    kind: str = "",
+) -> list[dict[str, Any]]:
+    """Build a Discord ActionRow for Gmail FYI cards with link, archive, draft, and optional calendar."""
+    ev = event or {}
+    source = str(ev.get("source") or "").strip().lower()
+    clean_tag = str(tag or "").strip().lower()
+    clean_kind = str(kind or "").strip().lower()
+
+    if not (source == "gmail" or clean_tag.startswith("intake/gmail/")):
+        return []
+    if clean_kind in {"propose", "alert"}:
+        return []
+
+    thread_id = extract_gmail_thread_id(tag=tag, event=ev)
+    if not thread_id:
+        return []
+
+    buttons: list[dict[str, Any]] = [
+        {
+            "type": 2,
+            "style": 5,
+            "label": "Open in Gmail",
+            "url": f"https://mail.google.com/mail/u/0/#all/{thread_id}",
+        },
+        {
+            "type": 2,
+            "style": 2,
+            "label": "Archive",
+            "custom_id": f"brief_fyi:archive:{thread_id}",
+        },
+        {
+            "type": 2,
+            "style": 2,
+            "label": "Draft Reply",
+            "custom_id": f"brief_fyi:draft:{thread_id}",
+        },
+    ]
+    if _has_calendar_time_signal(formatted_text, event=ev):
+        buttons.append(
+            {
+                "type": 2,
+                "style": 2,
+                "label": "Check Calendar",
+                "custom_id": f"brief_fyi:calendar:{thread_id}",
+            }
+        )
+
+    return [{"type": 1, "components": buttons}]
+
+
 def _is_response_urgent(
     response_text: str,
     *,
@@ -736,6 +889,7 @@ class BriefDeliveryGate:
         content: str,
         *,
         embeds: Sequence[Mapping[str, Any]] | None = None,
+        components: Sequence[Mapping[str, Any]] | None = None,
     ) -> bool:
         if self._post_fn is not None:
             return bool(self._post_fn(int(self.config.channel_id), content))
@@ -750,6 +904,7 @@ class BriefDeliveryGate:
             webhook_name=self.config.webhook_name,
             webhook_avatar_url=self.config.webhook_avatar_url,
             embeds=embeds,
+            components=components,
             timeout=self.timeout,
         )
 
@@ -815,6 +970,7 @@ class BriefDeliveryGate:
                         else "quiet_hours"
                     )
                     items = self._load_deferred_unlocked()
+                    deferred_thread_id = extract_gmail_thread_id(tag=tag, event=event)
                     items.append(
                         {
                             "id": uuid.uuid4().hex[:12],
@@ -823,7 +979,9 @@ class BriefDeliveryGate:
                             "event_id": (event or {}).get("id"),
                             "source": event_source,
                             "sender": str((event or {}).get("sender") or ""),
+                            "key": str((event or {}).get("key") or ""),
                             "external_id": str((event or {}).get("external_id") or ""),
+                            "thread_id": deferred_thread_id or "",
                             "urgent": bool(is_urgent),
                             "content": formatted,
                             "queued_at": now_ts,
@@ -867,7 +1025,17 @@ class BriefDeliveryGate:
                 tz_name=self.config.timezone,
                 now=now_ts,
             )
-            sent = self._dispatch_discord(formatted, embeds=[embed])
+            components = build_brief_fyi_components(
+                formatted,
+                tag=tag,
+                event=event,
+                kind=kind,
+            )
+            sent = self._dispatch_discord(
+                formatted,
+                embeds=[embed],
+                components=components or None,
+            )
             if not sent:
                 return {
                     "delivered": False,
@@ -943,18 +1111,32 @@ class BriefDeliveryGate:
                     "id": item.get("event_id"),
                     "source": item.get("source"),
                     "sender": item.get("sender"),
+                    "key": item.get("key"),
                     "external_id": item.get("external_id"),
+                    "thread_id": item.get("thread_id"),
                 }
+                item_tag = str(item.get("tag") or "")
+                item_kind = str(item.get("kind") or "")
                 embed = build_brief_discord_embed(
                     content,
-                    tag=str(item.get("tag") or ""),
+                    tag=item_tag,
                     event=deferred_event,
-                    kind=str(item.get("kind") or ""),
+                    kind=item_kind,
                     urgent=bool(item.get("urgent", False)),
                     tz_name=self.config.timezone,
                     now=now_ts,
                 )
-                if not self._dispatch_discord(content, embeds=[embed]):
+                components = build_brief_fyi_components(
+                    content,
+                    tag=item_tag,
+                    event=deferred_event,
+                    kind=item_kind,
+                )
+                if not self._dispatch_discord(
+                    content,
+                    embeds=[embed],
+                    components=components or None,
+                ):
                     failed += 1
                     stopped_reason = "send_failed"
                     remaining.extend(items[idx:])
@@ -1562,7 +1744,9 @@ class BriefDaemonRunner:
             "source": outcome.get("source"),
         }
         for key in (
+            "key",
             "external_id",
+            "thread_id",
             "sender",
             "trusted",
             "body",
@@ -1580,6 +1764,7 @@ class BriefDaemonRunner:
             and (
                 "sender" not in event_dict
                 or "trusted" not in event_dict
+                or "key" not in event_dict
                 or "external_id" not in event_dict
                 or (
                     str(event_dict.get("source") or "").strip().lower() == "calendar"
@@ -1598,13 +1783,14 @@ class BriefDaemonRunner:
                 try:
                     with self.queue._tx() as conn:
                         fetched = conn.execute(
-                            "SELECT id, source, external_id, sender, trusted, body FROM events WHERE id = ?",
+                            "SELECT id, source, key, external_id, sender, trusted, body FROM events WHERE id = ?",
                             (int(ev_id),),
                         ).fetchone()
                     if fetched is not None:
                         row = {
                             "id": fetched["id"],
                             "source": fetched["source"],
+                            "key": fetched["key"],
                             "external_id": fetched["external_id"],
                             "sender": fetched["sender"],
                             "trusted": bool(fetched["trusted"]),
@@ -1613,7 +1799,7 @@ class BriefDaemonRunner:
                 except Exception:  # noqa: BLE001
                     row = None
             if isinstance(row, Mapping):
-                for key in ("source", "external_id", "sender", "trusted", "body"):
+                for key in ("source", "key", "external_id", "sender", "trusted", "body"):
                     if key not in event_dict and row.get(key) is not None:
                         event_dict[key] = row.get(key)
         return event_dict

@@ -2860,3 +2860,270 @@ def test_maybe_route_brief_channel_message_skips_eyes_reaction(
     msg.add_reaction.assert_not_awaited()
 
 
+def test_gmail_fyi_components_extraction_and_date_signal() -> None:
+    from tools.brief.daemon import (
+        _has_calendar_time_signal,
+        build_brief_fyi_components,
+        extract_gmail_thread_id,
+    )
+
+    # 1. Strict precedence: thread_id -> intake/gmail/<tid> -> key -> external_id (gmail only)
+    assert (
+        extract_gmail_thread_id(
+            tag="intake/gmail/18f0000000000002",
+            event={
+                "source": "gmail",
+                "thread_id": "thread:18f0000000000001",
+                "key": "18f0000000000003",
+                "external_id": "18f0000000000004",
+            },
+        )
+        == "18f0000000000001"
+    )
+    assert (
+        extract_gmail_thread_id(
+            tag="intake/gmail/18f0000000000002",
+            event={"source": "gmail", "key": "18f0000000000003", "external_id": "msg-12345678"},
+        )
+        == "18f0000000000002"
+    )
+    assert (
+        extract_gmail_thread_id(
+            tag="intake/gmail/all",
+            event={"source": "gmail", "key": "gmail:18f0000000000003", "external_id": "msg-12345678"},
+        )
+        == "18f0000000000003"
+    )
+    assert (
+        extract_gmail_thread_id(
+            event={"source": "gmail", "external_id": "gmail:18f0000000000004"},
+        )
+        == "18f0000000000004"
+    )
+
+    # Rejects short (<8), >80 (custom_id overflow guard), '@' / email, and non-gmail key/external_id
+    assert extract_gmail_thread_id(tag="intake/gmail/short", event={"source": "gmail"}) is None
+    assert extract_gmail_thread_id(event={"source": "gmail", "thread_id": "a" * 81}) is None
+    assert extract_gmail_thread_id(event={"source": "gmail", "thread_id": "user@example.com"}) is None
+    assert (
+        extract_gmail_thread_id(
+            tag="intake/calendar/ev-12345678",
+            event={"source": "calendar", "key": "ev-12345678", "external_id": "ev-12345678"},
+        )
+        is None
+    )
+
+    # 2. Calendar/time signal detection (ignores Gmail header noise in event['body'])
+    assert _has_calendar_time_signal("Parent-teacher conference on Thursday") is True
+    assert _has_calendar_time_signal("Appointment on Dec 12") is True
+    assert _has_calendar_time_signal("Form due 12/15") is True
+    assert _has_calendar_time_signal("Let's sync tomorrow morning") is True
+    assert _has_calendar_time_signal("Pickup moved to 3:30 PM") is True
+    assert _has_calendar_time_signal("Order confirmation", event={"start": "2026-12-10T10:00:00"}) is True
+    assert (
+        _has_calendar_time_signal(
+            "**Coffee Receipt**\nYou spent $4.50 at Blue Bottle.",
+            event={"body": "Subject: Receipt\nDate: 2026-12-06 10:15 PT\nTotal $4.50"},
+        )
+        is False
+    )
+
+    # 3. ActionRow generation & exclusions
+    tid = "18f9a1b2c3d4e5f6"
+    no_date_rows = build_brief_fyi_components(
+        "**Coffee Receipt**\nYou spent $4.50.",
+        tag=f"intake/gmail/{tid}",
+        event={"source": "gmail", "key": tid},
+        kind="inform",
+    )
+    assert len(no_date_rows) == 1
+    assert no_date_rows[0]["type"] == 1
+    btns = no_date_rows[0]["components"]
+    assert len(btns) == 3
+    assert btns[0] == {
+        "type": 2,
+        "style": 5,
+        "label": "Open in Gmail",
+        "url": f"https://mail.google.com/mail/u/0/#all/{tid}",
+    }
+    assert btns[1]["custom_id"] == f"brief_fyi:archive:{tid}"
+    assert btns[2]["custom_id"] == f"brief_fyi:draft:{tid}"
+
+    date_rows = build_brief_fyi_components(
+        "**School Dismissal**\nEarly dismissal Friday at 1:30 PM.",
+        tag=f"intake/gmail/{tid}",
+        event={"source": "gmail", "key": tid},
+        kind="inform",
+    )
+    assert [b["label"] for b in date_rows[0]["components"]] == [
+        "Open in Gmail",
+        "Archive",
+        "Draft Reply",
+        "Check Calendar",
+    ]
+    assert date_rows[0]["components"][3]["custom_id"] == f"brief_fyi:calendar:{tid}"
+    for btn in date_rows[0]["components"]:
+        if "custom_id" in btn:
+            assert len(btn["custom_id"]) <= 100
+
+    # Exclusions: propose, alert, non-gmail
+    assert (
+        build_brief_fyi_components(
+            "PROPOSE: Reply tomorrow",
+            tag=f"intake/gmail/{tid}",
+            event={"source": "gmail", "key": tid},
+            kind="propose",
+        )
+        == []
+    )
+    assert (
+        build_brief_fyi_components(
+            "ALERT: Something broke",
+            tag=f"intake/gmail/{tid}",
+            event={"source": "gmail", "key": tid},
+            kind="alert",
+        )
+        == []
+    )
+    assert (
+        build_brief_fyi_components(
+            "Calendar reminder tomorrow",
+            tag="intake/calendar/ev-12345678",
+            event={"source": "calendar", "key": "ev-12345678"},
+            kind="inform",
+        )
+        == []
+    )
+
+
+def test_delivery_gate_attaches_fyi_components_on_live_and_deferred_flush_and_resolves_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clear_webhook_cache()
+    monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "fyi-test-token")
+
+    posted: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(self._payload).encode("utf-8")
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+        del timeout
+        if req.get_method() == "GET":
+            return _FakeResp([{"id": "wh-fyi", "type": 1, "name": "BRIEF", "token": "tok-fyi"}])
+        posted.append(
+            {
+                "url": req.full_url,
+                "body": json.loads(req.data.decode("utf-8")),
+            }
+        )
+        return _FakeResp({"id": "msg-fyi"})
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    try:
+        cfg = _make_cfg(tmp_path / "fyi_live", dry_run=False, max_proactive=10)
+        gate = BriefDeliveryGate(cfg)
+        day_ts = _pt_ts(2026, 12, 3, 10, 0)
+        night_ts = _pt_ts(2026, 12, 3, 23, 30)
+        morning_ts = _pt_ts(2026, 12, 4, 7, 15)
+
+        tid_live = "18f1111222233334"
+        res_live = gate.deliver(
+            "**Receipt**\nCoffee order confirmed.",
+            tag="intake/gmail/all",
+            event={"id": 1, "source": "gmail", "key": tid_live, "external_id": "msg-live-1"},
+            now=day_ts,
+        )
+        assert res_live["delivered"] is True
+        assert len(posted) == 1
+        assert posted[0]["url"].endswith("?wait=true&with_components=true")
+        assert [b["label"] for b in posted[0]["body"]["components"][0]["components"]] == [
+            "Open in Gmail",
+            "Archive",
+            "Draft Reply",
+        ]
+
+        # PROPOSE card must NOT attach FYI components.
+        res_propose = gate.deliver(
+            "PROPOSE: Send reply tomorrow",
+            tag=f"intake/gmail/{tid_live}",
+            event={"id": 2, "source": "gmail", "key": tid_live},
+            now=day_ts + 10,
+        )
+        assert res_propose["delivered"] is True
+        assert len(posted) == 2
+        assert posted[1]["url"].endswith("?wait=true")
+        assert "components" not in posted[1]["body"]
+
+        # Quiet-hours deferral stores thread_id/key and attaches components on flush_deferred.
+        tid_def = "18faaaabbbbccccd"
+        res_def = gate.deliver(
+            "**Soccer Practice**\nMoved to Saturday morning.",
+            tag="intake/gmail/all",
+            event={"id": 3, "source": "gmail", "key": tid_def, "external_id": "msg-def-1"},
+            now=night_ts,
+        )
+        assert res_def["status"] == "deferred_quiet_hours"
+        deferred_items = json.loads(deferred_deliveries_path(cfg).read_text(encoding="utf-8"))["items"]
+        assert deferred_items[0]["thread_id"] == tid_def
+        assert deferred_items[0]["key"] == tid_def
+
+        flush_res = gate.flush_deferred(now=morning_ts)
+        assert flush_res["flushed"] == 1
+        assert len(posted) == 3
+        assert posted[2]["url"].endswith("?wait=true&with_components=true")
+        assert [b["label"] for b in posted[2]["body"]["components"][0]["components"]] == [
+            "Open in Gmail",
+            "Archive",
+            "Draft Reply",
+            "Check Calendar",
+        ]
+
+        # _resolve_outcome_event preserves `key` via SQLite lookup for split reader/gate spooling.
+        queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+        queue.init_db()
+        ev_id = queue.enqueue_event(
+            source="gmail",
+            key="18f9999888877776",
+            target_tag="intake/gmail/18f9999888877776",
+            external_id="msg-lookup-1",
+            sender="friend@example.com",
+            body="Lunch Friday?",
+            received_at=day_ts,
+        )
+        assert ev_id is not None
+
+        class _NoopWatcher:
+            def poll_once(self) -> dict[str, Any]:
+                return {"status": "ok", "enqueued": 0}
+
+        runner = BriefDaemonRunner(
+            cfg,
+            queue=queue,
+            gmail_watcher=_NoopWatcher(),  # type: ignore[arg-type]
+            calendar_watcher=_NoopWatcher(),  # type: ignore[arg-type]
+            router=BriefRouter(cfg, queue=queue, harness=DryRunHarness()),
+            delivery_gate=gate,
+            watchdog_fn=lambda _c, _q, **_kw: {"healthy": True},
+        )
+        resolved = runner._resolve_outcome_event({"event_id": ev_id, "source": "gmail"})
+        assert resolved["key"] == "18f9999888877776"
+        assert resolved["external_id"] == "msg-lookup-1"
+    finally:
+        clear_webhook_cache()
+
+
+
