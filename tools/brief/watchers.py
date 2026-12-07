@@ -86,6 +86,11 @@ _STANDARD_HTML_TAGS = frozenset(
     }
 )
 _WHITESPACE_RE = re.compile(r"\s+")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]+")
+DEFAULT_GMAIL_BODY_MAX_CHARS = 4000
+ALWAYS_SUMMARIZE_NEWSLETTER_MAX_CHARS = 12000
+_ALWAYS_SUMMARIZE_NEWSLETTER_SUBJECT_TOKENS = ("cloud chronicle",)
+_ALWAYS_SUMMARIZE_NEWSLETTER_SENDERS = frozenset({"mbowdoin@rcsdk8.net"})
 
 __all__ = [
     "CALENDAR_API_BASE",
@@ -775,6 +780,29 @@ class _HtmlTextExtractor(HTMLParser):
         return "".join(self._parts)
 
 
+def _strip_zero_width_chars(text: str) -> str:
+    if not text:
+        return ""
+    return _ZERO_WIDTH_RE.sub("", text)
+
+
+def _is_always_summarize_newsletter(subject: str = "", sender: str = "") -> bool:
+    subject_low = str(subject or "").strip().lower()
+    if any(tok in subject_low for tok in _ALWAYS_SUMMARIZE_NEWSLETTER_SUBJECT_TOKENS):
+        return True
+    sender_addr = _normalize_email(sender)
+    if sender_addr and sender_addr in _ALWAYS_SUMMARIZE_NEWSLETTER_SENDERS:
+        return True
+    sender_low = str(sender or "").strip().lower()
+    return any(addr in sender_low for addr in _ALWAYS_SUMMARIZE_NEWSLETTER_SENDERS)
+
+
+def _resolve_gmail_body_max_chars(subject: str = "", sender: str = "") -> int:
+    if _is_always_summarize_newsletter(subject=subject, sender=sender):
+        return ALWAYS_SUMMARIZE_NEWSLETTER_MAX_CHARS
+    return DEFAULT_GMAIL_BODY_MAX_CHARS
+
+
 def _extract_html_text(html_text: str) -> str:
     """Convert HTML email content to collapsed plain text without stripping non-HTML <...>."""
     if not html_text:
@@ -782,10 +810,15 @@ def _extract_html_text(html_text: str) -> str:
     extractor = _HtmlTextExtractor()
     extractor.feed(html_text)
     extractor.close()
-    return _WHITESPACE_RE.sub(" ", extractor.get_text()).strip()
+    cleaned = _strip_zero_width_chars(extractor.get_text())
+    return _WHITESPACE_RE.sub(" ", cleaned).strip()
 
 
-def _extract_gmail_body_text(payload: Mapping[str, Any] | None, snippet: str = "") -> str:
+def _extract_gmail_body_text(
+    payload: Mapping[str, Any] | None,
+    snippet: str = "",
+    max_chars: int = DEFAULT_GMAIL_BODY_MAX_CHARS,
+) -> str:
     plain_chunks: list[str] = []
     html_chunks: list[str] = []
 
@@ -806,15 +839,22 @@ def _extract_gmail_body_text(payload: Mapping[str, Any] | None, snippet: str = "
             _walk(child)
 
     _walk(payload)
-    if plain_chunks:
-        text = "\n".join(c.strip() for c in plain_chunks if c.strip())
-    elif html_chunks:
+    cleaned_plain = [_strip_zero_width_chars(c).strip() for c in plain_chunks]
+    non_empty_plain = [c for c in cleaned_plain if c]
+    text = ""
+    if non_empty_plain:
+        text = "\n".join(non_empty_plain)
+    if not text and html_chunks:
         text = _extract_html_text("\n".join(html_chunks))
-    else:
-        text = str(snippet or "").strip()
+    if not text:
+        text = _strip_zero_width_chars(str(snippet or "")).strip()
 
-    if len(text) > 4000:
-        text = text[:3997] + "..."
+    effective_max = max(1, int(max_chars))
+    if len(text) > effective_max:
+        if effective_max <= 3:
+            text = text[:effective_max]
+        else:
+            text = text[: effective_max - 3] + "..."
     return text
 
 
@@ -1088,8 +1128,12 @@ class GmailWatcher(_BaseWatcher):
             received_pt = _format_pt_timestamp(received_at, tz_name=self.config.timezone)
             labels_str = ", ".join(str(lbl) for lbl in labels) or "(none)"
 
-            if mode == "snippet_only":
-                snippet_text = _WHITESPACE_RE.sub(" ", str(msg.get("snippet") or "")).strip()
+            is_always_newsletter = _is_always_summarize_newsletter(subject=subject, sender=sender)
+            if mode == "snippet_only" and not is_always_newsletter:
+                snippet_text = _WHITESPACE_RE.sub(
+                    " ",
+                    _strip_zero_width_chars(str(msg.get("snippet") or "")),
+                ).strip()
                 if len(snippet_text) > 300:
                     snippet_text = snippet_text[:297] + "..."
                 envelope_body = (
@@ -1102,7 +1146,16 @@ class GmailWatcher(_BaseWatcher):
                     f"{snippet_text}"
                 ).strip()
             else:
-                body_text = _extract_gmail_body_text(payload, snippet=str(msg.get("snippet") or ""))
+                body_max_chars = (
+                    ALWAYS_SUMMARIZE_NEWSLETTER_MAX_CHARS
+                    if is_always_newsletter
+                    else DEFAULT_GMAIL_BODY_MAX_CHARS
+                )
+                body_text = _extract_gmail_body_text(
+                    payload,
+                    snippet=str(msg.get("snippet") or ""),
+                    max_chars=body_max_chars,
+                )
                 envelope_body = (
                     f"Subject: {subject}\n"
                     f"From: {sender or '(unknown)'}\n"

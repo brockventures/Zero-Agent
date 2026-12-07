@@ -689,6 +689,165 @@ def fetch_unread_inbox_triage(
     }
 
 
+def fetch_inbox_archive_candidates(
+    now_ts: float | None = None,
+    tz_name: str = "America/Los_Angeles",
+    lookback_days: int = 7,
+    max_messages: int = 30,
+    config: BriefConfig | None = None,
+    gmail_client: Any | None = None,
+) -> dict[str, Any] | None:
+    """Fetch recent non-starred inbox threads for morning archive sweep triage."""
+    client = _resolve_readonly_api_client(gmail_client, config, label="morning_inbox_sweep")
+    if client is None:
+        return None
+
+    effective_now = time.time() if now_ts is None else float(now_ts)
+    effective_tz = tz_name or (config.timezone if config is not None else "America/Los_Angeles")
+    effective_days = max(1, int(lookback_days))
+    effective_max = max(1, int(max_messages))
+    query = f"in:inbox -is:starred newer_than:{effective_days}d"
+
+    try:
+        stubs = _gmail_list_messages(client, query=query, max_results=effective_max)
+    except Exception:
+        logger.warning("BRIEF morning inbox sweep list failed", exc_info=True)
+        return None
+
+    allowlist_set = _extract_email_set(config.allowlisted_emails if config is not None else ())
+    vip_set = _extract_email_set(config.vip_senders if config is not None else ())
+
+    scanned_count = 0
+    candidates: list[dict[str, Any]] = []
+    by_thread_id: dict[str, dict[str, Any]] = {}
+
+    for stub in stubs[:effective_max]:
+        msg_id = str(stub.get("id") or "").strip()
+        if not msg_id:
+            continue
+        if isinstance(stub.get("payload"), Mapping):
+            msg: Mapping[str, Any] | None = stub
+        else:
+            try:
+                msg = _gmail_get_message(client, msg_id)
+            except Exception:
+                logger.warning(
+                    "BRIEF morning inbox sweep failed for message %s",
+                    msg_id,
+                    exc_info=True,
+                )
+                continue
+        if msg is None:
+            continue
+
+        scanned_count += 1
+        raw_labels = msg.get("labelIds") or []
+        labels = [str(lbl).strip() for lbl in raw_labels if str(lbl).strip()]
+        label_set = {lbl.upper() for lbl in labels}
+        if any(lbl in label_set for lbl in _PROMO_ALWAYS_DROP_LABELS):
+            continue
+
+        actual_id = str(msg.get("id") or msg_id).strip()
+        thread_id = str(msg.get("threadId") or actual_id).strip()
+        is_unread = "UNREAD" in label_set
+
+        existing = by_thread_id.get(thread_id)
+        if existing is not None:
+            if is_unread:
+                existing["is_unread"] = True
+            continue
+
+        payload = msg.get("payload") if isinstance(msg.get("payload"), Mapping) else {}
+        raw_headers = payload.get("headers") or []
+        header_map = _normalize_headers_map(raw_headers)
+        sender_raw = header_map.get("from", "").strip()
+        sender_display, sender_addr = _parse_sender_display_and_email(sender_raw)
+        subject = _clean_capped_text(
+            header_map.get("subject", "(no subject)") or "(no subject)",
+            max_chars=160,
+        ) or "(no subject)"
+        snippet = _clean_capped_text(msg.get("snippet") or "", max_chars=240)
+        received_ts = _parse_gmail_received_at(msg, header_map, effective_now)
+        date_pt = _format_pt_timestamp(received_ts, tz_name=effective_tz)
+
+        item: dict[str, Any] = {
+            "thread_id": thread_id,
+            "message_id": actual_id,
+            "sender": sender_display,
+            "sender_email": sender_addr,
+            "subject": subject,
+            "date_pt": date_pt,
+            "is_unread": is_unread,
+            "labels": labels,
+            "snippet": snippet,
+            "is_vip": bool(sender_addr and sender_addr in vip_set),
+            "is_allowlisted": bool(sender_addr and sender_addr in allowlist_set),
+        }
+        by_thread_id[thread_id] = item
+        candidates.append(item)
+
+    return {
+        "query": query,
+        "lookback_days": effective_days,
+        "scanned_count": scanned_count,
+        "candidate_count": len(candidates),
+        "candidates": candidates,
+    }
+
+
+def enqueue_morning_inbox_sweep(
+    queue: BriefQueue,
+    now: float | datetime | None = None,
+    tz_name: str = "America/Los_Angeles",
+    config: BriefConfig | None = None,
+    gmail_client: Any | None = None,
+    lookback_days: int = 7,
+    max_messages: int = 30,
+    skip_if_empty: bool = True,
+) -> int | None:
+    """Enqueue today's morning inbox archive sweep event idempotently (zero LLM calls)."""
+    effective_tz = tz_name or (config.timezone if config is not None else "America/Los_Angeles")
+    dt = _resolve_pt_datetime(now, tz_name=effective_tz)
+    date_str = dt.strftime("%Y-%m-%d")
+    ts = dt.timestamp()
+
+    sweep_scan = fetch_inbox_archive_candidates(
+        now_ts=ts,
+        tz_name=effective_tz,
+        lookback_days=lookback_days,
+        max_messages=max_messages,
+        config=config,
+        gmail_client=gmail_client,
+    )
+    if sweep_scan is None:
+        return None
+
+    candidates = list(sweep_scan.get("candidates") or [])
+    if skip_if_empty and not candidates:
+        return None
+
+    payload_dict: dict[str, Any] = {
+        "type": "morning_inbox_sweep",
+        "date": date_str,
+        "triggered_at_pt": _format_pt_timestamp(ts, tz_name=effective_tz),
+        "query": sweep_scan["query"],
+        "lookback_days": sweep_scan["lookback_days"],
+        "scanned_count": sweep_scan["scanned_count"],
+        "candidate_count": len(candidates),
+        "candidates": candidates,
+    }
+    payload = json.dumps(payload_dict, sort_keys=True)
+    return queue.enqueue_event(
+        source="timer",
+        key="morning-inbox-sweep",
+        target_tag="timer/morning-inbox-sweep",
+        external_id=f"morning-inbox-sweep-{date_str}",
+        sender="brief-timer",
+        body=payload,
+        received_at=ts,
+    )
+
+
 def _fetch_calendar_window_items(
     *,
     start_ts: float,
@@ -2598,6 +2757,7 @@ def main(argv: list[str] | None = None) -> int:
         "kind",
         choices=(
             "morning-brief",
+            "morning-inbox-sweep",
             "daily-review",
             "evening-radar",
             "marketing-sweep",
@@ -2649,6 +2809,13 @@ def main(argv: list[str] | None = None) -> int:
             tz_name=cfg.timezone,
             task_dir=cfg.task_dir,
             personal_tasks_path=cfg.personal_tasks_path,
+            config=cfg,
+        )
+    if args.kind == "morning-inbox-sweep":
+        enqueued["morning_inbox_sweep"] = enqueue_morning_inbox_sweep(
+            queue,
+            now=now_ts,
+            tz_name=cfg.timezone,
             config=cfg,
         )
     if args.kind in ("daily-review", "both"):

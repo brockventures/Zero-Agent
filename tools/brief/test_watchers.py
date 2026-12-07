@@ -1667,3 +1667,383 @@ def test_calendar_watcher_prep_triggers_window_filtering_dedupe_reschedule_and_p
     res4 = watcher_disabled.poll_once()
     assert res4["prep_enqueued"] == 0
     assert client.prep_calls == []
+
+
+def test_extract_gmail_body_text_strips_zero_width_preheaders_and_respects_max_chars() -> None:
+    preheader_html = (
+        "<div>"
+        + ("&zwnj;&nbsp;\u200c\u200b\u200d\ufeff" * 1200)
+        + "</div>"
+        + "<p>Cloud Chronicle Weekly Events: Science Fair Friday at 6:00 PM PT.</p>"
+    )
+    html_payload = {
+        "mimeType": "text/html",
+        "body": {"data": _b64(preheader_html)},
+    }
+    extracted = _extract_gmail_body_text(html_payload)
+    assert extracted.startswith("Cloud Chronicle Weekly Events: Science Fair Friday at 6:00 PM PT.")
+    for zw in ("\u200c", "\u200b", "\u200d", "\ufeff"):
+        assert zw not in extracted
+
+    # Plain-text part containing only invisible chars + whitespace falls back to HTML part
+    multipart_payload = {
+        "mimeType": "multipart/alternative",
+        "parts": [
+            {"mimeType": "text/plain", "body": {"data": _b64("\u200c \u200b \u200d \ufeff \n")}},
+            {"mimeType": "text/html", "body": {"data": _b64("<p>Real newsletter body</p>")}},
+        ],
+    }
+    assert _extract_gmail_body_text(multipart_payload) == "Real newsletter body"
+
+    # Default max_chars=4000 vs explicit max_chars=12000
+    long_plain = ("\u200c\u200b" * 500) + ("A" * 9000)
+    plain_payload = {"mimeType": "text/plain", "body": {"data": _b64(long_plain)}}
+    default_out = _extract_gmail_body_text(plain_payload)
+    assert len(default_out) == 4000
+    assert default_out.endswith("...")
+
+    expanded_out = _extract_gmail_body_text(plain_payload, max_chars=12000)
+    assert len(expanded_out) == 9000
+    assert expanded_out == "A" * 9000
+
+    too_long_plain = {"mimeType": "text/plain", "body": {"data": _b64("B" * 13000)}}
+    capped_expanded = _extract_gmail_body_text(too_long_plain, max_chars=12000)
+    assert len(capped_expanded) == 12000
+    assert capped_expanded.endswith("...")
+
+
+def test_gmail_watcher_raises_max_chars_for_always_summarize_newsletters(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_config(tmp_path)
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+    cursors = CursorStore(cfg.cursors_path)
+    cursors.save({"gmail_history_id": "100"})
+
+    cloud_body = ("&zwnj;\u200b\u200c\u200d\ufeff" * 1500) + ("<p>" + ("C" * 8000) + " END_CLOUD</p>")
+    principal_body = ("\u200c" * 3000) + ("P" * 8000) + " END_PRINCIPAL"
+    regular_body = "R" * 6000
+
+    messages: dict[str, dict[str, Any]] = {
+        "m-cloud": {
+            "id": "m-cloud",
+            "threadId": "t-cloud",
+            "labelIds": ["INBOX"],
+            "internalDate": "1795490100000",
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "School News <news@school-mailer.example>"},
+                    {"name": "Subject", "value": "Roy Cloud Chronicle - Week 14"},
+                    {"name": "List-Unsubscribe", "value": "<mailto:unsub@school-mailer.example>"},
+                ],
+                "mimeType": "text/html",
+                "body": {"data": _b64(cloud_body)},
+            },
+        },
+        "m-principal": {
+            "id": "m-principal",
+            "threadId": "t-principal",
+            "labelIds": ["INBOX"],
+            "internalDate": "1795490101000",
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "Principal <mbowdoin@rcsdk8.net>"},
+                    {"name": "Subject", "value": "Friday School Update"},
+                    {"name": "List-Unsubscribe", "value": "<mailto:unsub@rcsdk8.net>"},
+                ],
+                "mimeType": "text/plain",
+                "body": {"data": _b64(principal_body)},
+            },
+        },
+        "m-regular": {
+            "id": "m-regular",
+            "threadId": "t-regular",
+            "labelIds": ["INBOX"],
+            "internalDate": "1795490102000",
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "Friend <friend@example.org>"},
+                    {"name": "Subject", "value": "Long Personal Letter"},
+                ],
+                "mimeType": "text/plain",
+                "body": {"data": _b64(regular_body)},
+            },
+        },
+    }
+
+    def _handler(url: str, params: dict[str, Any]) -> dict[str, Any]:
+        del params
+        if url.endswith("/users/me/history"):
+            return {
+                "historyId": "110",
+                "history": [
+                    {
+                        "messagesAdded": [
+                            {"message": {"id": "m-cloud"}},
+                            {"message": {"id": "m-principal"}},
+                            {"message": {"id": "m-regular"}},
+                        ]
+                    }
+                ],
+            }
+        if "/users/me/messages/" in url:
+            return messages[url.rsplit("/", 1)[-1]]
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    watcher = GmailWatcher(
+        queue,
+        cursors,
+        cfg,
+        api_client=FakeApiClient(_handler),
+        now_fn=lambda: 1795490200.0,
+        sleep_fn=lambda _: None,
+    )
+    res = watcher.poll_once()
+    assert res["enqueued"] == 3
+
+    events: dict[str, dict[str, Any]] = {}
+    while (ev := queue.claim_next_event(now=1795490300.0)) is not None:
+        events[ev["external_id"]] = ev
+
+    assert "END_CLOUD" in events["m-cloud"]["body"]
+    assert "\u200c" not in events["m-cloud"]["body"]
+    assert "END_PRINCIPAL" in events["m-principal"]["body"]
+    assert "\u200c" not in events["m-principal"]["body"]
+
+    regular_tail = events["m-regular"]["body"].split("\n\n", 1)[-1]
+    assert len(regular_tail) == 4000
+    assert regular_tail.endswith("...")
+
+
+def test_fetch_inbox_archive_candidates_enqueue_sweep_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from tools.brief import timer_runner
+    from tools.brief.timer_runner import (
+        enqueue_morning_inbox_sweep,
+        fetch_inbox_archive_candidates,
+    )
+
+    cfg = BriefConfig(
+        allowlisted_emails=["owner@example.com"],
+        vip_senders=["vip@example.org"],
+        readonly_token_path=tmp_path / "missing_ro.json",
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        prompts_dir=REPO_ROOT / "prompts" / "brief",
+    )
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    queue.init_db()
+
+    # Gracefully returns None when no credentials or client are available
+    assert fetch_inbox_archive_candidates(1795490000.0, "America/Los_Angeles", config=cfg) is None
+    assert enqueue_morning_inbox_sweep(queue, now=1795490000.0, config=cfg) is None
+
+    seen_queries: list[str] = []
+    messages: dict[str, dict[str, Any]] = {
+        "m-vip-1": {
+            "id": "m-vip-1",
+            "threadId": "t-vip",
+            "labelIds": ["INBOX"],
+            "internalDate": "1795480000000",
+            "snippet": "Quick check-in",
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "VIP Person <vip@example.org>"},
+                    {"name": "Subject", "value": "Weekend Plans"},
+                ]
+            },
+        },
+        "m-vip-older": {
+            "id": "m-vip-older",
+            "threadId": "t-vip",
+            "labelIds": ["INBOX", "UNREAD"],
+            "internalDate": "1795470000000",
+            "snippet": "Earlier note",
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "VIP Person <vip@example.org>"},
+                    {"name": "Subject", "value": "Weekend Plans"},
+                ]
+            },
+        },
+        "m-owner": {
+            "id": "m-owner",
+            "threadId": "t-owner",
+            "labelIds": ["INBOX", "UNREAD"],
+            "internalDate": "1795485000000",
+            "snippet": "Note to self",
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "Owner <owner@example.com>"},
+                    {"name": "Subject", "value": "Grocery List"},
+                ]
+            },
+        },
+        "m-sent": {
+            "id": "m-sent",
+            "threadId": "t-sent",
+            "labelIds": ["INBOX", "SENT"],
+            "payload": {"headers": [{"name": "From", "value": "owner@example.com"}]},
+        },
+        "m-draft": {
+            "id": "m-draft",
+            "threadId": "t-draft",
+            "labelIds": ["DRAFT"],
+            "payload": {"headers": [{"name": "From", "value": "owner@example.com"}]},
+        },
+        "m-trash": {
+            "id": "m-trash",
+            "threadId": "t-trash",
+            "labelIds": ["TRASH"],
+            "payload": {"headers": [{"name": "From", "value": "a@example.com"}]},
+        },
+        "m-spam": {
+            "id": "m-spam",
+            "threadId": "t-spam",
+            "labelIds": ["SPAM"],
+            "payload": {"headers": [{"name": "From", "value": "b@example.com"}]},
+        },
+    }
+
+    def _handler(url: str, params: dict[str, Any]) -> dict[str, Any]:
+        if url == f"{GMAIL_API_BASE}/users/me/messages":
+            seen_queries.append(str(params.get("q") or ""))
+            assert params.get("maxResults") == 30
+            return {"messages": [{"id": mid} for mid in messages]}
+        if url.startswith(f"{GMAIL_API_BASE}/users/me/messages/"):
+            return messages[url.rsplit("/", 1)[-1]]
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    fake_client = FakeApiClient(_handler)
+    scan = fetch_inbox_archive_candidates(
+        1795490000.0,
+        "America/Los_Angeles",
+        lookback_days=7,
+        max_messages=30,
+        config=cfg,
+        gmail_client=fake_client,
+    )
+    assert scan is not None
+    assert seen_queries == ["in:inbox -is:starred newer_than:7d"]
+    assert scan["query"] == "in:inbox -is:starred newer_than:7d"
+    assert scan["scanned_count"] == 7
+    assert scan["candidate_count"] == 2
+
+    by_tid = {c["thread_id"]: c for c in scan["candidates"]}
+    assert set(by_tid.keys()) == {"t-vip", "t-owner"}
+
+    vip_cand = by_tid["t-vip"]
+    assert set(vip_cand.keys()) == {
+        "thread_id",
+        "message_id",
+        "sender",
+        "sender_email",
+        "subject",
+        "date_pt",
+        "is_unread",
+        "labels",
+        "snippet",
+        "is_vip",
+        "is_allowlisted",
+    }
+    assert vip_cand["message_id"] == "m-vip-1"
+    assert vip_cand["sender"] == "VIP Person"
+    assert vip_cand["sender_email"] == "vip@example.org"
+    assert vip_cand["subject"] == "Weekend Plans"
+    assert vip_cand["date_pt"].endswith(" PT")
+    assert vip_cand["is_unread"] is True  # merged from m-vip-older on same thread
+    assert vip_cand["labels"] == ["INBOX"]
+    assert vip_cand["snippet"] == "Quick check-in"
+    assert vip_cand["is_vip"] is True
+    assert vip_cand["is_allowlisted"] is False
+
+    owner_cand = by_tid["t-owner"]
+    assert owner_cand["is_vip"] is False
+    assert owner_cand["is_allowlisted"] is True
+    assert owner_cand["is_unread"] is True
+
+    # Enqueue morning inbox sweep idempotently
+    pt = ZoneInfo("America/Los_Angeles")
+    sweep_dt = datetime(2026, 11, 23, 7, 15, tzinfo=pt)
+    ev_id = enqueue_morning_inbox_sweep(
+        queue,
+        now=sweep_dt,
+        tz_name="America/Los_Angeles",
+        config=cfg,
+        gmail_client=fake_client,
+    )
+    assert ev_id is not None
+    assert (
+        enqueue_morning_inbox_sweep(
+            queue,
+            now=sweep_dt,
+            tz_name="America/Los_Angeles",
+            config=cfg,
+            gmail_client=fake_client,
+        )
+        is None
+    )
+
+    ev = queue.claim_next_event(now=sweep_dt.timestamp() + 10.0)
+    assert ev is not None
+    assert ev["source"] == "timer"
+    assert ev["key"] == "morning-inbox-sweep"
+    assert ev["target_tag"] == "timer/morning-inbox-sweep"
+    assert ev["external_id"] == "morning-inbox-sweep-2026-11-23"
+    body = json.loads(ev["body"])
+    assert body["type"] == "morning_inbox_sweep"
+    assert body["candidate_count"] == 2
+    assert len(body["candidates"]) == 2
+
+    # Empty scan skips when skip_if_empty=True, enqueues when skip_if_empty=False
+    empty_client = FakeApiClient(lambda _u, _p: {"messages": []})
+    next_dt = datetime(2026, 11, 24, 7, 15, tzinfo=pt)
+    assert (
+        enqueue_morning_inbox_sweep(
+            queue,
+            now=next_dt,
+            config=cfg,
+            gmail_client=empty_client,
+            skip_if_empty=True,
+        )
+        is None
+    )
+    ev_empty_id = enqueue_morning_inbox_sweep(
+        queue,
+        now=next_dt,
+        config=cfg,
+        gmail_client=empty_client,
+        skip_if_empty=False,
+    )
+    assert ev_empty_id is not None
+
+    # CLI 'morning-inbox-sweep' subcommand wiring
+    monkeypatch.setattr(
+        timer_runner,
+        "fetch_inbox_archive_candidates",
+        lambda *_a, **_kw: {
+            "query": "in:inbox -is:starred newer_than:7d",
+            "lookback_days": 7,
+            "scanned_count": 1,
+            "candidate_count": 1,
+            "candidates": [owner_cand],
+        },
+    )
+    cli_state = tmp_path / "cli_state"
+    cli_mem = tmp_path / "cli_mem"
+    assert (
+        timer_runner.main(
+            ["--state-dir", str(cli_state), "--memory-dir", str(cli_mem), "morning-inbox-sweep"]
+        )
+        == 0
+    )
+    cli_q = BriefQueue(cli_state / "inbox.db")
+    cli_ev = cli_q.claim_next_event(now=9999999999.0)
+    assert cli_ev is not None
+    assert cli_ev["target_tag"] == "timer/morning-inbox-sweep"

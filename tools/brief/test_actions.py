@@ -141,7 +141,13 @@ def test_gate_config_defaults_toml_example_and_aliases(
 
 def test_allowlist_and_canonical_proposal_hash_stability() -> None:
     assert ALLOWED_GATE_ACTIONS == frozenset(
-        {"calendar.create", "calendar.update", "gmail.create_draft", "gmail.archive_thread"}
+        {
+            "calendar.create",
+            "calendar.update",
+            "gmail.create_draft",
+            "gmail.archive_thread",
+            "gmail.archive_threads",
+        }
     )
 
     for blocked in ("gmail.send", "gmail.delete", "calendar.delete", "shell.exec", ""):
@@ -408,6 +414,54 @@ def test_validate_action_args_gmail_archive_thread() -> None:
             validate_action_args("gmail.archive_thread", {"thread_id": crlf_tid})
 
 
+def test_validate_action_args_gmail_archive_threads() -> None:
+    # Strips whitespace and deduplicates while preserving order
+    assert validate_action_args(
+        "gmail.archive_threads",
+        {"thread_ids": ["  18f123_A  ", "18f456-B", "18f123_A"]},
+    ) == {"thread_ids": ["18f123_A", "18f456-B"]}
+
+    # Exactly 25 unique thread IDs allowed
+    twenty_five = [f"thr-{i}" for i in range(25)]
+    assert validate_action_args("gmail.archive_threads", {"thread_ids": twenty_five}) == {
+        "thread_ids": twenty_five
+    }
+
+    with pytest.raises(ValueError, match="Missing required argument"):
+        validate_action_args("gmail.archive_threads", {})
+
+    with pytest.raises(ValueError, match="Unsupported argument"):
+        validate_action_args(
+            "gmail.archive_threads",
+            {"thread_ids": ["18f123"], "removeLabelIds": ["SENT"]},
+        )
+
+    with pytest.raises(ValueError, match="1 to 25"):
+        validate_action_args("gmail.archive_threads", {"thread_ids": []})
+
+    with pytest.raises(ValueError, match="at most 25"):
+        validate_action_args(
+            "gmail.archive_threads",
+            {"thread_ids": [f"thr-{i}" for i in range(26)]},
+        )
+
+    for non_seq in (None, 123, "18f123", b"18f123", {"a": "18f123"}):
+        with pytest.raises(TypeError, match="thread_ids"):
+            validate_action_args("gmail.archive_threads", {"thread_ids": non_seq})
+
+    for non_str_item in (None, 123):
+        with pytest.raises(TypeError, match="thread_id"):
+            validate_action_args("gmail.archive_threads", {"thread_ids": ["ok-1", non_str_item]})
+
+    for bad_tid in ("", "   ", "bad/thread", "../etc", "a" * 129):
+        with pytest.raises(ValueError, match="thread_id"):
+            validate_action_args("gmail.archive_threads", {"thread_ids": ["ok-1", bad_tid]})
+
+    for crlf_tid in ("18f123\r\n", "18f123\n", "18f123\x00"):
+        with pytest.raises(ValueError, match="CR, LF, or NUL"):
+            validate_action_args("gmail.archive_threads", {"thread_ids": [crlf_tid]})
+
+
 def test_resolve_gate_write_credentials_strict_separation_and_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -468,6 +522,12 @@ def test_resolve_gate_write_credentials_strict_separation_and_fallback(
         resolve_gate_write_credentials(
             cfg_fallback,
             action="gmail.archive_thread",
+            fallback_oauth_path=shared_oauth,
+        )
+    with pytest.raises(RuntimeError, match="shared fallback is strictly prohibited"):
+        resolve_gate_write_credentials(
+            cfg_fallback,
+            action="gmail.archive_threads",
             fallback_oauth_path=shared_oauth,
         )
     with pytest.raises(RuntimeError, match="strictly prohibited"):
@@ -533,8 +593,14 @@ def test_resolve_gate_write_credentials_strict_separation_and_fallback(
             action="gmail.archive_thread",
             fallback_oauth_path=shared_oauth,
         )
+    with pytest.raises(RuntimeError, match=GMAIL_MODIFY_SCOPE):
+        resolve_gate_write_credentials(
+            cfg_strict,
+            action="gmail.archive_threads",
+            fallback_oauth_path=shared_oauth,
+        )
 
-    mock_scope = GMAIL_MODIFY_SCOPE  # satisfies both gmail.create_draft and gmail.archive_thread
+    mock_scope = GMAIL_MODIFY_SCOPE  # satisfies gmail.create_draft, gmail.archive_thread, gmail.archive_threads
     assert (
         resolve_gate_write_credentials(
             cfg_strict,
@@ -547,6 +613,14 @@ def test_resolve_gate_write_credentials_strict_separation_and_fallback(
         resolve_gate_write_credentials(
             cfg_strict,
             action="gmail.archive_thread",
+            fallback_oauth_path=shared_oauth,
+        )["access_token"]
+        == "ya29.write-access-token"
+    )
+    assert (
+        resolve_gate_write_credentials(
+            cfg_strict,
+            action="gmail.archive_threads",
             fallback_oauth_path=shared_oauth,
         )["access_token"]
         == "ya29.write-access-token"
@@ -1158,3 +1232,108 @@ def test_gmail_archive_thread_client_scope_cache_and_execute_action(
     assert calls[2]["url"] == f"{GMAIL_API_BASE}/users/me/threads/18f-thr-1/modify"
     assert calls[2]["method"] == "POST"
     assert json.loads(calls[2]["body"]) == {"removeLabelIds": ["INBOX"]}
+
+
+def test_gmail_archive_threads_scope_dry_run_and_partial_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_token = _write_oauth_file(tmp_path / "brief_write_token.json", mode=0o600)
+    cfg_dry = BriefConfig(
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        gate_write_token_path=write_token,
+        dry_run=True,
+    )
+
+    def _forbid_network(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Dry-run must not make network calls")
+
+    monkeypatch.setattr("tools.brief.actions.urllib.request.urlopen", _forbid_network)
+
+    dry_batch = execute_action(
+        "gmail.archive_threads",
+        {"thread_ids": ["thr-1", "thr-2", "thr-1"]},
+        cfg_dry,
+    )
+    assert dry_batch == {
+        "dry_run": True,
+        "action": "gmail.archive_threads",
+        "thread_ids": ["thr-1", "thr-2"],
+        "archived_thread_ids": ["thr-1", "thr-2"],
+        "errors": [],
+        "archived_count": 2,
+        "error_count": 0,
+        "removed_labels": ["INBOX"],
+        "proposal_hash": canonical_proposal_hash(
+            "gmail.archive_threads", {"thread_ids": ["thr-1", "thr-2"]}
+        ),
+    }
+
+    # Compose-only token must fail closed with RuntimeError before any modify calls
+    cfg_live = BriefConfig(
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        gate_write_token_path=write_token,
+        dry_run=False,
+    )
+    granted_scope = GMAIL_COMPOSE_SCOPE
+    calls: list[dict[str, Any]] = []
+
+    def _mock_urlopen(req: Any, timeout: float = 15.0) -> _FakeHttpResponse:
+        del timeout
+        url = req.full_url
+        method = req.get_method()
+        raw_body = req.data.decode("utf-8") if req.data else ""
+        calls.append({"url": url, "method": method, "body": raw_body})
+        if url == "https://oauth2.googleapis.com/token":
+            return _FakeHttpResponse(
+                {
+                    "access_token": "ya29.batch-token",
+                    "expires_in": 3600,
+                    "scope": granted_scope,
+                }
+            )
+        if url == f"{GMAIL_API_BASE}/users/me/threads/thr-fail/modify" and method == "POST":
+            raise urllib.error.HTTPError(url, 404, "Not Found", hdrs=None, fp=io.BytesIO(b""))
+        if url.startswith(f"{GMAIL_API_BASE}/users/me/threads/") and url.endswith("/modify"):
+            tid = url.rsplit("/", 2)[-2]
+            return _FakeHttpResponse({"id": tid, "historyId": "999"})
+        raise AssertionError(f"Unexpected HTTP call: {method} {url}")
+
+    monkeypatch.setattr("tools.brief.actions.urllib.request.urlopen", _mock_urlopen)
+
+    with pytest.raises(RuntimeError, match=GMAIL_MODIFY_SCOPE):
+        execute_action("gmail.archive_threads", {"thread_ids": ["thr-1", "thr-2"]}, cfg_live)
+    assert all("/modify" not in c["url"] for c in calls)
+
+    # With GMAIL_MODIFY_SCOPE, batch archives valid threads and reports per-thread errors
+    calls.clear()
+    granted_scope = GMAIL_MODIFY_SCOPE
+    client = GoogleGmailDraftWriteClient(cfg_live, now_fn=lambda: 5000.0)
+    live_batch = execute_action(
+        "gmail.archive_threads",
+        {"thread_ids": ["thr-1", "thr-fail", "thr-3"]},
+        cfg_live,
+        api_client=client,
+    )
+    assert live_batch["dry_run"] is False
+    assert live_batch["action"] == "gmail.archive_threads"
+    assert live_batch["thread_ids"] == ["thr-1", "thr-fail", "thr-3"]
+    assert live_batch["archived_thread_ids"] == ["thr-1", "thr-3"]
+    assert live_batch["archived_count"] == 2
+    assert live_batch["error_count"] == 1
+    assert len(live_batch["errors"]) == 1
+    assert live_batch["errors"][0]["thread_id"] == "thr-fail"
+    assert "404" in live_batch["errors"][0]["error"]
+    assert live_batch["removed_labels"] == ["INBOX"]
+
+    # 1 token fetch + 3 thread modify POSTs
+    assert len(calls) == 4
+    modify_calls = [c for c in calls if "/modify" in c["url"]]
+    assert [c["url"] for c in modify_calls] == [
+        f"{GMAIL_API_BASE}/users/me/threads/thr-1/modify",
+        f"{GMAIL_API_BASE}/users/me/threads/thr-fail/modify",
+        f"{GMAIL_API_BASE}/users/me/threads/thr-3/modify",
+    ]
+    assert all(json.loads(c["body"]) == {"removeLabelIds": ["INBOX"]} for c in modify_calls)

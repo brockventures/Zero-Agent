@@ -26,7 +26,13 @@ from tools.brief.config import BriefConfig
 logger = logging.getLogger(__name__)
 
 ALLOWED_GATE_ACTIONS = frozenset(
-    {"calendar.create", "calendar.update", "gmail.create_draft", "gmail.archive_thread"}
+    {
+        "calendar.create",
+        "calendar.update",
+        "gmail.create_draft",
+        "gmail.archive_thread",
+        "gmail.archive_threads",
+    }
 )
 GOOGLE_OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
@@ -61,6 +67,8 @@ _DRAFT_REQUIRED_KEYS = frozenset({"to", "subject", "body"})
 _DRAFT_OPTIONAL_KEYS = frozenset({"cc", "bcc", "thread_id", "in_reply_to", "references"})
 _DRAFT_ALLOWED_KEYS = _DRAFT_REQUIRED_KEYS | _DRAFT_OPTIONAL_KEYS
 _ARCHIVE_ALLOWED_KEYS = frozenset({"thread_id"})
+_ARCHIVE_THREADS_ALLOWED_KEYS = frozenset({"thread_ids"})
+_MAX_BATCH_ARCHIVE_THREADS = 25
 
 _EMAIL_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$")
 _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -150,6 +158,25 @@ def _validate_thread_id(raw_tid: Any) -> str:
     if not _THREAD_ID_RE.fullmatch(tid_clean):
         raise ValueError("thread_id must match ^[A-Za-z0-9_-]{1,128}$")
     return tid_clean
+
+
+def _validate_thread_id_list(raw_thread_ids: Any) -> list[str]:
+    if isinstance(raw_thread_ids, (str, bytes)) or not isinstance(raw_thread_ids, Sequence):
+        raise TypeError("thread_ids must be a list of 1 to 25 unique non-empty thread ID strings")
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for item in raw_thread_ids:
+        tid = _validate_thread_id(item)
+        if tid not in seen:
+            seen.add(tid)
+            normalized.append(tid)
+    if not normalized:
+        raise ValueError("thread_ids must contain 1 to 25 unique non-empty thread IDs")
+    if len(normalized) > _MAX_BATCH_ARCHIVE_THREADS:
+        raise ValueError(
+            f"thread_ids must contain at most {_MAX_BATCH_ARCHIVE_THREADS} unique thread IDs"
+        )
+    return normalized
 
 
 def _validate_email_sequence(
@@ -317,6 +344,14 @@ def validate_action_args(
         if "thread_id" not in args:
             raise ValueError("Missing required argument(s) for gmail.archive_thread: ['thread_id']")
         return {"thread_id": _validate_thread_id(args.get("thread_id"))}
+
+    if action == "gmail.archive_threads":
+        extra = raw_keys - _ARCHIVE_THREADS_ALLOWED_KEYS
+        if extra:
+            raise ValueError(f"Unsupported argument(s) for gmail.archive_threads: {sorted(extra)}")
+        if "thread_ids" not in args:
+            raise ValueError("Missing required argument(s) for gmail.archive_threads: ['thread_ids']")
+        return {"thread_ids": _validate_thread_id_list(args.get("thread_ids"))}
 
     # action == "calendar.update"
     extra = raw_keys - _UPDATE_ALLOWED_KEYS
@@ -500,7 +535,10 @@ def _validate_token_scopes_for_action(scope_str: str, action_str: str | None) ->
             f"Google OAuth token is missing required scope {GMAIL_COMPOSE_SCOPE} "
             f"(or {GMAIL_MODIFY_SCOPE}) for {action_str}."
         )
-    if action_str == "gmail.archive_thread" and GMAIL_MODIFY_SCOPE not in granted_scopes:
+    if (
+        action_str in {"gmail.archive_thread", "gmail.archive_threads"}
+        and GMAIL_MODIFY_SCOPE not in granted_scopes
+    ):
         raise RuntimeError(
             f"Google OAuth token is missing required scope {GMAIL_MODIFY_SCOPE} for {action_str}."
         )
@@ -862,6 +900,9 @@ class _BaseGoogleWriteClient:
             return True
         if target_action == self._cached_action:
             return True
+        archive_actions = {"gmail.archive_thread", "gmail.archive_threads"}
+        if target_action in archive_actions and self._cached_action in archive_actions:
+            return True
         return (
             isinstance(target_action, str)
             and isinstance(self._cached_action, str)
@@ -1043,6 +1084,35 @@ class GoogleGmailDraftWriteClient(_BaseGoogleWriteClient):
             action="gmail.archive_thread",
         )
 
+    def archive_threads(self, thread_ids: Sequence[str]) -> dict[str, Any]:
+        """Archive 1 to 25 Gmail threads by executing `archive_thread` for each thread_id."""
+        tids = _validate_thread_id_list(thread_ids)
+        self._get_token(action="gmail.archive_threads")
+        archived_thread_ids, errors = _archive_threads_batch(self, tids)
+        return {
+            "thread_ids": tids,
+            "archived_thread_ids": archived_thread_ids,
+            "errors": errors,
+            "archived_count": len(archived_thread_ids),
+            "error_count": len(errors),
+            "removed_labels": ["INBOX"],
+        }
+
+
+def _archive_threads_batch(
+    client: Any,
+    thread_ids: Sequence[str],
+) -> tuple[list[str], list[dict[str, str]]]:
+    archived_thread_ids: list[str] = []
+    errors: list[dict[str, str]] = []
+    for tid in thread_ids:
+        try:
+            client.archive_thread(tid)
+            archived_thread_ids.append(tid)
+        except (RuntimeError, OSError, ValueError, TypeError) as exc:
+            errors.append({"thread_id": tid, "error": str(exc)})
+    return archived_thread_ids, errors
+
 
 def _build_calendar_api_payload(
     action: str,
@@ -1168,6 +1238,37 @@ def execute_action(
             "archived": True,
             "removed_labels": ["INBOX"],
             "gmail_url": gmail_url,
+            "proposal_hash": proposal_hash,
+        }
+
+    if action == "gmail.archive_threads":
+        thread_ids = list(normalized["thread_ids"])
+        if effective_dry_run:
+            return {
+                "dry_run": True,
+                "action": action,
+                "thread_ids": thread_ids,
+                "archived_thread_ids": list(thread_ids),
+                "errors": [],
+                "archived_count": len(thread_ids),
+                "error_count": 0,
+                "removed_labels": ["INBOX"],
+                "proposal_hash": proposal_hash,
+            }
+
+        client = api_client or GoogleGmailDraftWriteClient(config)
+        if hasattr(client, "_get_token"):
+            client._get_token(action="gmail.archive_threads")
+        archived_thread_ids, errors = _archive_threads_batch(client, thread_ids)
+        return {
+            "dry_run": False,
+            "action": action,
+            "thread_ids": thread_ids,
+            "archived_thread_ids": archived_thread_ids,
+            "errors": errors,
+            "archived_count": len(archived_thread_ids),
+            "error_count": len(errors),
+            "removed_labels": ["INBOX"],
             "proposal_hash": proposal_hash,
         }
 
