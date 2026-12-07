@@ -699,7 +699,7 @@ def _classify_queue_items(
 
 
 def _build_downloading_line(downloading_items: list[dict[str, Any]], is_tv: bool) -> str:
-    """Render the active Downloading checklist line with aggregate bar, %, ETA, and count."""
+    """Render the active Downloading checklist header and compact progress bar lines."""
     total_size = 0.0
     total_left = 0.0
     max_eta_secs = 0
@@ -728,9 +728,11 @@ def _build_downloading_line(downloading_items: list[dict[str, Any]], is_tv: bool
         details.append(eta_str)
     if is_tv and len(downloading_items) > 1:
         details.append(f"{len(downloading_items)} active")
-    suffix = f" ({', '.join(details)})" if details else ""
+    suffix = f" ({' · '.join(details)})" if details else ""
+    header = f"⏳ Downloading{suffix}"
+    bar_line = f"{render_progress_bar(ratio)} {pct}%"
 
-    return f"⏳ Downloading {render_progress_bar(ratio)} {pct}%{suffix}"
+    return f"{header}\n{bar_line}"
 
 
 def _compute_media_progress_with_queue(
@@ -915,14 +917,13 @@ def _compute_media_progress_with_queue(
         if total_episodes > 1:
             ep_ratio = max(0.0, min(1.0, downloaded_episodes / total_episodes))
             ep_pct = round(ep_ratio * 100)
-            lines.append(
-                f"Episodes: {render_progress_bar(ep_ratio)} {downloaded_episodes}/{total_episodes} ({ep_pct}%)"
-            )
+            lines.append(f"Episodes: {downloaded_episodes}/{total_episodes}")
+            lines.append(f"{render_progress_bar(ep_ratio)} {ep_pct}%")
         if total_seasons >= 2:
             s_ratio = max(0.0, min(1.0, completed_seasons / total_seasons))
-            lines.append(
-                f"Seasons: {render_progress_bar(s_ratio)} {completed_seasons}/{total_seasons} complete"
-            )
+            s_pct = round(s_ratio * 100)
+            lines.append(f"Seasons: {completed_seasons}/{total_seasons} complete")
+            lines.append(f"{render_progress_bar(s_ratio)} {s_pct}%")
 
     return "\n".join(lines), has_active_queue
 

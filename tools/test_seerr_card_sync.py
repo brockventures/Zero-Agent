@@ -718,7 +718,8 @@ def test_movie_progress_full_lifecycle():
     )
     assert downloading == (
         "✅ Searching\n"
-        "⏳ Downloading ▓▓▓▓▓▓░░░░ 65% (4m)\n"
+        "⏳ Downloading (4m)\n"
+        "▓▓▓▓▓▓░░░░ 65%\n"
         "⬜ Importing\n"
         "⬜ Available on Plex"
     )
@@ -825,10 +826,12 @@ def test_tv_multi_episode_and_active_download_bar():
     )
     assert progress == (
         "✅ Searching\n"
-        "⏳ Downloading ▓▓▓▓▓░░░░░ 50% (6m, 2 active)\n"
+        "⏳ Downloading (6m · 2 active)\n"
+        "▓▓▓▓▓░░░░░ 50%\n"
         "⬜ Importing\n"
         "⬜ Available on Plex\n"
-        "Episodes: ▓▓▓░░░░░░░ 3/10 (30%)"
+        "Episodes: 3/10\n"
+        "▓▓▓░░░░░░░ 30%"
     )
     assert "Seasons:" not in progress
     assert len(progress) <= 600
@@ -856,9 +859,101 @@ def test_tv_multi_season_bars():
         "⬜ Downloading\n"
         "⬜ Importing\n"
         "⬜ Available on Plex\n"
-        "Episodes: ▓▓▓▓▓▓▓▓░░ 18/24 (75%)\n"
-        "Seasons: ▓▓▓▓▓░░░░░ 1/2 complete"
+        "Episodes: 18/24\n"
+        "▓▓▓▓▓▓▓▓░░ 75%\n"
+        "Seasons: 1/2 complete\n"
+        "▓▓▓▓▓░░░░░ 50%"
     )
+
+
+def test_progress_lines_mobile_compact_no_overflow():
+    """Every rendered progress line stays <= 30 chars and separates bars from headers."""
+    # Downloading helper with and without metadata details
+    assert scs._build_downloading_line([{"size": 1000, "sizeleft": 500}], is_tv=False) == (
+        "⏳ Downloading\n"
+        "▓▓▓▓▓░░░░░ 50%"
+    )
+    assert scs._build_downloading_line(
+        [
+            {"size": 1000, "sizeleft": 200, "timeleft": "00:01:00"},
+            {"size": 1000, "sizeleft": 800, "timeleft": "00:01:15"},
+        ],
+        is_tv=True,
+    ) == (
+        "⏳ Downloading (1m · 2 active)\n"
+        "▓▓▓▓▓░░░░░ 50%"
+    )
+
+    # 1. Movie downloading
+    movie_req = {"id": 10, "status": 2, "media": {"mediaType": "movie", "tmdbId": 693134}}
+    movie_detail = {"id": 693134, "title": "Dune: Part Two"}
+    movie_progress = scs.compute_media_progress(
+        "movie",
+        movie_req,
+        movie_detail,
+        "Processing",
+        set(),
+        [{"movieId": 10, "movie": {"tmdbId": 693134}, "size": 1000, "sizeleft": 250, "timeleft": "00:08:00", "status": "downloading"}],
+        [{"id": 10, "tmdbId": 693134, "hasFile": False}],
+        [],
+        [],
+    )
+
+    # 2. Single-season TV downloading
+    tv_req = {"id": 11, "status": 2, "media": {"mediaType": "tv", "tmdbId": 95396, "tvdbId": 371980}}
+    tv_detail = {"id": 95396, "name": "Severance", "mediaInfo": {"tvdbId": 371980}}
+    tv_series = [{
+        "id": 77,
+        "tvdbId": 371980,
+        "tmdbId": 95396,
+        "seasons": [
+            {"seasonNumber": 1, "statistics": {"episodeFileCount": 9, "episodeCount": 9, "totalEpisodeCount": 9}},
+            {"seasonNumber": 2, "statistics": {"episodeFileCount": 4, "episodeCount": 10, "totalEpisodeCount": 10}},
+        ],
+    }]
+    tv_queue = [
+        {
+            "seriesId": 77,
+            "series": {"tvdbId": 371980, "tmdbId": 95396},
+            "episode": {"seasonNumber": 2, "episodeNumber": 5},
+            "size": 1000,
+            "sizeleft": 400,
+            "timeleft": "00:02:00",
+            "status": "downloading",
+        },
+        {
+            "seriesId": 77,
+            "series": {"tvdbId": 371980, "tmdbId": 95396},
+            "episode": {"seasonNumber": 2, "episodeNumber": 6},
+            "size": 1000,
+            "sizeleft": 600,
+            "timeleft": "00:04:00",
+            "status": "downloading",
+        },
+    ]
+    single_season_progress = scs.compute_media_progress(
+        "tv", tv_req, tv_detail, "Partially Available", {2}, [], [], tv_queue, tv_series
+    )
+
+    # 3. Multi-season TV downloading
+    multi_season_progress = scs.compute_media_progress(
+        "tv", tv_req, tv_detail, "Partially Available", {1, 2}, [], [], tv_queue, tv_series
+    )
+
+    for label, rendered in (
+        ("movie", movie_progress),
+        ("single_season_tv", single_season_progress),
+        ("multi_season_tv", multi_season_progress),
+    ):
+        assert rendered is not None, label
+        lines = rendered.splitlines()
+        assert len(lines) >= 4, label
+        for line in lines:
+            assert len(line) <= 30, f"{label} line too long ({len(line)}): {line!r}"
+            if "▓" in line or "░" in line:
+                assert not any(tok in line for tok in ("Downloading", "Episodes:", "Seasons:", "active")), (
+                    f"{label} overflowed bar+metadata onto single line: {line!r}"
+                )
 
 
 def test_sync_stale_progress_cleanup_and_diff_gating(monkeypatch):
@@ -873,7 +968,8 @@ def test_sync_stale_progress_cleanup_and_diff_gating(monkeypatch):
 
     unchanged_progress = (
         "✅ Searching\n"
-        "⏳ Downloading ▓▓▓▓▓░░░░░ 50% (5m)\n"
+        "⏳ Downloading (5m)\n"
+        "▓▓▓▓▓░░░░░ 50%\n"
         "⬜ Importing\n"
         "⬜ Available on Plex"
     )
@@ -1187,7 +1283,8 @@ def test_sync_seerr_cards_tracked_states_unmatched_unchanged_and_patch_error(mon
 
     unchanged_dl = (
         "✅ Searching\n"
-        "⏳ Downloading ▓▓▓▓▓▓░░░░ 60% (2m)\n"
+        "⏳ Downloading (2m)\n"
+        "▓▓▓▓▓▓░░░░ 60%\n"
         "⬜ Importing\n"
         "⬜ Available on Plex"
     )
@@ -1339,7 +1436,8 @@ def test_sync_stale_search_stripping_lifecycle(monkeypatch):
         "⬜ Downloading\n"
         "⬜ Importing\n"
         "⬜ Available on Plex\n"
-        "Episodes: ▓▓▓▓▓░░░░░ 5/10 (50%)"
+        "Episodes: 5/10\n"
+        "▓▓▓▓▓░░░░░ 50%"
     )
 
     messages = [
