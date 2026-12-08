@@ -103,6 +103,18 @@ _DAILY_REVIEW_HOUR_PT = 18
 _EVENING_RADAR_HOUR_PT = 18
 _NO_GATE_STORE = object()
 
+ZERO_BOT_USER_ID = 1542285964213358633
+BRIEF_ZERO_ESCALATION_PREFIX = "📡 **[BRIEF Escalation to Zero]:**"
+_ESCALATE_ZERO_LINE_RE = re.compile(
+    r"^(?:\*{0,2})(?:ESCALATE_ZERO|ESCALATE_TO_ZERO|\[ESCALATE_ZERO\]|\[ESCALATE_TO_ZERO\])(?:\*{0,2})\s*:?\s*(.*)$",
+    re.IGNORECASE,
+)
+_HANDOFF_FENCE_RE = re.compile(
+    r"```(?:handoff|json)?\s*\n?(\{[\s\S]*?\})\s*```",
+    re.IGNORECASE,
+)
+_BRIEF_PROTOCOL_MARKER = "[ZERO ESCALATION PROTOCOL"
+
 BRIEF_EMBED_COLORS: dict[str, int] = {
     "Urgent": 0xEF4444,
     "Morning Brief": 0xD4A017,
@@ -399,6 +411,206 @@ def parse_morning_inbox_sweep_cards_payload(response_text: str) -> list[dict[str
     return normalized
 
 
+def _strip_optional_json_fence(text: str) -> str:
+    stripped = str(text or "").strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if len(lines) >= 3 and lines[-1].strip().startswith("```"):
+            return "\n".join(lines[1:-1]).strip()
+    return stripped
+
+
+def _extract_brief_discord_request_text(raw_body: Any) -> str:
+    """Extract the owner's `#brief` message text from an `intake/discord/brief` event body."""
+    text = str(raw_body or "").strip()
+    if not text:
+        return ""
+    if _BRIEF_PROTOCOL_MARKER in text:
+        text = text.split(_BRIEF_PROTOCOL_MARKER, 1)[0].strip()
+    lines = text.splitlines()
+    if lines and lines[0].strip().lower().startswith("author:"):
+        lines = lines[1:]
+    return "\n".join(lines).strip()
+
+
+def _sanitize_escalation_field(value: Any, *, max_len: int = 900) -> str:
+    text = " ".join(str(value or "").split()).strip()
+    if not text:
+        return ""
+    text = text.replace(BRIEF_ZERO_ESCALATION_PREFIX, "[BRIEF Escalation]")
+    text = text.replace("[ESCALATION FROM BRIEF IN #brief]:", "[Escalation from BRIEF]")
+    if len(text) > max_len:
+        text = text[: max(0, max_len - 3)].rstrip() + "..."
+    return text
+
+
+def _handoff_targets_zero(raw_to: Any) -> bool:
+    if isinstance(raw_to, str):
+        tokens = [part.strip().lower() for part in raw_to.split(",")]
+    elif isinstance(raw_to, (list, tuple, set)):
+        tokens = [str(part).strip().lower() for part in raw_to]
+    else:
+        return False
+    return any(tok in {"zero", f"<@{ZERO_BOT_USER_ID}>", str(ZERO_BOT_USER_ID)} for tok in tokens)
+
+
+def parse_zero_escalation_payload(response_text: str) -> dict[str, Any] | None:
+    """Parse a structured BRIEF-to-Zero escalation response, or return None if not an escalation."""
+    raw = str(response_text or "").strip()
+    if not raw:
+        return None
+
+    unwrapped = _strip_optional_json_fence(raw)
+    if unwrapped.startswith("{") and unwrapped.endswith("}"):
+        try:
+            parsed = json.loads(unwrapped)
+        except (json.JSONDecodeError, ValueError):
+            parsed = None
+        if isinstance(parsed, Mapping):
+            verdict = str(parsed.get("verdict") or "").strip().upper()
+            if verdict in {"IGNORE", "NO_REPLY", "[NO_REPLY]", "NONE", "SILENT"}:
+                return None
+            payload_type = str(parsed.get("type") or "").strip().lower()
+            is_escalation_json = (
+                payload_type in {"zero_escalation", "brief_zero_escalation", "escalate_zero"}
+                or verdict in {"ESCALATE_ZERO", "ESCALATE_TO_ZERO"}
+                or parsed.get("escalate_to_zero") is True
+            )
+            if is_escalation_json:
+                request = _sanitize_escalation_field(
+                    parsed.get("request")
+                    or parsed.get("task")
+                    or parsed.get("user_request")
+                    or parsed.get("summary")
+                    or parsed.get("description")
+                )
+                context = _sanitize_escalation_field(parsed.get("context"))
+                reason = _sanitize_escalation_field(parsed.get("reason"))
+                summary = _sanitize_escalation_field(parsed.get("summary"), max_len=300)
+                if not any((request, context, reason, summary)):
+                    return None
+                return {
+                    "request": request,
+                    "context": context,
+                    "reason": reason,
+                    "summary": summary,
+                    "author": _sanitize_escalation_field(parsed.get("author"), max_len=80),
+                }
+
+    fence_match = _HANDOFF_FENCE_RE.search(raw)
+    if fence_match is not None:
+        try:
+            handoff_obj = json.loads(fence_match.group(1))
+        except (json.JSONDecodeError, ValueError):
+            handoff_obj = None
+        if isinstance(handoff_obj, Mapping) and _handoff_targets_zero(
+            handoff_obj.get("to") or handoff_obj.get("target")
+        ):
+            if str(handoff_obj.get("reply") or "").strip().lower() == "none":
+                return None
+            prose = _sanitize_escalation_field(_HANDOFF_FENCE_RE.sub("", raw).strip(), max_len=500)
+            request = _sanitize_escalation_field(
+                handoff_obj.get("request")
+                or handoff_obj.get("subject")
+                or handoff_obj.get("summary")
+                or prose
+            )
+            context = _sanitize_escalation_field(handoff_obj.get("context") or prose)
+            reason = _sanitize_escalation_field(handoff_obj.get("reason"))
+            if not any((request, context, reason)):
+                return None
+            return {
+                "request": request,
+                "context": context,
+                "reason": reason,
+                "summary": "",
+                "author": "",
+            }
+
+    lines = raw.splitlines()
+    first_match = _ESCALATE_ZERO_LINE_RE.match(lines[0].strip()) if lines else None
+    if first_match is not None:
+        inline_req = first_match.group(1).strip()
+        parsed_fields: dict[str, str] = {
+            "request": "",
+            "context": "",
+            "reason": "",
+            "summary": "",
+        }
+        extra_lines: list[str] = []
+        if inline_req:
+            extra_lines.append(inline_req)
+        for line in lines[1:]:
+            stripped_line = line.strip()
+            if not stripped_line:
+                continue
+            matched_field = False
+            for field_name in ("request", "context", "reason", "summary"):
+                prefix = f"{field_name}:"
+                if stripped_line.lower().startswith(prefix):
+                    parsed_fields[field_name] = stripped_line[len(prefix) :].strip()
+                    matched_field = True
+                    break
+            if not matched_field:
+                extra_lines.append(stripped_line)
+
+        if not parsed_fields["request"] and extra_lines:
+            parsed_fields["request"] = " ".join(extra_lines)
+        request = _sanitize_escalation_field(parsed_fields["request"])
+        context = _sanitize_escalation_field(parsed_fields["context"])
+        reason = _sanitize_escalation_field(parsed_fields["reason"])
+        summary = _sanitize_escalation_field(parsed_fields["summary"], max_len=300)
+        if not any((request, context, reason, summary)):
+            return None
+        return {
+            "request": request,
+            "context": context,
+            "reason": reason,
+            "summary": summary,
+            "author": "",
+        }
+
+    return None
+
+
+def build_brief_zero_escalation_message(
+    escalation: Mapping[str, Any],
+    *,
+    event: Mapping[str, Any] | None = None,
+    max_chars: int = _MAX_DISCORD_CHARS,
+) -> str:
+    """Format a mobile-friendly bot-to-bot escalation message tagging Zero in `#brief`."""
+    ev = event or {}
+    fallback_request = _sanitize_escalation_field(
+        _extract_brief_discord_request_text(ev.get("body"))
+    )
+    request = _sanitize_escalation_field(escalation.get("request")) or fallback_request
+    context = _sanitize_escalation_field(escalation.get("context"))
+    reason = _sanitize_escalation_field(escalation.get("reason"))
+    summary = _sanitize_escalation_field(escalation.get("summary"), max_len=300)
+
+    if not summary or summary == request:
+        summary = (
+            "Handing this off to Zero since it requires access outside BRIEF's read-only container."
+        )
+
+    lines = [
+        f"{BRIEF_ZERO_ESCALATION_PREFIX} <@{ZERO_BOT_USER_ID}>",
+        summary,
+    ]
+    if request:
+        lines.append(f"- **Request:** {request}")
+    if context and context != request:
+        lines.append(f"- **Context:** {context}")
+    if reason:
+        lines.append(f"- **Reason:** {reason}")
+
+    rendered = _wrap_urls_in_angles(_replace_backtick_timestamps("\n".join(lines).strip()))
+    if len(rendered) <= max_chars:
+        return rendered
+    return rendered[: max(0, max_chars - 3)].rstrip() + "..."
+
+
 def should_deliver_response(response_text: str) -> tuple[bool, str]:
     """Classify a BRIEF router response into `(should_deliver, kind)`."""
     text = str(response_text or "").strip()
@@ -408,6 +620,9 @@ def should_deliver_response(response_text: str) -> tuple[bool, str]:
     sweep_cards = parse_morning_inbox_sweep_cards_payload(text)
     if sweep_cards is not None:
         return (True, "inform") if sweep_cards else (False, "ignore")
+
+    if parse_zero_escalation_payload(text) is not None:
+        return True, "escalate_zero"
 
     if text.startswith("{") and text.endswith("}"):
         try:
@@ -463,6 +678,9 @@ def _replace_backtick_timestamps(text: str) -> str:
 def _format_discord_message(response_text: str, max_chars: int = _MAX_DISCORD_CHARS) -> str:
     text = str(response_text or "").strip()
     sweep_cards = parse_morning_inbox_sweep_cards_payload(text)
+    escalation = parse_zero_escalation_payload(text) if sweep_cards is None else None
+    if escalation is not None:
+        return build_brief_zero_escalation_message(escalation, max_chars=max_chars)
     if sweep_cards is not None:
         text = "\n\n".join(
             f"**{card['title']}**\n{card['description']}" for card in sweep_cards
@@ -1155,6 +1373,7 @@ class BriefDeliveryGate:
         *,
         embeds: Sequence[Mapping[str, Any]] | None = None,
         components: Sequence[Mapping[str, Any]] | None = None,
+        strip_push_preview: bool = True,
     ) -> bool:
         if self._post_fn is not None:
             return bool(self._post_fn(int(self.config.channel_id), content))
@@ -1171,6 +1390,7 @@ class BriefDeliveryGate:
             embeds=embeds,
             components=components,
             timeout=self.timeout,
+            strip_push_preview=strip_push_preview,
         )
 
     def _deliver_sweep_cards(
@@ -1348,6 +1568,87 @@ class BriefDeliveryGate:
                 result["bypass_reason"] = bypass_reason
             return result
 
+    def _deliver_zero_escalation(
+        self,
+        escalation: Mapping[str, Any],
+        *,
+        tag: str,
+        event: Mapping[str, Any] | None,
+        quiet: bool,
+        limit: int,
+        date_key: str,
+        now_ts: float,
+    ) -> dict[str, Any]:
+        ev = event or {}
+        raw_body = str(ev.get("body") or "")
+        if (
+            bool(ev.get("from_bot"))
+            or BRIEF_ZERO_ESCALATION_PREFIX in raw_body
+            or "[ESCALATION FROM BRIEF" in raw_body
+        ):
+            with self._lock:
+                used = self._get_proactive_count_unlocked(date_key)
+            return {
+                "delivered": False,
+                "status": "suppressed_escalation_loop",
+                "kind": "escalate_zero",
+                "quiet_hours": quiet,
+                "budget_used": used,
+                "budget_limit": limit,
+            }
+
+        formatted = build_brief_zero_escalation_message(escalation, event=ev)
+        if not formatted.strip():
+            with self._lock:
+                used = self._get_proactive_count_unlocked(date_key)
+            return {
+                "delivered": False,
+                "status": "suppressed_ignore",
+                "kind": "escalate_zero",
+                "quiet_hours": quiet,
+                "budget_used": used,
+                "budget_limit": limit,
+            }
+
+        with self._lock:
+            used = self._get_proactive_count_unlocked(date_key)
+            # Send top-level content (embeds=None, strip_push_preview=False) in a single atomic POST
+            # so Discord physically pings <@ZERO_BOT_USER_ID> with exact markdown intact.
+            sent = self._dispatch_discord(
+                formatted,
+                embeds=None,
+                components=None,
+                strip_push_preview=False,
+            )
+            if not sent:
+                return {
+                    "delivered": False,
+                    "status": "send_failed",
+                    "kind": "escalate_zero",
+                    "quiet_hours": quiet,
+                    "budget_used": used,
+                    "budget_limit": limit,
+                }
+            new_used = self._record_send_unlocked(
+                date_key,
+                now_ts,
+                proactive=False,
+                urgent=False,
+                owner_initiated=True,
+                overnight_bypass=False,
+            )
+            return {
+                "delivered": True,
+                "status": "dry_run" if self.config.dry_run and self._post_fn is None else "sent",
+                "kind": "escalate_zero",
+                "escalated_to": str(ZERO_BOT_USER_ID),
+                "tag": tag,
+                "quiet_hours": quiet,
+                "budget_used": new_used,
+                "budget_limit": limit,
+                "content": formatted,
+            }
+
     def deliver(
         self,
         response_text: str,
@@ -1387,6 +1688,29 @@ class BriefDeliveryGate:
         )
         # Untrusted external emails MUST NEVER bypass quiet hours via LLM output text.
         is_urgent = False if quiet else _is_response_urgent(response_text, urgent=urgent)
+
+        escalation = parse_zero_escalation_payload(response_text)
+        if escalation is not None:
+            if not is_owner:
+                with self._lock:
+                    used = self._get_proactive_count_unlocked(date_key)
+                return {
+                    "delivered": False,
+                    "status": "suppressed_untrusted_escalation",
+                    "kind": "escalate_zero",
+                    "quiet_hours": quiet,
+                    "budget_used": used,
+                    "budget_limit": limit,
+                }
+            return self._deliver_zero_escalation(
+                escalation,
+                tag=tag,
+                event=event,
+                quiet=quiet,
+                limit=limit,
+                date_key=date_key,
+                now_ts=now_ts,
+            )
 
         sweep_cards = parse_morning_inbox_sweep_cards_payload(response_text)
         if sweep_cards is not None:
@@ -1748,7 +2072,12 @@ def drain_outbox_spool(
                     summary["deferred"] += 1
                     _archive_spool_file(entry, archive_dir)
                     summary["archived"] += 1
-                elif status in {"suppressed_ignore", "suppressed_budget"}:
+                elif status in {
+                    "suppressed_ignore",
+                    "suppressed_budget",
+                    "suppressed_untrusted_escalation",
+                    "suppressed_escalation_loop",
+                }:
                     summary["skipped"] += 1
                     _archive_spool_file(entry, archive_dir)
                     summary["archived"] += 1
@@ -2299,7 +2628,7 @@ class BriefDaemonRunner:
                 or "key" not in event_dict
                 or "external_id" not in event_dict
                 or (
-                    str(event_dict.get("source") or "").strip().lower() == "calendar"
+                    str(event_dict.get("source") or "").strip().lower() in {"calendar", "discord"}
                     and "body" not in event_dict
                 )
             )

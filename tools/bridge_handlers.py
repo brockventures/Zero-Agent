@@ -66,6 +66,7 @@ from tools.bridge_state import (
     is_ivy_agent,
     is_vulcan_delegated,
     IVY_USER_ID,
+    VULCAN_USER_ID,
 )
 from tools.bridge_checklist import build_interrupted_checklist_view
 from tools.bridge_formatting import (
@@ -1622,6 +1623,145 @@ _DEFAULT_BRIEF_CONFIG_PATH = BRIEF_CONFIG_PATH
 _IVY_BASEBALL_CHANNEL_ID = BASEBALL_CHANNEL_ID
 _UNSET = object()
 
+BRIEF_ZERO_ESCALATION_PREFIX = "📡 **[BRIEF Escalation to Zero]:**"
+_BRIEF_ZERO_ESCALATION_PLAIN_PREFIX = "📡 [BRIEF Escalation to Zero]:"
+_BRIEF_ESCALATION_PROMPT_TAG = "[ESCALATION FROM BRIEF IN #brief]:"
+_BRIEF_ESCALATION_CASCADE_COOLDOWN_SECONDS = 4.0
+_BRIEF_ESCALATION_MAX_CONSECUTIVE = 2
+_BRIEF_ESCALATION_LOOP_WINDOW_SECONDS = 300.0
+_PROCESSED_BRIEF_ESCALATION_MSG_IDS: set[int | str] = set()
+_brief_escalation_streak: dict[int, int] = {}
+_brief_escalation_last_ts: dict[int, float] = {}
+
+
+def _reset_brief_escalation_guard(channel_id: int | str) -> None:
+    """Clear consecutive BRIEF->Zero escalation streak after owner participation in `#brief`."""
+    try:
+        cid = int(channel_id)
+    except (TypeError, ValueError):
+        return
+    _brief_escalation_streak[cid] = 0
+
+
+def _is_brief_zero_escalation_message(
+    msg: Any,
+    bot: Any,
+    content: str,
+) -> bool:
+    """Return True strictly for explicit BRIEF->Zero escalation handoffs in `#brief`."""
+    if is_vulcan_agent() or _is_ivy_agent(bot):
+        return False
+
+    author = getattr(msg, "author", None)
+    if author is None or not getattr(author, "bot", False):
+        return False
+
+    raw_ch_id = getattr(getattr(msg, "channel", None), "id", None)
+    if not isinstance(raw_ch_id, (int, str)):
+        return False
+    try:
+        ch_id = int(raw_ch_id)
+    except (TypeError, ValueError):
+        return False
+    if ch_id != _resolve_default_brief_channel_id():
+        return False
+
+    # Drop automated inline bot reply chains at the front door to prevent reply-chain loops.
+    if getattr(msg, "reference", None) is not None:
+        return False
+
+    author_id = getattr(author, "id", None)
+    if author_id in {IVY_USER_ID, VULCAN_USER_ID}:
+        return False
+
+    text = str(content or "").strip()
+    if not (
+        text.startswith(BRIEF_ZERO_ESCALATION_PREFIX)
+        or text.startswith(_BRIEF_ZERO_ESCALATION_PLAIN_PREFIX)
+    ):
+        return False
+    if _BRIEF_ESCALATION_PROMPT_TAG in text:
+        return False
+
+    bot_user = getattr(bot, "user", None) if bot is not None else None
+    bot_id = getattr(bot_user, "id", None)
+    webhook_id = getattr(msg, "webhook_id", None)
+    raw_name = (
+        getattr(author, "display_name", None)
+        or getattr(author, "name", None)
+        or ""
+    )
+    author_name = str(raw_name).strip().lower()
+    is_brief_sender = bool(
+        webhook_id is not None
+        or author_id == ZERO_USER_ID
+        or (bot_id is not None and author_id == bot_id)
+        or author_name.startswith("brief")
+    )
+    if not is_brief_sender:
+        return False
+
+    mentions = getattr(msg, "mentions", None) or ()
+    has_zero_mention = (
+        (bot_user is not None and bot_user in mentions)
+        or f"<@{ZERO_USER_ID}>" in text
+        or f"<@!{ZERO_USER_ID}>" in text
+        or (
+            isinstance(bot_id, (int, str))
+            and (f"<@{bot_id}>" in text or f"<@!{bot_id}>" in text)
+        )
+    )
+    return bool(has_zero_mention)
+
+
+def _check_and_record_brief_escalation_guard(msg: Any, channel_id: int) -> bool:
+    """Enforce dedupe, 4s cascade cooldown, and consecutive streak cap on BRIEF escalations."""
+    try:
+        cid = int(channel_id)
+    except (TypeError, ValueError):
+        return False
+
+    raw_msg_id = getattr(msg, "id", None)
+    msg_key: int | str | None = (
+        raw_msg_id if isinstance(raw_msg_id, (int, str)) and str(raw_msg_id).strip() else None
+    )
+    if msg_key is not None and msg_key in _PROCESSED_BRIEF_ESCALATION_MSG_IDS:
+        print(f"[Bridge] #brief: Duplicate BRIEF escalation message {msg_key}. Dropping.")
+        return False
+
+    now = time.time()
+    last_reply = channel_last_bot_reply.get(cid, 0.0)
+    if (now - last_reply) < _BRIEF_ESCALATION_CASCADE_COOLDOWN_SECONDS:
+        print(
+            f"[Bridge] #brief: 4s cascade cooldown active ({now - last_reply:.2f}s < 4.0s). "
+            "Dropping BRIEF escalation."
+        )
+        return False
+
+    last_esc_ts = _brief_escalation_last_ts.get(cid, 0.0)
+    if (now - last_esc_ts) > _BRIEF_ESCALATION_LOOP_WINDOW_SECONDS:
+        _brief_escalation_streak[cid] = 0
+
+    streak = _brief_escalation_streak.get(cid, 0)
+    if streak >= _BRIEF_ESCALATION_MAX_CONSECUTIVE:
+        print(
+            f"[Bridge] #brief: BRIEF->Zero escalation loop guard active "
+            f"(streak={streak} >= {_BRIEF_ESCALATION_MAX_CONSECUTIVE}). Dropping until owner reply."
+        )
+        return False
+
+    if msg_key is not None:
+        _PROCESSED_BRIEF_ESCALATION_MSG_IDS.add(msg_key)
+        if len(_PROCESSED_BRIEF_ESCALATION_MSG_IDS) > 500:
+            keep = list(_PROCESSED_BRIEF_ESCALATION_MSG_IDS)[-250:]
+            _PROCESSED_BRIEF_ESCALATION_MSG_IDS.clear()
+            _PROCESSED_BRIEF_ESCALATION_MSG_IDS.update(keep)
+
+    channel_last_bot_reply[cid] = now
+    _brief_escalation_last_ts[cid] = now
+    _brief_escalation_streak[cid] = streak + 1
+    return True
+
 
 def _is_ivy_agent(bot: discord.Client | None = None) -> bool:
     """Backwards-compatible wrapper around bridge_state.is_ivy_agent()."""
@@ -1799,6 +1939,27 @@ def _enqueue_brief_discord_message(
                     f"status: {proposal_ctx['status']}",
                 ]
             )
+
+    body_lines.extend(
+        [
+            "",
+            "[ZERO ESCALATION PROTOCOL (READ-ONLY CONTAINER BOUNDARY)]:",
+            (
+                "You run in a read-only container with no write access to host-side code, "
+                "sidecars, `/workspace` source files, Docker/homelab services, or system operations. "
+                "If the owner's request requires Zero's help (host-side code/sidecar/prompt changes, "
+                "homelab/Docker/HA/system ops, or anything outside BRIEF's read-only inbox/schedule/task scope), "
+                "do NOT ask the owner to manually tag or re-ask Zero. Instead, reply with ONLY this single "
+                f"JSON object so BRIEF automatically dispatches a bot-to-bot handoff to Zero (<@{ZERO_USER_ID}>):"
+            ),
+            (
+                '{"verdict": "ESCALATE_ZERO", "type": "zero_escalation", '
+                '"request": "<clear actionable summary of the owner request>", '
+                '"context": "<relevant context from memory, referenced card, or thread>", '
+                '"reason": "<brief reason why this requires Zero>"}'
+            ),
+        ]
+    )
 
     _enqueue_trusted_brief_queue_event(
         cfg,
@@ -2706,6 +2867,7 @@ async def handle_message(
         getattr(msg.channel, "id", None) == 1544953279664889888
         and content.startswith("📡 **[Ivy Escalation from #baseball]:**")
     )
+    is_brief_zero_escalation = _is_brief_zero_escalation_message(msg, bot, content)
 
     # Always record message in channel history buffer for multi-agent situational awareness
     try:
@@ -2747,7 +2909,12 @@ async def handle_message(
         print(f"[Bridge] Warning recording message to history: {e}")
 
     # Never reply to ourselves
-    if bot.user and msg.author.id == bot.user.id and not is_ivy_proxy_escalation:
+    if (
+        bot.user
+        and msg.author.id == bot.user.id
+        and not is_ivy_proxy_escalation
+        and not is_brief_zero_escalation
+    ):
         return
 
     msg_type = getattr(msg, "type", None)
@@ -2841,9 +3008,16 @@ async def handle_message(
                 unpause_bot(msg.channel.id, "Ivy")
             except Exception as ue:
                 print(f"[Bridge] Warning unpausing Ivy on owner message in #zero-ops: {ue}")
+        if (
+            msg.channel.id == _resolve_default_brief_channel_id()
+            and author_id == OWNER_USER_ID
+            and not msg.author.bot
+        ):
+            _reset_brief_escalation_guard(msg.channel.id)
 
         # Home Turf (#zero-chat & ops channels): strictly 1-on-1 pairing with Ryan,
-        # EXCEPT in #zero-ops where Ivy (IVY_USER_ID) is permitted to escalate shared /opt/zero read-only or host issues via explicit @Zero mention.
+        # EXCEPT in #zero-ops where Ivy (IVY_USER_ID) is permitted to escalate shared /opt/zero read-only or host issues via explicit @Zero mention,
+        # and in #brief where BRIEF is permitted to escalate out-of-scope owner requests via explicit escalation prefix + @Zero mention.
         if msg.author.bot:
             if msg.channel.id == ZERO_OPS_CHANNEL_ID and (author_id == IVY_USER_ID or is_ivy_proxy_escalation):
                 bot_id = str(bot.user.id) if bot.user else "1542285964213358633"
@@ -2868,6 +3042,9 @@ async def handle_message(
                     print(f"[Bridge] #zero-ops: 4s cascade cooldown active ({now - last_reply:.2f}s < 4.0s). Dropping.")
                     return
                 channel_last_bot_reply[msg.channel.id] = now
+            elif is_brief_zero_escalation:
+                if not _check_and_record_brief_escalation_guard(msg, msg.channel.id):
+                    return
             else:
                 return
 
@@ -3017,6 +3194,14 @@ async def handle_message(
             "[UPSTREAM INFRASTRUCTURE ESCALATION FROM IVY (discord-ivy-agent) IN #zero-ops]:\n"
             "Ivy has escalated a shared /opt/zero read-only file bug, hook issue, or host-level blocker. "
             "Verify the root cause, apply and test the fix in /workspace, commit & push to main (which updates /opt/zero live inside Ivy's container), and report the resolution concisely.\n\n"
+            f"{prompt_content}"
+        )
+    elif is_brief_zero_escalation:
+        prompt_content = (
+            f"{_BRIEF_ESCALATION_PROMPT_TAG}\n"
+            "BRIEF (running in a read-only container) has escalated an out-of-scope owner request from Ryan to Zero.\n"
+            "• Execute or handle the escalated request directly here in #brief for Ryan (do NOT bounce it back to BRIEF, and do NOT tell Ryan to re-ask in another channel).\n"
+            f"• Do NOT start your reply with `{BRIEF_ZERO_ESCALATION_PREFIX}`.\n\n"
             f"{prompt_content}"
         )
 
