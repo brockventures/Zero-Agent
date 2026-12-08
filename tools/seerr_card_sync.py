@@ -1365,7 +1365,7 @@ def build_updated_embed(
     title_override: str | None = None,
     action_link: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Return a clean deep-copied Discord embed updated with live status and PT footer."""
+    """Return a clean deep-copied Discord embed updated with live status and clean footer."""
     embed = copy.deepcopy(orig_embed)
 
     if title_override is not None and str(title_override).strip():
@@ -1429,16 +1429,9 @@ def build_updated_embed(
 
     embed["color"] = new_color
 
-    if now_pt is None:
-        dt_pt = datetime.now(PT)
-    elif now_pt.tzinfo is None:
-        dt_pt = now_pt.replace(tzinfo=PT)
-    else:
-        dt_pt = now_pt.astimezone(PT)
-
-    pt_str = dt_pt.strftime("%Y-%m-%d %I:%M %p PT")
     clean_source = (source_label or "Seerr").strip() or "Seerr"
-    embed["footer"] = {"text": f"Status synced via {clean_source} • {footer_suffix} ({pt_str})"}
+    embed["footer"] = {"text": f"Status synced via {clean_source} • {footer_suffix}"}
+    embed.pop("timestamp", None)
 
     return _strip_readonly_keys(embed)
 

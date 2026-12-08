@@ -393,6 +393,7 @@ def test_build_updated_embed_strips_readonly_and_formats_pt():
         status="Processing",
         include_readonly=True,
     )
+    orig["timestamp"] = "2026-12-08T03:54:00.000Z"
     orig_snapshot = copy.deepcopy(orig)
     fixed_pt = datetime(2026, 11, 19, 14, 35, tzinfo=ZoneInfo("America/Los_Angeles"))
 
@@ -405,12 +406,11 @@ def test_build_updated_embed_strips_readonly_and_formats_pt():
     )
 
     assert orig == orig_snapshot  # deep copy did not mutate input
+    assert "timestamp" not in updated
     assert updated["color"] == 3066993
     status_field = next(f for f in updated["fields"] if f["name"] == "Request Status")
     assert status_field["value"] == "Available"
-    assert updated["footer"]["text"] == (
-        "Status synced via Seerr • Available on Plex (2026-11-19 02:35 PM PT)"
-    )
+    assert updated["footer"]["text"] == "Status synced via Seerr • Available on Plex"
 
     for forbidden in scs.READONLY_EMBED_KEYS:
         assert forbidden not in updated
@@ -597,13 +597,16 @@ def test_sync_seerr_cards_dry_run_and_live_patch(monkeypatch):
     assert patched_embed_1["color"] == 3066993
     assert "type" not in patched_embed_1
     assert "proxy_url" not in patched_embed_1["thumbnail"]
-    assert "Status synced via Seerr • Available on Plex" in patched_embed_1["footer"]["text"]
+    assert patched_embed_1["footer"]["text"] == "Status synced via Seerr • Available on Plex"
 
     patch_url_2, patch_body_2 = live_client.patch_calls[1]
     assert patch_url_2.endswith("/messages/msg-2")
     patched_embed_2 = patch_body_2["embeds"][0]
     assert patched_embed_2["color"] == 15965202
-    assert "Status synced via Seerr • Partially Available on Plex" in patched_embed_2["footer"]["text"]
+    assert (
+        patched_embed_2["footer"]["text"]
+        == "Status synced via Seerr • Partially Available on Plex"
+    )
 
 
 def test_seerr_card_sync_transient_timeout_suppression(monkeypatch):
@@ -2100,7 +2103,7 @@ def test_sync_seerr_cards_flips_shelfmark_books_and_skips_available(monkeypatch)
     assert patch_url.endswith(f"/webhooks/{scs.DEFAULT_WEBHOOK_ID}/wh-secret/messages/msg-book-match")
     patched_embed = patch_body["embeds"][0]
     assert patched_embed["color"] == scs.COLOR_AVAILABLE
-    assert patched_embed["footer"]["text"].startswith("Status synced via Calibre • Available in Calibre (")
+    assert patched_embed["footer"]["text"] == "Status synced via Calibre • Available in Calibre"
     patched_fields = {f["name"]: f["value"] for f in patched_embed["fields"]}
     assert patched_fields["Request Status"] == "Available"
     assert "Progress" not in patched_fields
@@ -2990,8 +2993,8 @@ def test_sync_seerr_cards_matches_plex_audiobooks_and_rewrites_title(monkeypatch
         "Audiobook Request Automatically Approved: The Lions of Al-Rassan (1995)"
     )
     assert audiobook_embed["color"] == scs.COLOR_AVAILABLE
-    assert audiobook_embed["footer"]["text"].startswith(
-        "Status synced via Plex • Available on Plex Audiobooks ("
+    assert audiobook_embed["footer"]["text"] == (
+        "Status synced via Plex • Available on Plex Audiobooks"
     )
     audiobook_fields = {f["name"]: f["value"] for f in audiobook_embed["fields"]}
     assert audiobook_fields["Request Status"] == "Available"
@@ -3001,7 +3004,7 @@ def test_sync_seerr_cards_matches_plex_audiobooks_and_rewrites_title(monkeypatch
     _, ebook_patch = live_client.patch_calls[1]
     ebook_embed = ebook_patch["embeds"][0]
     assert ebook_embed["title"] == "Book Request Automatically Approved: Cage of Souls (2019)"
-    assert ebook_embed["footer"]["text"].startswith("Status synced via Calibre • Available in Calibre (")
+    assert ebook_embed["footer"]["text"] == "Status synced via Calibre • Available in Calibre"
 
     # Plex fetcher failure fails soft without breaking Calibre sync
     soft_client = FakeHttpClient(messages, webhooks, [], {})
@@ -3833,7 +3836,7 @@ def test_sync_seerr_cards_shelfmark_live_progress_and_empty_attachments(monkeypa
     dl_embed = dl_patch["embeds"][0]
     assert dl_embed["color"] == scs.COLOR_PROCESSING
     assert dl_embed["thumbnail"] == {"url": "attachment://hardcover_445946.jpg"}
-    assert dl_embed["footer"]["text"].startswith("Status synced via Shelfmark • Processing (")
+    assert dl_embed["footer"]["text"] == "Status synced via Shelfmark • Processing"
     dl_fields = {f["name"]: f["value"] for f in dl_embed["fields"]}
     assert "▓▓▓▓▓░░░░░ 50%" in dl_fields["Progress"]
     assert "Downloading mirror 1" in dl_fields["Progress"]
