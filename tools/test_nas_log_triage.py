@@ -6,7 +6,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -905,6 +907,146 @@ class TestNasLogTriage(unittest.TestCase):
         alert_containers = [v["container"] for v in res["velocity_alerts"]]
         self.assertNotIn("stale-job", alert_containers)
         self.assertIn("legacy-host2", alert_containers)
+
+    def _run_remote_scanner_with_logs(self, container_logs: dict[str, list[str]]) -> dict:
+        class FakeContainerPopen:
+            def __init__(self, cmd, stdout=None, stderr=None):
+                cname = cmd[-1]
+                payload = "".join(line if line.endswith("\n") else line + "\n" for line in container_logs.get(cname, []))
+                self.stdout = io.BytesIO(payload.encode("utf-8"))
+                self._rc = None
+
+            def poll(self):
+                return self._rc
+
+            def wait(self, timeout=None):
+                self._rc = 0
+                return 0
+
+            def terminate(self):
+                self._rc = -15
+
+            def kill(self):
+                self._rc = -9
+
+        def fake_run(cmd, **kwargs):
+            res = MagicMock()
+            res.returncode = 0
+            if cmd[:2] == ["docker", "ps"]:
+                res.stdout = "".join(f"{cname}\tUp 2 days\n" for cname in container_logs)
+            elif cmd[:2] == ["docker", "inspect"]:
+                res.stdout = json.dumps([
+                    {
+                        "Name": f"/{cname}",
+                        "Config": {"Labels": {}},
+                        "HostConfig": {"LogConfig": {"Type": "json-file"}},
+                        "LogPath": "",
+                    }
+                    for cname in container_logs
+                ])
+            else:
+                res.stdout = ""
+            return res
+
+        script = REMOTE_BATCH_SCANNER.replace("__SINCE__", "24h")
+        stdout_buf = io.StringIO()
+        with (
+            patch("subprocess.run", side_effect=fake_run),
+            patch("subprocess.Popen", side_effect=FakeContainerPopen),
+            contextlib.redirect_stdout(stdout_buf),
+        ):
+            exec(script, {})  # noqa: S102
+        return json.loads(stdout_buf.getvalue().strip())
+
+    def test_servarr_52x_transient_muted_at_or_below_threshold(self):
+        now = time.time()
+        ts_recent = datetime.fromtimestamp(now - 600, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        radarr_lines = [
+            f"{ts_recent} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/update/master: 521.521 (16 bytes)",
+            f"{ts_recent} NzbDrone.Common.Http.HttpException: HTTP request failed: [521:521] [GET] at [https://radarr.servarr.com/v1/update/master]",
+            f"{ts_recent} error code: 521",
+            f"{ts_recent} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/time: 522.522 (16 bytes)",
+            f"{ts_recent} NzbDrone.Common.Http.HttpException: HTTP request failed: [522:522] [GET] at [https://radarr.servarr.com/v1/time]",
+            f"{ts_recent} error code: 522",
+            f"{ts_recent} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/notification/1: 520.520 (16 bytes)",
+            f"{ts_recent} NzbDrone.Common.Http.HttpException: HTTP request failed: [520:520] [GET] at [https://radarr.servarr.com/v1/notification/1]",
+            f"{ts_recent} error code: 520",
+        ]
+        # Pad to exact threshold (20 matching lines)
+        while len(radarr_lines) < 20:
+            radarr_lines.append(
+                f"{ts_recent} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/update/master: 521.521 (16 bytes)"
+            )
+
+        prowlarr_lines = [
+            f"{ts_recent} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://prowlarr.servarr.com/v1/update/master: 521.521 (16 bytes)",
+            f"{ts_recent} NzbDrone.Common.Http.HttpException: HTTP request failed: [521:521] [GET] at [https://prowlarr.servarr.com/v1/update/master]",
+            f"{ts_recent} error code: 521",
+            f"{ts_recent} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://prowlarr.servarr.com/v1/time: 520.520 (16 bytes)",
+            f"{ts_recent} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://prowlarr.servarr.com/v1/notification: 522.522 (16 bytes)",
+            f"{ts_recent} error code: 522",
+        ]
+
+        output = self._run_remote_scanner_with_logs({
+            "radarr": radarr_lines,
+            "prowlarr": prowlarr_lines,
+        })
+        self.assertEqual(output["scanned"], 2)
+        self.assertEqual(output["flagged"], [])
+        self.assertEqual(output["muted_storms"], [])
+
+    def test_servarr_52x_escalates_above_threshold(self):
+        now = time.time()
+        ts_active = datetime.fromtimestamp(now - 300, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ts_recent = datetime.fromtimestamp(now - 7200, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ts_hist = datetime.fromtimestamp(now - 36000, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        radarr_lines = (
+            [f"{ts_hist} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/update/master: 521.521 (16 bytes)"] * 7
+            + [f"{ts_recent} NzbDrone.Common.Http.HttpException: HTTP request failed: [521:521] [GET] at [https://radarr.servarr.com/v1/time]"] * 6
+            + [f"{ts_active} error code: 521"] * 8
+        )  # 21 total > SERVARR_TRANSIENT_THRESHOLD (20)
+
+        output = self._run_remote_scanner_with_logs({"radarr": radarr_lines})
+        self.assertEqual(len(output["flagged"]), 1)
+        item = output["flagged"][0]
+        self.assertEqual(item["container"], "radarr")
+        self.assertEqual(item["total_errors"], 21)
+        self.assertEqual(item["active_errors"], 8)
+        self.assertEqual(item["recent_errors"], 6)
+        self.assertEqual(item["historical_errors"], 7)
+        self.assertFalse(item["is_transient"])
+        self.assertEqual(len(item["sample_errors"]), 5)
+        self.assertTrue(any("521" in s for s in item["sample_errors"]))
+
+    def test_servarr_non_servarr_errors_still_flag_normally(self):
+        now = time.time()
+        ts_active = datetime.fromtimestamp(now - 120, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        radarr_lines = [
+            f"{ts_active} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/update/master: 521.521 (16 bytes)",
+            f"{ts_active} [Error] Database: SQLiteException: database disk image is malformed",
+        ]
+        prowlarr_lines = [
+            f"{ts_active} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://prowlarr.servarr.com/v1/time: 522.522 (16 bytes)",
+            f"{ts_active} [Error] IndexerSearchService: HTTP request failed: [500:InternalServerError] [GET] at [https://indexer.example.com/api]",
+        ]
+        nginx_lines = [
+            f"{ts_active} [error] upstream returned error code: 521",
+        ]
+
+        output = self._run_remote_scanner_with_logs({
+            "radarr": radarr_lines,
+            "prowlarr": prowlarr_lines,
+            "nginx": nginx_lines,
+        })
+        by_name = {f["container"]: f for f in output["flagged"]}
+        self.assertEqual(set(by_name), {"radarr", "prowlarr", "nginx"})
+        self.assertEqual(by_name["radarr"]["total_errors"], 1)
+        self.assertIn("database disk image is malformed", by_name["radarr"]["sample_errors"][0])
+        self.assertEqual(by_name["prowlarr"]["total_errors"], 1)
+        self.assertIn("indexer.example.com", by_name["prowlarr"]["sample_errors"][0])
+        self.assertEqual(by_name["nginx"]["total_errors"], 1)
+        self.assertIn("error code: 521", by_name["nginx"]["sample_errors"][0])
 
 
 if __name__ == "__main__":

@@ -190,6 +190,17 @@ noise_re = re.compile(
 err_re = re.compile(r'\b(?:panic|fatal|segfault|oom\b|killed|error|exception|failed|failure|traceback|critical)', re.I)
 iso_re = re.compile(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+(.*)$')
 
+SERVARR_TRANSIENT_THRESHOLD = 20
+SERVARR_CONTAINERS = {'radarr', 'prowlarr', 'sonarr', 'lidarr', 'readarr'}
+servarr_52x_re = re.compile(
+    r'(?:'
+    r'https?://[a-z0-9-]+\.servarr\.com/v1/.*\b(?:520|521|522)\b'
+    r'|HTTP request failed:\s*\[52[012]:[^\]]+\].*servarr\.com'
+    r'|error code:\s*52[012]\b'
+    r')',
+    re.IGNORECASE,
+)
+
 allowlist = {'calibre-web', 'openbooks', 'esphome', 'ai-cli', 'homebridge'}
 ps = subprocess.run(['docker', 'ps', '--format', '{{.Names}}\t{{.Status}}'], capture_output=True, text=True)
 
@@ -267,6 +278,11 @@ def inspect_container(target):
     suppressed_errors = 0
     suppressed_active = 0
     suppressed_samples = deque(maxlen=2)
+    servarr_52x_count = 0
+    servarr_52x_active = 0
+    servarr_52x_recent = 0
+    servarr_52x_hist = 0
+    servarr_52x_samples = deque(maxlen=5)
     first_ts = None
     last_ts = None
     last_sample = ''
@@ -274,6 +290,7 @@ def inspect_container(target):
     def process_line(rl):
         nonlocal valid_count, active_cnt, recent_cnt, hist_cnt
         nonlocal suppressed_errors, suppressed_active, first_ts, last_ts, last_sample
+        nonlocal servarr_52x_count, servarr_52x_active, servarr_52x_recent, servarr_52x_hist
         clean = ansi_escape.sub('', rl).strip()
         if not clean:
             return
@@ -304,6 +321,18 @@ def inspect_container(target):
             if age < 3600:
                 suppressed_active += 1
             suppressed_samples.append(msg[:200])
+            return
+        if servarr_52x_re.search(clean) and (
+            'servarr.com' in clean.lower() or cname.lower() in SERVARR_CONTAINERS
+        ):
+            servarr_52x_count += 1
+            if age < 3600:
+                servarr_52x_active += 1
+            elif age < 21600:
+                servarr_52x_recent += 1
+            else:
+                servarr_52x_hist += 1
+            servarr_52x_samples.append(msg[:200])
             return
         valid_count += 1
         if age < 3600:
@@ -434,6 +463,18 @@ def inspect_container(target):
 
     tail_span_sec = round(max(0.0, last_ts - first_ts), 3) if (first_ts is not None and last_ts is not None and last_ts > first_ts) else 0.0
     last_log_age_sec = round(max(0.0, now_utc - last_ts), 1) if last_ts is not None else None
+
+    if servarr_52x_count > 0:
+        if servarr_52x_count <= SERVARR_TRANSIENT_THRESHOLD:
+            suppressed_errors += servarr_52x_count
+            suppressed_active += servarr_52x_active
+            suppressed_samples.extend(servarr_52x_samples)
+        else:
+            valid_count += servarr_52x_count
+            active_cnt += servarr_52x_active
+            recent_cnt += servarr_52x_recent
+            hist_cnt += servarr_52x_hist
+            valid_samples.extend(servarr_52x_samples)
 
     flagged_item = None
     if valid_count > 0:
