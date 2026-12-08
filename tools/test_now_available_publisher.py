@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,7 @@ class FakeHttpClient:
         recently_added: list[dict[str, Any]] | None = None,
         webhooks: list[dict[str, Any]] | None = None,
         thumbs: dict[str, tuple[bytes, int, dict[str, str] | None] | bytes] | None = None,
+        transcode_thumbs: dict[str, tuple[bytes, int, dict[str, str] | None] | bytes] | None = None,
         post_status: int = 200,
         patch_status: int = 200,
         identity_status: int = 200,
@@ -68,6 +70,7 @@ class FakeHttpClient:
             else [{"id": nap.NOW_AVAILABLE_WEBHOOK_ID, "token": TEST_WEBHOOK_TOKEN}]
         )
         self.thumbs = thumbs or {}
+        self.transcode_thumbs = transcode_thumbs
         self.post_status = post_status
         self.patch_status = patch_status
         self.identity_status = identity_status
@@ -101,13 +104,25 @@ class FakeHttpClient:
             return FakeResponse({"MediaContainer": {"Metadata": self.recently_added}})
         if url.endswith("/webhooks"):
             return FakeResponse(self.webhooks)
+        parsed = urllib.parse.urlparse(url)
+        if parsed.path == "/photo/:/transcode":
+            qs = urllib.parse.parse_qs(parsed.query)
+            target_thumb = (qs.get("url") or [""])[0]
+            lookup = self.transcode_thumbs if self.transcode_thumbs is not None else self.thumbs
+            if target_thumb in lookup:
+                return self._thumb_response(lookup[target_thumb])
+            return FakeResponse({}, status_code=404)
         for thumb_path, spec in self.thumbs.items():
             if url.endswith(thumb_path):
-                if isinstance(spec, tuple):
-                    body_bytes, status_code, resp_headers = spec
-                    return FakeResponse({}, status_code=status_code, content=body_bytes, headers=resp_headers)
-                return FakeResponse({}, status_code=200, content=spec)
+                return self._thumb_response(spec)
         return FakeResponse({}, status_code=404)
+
+    @staticmethod
+    def _thumb_response(spec: tuple[bytes, int, dict[str, str] | None] | bytes) -> FakeResponse:
+        if isinstance(spec, tuple):
+            body_bytes, status_code, resp_headers = spec
+            return FakeResponse({}, status_code=status_code, content=body_bytes, headers=resp_headers)
+        return FakeResponse({}, status_code=200, content=spec)
 
     def post(
         self,
@@ -311,7 +326,14 @@ def test_build_now_available_embed_formatting():
             "inline": True,
         },
     ]
-    assert embed["footer"] == {"text": "Now Available on Plex • 2026-12-06 10:30 PM PT"}
+    assert embed["footer"] == {"text": "Now Available on Plex"}
+
+    calibre_embed = nap.build_now_available_embed(
+        title="The Creative Act",
+        now_pt=utc_dt,
+        footer_source="Now Available in Calibre",
+    )
+    assert calibre_embed["footer"] == {"text": "Now Available in Calibre"}
 
 
 def test_publish_movie_availability_and_idempotency(tmp_path: Path):
@@ -1148,6 +1170,73 @@ def test_plex_thumb_fetch_and_multipart_webhook(tmp_path: Path):
     assert post_embed["thumbnail"] == {"url": "attachment://poster.jpg"}
     assert {"name": "Details", "value": "2h 35m • ⭐ 8.4", "inline": True} in post_embed["fields"]
     assert post_files["files[0]"] == ("poster.jpg", thumb_bytes, "image/jpeg")
+
+
+def test_plex_thumb_transcode_params_and_direct_fallback():
+    transcoded_bytes = b"\xff\xd8\xff\xe0transcoded-50kb-jpeg"
+    direct_bytes = b"\xff\xd8\xff\xe0direct-fallback-jpeg"
+    oversized_bytes = b"x" * (nap.MAX_PLEX_THUMB_BYTES + 1)
+
+    # 1. Primary path uses /photo/:/transcode even when raw poster exceeds 2 MB
+    client = FakeHttpClient(
+        transcode_thumbs={
+            "/library/metadata/101/thumb/1": transcoded_bytes,
+            "/library/metadata/201/thumb/1": (b"err", 500, None),
+            "/library/metadata/202/thumb/1": b"",
+            "/library/metadata/203/thumb/1": (oversized_bytes, 200, {"Content-Length": str(len(oversized_bytes))}),
+        },
+        thumbs={
+            "/library/metadata/101/thumb/1": (oversized_bytes, 200, {"Content-Length": str(len(oversized_bytes))}),
+            "/library/metadata/201/thumb/1": direct_bytes,
+            "/library/metadata/202/thumb/1": direct_bytes,
+            "/library/metadata/203/thumb/1": direct_bytes,
+        },
+    )
+
+    assert (
+        nap._fetch_plex_thumb_bytes(
+            client,
+            TEST_PLEX_URL,
+            TEST_PLEX_TOKEN,
+            {"thumb": "library/metadata/101/thumb/1"},
+        )
+        == transcoded_bytes
+    )
+    assert len(client.get_calls) == 1
+    req_url, req_headers, _ = client.get_calls[0]
+    parsed = urllib.parse.urlparse(req_url)
+    assert parsed.path == "/photo/:/transcode"
+    assert urllib.parse.parse_qs(parsed.query) == {
+        "width": ["400"],
+        "height": ["600"],
+        "minSize": ["1"],
+        "upscale": ["1"],
+        "url": ["/library/metadata/101/thumb/1"],
+    }
+    assert req_headers == {"X-Plex-Token": TEST_PLEX_TOKEN}
+
+    # 2. Fallback to direct URL on transcoder HTTP error, empty response, or >2MB response
+    for rating_key in ("201", "202", "203"):
+        client.get_calls.clear()
+        thumb_path = f"/library/metadata/{rating_key}/thumb/1"
+        assert (
+            nap._fetch_plex_thumb_bytes(
+                client,
+                TEST_PLEX_URL,
+                TEST_PLEX_TOKEN,
+                {"thumb": thumb_path},
+            )
+            == direct_bytes
+        )
+        assert len(client.get_calls) == 2
+        assert urllib.parse.urlparse(client.get_calls[0][0]).path == "/photo/:/transcode"
+        assert client.get_calls[1][0] == f"{TEST_PLEX_URL}{thumb_path}"
+        assert client.get_calls[1][1] == {"X-Plex-Token": TEST_PLEX_TOKEN}
+
+    # 3. Slash-only thumb path fails soft without making HTTP calls
+    client.get_calls.clear()
+    assert nap._fetch_plex_thumb_bytes(client, TEST_PLEX_URL, TEST_PLEX_TOKEN, {"thumb": "/"}) is None
+    assert not client.get_calls
 
 
 def test_double_post_race_guard_both_directions(tmp_path: Path):

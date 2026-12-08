@@ -488,7 +488,7 @@ def _fetch_plex_thumb_bytes(
     plex_token: str,
     item: dict[str, Any],
 ) -> bytes | None:
-    """Fetch cover art bytes from Plex thumb/parentThumb/grandparentThumb (max 2MB, timeout 10s)."""
+    """Fetch cover art bytes via Plex photo transcoder with direct fallback (max 2MB, timeout 10s)."""
     if http_client is None or not plex_url or not plex_token or not isinstance(item, dict):
         return None
 
@@ -498,31 +498,51 @@ def _fetch_plex_thumb_bytes(
         if raw and not raw.startswith(("http://", "https://")):
             thumb_path = raw
             break
-    if not thumb_path:
+    stripped_path = thumb_path.lstrip("/")
+    if not stripped_path:
         return None
+    normalized_path = f"/{stripped_path}"
 
-    url = f"{plex_url.rstrip('/')}/{thumb_path.lstrip('/')}"
-    try:
-        resp = http_client.get(
-            url,
-            headers={"X-Plex-Token": plex_token},
-            timeout=PLEX_THUMB_TIMEOUT,
-        )
-        resp.raise_for_status()
-        headers = getattr(resp, "headers", None)
-        if isinstance(headers, dict) or hasattr(headers, "get"):
-            cl = _to_int(headers.get("Content-Length") or headers.get("content-length"))
-            if cl is not None and cl > MAX_PLEX_THUMB_BYTES:
+    def _try_fetch(url: str) -> bytes | None:
+        try:
+            resp = http_client.get(
+                url,
+                headers={"X-Plex-Token": plex_token},
+                timeout=PLEX_THUMB_TIMEOUT,
+            )
+            resp.raise_for_status()
+            headers = getattr(resp, "headers", None)
+            if isinstance(headers, dict) or hasattr(headers, "get"):
+                cl = _to_int(headers.get("Content-Length") or headers.get("content-length"))
+                if cl is not None and cl > MAX_PLEX_THUMB_BYTES:
+                    return None
+            content = getattr(resp, "content", None)
+            if not isinstance(content, (bytes, bytearray)):
                 return None
-        content = getattr(resp, "content", None)
-        if not isinstance(content, (bytes, bytearray)):
+            if not content or len(content) > MAX_PLEX_THUMB_BYTES:
+                return None
+            return bytes(content)
+        except (requests.RequestException, RuntimeError, ValueError, TypeError, OSError) as exc:
+            logger.debug("Failed fetching Plex thumb %s: %s", url, exc)
             return None
-        if not content or len(content) > MAX_PLEX_THUMB_BYTES:
-            return None
-        return bytes(content)
-    except (requests.RequestException, RuntimeError, ValueError, TypeError, OSError) as exc:
-        logger.debug("Failed fetching Plex thumb %s: %s", thumb_path, exc)
-        return None
+
+    base_url = plex_url.rstrip("/")
+    transcode_query = urllib.parse.urlencode(
+        {
+            "width": 400,
+            "height": 600,
+            "minSize": 1,
+            "upscale": 1,
+            "url": normalized_path,
+        }
+    )
+    transcode_url = f"{base_url}/photo/:/transcode?{transcode_query}"
+    transcoded = _try_fetch(transcode_url)
+    if transcoded is not None:
+        return transcoded
+
+    direct_url = f"{base_url}{normalized_path}"
+    return _try_fetch(direct_url)
 
 
 def build_now_available_embed(
@@ -538,7 +558,7 @@ def build_now_available_embed(
     link_field_name: str = "Plex",
     footer_source: str = "Now Available on Plex",
 ) -> dict[str, Any]:
-    """Build a Tautulli-style Plex #now-available Discord embed with PT footer."""
+    """Build a Tautulli-style Plex #now-available Discord embed."""
     embed: dict[str, Any] = {
         "title": str(title or "").strip(),
         "color": PLEX_COLOR,
@@ -578,16 +598,8 @@ def build_now_available_embed(
     if fields:
         embed["fields"] = fields
 
-    if now_pt is None:
-        dt_pt = datetime.now(PT)
-    elif now_pt.tzinfo is None:
-        dt_pt = now_pt.replace(tzinfo=PT)
-    else:
-        dt_pt = now_pt.astimezone(PT)
-
-    pt_str = dt_pt.strftime("%Y-%m-%d %I:%M %p PT")
     clean_footer = str(footer_source or "").strip() or "Now Available on Plex"
-    embed["footer"] = {"text": f"{clean_footer} • {pt_str}"}
+    embed["footer"] = {"text": clean_footer}
     return embed
 
 
