@@ -306,9 +306,10 @@ class TestGlobalModelTiers(unittest.TestCase):
         self.assertEqual(ls.SIDECAR_MODEL_MAP["quant_daily_sweep"], bm.MODEL_TIER_MEDIUM)
         self.assertEqual(ls.SIDECAR_MODEL_MAP["nightly_triage"], bm.MODEL_TIER_FAST)
         self.assertEqual(ls.SIDECAR_MODEL_MAP["resident_agents_seeding"], bm.MODEL_TIER_FAST)
-        self.assertEqual(forge_mod.ESCALATION_WORKER_MODEL, bm.MODEL_TIER_MEDIUM)
-        self.assertEqual(forge_mod.FINAL_ESCALATION_WORKER_MODEL, bm.MODEL_TIER_HIGH)
-        self.assertEqual(forge_mod.PREFLIGHT_ARCHITECT_MODEL, bm.MODEL_TIER_MEDIUM)
+        self.assertEqual(forge_mod.DEFAULT_WORKER_MODEL, bm.MODEL_TIER_MEDIUM)
+        self.assertEqual(forge_mod.ESCALATION_WORKER_MODEL, bm.MODEL_TIER_HIGH)
+        self.assertEqual(forge_mod.FINAL_ESCALATION_WORKER_MODEL, "gemini-4-carbon-high")
+        self.assertEqual(forge_mod.PREFLIGHT_ARCHITECT_MODEL, bm.MODEL_TIER_HIGH)
 
 
 class TestChannelRuntimeModelOverrides(unittest.TestCase):

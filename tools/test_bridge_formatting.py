@@ -1388,7 +1388,7 @@ class TestBridgeFormatting(unittest.TestCase):
         self.assertEqual(pure_preview, "Deployed to #zero-ops by @Zero Lead.")
 
     def test_forge_worker_model_default_and_fallback(self):
-        """Verify forge.py uses Hydrogen High -> Neon Medium -> Neon High ladder and falls back when a model is rejected."""
+        """Verify forge.py uses Neon Medium -> Neon High -> Carbon High ladder and falls back when a model is rejected."""
         from tools.forge import (
             DEFAULT_WORKER_MODEL,
             ESCALATION_WORKER_MODEL,
@@ -1399,14 +1399,14 @@ class TestBridgeFormatting(unittest.TestCase):
             resolve_worker_model_for_attempt,
         )
 
-        self.assertEqual(DEFAULT_WORKER_MODEL, "gemini-4-hydrogen-high")
-        self.assertEqual(ESCALATION_WORKER_MODEL, "gemini-4-neon-medium")
-        self.assertEqual(FINAL_ESCALATION_WORKER_MODEL, "gemini-4-neon-high")
-        self.assertEqual(PREFLIGHT_ARCHITECT_MODEL, "gemini-4-neon-medium")
+        self.assertEqual(DEFAULT_WORKER_MODEL, "gemini-4-neon-medium")
+        self.assertEqual(ESCALATION_WORKER_MODEL, "gemini-4-neon-high")
+        self.assertEqual(FINAL_ESCALATION_WORKER_MODEL, "gemini-4-carbon-high")
+        self.assertEqual(PREFLIGHT_ARCHITECT_MODEL, "gemini-4-neon-high")
 
-        self.assertEqual(resolve_worker_model_for_attempt(None, attempt=1, max_attempts=3), "gemini-4-hydrogen-high")
-        self.assertEqual(resolve_worker_model_for_attempt(None, attempt=2, max_attempts=3), "gemini-4-neon-medium")
-        self.assertEqual(resolve_worker_model_for_attempt(None, attempt=3, max_attempts=3), "gemini-4-neon-high")
+        self.assertEqual(resolve_worker_model_for_attempt(None, attempt=1, max_attempts=3), "gemini-4-neon-medium")
+        self.assertEqual(resolve_worker_model_for_attempt(None, attempt=2, max_attempts=3), "gemini-4-neon-high")
+        self.assertEqual(resolve_worker_model_for_attempt(None, attempt=3, max_attempts=3), "gemini-4-carbon-high")
 
         err_line = (
             'error: invalid model selection (--model "gemini-3.8-flash-high" --effort ""): '
@@ -1416,23 +1416,23 @@ class TestBridgeFormatting(unittest.TestCase):
         self.assertFalse(is_unrecognized_model_error("Normal build output"))
 
         fb1 = resolve_worker_model_fallback("gemini-3.8-flash-high", attempt=1, max_attempts=3)
-        self.assertIn(fb1, ("gemini-4-hydrogen-high", "gemini-4-neon-medium", "gemini-4-neon-high"))
-        self.assertEqual(fb1, "gemini-4-hydrogen-high")
+        self.assertIn(fb1, ("gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-carbon-high"))
+        self.assertEqual(fb1, "gemini-4-neon-medium")
 
         fb2 = resolve_worker_model_fallback(
-            "gemini-4-hydrogen-high",
+            "gemini-4-neon-medium",
             attempt=1,
             max_attempts=3,
-            rejected_models={"gemini-3.8-flash-high", "gemini-4-hydrogen-high"},
+            rejected_models={"gemini-3.8-flash-high", "gemini-4-neon-medium"},
         )
-        self.assertEqual(fb2, "gemini-4-neon-medium")
+        self.assertEqual(fb2, "gemini-4-neon-high")
 
         fb3 = resolve_worker_model_fallback(
             "gemini-4-neon-medium",
             attempt=3,
             max_attempts=3,
         )
-        self.assertEqual(fb3, "gemini-4-neon-high")
+        self.assertEqual(fb3, "gemini-4-carbon-high")
 
         fb4 = resolve_worker_model_fallback(
             "gemini-4-neon-high",

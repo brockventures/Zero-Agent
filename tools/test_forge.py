@@ -166,7 +166,7 @@ class TestForgeEngine(unittest.TestCase):
         self.assertIn("Upgrade Telemetry & Queue Engine", widget)
         self.assertIn("Eliminate turn-0 discovery reads", widget)
         self.assertIn("0/2 chunk(s) merged", widget)
-        self.assertIn("gemini-4-hydrogen-high", widget)
+        self.assertIn("gemini-4-neon-medium", widget)
         self.assertNotIn("gemini-3.8-flash-high", widget)
 
         embed = render_build_widget_embed(build_id, db_path=self.db_path)
@@ -4658,13 +4658,13 @@ def test_execute_approval_card_passes_forge_approved_card_execution_env(tmp_path
 
 
 def test_worker_model_attempt_escalation_and_fallback_ladder():
-    """Verify FORGE worker ladder escalates Hydrogen High -> Neon Medium -> Neon High and updates fallback map."""
+    """Verify FORGE worker ladder escalates Neon Medium -> Neon High -> Carbon High and updates fallback map."""
     import tools.forge as forge_mod
 
-    assert forge_mod.DEFAULT_WORKER_MODEL == "gemini-4-hydrogen-high"
-    assert forge_mod.ESCALATION_WORKER_MODEL == "gemini-4-neon-medium"
-    assert forge_mod.FINAL_ESCALATION_WORKER_MODEL == "gemini-4-neon-high"
-    assert forge_mod.PREFLIGHT_ARCHITECT_MODEL == "gemini-4-neon-medium"
+    assert forge_mod.DEFAULT_WORKER_MODEL == "gemini-4-neon-medium"
+    assert forge_mod.ESCALATION_WORKER_MODEL == "gemini-4-neon-high"
+    assert forge_mod.FINAL_ESCALATION_WORKER_MODEL == "gemini-4-carbon-high"
+    assert forge_mod.PREFLIGHT_ARCHITECT_MODEL == "gemini-4-neon-high"
 
     assert forge_mod.WORKER_MODEL_FALLBACK_MAP["gemini-4-hydrogen-high"] == "gemini-4-neon-medium"
     assert forge_mod.WORKER_MODEL_FALLBACK_MAP["gemini-4-hydrogen-xhigh"] == "gemini-4-neon-medium"
@@ -4673,14 +4673,15 @@ def test_worker_model_attempt_escalation_and_fallback_ladder():
     assert forge_mod.WORKER_MODEL_FALLBACK_MAP["gemini-4-argon-low"] == "gemini-4-neon-medium"
     assert forge_mod.WORKER_MODEL_FALLBACK_MAP["gemini-4-argon-medium"] == "gemini-4-neon-medium"
     assert forge_mod.WORKER_MODEL_FALLBACK_MAP["gemini-4-argon-high"] == "gemini-4-neon-high"
-    assert forge_mod.WORKER_MODEL_FALLBACK_MAP["gemini-4-carbon-high"] == "gemini-4-neon-high"
+    assert forge_mod.WORKER_MODEL_FALLBACK_MAP["gemini-4-carbon-high"] == "gemini-4-carbon-high"
 
-    assert forge_mod.resolve_worker_model_for_attempt(None, attempt=1, max_attempts=3) == "gemini-4-hydrogen-high"
-    assert forge_mod.resolve_worker_model_for_attempt(None, attempt=2, max_attempts=3) == "gemini-4-neon-medium"
-    assert forge_mod.resolve_worker_model_for_attempt(None, attempt=3, max_attempts=3) == "gemini-4-neon-high"
-    assert forge_mod.resolve_worker_model_for_attempt("gemini-4-hydrogen-xhigh", attempt=2, max_attempts=3) == "gemini-4-neon-medium"
-    assert forge_mod.resolve_worker_model_for_attempt("gemini-4-argon-low", attempt=2, max_attempts=3) == "gemini-4-neon-medium"
-    assert forge_mod.resolve_worker_model_for_attempt("gemini-4-argon-medium", attempt=2, max_attempts=3) == "gemini-4-neon-medium"
+    assert forge_mod.resolve_worker_model_for_attempt(None, attempt=1, max_attempts=3) == "gemini-4-neon-medium"
+    assert forge_mod.resolve_worker_model_for_attempt(None, attempt=2, max_attempts=3) == "gemini-4-neon-high"
+    assert forge_mod.resolve_worker_model_for_attempt(None, attempt=3, max_attempts=3) == "gemini-4-carbon-high"
+    assert forge_mod.resolve_worker_model_for_attempt("gemini-4-hydrogen-high", attempt=2, max_attempts=3) == "gemini-4-neon-high"
+    assert forge_mod.resolve_worker_model_for_attempt("gemini-4-hydrogen-xhigh", attempt=2, max_attempts=3) == "gemini-4-neon-high"
+    assert forge_mod.resolve_worker_model_for_attempt("gemini-4-argon-low", attempt=2, max_attempts=3) == "gemini-4-neon-high"
+    assert forge_mod.resolve_worker_model_for_attempt("gemini-4-argon-medium", attempt=2, max_attempts=3) == "gemini-4-neon-high"
     assert forge_mod.resolve_worker_model_for_attempt("gemini-4-neon-high", attempt=2, max_attempts=3) == "gemini-4-neon-high"
     assert forge_mod.resolve_worker_model_for_attempt("gemini-4-carbon-high", attempt=2, max_attempts=3) == "gemini-4-carbon-high"
 
@@ -4701,35 +4702,35 @@ def test_worker_model_attempt_escalation_and_fallback_ladder():
         == "gemini-4-carbon-high"
     )
     assert (
-        forge_mod.resolve_worker_model_fallback("gemini-4-hydrogen-high", attempt=2, max_attempts=3)
-        == "gemini-4-neon-medium"
-    )
-    assert (
-        forge_mod.resolve_worker_model_fallback(
-            "gemini-4-neon-medium",
-            attempt=2,
-            max_attempts=3,
-            rejected_models={"gemini-4-hydrogen-high", "gemini-4-neon-medium"},
-        )
-        == "gemini-4-neon-high"
-    )
-    assert (
-        forge_mod.resolve_worker_model_fallback("gemini-4-neon-medium", attempt=3, max_attempts=3)
+        forge_mod.resolve_worker_model_fallback("gemini-4-neon-medium", attempt=2, max_attempts=3)
         == "gemini-4-neon-high"
     )
     assert (
         forge_mod.resolve_worker_model_fallback(
             "gemini-4-neon-high",
-            attempt=3,
+            attempt=2,
             max_attempts=3,
-            rejected_models={"gemini-4-hydrogen-high", "gemini-4-neon-medium", "gemini-4-neon-high"},
+            rejected_models={"gemini-4-neon-medium", "gemini-4-neon-high"},
         )
         == "gemini-4-carbon-high"
+    )
+    assert (
+        forge_mod.resolve_worker_model_fallback("gemini-4-neon-medium", attempt=3, max_attempts=3)
+        == "gemini-4-carbon-high"
+    )
+    assert (
+        forge_mod.resolve_worker_model_fallback(
+            "gemini-4-carbon-high",
+            attempt=3,
+            max_attempts=3,
+            rejected_models={"gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-carbon-high"},
+        )
+        == "gemini-4-neon-high"
     )
 
 
 def test_normalize_worker_model_and_enqueue_upgrade(tmp_path):
-    """Verify legacy 3.x Flash worker models normalize to Hydrogen High at resolution and enqueue time."""
+    """Verify legacy 3.x Flash worker models normalize to Neon Medium at resolution and enqueue time."""
     import tools.forge as forge_mod
 
     for legacy in (
@@ -4752,15 +4753,16 @@ def test_normalize_worker_model_and_enqueue_upgrade(tmp_path):
         "gemini-3.6-flash-medium",
         "gemini-3.5-flash-low",
     ):
-        assert forge_mod.normalize_worker_model(legacy) == "gemini-4-hydrogen-high"
+        assert forge_mod.normalize_worker_model(legacy) == "gemini-4-neon-medium"
 
+    assert forge_mod.normalize_worker_model("gemini-4-hydrogen-high") == "gemini-4-hydrogen-high"
     assert forge_mod.normalize_worker_model("gemini-4-neon-medium") == "gemini-4-neon-medium"
     assert forge_mod.normalize_worker_model("gemini-4-neon-high") == "gemini-4-neon-high"
     assert forge_mod.normalize_worker_model("gemini-4-carbon-high") == "gemini-4-carbon-high"
 
-    assert forge_mod.resolve_worker_model_for_attempt("gemini-3.8-flash-high", attempt=1, max_attempts=3) == "gemini-4-hydrogen-high"
-    assert forge_mod.resolve_worker_model_for_attempt("gemini-3.8-flash-high", attempt=2, max_attempts=3) == "gemini-4-neon-medium"
-    assert forge_mod.resolve_worker_model_for_attempt("gemini-3.8-flash-high", attempt=3, max_attempts=3) == "gemini-4-neon-high"
+    assert forge_mod.resolve_worker_model_for_attempt("gemini-3.8-flash-high", attempt=1, max_attempts=3) == "gemini-4-neon-medium"
+    assert forge_mod.resolve_worker_model_for_attempt("gemini-3.8-flash-high", attempt=2, max_attempts=3) == "gemini-4-neon-high"
+    assert forge_mod.resolve_worker_model_for_attempt("gemini-3.8-flash-high", attempt=3, max_attempts=3) == "gemini-4-carbon-high"
 
     db_path = tmp_path / "forge_worker_model_upgrade.db"
     forge_mod.init_forge_db(db_path)
@@ -4775,12 +4777,12 @@ def test_normalize_worker_model_and_enqueue_upgrade(tmp_path):
                 "title": "Chunk With Legacy Flash",
                 "worker_model": "gemini-3.8-flash-high",
                 "target_files": ["tools/forge.py"],
-                "instructions": "Verify legacy worker_model normalizes to Hydrogen High.",
+                "instructions": "Verify legacy worker_model normalizes to Neon Medium.",
                 "verification_cmd": "pytest tools/test_forge.py -k worker_model",
             },
             {
-                "title": "Chunk With Neon Medium",
-                "worker_model": "gemini-4-neon-medium",
+                "title": "Chunk With Neon High",
+                "worker_model": "gemini-4-neon-high",
                 "target_files": ["tools/test_forge.py"],
                 "instructions": "Verify explicit Gemini 4 model is preserved.",
                 "verification_cmd": "pytest tools/test_forge.py -k worker_model",
@@ -4800,10 +4802,10 @@ def test_normalize_worker_model_and_enqueue_upgrade(tmp_path):
             (res["build_id"],),
         ).fetchone()
 
-    assert [r["worker_model"] for r in rows] == ["gemini-4-hydrogen-high", "gemini-4-neon-medium"]
+    assert [r["worker_model"] for r in rows] == ["gemini-4-neon-medium", "gemini-4-neon-high"]
     persisted_plan = json.loads(build_row["plan_json"])
-    assert persisted_plan["chunks"][0]["worker_model"] == "gemini-4-hydrogen-high"
-    assert persisted_plan["chunks"][1]["worker_model"] == "gemini-4-neon-medium"
+    assert persisted_plan["chunks"][0]["worker_model"] == "gemini-4-neon-medium"
+    assert persisted_plan["chunks"][1]["worker_model"] == "gemini-4-neon-high"
 
 
 def test_should_run_carbon_preflight_gate():

@@ -8,7 +8,7 @@ Unifies four core runtime pillars in a single WAL-mode SQLite state machine (/wo
    ground-truth progress leases (stdout deltas, child PIDs, SDK task logs, subagent transcripts)
    plus a 3-strike runaway tool-loop circuit breaker.
 2. Multi-Chunk Spec-Driven Build Queue (#forge): Executes Tier 2/3 engineering plans in isolated
-   git worktrees using gemini-4-hydrogen-high (with escalation to gemini-4-neon-medium and gemini-4-neon-high), enforcing
+   git worktrees using gemini-4-neon-medium (with escalation to gemini-4-neon-high and gemini-4-carbon-high), enforcing
    pre-enqueue target-file overlap guards, Turn-0 AST/symbol snippet hydration (target_symbols +
    shared_context), per-chunk multi-repo routing, optional verification_cmd with auto-baseline
    lint/test fallback, live #forge widget updates, and originating-channel completion wakeups.
@@ -131,10 +131,10 @@ ZERO_OPS_CHANNEL_ID = 1544953279664889888
 BASEBALL_CHANNEL_ID = 1548196929308065893
 OWNER_USER_ID = int(os.getenv("DISCORD_OWNER_ID", "179407724335988736"))
 
-DEFAULT_WORKER_MODEL = "gemini-4-hydrogen-high"
-ESCALATION_WORKER_MODEL = MODEL_TIER_MEDIUM
-FINAL_ESCALATION_WORKER_MODEL = MODEL_TIER_HIGH
-PREFLIGHT_ARCHITECT_MODEL = MODEL_TIER_MEDIUM
+DEFAULT_WORKER_MODEL = MODEL_TIER_MEDIUM
+ESCALATION_WORKER_MODEL = MODEL_TIER_HIGH
+FINAL_ESCALATION_WORKER_MODEL = "gemini-4-carbon-high"
+PREFLIGHT_ARCHITECT_MODEL = MODEL_TIER_HIGH
 CORE_INFRA_PREFLIGHT_PATHS = (
     "tools/bridge",
     "tools/forge.py",
@@ -156,23 +156,23 @@ WORKER_MODEL_FALLBACK_MAP: dict[str, str] = {
     "gemini-3.8-flash-low": DEFAULT_WORKER_MODEL,
     "gemini-3.8-flash": DEFAULT_WORKER_MODEL,
     "gemini-4-hydrogen-medium": DEFAULT_WORKER_MODEL,
-    "gemini-4-hydrogen-high": ESCALATION_WORKER_MODEL,
-    "gemini-4-hydrogen-xhigh": ESCALATION_WORKER_MODEL,
-    "gemini-4-neon-low": ESCALATION_WORKER_MODEL,
-    "gemini-4-neon-medium": FINAL_ESCALATION_WORKER_MODEL,
-    "gemini-4-neon-high": "gemini-4-carbon-high",
+    "gemini-4-hydrogen-high": DEFAULT_WORKER_MODEL,
+    "gemini-4-hydrogen-xhigh": DEFAULT_WORKER_MODEL,
+    "gemini-4-neon-low": DEFAULT_WORKER_MODEL,
+    "gemini-4-neon-medium": ESCALATION_WORKER_MODEL,
+    "gemini-4-neon-high": FINAL_ESCALATION_WORKER_MODEL,
     "gemini-4-neon-xhigh": FINAL_ESCALATION_WORKER_MODEL,
-    "gemini-4-argon-low": ESCALATION_WORKER_MODEL,
-    "gemini-4-argon-medium": ESCALATION_WORKER_MODEL,
-    "gemini-4-argon-high": FINAL_ESCALATION_WORKER_MODEL,
+    "gemini-4-argon-low": DEFAULT_WORKER_MODEL,
+    "gemini-4-argon-medium": DEFAULT_WORKER_MODEL,
+    "gemini-4-argon-high": ESCALATION_WORKER_MODEL,
     "gemini-4-carbon-high": FINAL_ESCALATION_WORKER_MODEL,
 }
 if MODEL_TIER_FAST not in WORKER_MODEL_FALLBACK_MAP:
     WORKER_MODEL_FALLBACK_MAP[MODEL_TIER_FAST] = DEFAULT_WORKER_MODEL
 if MODEL_TIER_MEDIUM not in WORKER_MODEL_FALLBACK_MAP:
-    WORKER_MODEL_FALLBACK_MAP[MODEL_TIER_MEDIUM] = FINAL_ESCALATION_WORKER_MODEL
+    WORKER_MODEL_FALLBACK_MAP[MODEL_TIER_MEDIUM] = ESCALATION_WORKER_MODEL
 if MODEL_TIER_HIGH not in WORKER_MODEL_FALLBACK_MAP:
-    WORKER_MODEL_FALLBACK_MAP[MODEL_TIER_HIGH] = "gemini-4-carbon-high"
+    WORKER_MODEL_FALLBACK_MAP[MODEL_TIER_HIGH] = FINAL_ESCALATION_WORKER_MODEL
 
 
 _LEGACY_FLASH_PREFIXES = (
@@ -204,13 +204,14 @@ def resolve_worker_model_for_attempt(
     attempt: int = 1,
     max_attempts: int = 3,
 ) -> str:
-    """Resolve the tiered worker model ladder (Attempt 1: Hydrogen High -> Attempt 2: Neon Medium -> Attempt 3: Neon High)."""
+    """Resolve the tiered worker model ladder (Attempt 1: Neon Medium -> Attempt 2: Neon High -> Attempt 3: Carbon High)."""
     clean_base = normalize_worker_model(base_model)
     if attempt >= max_attempts:
         return FINAL_ESCALATION_WORKER_MODEL
     if attempt >= 2 and clean_base in (
         DEFAULT_WORKER_MODEL,
         MODEL_TIER_FAST,
+        "gemini-4-hydrogen-high",
         "gemini-4-hydrogen-medium",
         "gemini-4-hydrogen-xhigh",
         "gemini-4-neon-low",
@@ -1869,7 +1870,7 @@ def init_forge_db(db_path: Path | str = FORGE_DB_PATH) -> None:
                 chunk_index INTEGER NOT NULL,
                 title TEXT NOT NULL,
                 repo TEXT NOT NULL DEFAULT '',
-                worker_model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen-high',
+                worker_model TEXT NOT NULL DEFAULT 'gemini-4-neon-medium',
                 target_files_json TEXT NOT NULL DEFAULT '[]',
                 target_symbols_json TEXT NOT NULL DEFAULT '[]',
                 shared_context_json TEXT NOT NULL DEFAULT '[]',
