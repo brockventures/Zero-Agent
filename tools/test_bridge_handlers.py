@@ -2962,6 +2962,7 @@ class TestBriefChannelIngress(unittest.IsolatedAsyncioTestCase):
         home_queue.put.assert_not_awaited()
         ext_queue.put.assert_not_awaited()
         msg.add_reaction.assert_not_awaited()
+        msg.channel.typing.assert_awaited_once()
 
         events = self._read_inbox_events()
         self.assertEqual(len(events), 1)
@@ -3076,11 +3077,58 @@ class TestBriefChannelIngress(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await bh._maybe_route_brief_channel_message(owner_msg, bot, owner_msg.content))
 
         (self.brief_state_dir / "kill_switch.flag").write_text("paused\n", encoding="utf-8")
+        self.assertFalse(await bh._maybe_route_brief_channel_message(owner_msg, bot, owner_msg.content))
+        non_owner_msg.channel.typing.assert_not_called()
+        bot_msg.channel.typing.assert_not_called()
+        owner_msg.channel.typing.assert_not_called()
+
         home_queue = AsyncMock()
         await bh.handle_message(owner_msg, bot, home_turn_queue=home_queue, ext_turn_queue=AsyncMock())
         home_queue.put.assert_awaited_once()
 
         self.assertEqual(self._read_inbox_events(), [])
+
+    async def test_brief_channel_typing_triggered_on_enqueue_and_supports_v2_context_manager(self):
+        """Triggers immediate typing via _send_one_typing (including discord.py v2 async CM) when enqueued."""
+        bot = self._make_brief_bot()
+        msg = self._make_brief_msg("Summarize my unread emails", msg_id=8830)
+        typing_cm = MagicMock(spec=["__aenter__", "__aexit__"])
+        typing_cm.__aenter__ = AsyncMock(return_value=None)
+        typing_cm.__aexit__ = AsyncMock(return_value=None)
+        msg.channel.typing = MagicMock(return_value=typing_cm)
+
+        with patch("tools.bridge_handlers._enqueue_brief_discord_message", return_value=True):
+            routed = await bh._maybe_route_brief_channel_message(msg, bot, msg.content)
+
+        self.assertTrue(routed)
+        msg.channel.typing.assert_called_once_with()
+        typing_cm.__aenter__.assert_awaited_once()
+        typing_cm.__aexit__.assert_awaited_once()
+
+    async def test_brief_channel_typing_not_triggered_when_enqueue_returns_false(self):
+        """Does not trigger typing when _enqueue_brief_discord_message returns False."""
+        bot = self._make_brief_bot()
+        msg = self._make_brief_msg("Should not enqueue", msg_id=8831)
+
+        with patch("tools.bridge_handlers._enqueue_brief_discord_message", return_value=False):
+            routed = await bh._maybe_route_brief_channel_message(msg, bot, msg.content)
+
+        self.assertFalse(routed)
+        msg.channel.typing.assert_not_called()
+
+    async def test_brief_channel_typing_failure_is_non_fatal(self):
+        """Typing exceptions are swallowed so _maybe_route_brief_channel_message still returns True."""
+        bot = self._make_brief_bot()
+        msg = self._make_brief_msg("Draft agenda", msg_id=8832)
+        msg.channel.typing = AsyncMock(side_effect=RuntimeError("Discord 429 rate limited"))
+
+        routed = await bh._maybe_route_brief_channel_message(msg, bot, msg.content)
+
+        self.assertTrue(routed)
+        msg.channel.typing.assert_awaited_once()
+        events = self._read_inbox_events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["external_id"], "discord:8832")
 
 
 if __name__ == "__main__":

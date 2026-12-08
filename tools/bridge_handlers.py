@@ -2398,6 +2398,12 @@ async def _maybe_route_brief_channel_message(
         print(f"[Bridge] Warning routing #brief message to BriefQueue: {exc}")
         return False
 
+    if enqueued:
+        try:
+            await _send_one_typing(getattr(msg, "channel", None))
+        except Exception as exc:
+            print(f"[Bridge] Warning sending #brief typing indicator: {exc}")
+
     return bool(enqueued)
 
 
