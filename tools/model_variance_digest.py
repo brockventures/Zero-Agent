@@ -6,12 +6,16 @@ across all modeled expense groups, comparing real household burn against the mas
 Personal Financial Model baseline. Dispatches structured variance cards to #finances.
 """
 
-import sys
-import json
 import argparse
 import datetime
+import json
+import os
+import sys
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from actual import Actual
+from actual.queries import get_categories, get_transactions
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
@@ -19,13 +23,12 @@ if str(TOOLS_DIR) not in sys.path:
 if str(TOOLS_DIR.parent) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR.parent))
 
+import nas_config
+
 try:
     from tools.bridge_models import get_tier_model
 except ImportError:
     from bridge_models import get_tier_model
-
-from actual import Actual
-from actual.queries import get_transactions, get_categories
 
 try:
     from tools.outbox import queue_outbox_message
@@ -33,8 +36,6 @@ except ImportError:
     from outbox import queue_outbox_message
 
 PT = ZoneInfo("America/Los_Angeles")
-import os
-import nas_config
 ACTUAL_URL = os.environ.get("ACTUAL_SERVER_URL", f"http://{nas_config.HOST_2_IP}:5006")
 ACTUAL_PASSWORD = "zerobudget"
 BUDGET_FILE = "My Finances"
@@ -134,87 +135,86 @@ def generate_variance_digest(target_month: str = "", test: bool = False, post: b
                     overages.append(item)
 
             net_burn_diff = total_modeled - total_actual
+            net_sign = "+" if net_burn_diff >= 0 else "-"
+            net_status = "under model" if net_burn_diff >= 0 else "over model"
 
-            # Build Discord report
+            # Build compact Discord report (<1,200 chars)
             lines = [
-                f"📊 **Monthly Financial Model Variance Digest** ({month_label})",
-                "",
-                "### 🎯 Summary Performance",
-                f"- **Model Baseline Target:** `${total_modeled:,.2f}`",
-                f"- **Actual Living Outflows:** `${total_actual:,.2f}`",
-                f"- **Net Variance:** **`{'+' if net_burn_diff >= 0 else '-'}${abs(net_burn_diff):,.2f}`** ({'Surplus / Under Budget' if net_burn_diff >= 0 else 'Above Model Baseline'})",
-                "",
+                f"📊 **Monthly Variance Digest ({month_label})**",
+                (
+                    f"- **Net Variance:** **`{net_sign}${abs(net_burn_diff):,.2f}`** "
+                    f"({net_status}; Actual `${total_actual:,.2f}` vs `${total_modeled:,.2f}`)"
+                ),
             ]
 
-            if spot_on:
-                lines.append("### 🎯 Spot-On Baselines (Within ~8%)")
-                for s in sorted(spot_on, key=lambda x: abs(x["diff"])):
-                    lines.append(f"- **{s['category']}:** Actual **`${s['actual']:,.2f}`** vs Model `${s['target']:,.2f}`")
-                lines.append("")
+            actionable_overages = sorted(
+                (o for o in overages if abs(o["diff"]) > 150.0),
+                key=lambda x: abs(x["diff"]),
+                reverse=True,
+            )
 
-            if surplus:
-                lines.append("### 🟢 Favorable Surplus (Under Budget)")
-                for s in sorted(surplus, key=lambda x: x["diff"], reverse=True)[:5]:
-                    lines.append(f"- **{s['category']}:** `${s['actual']:,.2f}` (Saved **`+${s['diff']:,.2f}`**)")
-                lines.append("")
+            if actionable_overages:
+                lines.extend(["", "**Actionable Overages (>$150):**"])
+                max_items = 6
+                for o in actionable_overages[:max_items]:
+                    lines.append(
+                        f"- **{o['category']}:** `${o['actual']:,.2f}` vs `${o['target']:,.2f}` (**`-${abs(o['diff']):,.2f}`**)"
+                    )
+                if len(actionable_overages) > max_items:
+                    remaining = actionable_overages[max_items:]
+                    rem_total = sum(abs(o["diff"]) for o in remaining)
+                    lines.append(f"- *+{len(remaining)} more overage(s) totaling `-${rem_total:,.2f}`*")
 
-            if overages:
-                lines.append("### 🔴 Active Pressure Points (Over Model)")
-                for o in sorted(overages, key=lambda x: abs(x["diff"]), reverse=True)[:5]:
-                    extra_note = ""
-                    if "Infant Childcare" in o["category"]:
-                        extra_note = " *(Aug-Dec nannyshare full-salary temporary blip)*"
-                    elif "Kids Activities" in o["category"]:
-                        extra_note = " *(Seasonal camps / gymnastics & swim tuition)*"
-                    lines.append(f"- **{o['category']}:** `${o['actual']:,.2f}` vs `${o['target']:,.2f}` (**`-${abs(o['diff']):,.2f}`**){extra_note}")
-                lines.append("")
-
-            actionable_overages = [o for o in overages if abs(o["diff"]) > 150.0]
             llm_notes = ""
             if actionable_overages:
                 model_id = get_tier_model("medium")
                 try:
                     try:
-                        from tools.llm_sidecar import call_sidecar_llm, get_sidecar_model
+                        from tools.llm_sidecar import get_sidecar_model
                     except ImportError:
-                        from llm_sidecar import call_sidecar_llm, get_sidecar_model
+                        from llm_sidecar import get_sidecar_model
                     model_id = get_sidecar_model("monthly_variance_digest", model_id)
-                except Exception:
-                    pass
-                lines.append(f"### 💡 Strategic CFO Notes (`{model_id}`)")
+                except Exception as model_err:  # noqa: BLE001
+                    print(f"Warning: Variance model lookup failed: {model_err}", file=sys.stderr)
                 try:
-                    from tools.llm_sidecar import call_sidecar_llm
-                    var_prompt = (
-                        f"You are Ryan's household CFO advisor ({model_id}) analyzing the {month_label} Financial Model Variance Digest.\n"
-                        f"Total Modeled Burn: ${total_modeled:,.2f} | Actual Burn: ${total_actual:,.2f} | Net Variance: ${net_burn_diff:+,.2f}\n"
-                        f"Top Overages: {json.dumps(actionable_overages[:5], default=str)}\n"
-                        f"Top Surpluses: {json.dumps(surplus[:5], default=str)}\n"
-                        "Context: Nanny expenditure is elevated Aug-Dec while covering Rafaela's full salary, normalizing in 2027.\n"
-                        "Write 2 concise markdown bullet points (`- **Label:** insight`) explaining the primary variance drivers and whether any action is warranted. No em dashes."
-                    )
-                    llm_notes = call_sidecar_llm("monthly_variance_digest", var_prompt, timeout=60)
-                except Exception:
-                    pass
-            else:
-                lines.append("### 💡 Strategic CFO Notes (Deterministic Baseline)")
+                    try:
+                        from tools.llm_sidecar import call_sidecar_llm
+                    except ImportError:
+                        from llm_sidecar import call_sidecar_llm
 
-            if llm_notes and len(llm_notes.split()) >= 10:
-                lines.append(llm_notes.strip())
-            elif actionable_overages:
-                lines.append("- **Childcare Baseline:** Nanny expenditure is elevated from August to December as Ryan & Emily cover Rafaela's full salary, normalizing in 2027.")
-                lines.append("- **Grocery Attribution:** Amazon Whole Foods grocery deliveries are accurately classified under Groceries.")
+                    var_prompt = (
+                        f"Analyze {month_label} household budget variance ({model_id}).\n"
+                        f"Net Variance: {net_burn_diff:+,.2f} (Actual ${total_actual:,.2f} vs Model ${total_modeled:,.2f})\n"
+                        f"Top Overages (>$150): {json.dumps(actionable_overages[:5], default=str)}\n"
+                        "Write 1 concise bullet (`- **Driver:** ...`, <=160 chars) on the main overage driver and whether action is warranted. No em dashes."
+                    )
+                    llm_notes = call_sidecar_llm("monthly_variance_digest", var_prompt, timeout=60) or ""
+                except Exception as llm_err:  # noqa: BLE001
+                    print(f"Warning: Variance LLM note skipped: {llm_err}", file=sys.stderr)
+
+                if llm_notes and len(llm_notes.split()) >= 5:
+                    note_text = llm_notes.strip()
+                    if len(note_text) > 260:
+                        note_text = note_text[:257].rstrip() + "..."
+                    lines.extend(["", f"💡 {note_text}"])
             else:
-                lines.append("- **Model Discipline:** All living categories remained within the $150 review threshold.")
-                lines.append("- **Operational Stability:** Spending tracks model baselines with no actionable variances.")
-            lines.append("")
-            lines.append("[CHOICES: Run Trailing 3-Month Audit | View Category Breakdown | Done]")
+                lines.extend([
+                    "",
+                    "### 💡 Deterministic Baseline",
+                    "- All living categories remained within the $150 review threshold.",
+                ])
+
+            lines.extend([
+                "",
+                "[CHOICES: Run Trailing 3-Month Audit | View Category Breakdown | Done]",
+            ])
 
             decision_staged = False
             if actionable_overages and stage is True:
                 try:
                     from tools.forge import stage_decision
 
-                    top_overage = sorted(actionable_overages, key=lambda x: abs(x["diff"]), reverse=True)[0]
+                    top_overage = max(actionable_overages, key=lambda x: abs(x["diff"]))
                     summary = (
                         f"{len(actionable_overages)} category overage(s) exceeded $150 in {month_label}, "
                         f"led by {top_overage['category']} (-${abs(top_overage['diff']):,.2f} over model target). "
@@ -233,10 +233,22 @@ def generate_variance_digest(target_month: str = "", test: bool = False, post: b
                         post_to_discord=True,
                     )
                     decision_staged = True
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001
                     print(f"Warning: Failed to stage variance decision card: {e}", file=sys.stderr)
 
             report = "\n".join(lines)
+            if len(report) >= 1200:
+                # Trim optional note or overage lines to stay strictly under 1,200 chars
+                trimmed = [ln for ln in lines if not ln.startswith("💡 ")]
+                report = "\n".join(trimmed)
+                if len(report) >= 1200:
+                    choices_line = trimmed[-1]
+                    header = trimmed[:2]
+                    body = [ln for ln in trimmed[2:-2] if ln.startswith("- **")]
+                    while body and len("\n".join([*header, "", "**Actionable Overages (>$150):**", *body, "", choices_line])) >= 1180:
+                        body.pop()
+                    report = "\n".join([*header, "", "**Actionable Overages (>$150):**", *body, "", choices_line])
+
             metadata = {
                 "month": month_label,
                 "total_modeled": total_modeled,
@@ -253,12 +265,12 @@ def generate_variance_digest(target_month: str = "", test: bool = False, post: b
             if post and not test:
                 try:
                     queue_outbox_message(channel=FINANCES_CHANNEL, content=report)
-                except Exception as outbox_err:
+                except Exception as outbox_err:  # noqa: BLE001
                     print(f"Failed to dispatch variance digest outbox alert: {outbox_err}", file=sys.stderr)
 
             return True, report, metadata
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         err = f"⚠️ Model variance digest error: {e}"
         print(err, file=sys.stderr)
         return False, err, {"error": str(e)}

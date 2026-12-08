@@ -767,44 +767,59 @@ def generate_proposal(ref_date: datetime | None = None, force: bool = False, sta
 
 def format_proposal_markdown(plan: dict) -> str:
     meals = plan.get("meals", {})
-    chef_note = plan.get("chef_note", "")
     tue = meals.get("tuesday", {})
     thu = meals.get("thursday", {})
     sun = meals.get("sunday", {})
+    plan_conflicts = plan.get("calendar_conflicts") or {}
 
-    r_tue = tue.get("recipe", {})
-    r_thu = thu.get("recipe", {})
-    r_sun = sun.get("recipe", {})
-
-    def _fmt_meal(m_info, r):
+    def _fmt_meal(slot_key: str, m_info: dict) -> str:
+        r = m_info.get("recipe", {})
+        day_date = m_info.get("date_display") or m_info.get("day_name") or slot_key.capitalize()
         name = r.get("name", "Unknown Recipe")
-        total_time = r.get("total_time") or "30 mins"
-        tags_str = ", ".join(r.get("tags", [])[:3])
-        desc = r.get("description", "")
-        slug = r.get("slug", "")
-        link = f"{MEALIE_BASE}/g/home/r/{slug}" if slug else f"{MEALIE_BASE}/household/mealplan/planner/"
-        skip_badge = " *(Ingredients on hand — skipped from shopping list)*" if m_info.get("skip_shopping") else ""
-        return (
-            f"- **{m_info.get('date_display')}** ({m_info.get('slot_type')}):{skip_badge}\n"
-            f"  🍽️ **[{name}](<{link}>)** — ⏱️ {total_time} | _{tags_str}_\n"
-            f"  _{desc}_"
+        slug = (r.get("slug") or "").strip()
+        direct_url = (r.get("url") or r.get("link") or "").strip()
+        link = f"{MEALIE_BASE}/g/home/r/{slug}" if slug else direct_url
+        dish = f"**[{name}](<{link}>)**" if link else f"**{name}**"
+
+        total_time = (r.get("total_time") or "").strip()
+        prep_time = (r.get("prep_time") or "").strip()
+        cook_time = (r.get("cook_time") or "").strip()
+        if total_time:
+            time_str = total_time
+        elif prep_time and cook_time:
+            time_str = f"{prep_time} prep / {cook_time} cook"
+        elif prep_time or cook_time:
+            time_str = prep_time or cook_time
+        else:
+            time_str = "30 mins"
+
+        conflict_raw = (
+            m_info.get("calendar_conflict")
+            or m_info.get("conflict_note")
+            or m_info.get("conflict")
+            or plan_conflicts.get(slot_key)
         )
+        if isinstance(conflict_raw, (list, tuple)):
+            conflict_text = ", ".join(str(c).strip() for c in conflict_raw if str(c).strip())
+        else:
+            conflict_text = str(conflict_raw or "").strip()
+        conflict_note = f" · ⚠️ {conflict_text}" if conflict_text else ""
+
+        skip_badge = " *(on hand)*" if m_info.get("skip_shopping") else ""
+        return f"- **{day_date}:** {dish} — ⏱️ {time_str}{skip_badge}{conflict_note}"
+
+    date_range = ""
+    if tue.get("date_display") and sun.get("date_display"):
+        date_range = f" ({tue.get('date_display')} – {sun.get('date_display')})"
 
     lines = [
-        "🥘 **Weekly Dinner Rotation Proposal (3 Meals)**",
-        f"_{tue.get('date_display')} – {sun.get('date_display')} | Sourced from Mealie Database_\n",
-        _fmt_meal(tue, r_tue),
+        f"🥘 **Weekly Dinner Rotation Proposal (3 Meals)**{date_range}",
+        _fmt_meal("tuesday", tue),
+        _fmt_meal("thursday", thu),
+        _fmt_meal("sunday", sun),
         "",
-        _fmt_meal(thu, r_thu),
-        "",
-        _fmt_meal(sun, r_sun),
+        "[CHOICES: Lock In Menu | Swap Tuesday | Swap Thursday | Swap Sunday]",
     ]
-    if chef_note:
-        lines.append(f"\n👨‍🍳 **Chef's Pairing Note (`gemini-4-hydrogen-high`):** {chef_note}")
-    lines.extend([
-        "\n*Once locked in, these will push directly to the shared **Family** Google Calendar and stage ingredients into Monday's 5:00 PM PT Whole Foods delivery cart.*",
-        "\n[CHOICES: Lock In Menu | Swap Tuesday | Swap Thursday | Swap Sunday]",
-    ])
     return "\n".join(lines)
 
 

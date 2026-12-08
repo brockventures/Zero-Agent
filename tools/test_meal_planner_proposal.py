@@ -293,32 +293,118 @@ class TestMealPlanGenerationAndSwap(unittest.TestCase):
                     "date": "2026-11-03",
                     "date_display": "Tue, Nov 03",
                     "slot_type": "Fast Weeknight (<30m)",
-                    "recipe": {"name": "Quick Salmon Bowl", "slug": "quick-salmon-bowl", "total_time": "25 mins", "tags": ["Gluten-Free", "Quick"], "description": "Crispy salmon over rice"},
+                    "calendar_conflict": "Soccer practice 5:30 PM",
+                    "recipe": {
+                        "name": "Quick Salmon Bowl",
+                        "slug": "quick-salmon-bowl",
+                        "total_time": "25 mins",
+                        "tags": ["Gluten-Free", "Quick"],
+                        "description": "Crispy salmon over rice with verbose recipe backstory",
+                    },
                 },
                 "thursday": {
                     "day_name": "Thursday",
                     "date": "2026-11-05",
                     "date_display": "Thu, Nov 05",
                     "slot_type": "Kid-Friendly Family Staple",
-                    "recipe": {"name": "Chicken Tacos", "slug": "chicken-tacos", "total_time": "30 mins", "tags": ["Gluten-Free", "Kid-Friendly"], "description": "Tacos for the family"},
+                    "recipe": {
+                        "name": "Chicken Tacos",
+                        "slug": "chicken-tacos",
+                        "total_time": "30 mins",
+                        "tags": ["Gluten-Free", "Kid-Friendly"],
+                        "description": "Tacos for the family",
+                    },
                 },
                 "sunday": {
                     "day_name": "Sunday",
                     "date": "2026-11-08",
                     "date_display": "Sun, Nov 08",
                     "slot_type": "Comfort Batch / Weekend Classic",
-                    "recipe": {"name": "Braised Short Ribs", "slug": "braised-short-ribs", "total_time": "3 hours", "tags": ["Comfort Food", "Gluten-Free"], "description": "Tender beef ribs"},
+                    "recipe": {
+                        "name": "Braised Short Ribs",
+                        "slug": "",
+                        "prep_time": "20 mins",
+                        "cook_time": "2.5 hours",
+                        "tags": ["Comfort Food", "Gluten-Free"],
+                        "description": "Tender beef ribs",
+                    },
                 },
             }
         }
         md = format_proposal_markdown(plan)
         self.assertIn("Weekly Dinner Rotation Proposal (3 Meals)", md)
+        self.assertIn("Tue, Nov 03", md)
         self.assertIn("[Quick Salmon Bowl]", md)
+        self.assertIn("25 mins", md)
+        self.assertIn("Soccer practice 5:30 PM", md)
         self.assertIn("[Chicken Tacos]", md)
-        self.assertIn("[Braised Short Ribs]", md)
-        self.assertIn("Chef's Pairing Note", md)
-        self.assertIn("A bright citrus glaze on Thursday balances the rich Sunday braise.", md)
+        self.assertIn("30 mins", md)
+        self.assertIn("**Braised Short Ribs**", md)
+        self.assertNotIn("[Braised Short Ribs]", md)
+        self.assertIn("20 mins prep / 2.5 hours cook", md)
+        self.assertNotIn("verbose recipe backstory", md)
+        self.assertNotIn("Fast Weeknight", md)
+        self.assertNotIn("Sourced from Mealie Database", md)
+        self.assertNotIn("Chef's Pairing Note", md)
+        self.assertNotIn("Whole Foods delivery cart", md)
         self.assertIn("[CHOICES: Lock In Menu | Swap Tuesday | Swap Thursday | Swap Sunday]", md)
+        self.assertLess(len(md), 2000)
+
+
+class TestModelVarianceDigestTrimming(unittest.TestCase):
+    def test_variance_digest_focuses_on_net_variance_and_actionable_overages_under_1200_chars(self):
+        from tools.model_variance_digest import MODEL_MONTHLY_TARGETS, generate_variance_digest
+
+        mock_actual_cls = MagicMock()
+        mock_actual = MagicMock()
+        mock_actual_cls.return_value.__enter__.return_value = mock_actual
+
+        cats = []
+        txs = []
+        for idx, (cat_name, target) in enumerate(MODEL_MONTHLY_TARGETS.items()):
+            cid = f"cat-{idx}"
+            cat = MagicMock(id=cid)
+            cat.name = cat_name
+            cats.append(cat)
+
+            # Fixed bills spot-on, Dining Out +$650 overage, Groceries +$250 overage, EV Charging +$20 (under $150)
+            if cat_name == "Dining Out & Delivery":
+                amount_cents = -int((target + 650) * 100)
+            elif cat_name == "Groceries & Consumables":
+                amount_cents = -int((target + 250) * 100)
+            elif cat_name == "EV Charging & Fuel":
+                amount_cents = -int((target + 20) * 100)
+            else:
+                amount_cents = -int(target * 100)
+
+            txs.append(
+                MagicMock(
+                    starting_balance_flag=False,
+                    transferred_id=None,
+                    date="2026-09-15",
+                    category_id=cid,
+                    amount=amount_cents,
+                )
+            )
+
+        with (
+            patch("tools.model_variance_digest.Actual", mock_actual_cls),
+            patch("tools.model_variance_digest.get_categories", return_value=cats),
+            patch("tools.model_variance_digest.get_transactions", return_value=txs),
+            patch("tools.llm_sidecar.call_sidecar_llm", return_value="- **Driver:** Dining and groceries drove the month's variance."),
+        ):
+            ok, report, meta = generate_variance_digest(target_month="2026-09", test=True, post=False, quiet=True)
+
+        self.assertTrue(ok)
+        self.assertLess(len(report), 1200)
+        self.assertIn("Net Variance:", report)
+        self.assertIn("Dining Out & Delivery", report)
+        self.assertIn("Groceries & Consumables", report)
+        self.assertNotIn("EV Charging & Fuel", report)
+        self.assertNotIn("Mortgage Principal & Interest", report)
+        self.assertNotIn("Spot-On Baselines", report)
+        self.assertNotIn("Favorable Surplus", report)
+        self.assertEqual(meta["actionable_overages_count"], 2)
 
 
 class TestButtonInterception(unittest.IsolatedAsyncioTestCase):
