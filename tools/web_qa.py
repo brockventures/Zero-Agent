@@ -10,144 +10,153 @@ Provides on-demand headless Chromium execution via Playwright to:
 """
 
 import argparse
+import contextlib
 import json
-import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
+
+WORKSPACE_DIR = str(Path(__file__).resolve().parent.parent)
+if WORKSPACE_DIR not in sys.path:
+    sys.path.insert(0, WORKSPACE_DIR)
+
+from tools.browser_tool import open_chromium_browser
 
 SCREENSHOTS_DIR = Path("/workspace/data/qa_screenshots")
 SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+
+DEFAULT_CHROMIUM_ARGS = [
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-software-rasterizer",
+]
 
 
 def run_web_qa(
     url: str,
     screenshot: bool = True,
     full_page: bool = True,
-    screenshot_name: Optional[str] = None,
-    wait_selector: Optional[str] = None,
+    screenshot_name: str | None = None,
+    wait_selector: str | None = None,
     wait_ms: int = 1500,
-    expect_selectors: Optional[List[str]] = None,
-    expect_texts: Optional[List[str]] = None,
+    expect_selectors: list[str] | None = None,
+    expect_texts: list[str] | None = None,
     viewport_width: int = 1280,
     viewport_height: int = 800,
     timeout_ms: int = 30000,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Execute autonomous browser QA on a target URL."""
     from playwright.sync_api import sync_playwright
 
-    console_logs: List[Dict[str, str]] = []
-    page_errors: List[str] = []
-    network_errors: List[Dict[str, Any]] = []
+    console_logs: list[dict[str, str]] = []
+    page_errors: list[str] = []
+    network_errors: list[dict[str, Any]] = []
 
     start_time = time.time()
 
     with sync_playwright() as p:
-        # Launch Chromium headless
-        browser = p.chromium.launch(
-            headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-software-rasterizer",
-            ],
-        )
-        context = browser.new_context(
-            viewport={"width": viewport_width, "height": viewport_height},
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Zero-QA/1.0",
-        )
-        page = context.new_page()
-
-        # Wire event listeners
-        page.on("console", lambda msg: console_logs.append({"type": msg.type, "text": msg.text}))
-        page.on("pageerror", lambda err: page_errors.append(str(err)))
-        page.on(
-            "response",
-            lambda resp: network_errors.append({"url": resp.url, "status": resp.status, "statusText": resp.status_text})
-            if resp.status >= 400
-            else None,
-        )
-
-        # Navigate
+        browser = open_chromium_browser(p, launch_args=DEFAULT_CHROMIUM_ARGS)
+        context = None
         try:
-            response = page.goto(url, timeout=timeout_ms, wait_until="load")
-            http_status = response.status if response else 0
-        except Exception as e:
-            browser.close()
-            return {
-                "success": False,
-                "url": url,
-                "error": f"Navigation failed: {e}",
-                "elapsed_seconds": round(time.time() - start_time, 2),
-            }
+            context = browser.new_context(
+                viewport={"width": viewport_width, "height": viewport_height},
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Zero-QA/1.0",
+            )
+            page = context.new_page()
 
-        # Wait for selector or timeout
-        if wait_selector:
+            # Wire event listeners
+            page.on("console", lambda msg: console_logs.append({"type": msg.type, "text": msg.text}))
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.on(
+                "response",
+                lambda resp: network_errors.append({"url": resp.url, "status": resp.status, "statusText": resp.status_text})
+                if resp.status >= 400
+                else None,
+            )
+
+            # Navigate
             try:
-                page.wait_for_selector(wait_selector, timeout=timeout_ms)
-            except Exception as e:
-                page_errors.append(f"Timeout waiting for selector '{wait_selector}': {e}")
+                response = page.goto(url, timeout=timeout_ms, wait_until="load")
+                http_status = response.status if response else 0
+            except Exception as e:  # noqa: BLE001
+                return {
+                    "success": False,
+                    "url": url,
+                    "error": f"Navigation failed: {e}",
+                    "elapsed_seconds": round(time.time() - start_time, 2),
+                }
 
-        if wait_ms > 0:
-            page.wait_for_timeout(wait_ms)
+            # Wait for selector or timeout
+            if wait_selector:
+                try:
+                    page.wait_for_selector(wait_selector, timeout=timeout_ms)
+                except Exception as e:  # noqa: BLE001
+                    page_errors.append(f"Timeout waiting for selector '{wait_selector}': {e}")
 
-        # Capture metadata
-        title = page.title()
-        url_final = page.url
+            if wait_ms > 0:
+                page.wait_for_timeout(wait_ms)
 
-        # DOM inspection
-        headings = [h.inner_text().strip() for h in page.locator("h1, h2, h3").all() if h.inner_text().strip()]
-        buttons = [b.inner_text().strip() for b in page.locator("button, a.btn, input[type='submit']").all() if b.inner_text().strip()]
-        links_count = page.locator("a[href]").count()
-        inputs_count = page.locator("input, textarea, select").count()
+            # Capture metadata
+            title = page.title()
+            url_final = page.url
 
-        # Assertion evaluations
-        assertion_results = []
-        all_passed = True
+            # DOM inspection
+            headings = [h.inner_text().strip() for h in page.locator("h1, h2, h3").all() if h.inner_text().strip()]
+            buttons = [b.inner_text().strip() for b in page.locator("button, a.btn, input[type='submit']").all() if b.inner_text().strip()]
+            links_count = page.locator("a[href]").count()
+            inputs_count = page.locator("input, textarea, select").count()
 
-        if expect_selectors:
-            for sel in expect_selectors:
-                count = page.locator(sel).count()
-                passed = count > 0
-                if not passed:
-                    all_passed = False
-                assertion_results.append({
-                    "type": "selector",
-                    "target": sel,
-                    "passed": passed,
-                    "matched_count": count,
-                })
+            # Assertion evaluations
+            assertion_results = []
+            all_passed = True
 
-        if expect_texts:
-            for text in expect_texts:
-                count = page.get_by_text(text, exact=False).count()
-                passed = count > 0
-                if not passed:
-                    all_passed = False
-                assertion_results.append({
-                    "type": "text",
-                    "target": text,
-                    "passed": passed,
-                    "matched_count": count,
-                })
+            if expect_selectors:
+                for sel in expect_selectors:
+                    count = page.locator(sel).count()
+                    passed = count > 0
+                    if not passed:
+                        all_passed = False
+                    assertion_results.append({
+                        "type": "selector",
+                        "target": sel,
+                        "passed": passed,
+                        "matched_count": count,
+                    })
 
-        # Screenshot capture
-        saved_screenshot_path = None
-        if screenshot:
-            ts = int(time.time())
-            safe_name = (screenshot_name or f"qa_{ts}").replace("/", "_").replace(":", "_")
-            if not safe_name.endswith(".png"):
-                safe_name += ".png"
-            dest_file = SCREENSHOTS_DIR / safe_name
-            page.screenshot(path=str(dest_file), full_page=full_page)
-            saved_screenshot_path = str(dest_file)
+            if expect_texts:
+                for text in expect_texts:
+                    count = page.get_by_text(text, exact=False).count()
+                    passed = count > 0
+                    if not passed:
+                        all_passed = False
+                    assertion_results.append({
+                        "type": "text",
+                        "target": text,
+                        "passed": passed,
+                        "matched_count": count,
+                    })
 
-        browser.close()
+            # Screenshot capture
+            saved_screenshot_path = None
+            if screenshot:
+                ts = int(time.time())
+                safe_name = (screenshot_name or f"qa_{ts}").replace("/", "_").replace(":", "_")
+                if not safe_name.endswith(".png"):
+                    safe_name += ".png"
+                dest_file = SCREENSHOTS_DIR / safe_name
+                page.screenshot(path=str(dest_file), full_page=full_page)
+                saved_screenshot_path = str(dest_file)
+        finally:
+            if context is not None:
+                with contextlib.suppress(Exception):
+                    context.close()
+            with contextlib.suppress(Exception):
+                browser.close()
 
     elapsed = round(time.time() - start_time, 2)
-    has_critical_errors = len(page_errors) > 0 or any(l["type"] == "error" for l in console_logs)
+    has_critical_errors = len(page_errors) > 0 or any(entry["type"] == "error" for entry in console_logs)
 
     return {
         "success": all_passed and not has_critical_errors,
@@ -232,7 +241,7 @@ def main():
             print(f"  • {ne['status']} {ne['statusText']}: {ne['url']}")
 
     if result.get("console_logs"):
-        err_logs = [l for l in result["console_logs"] if l["type"] == "error"]
+        err_logs = [entry for entry in result["console_logs"] if entry["type"] == "error"]
         if err_logs:
             print(f"\n🪵 Console Errors ({len(err_logs)}):")
             for cl in err_logs[:5]:

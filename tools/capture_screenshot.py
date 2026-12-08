@@ -7,23 +7,33 @@ delivers them directly to Discord channels.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 # Ensure workspace root is in sys.path
 WORKSPACE_DIR = str(Path(__file__).resolve().parent.parent)
 if WORKSPACE_DIR not in sys.path:
     sys.path.insert(0, WORKSPACE_DIR)
 
+from tools.browser_tool import open_chromium_browser
+
 DATA_DIR = Path("/workspace/data")
 SCREENSHOTS_DIR = DATA_DIR / "qa_screenshots"
 SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
 BRAIN_ROOT = Path("/root/.gemini/antigravity-cli/brain")
+
+DEFAULT_CHROMIUM_ARGS = [
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-software-rasterizer",
+]
 
 VIEWPORT_PRESETS = {
     "desktop": (1280, 800),
@@ -34,7 +44,7 @@ VIEWPORT_PRESETS = {
 }
 
 
-def parse_viewport(viewport_str: str) -> Tuple[int, int]:
+def parse_viewport(viewport_str: str) -> tuple[int, int]:
     """Parse viewport preset name or WxH string into (width, height)."""
     preset = VIEWPORT_PRESETS.get(viewport_str.lower())
     if preset:
@@ -46,7 +56,7 @@ def parse_viewport(viewport_str: str) -> Tuple[int, int]:
     return (1280, 800)
 
 
-def get_active_brain_dir(conv_id: Optional[str] = None) -> Optional[Path]:
+def get_active_brain_dir(conv_id: str | None = None) -> Path | None:
     """Find the conversation session directory in brain, prioritizing explicit conv_id or env vars."""
     if not BRAIN_ROOT.exists():
         return None
@@ -63,17 +73,17 @@ def get_active_brain_dir(conv_id: Optional[str] = None) -> Optional[Path]:
 
 def capture_screenshot(
     url: str,
-    output_name: Optional[str] = None,
-    selector: Optional[str] = None,
+    output_name: str | None = None,
+    selector: str | None = None,
     full_page: bool = False,
     viewport: str = "desktop",
     color_scheme: str = "dark",
-    wait_selector: Optional[str] = None,
+    wait_selector: str | None = None,
     wait_ms: int = 1500,
     timeout_ms: int = 30000,
     padding: int = 8,
-    conv_id: Optional[str] = None,
-) -> Dict[str, Any]:
+    conv_id: str | None = None,
+) -> dict[str, Any]:
     """Capture a screenshot of a target URL or element using Playwright."""
     from PIL import Image
     from playwright.sync_api import sync_playwright
@@ -88,97 +98,92 @@ def capture_screenshot(
     target_file = SCREENSHOTS_DIR / safe_name
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-software-rasterizer",
-            ],
-        )
-        context = browser.new_context(
-            viewport={"width": width, "height": height},
-            color_scheme=color_scheme,  # type: ignore
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Zero-Preview/1.0",
-        )
-        page = context.new_page()
-
+        browser = open_chromium_browser(p, launch_args=DEFAULT_CHROMIUM_ARGS)
+        context = None
         try:
-            page.goto(url, timeout=timeout_ms, wait_until="networkidle")
-        except Exception:
-            # Fallback to load event if networkidle times out
+            context = browser.new_context(
+                viewport={"width": width, "height": height},
+                color_scheme=color_scheme,  # type: ignore[arg-type]
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Zero-Preview/1.0",
+            )
+            page = context.new_page()
+
             try:
-                page.goto(url, timeout=timeout_ms, wait_until="load")
-            except Exception as e:
-                browser.close()
-                return {
-                    "success": False,
-                    "url": url,
-                    "error": f"Navigation failed: {e}",
-                    "elapsed_seconds": round(time.time() - start_time, 2),
-                }
-
-        if wait_selector:
-            try:
-                page.wait_for_selector(wait_selector, timeout=timeout_ms)
-            except Exception as e:
-                browser.close()
-                return {
-                    "success": False,
-                    "url": url,
-                    "error": f"Timeout waiting for wait-selector '{wait_selector}': {e}",
-                    "elapsed_seconds": round(time.time() - start_time, 2),
-                }
-
-        if wait_ms > 0:
-            page.wait_for_timeout(wait_ms)
-
-        # Handle selector-based capture
-        if selector:
-            locators = page.locator(selector).all()
-            if not locators:
-                browser.close()
-                return {
-                    "success": False,
-                    "url": url,
-                    "error": f"Selector '{selector}' matched 0 elements.",
-                    "elapsed_seconds": round(time.time() - start_time, 2),
-                }
-
-            if len(locators) == 1:
-                locators[0].screenshot(path=str(target_file))
-            else:
-                # Union bounding boxes of matched elements
-                boxes = [loc.bounding_box() for loc in locators]
-                valid_boxes = [b for b in boxes if b and b["width"] > 0 and b["height"] > 0]
-                if not valid_boxes:
-                    browser.close()
+                page.goto(url, timeout=timeout_ms, wait_until="networkidle")
+            except Exception:  # noqa: BLE001
+                # Fallback to load event if networkidle times out
+                try:
+                    page.goto(url, timeout=timeout_ms, wait_until="load")
+                except Exception as e:  # noqa: BLE001
                     return {
                         "success": False,
                         "url": url,
-                        "error": f"Selector '{selector}' matched elements with no visible dimensions.",
+                        "error": f"Navigation failed: {e}",
                         "elapsed_seconds": round(time.time() - start_time, 2),
                     }
-                min_x = min(b["x"] for b in valid_boxes) - padding
-                min_y = min(b["y"] for b in valid_boxes) - padding
-                max_x = max(b["x"] + b["width"] for b in valid_boxes) + padding
-                max_y = max(b["y"] + b["height"] for b in valid_boxes) + padding
 
-                clip_x = max(0, min_x)
-                clip_y = max(0, min_y)
-                clip_w = max_x - clip_x
-                clip_h = max_y - clip_y
+            if wait_selector:
+                try:
+                    page.wait_for_selector(wait_selector, timeout=timeout_ms)
+                except Exception as e:  # noqa: BLE001
+                    return {
+                        "success": False,
+                        "url": url,
+                        "error": f"Timeout waiting for wait-selector '{wait_selector}': {e}",
+                        "elapsed_seconds": round(time.time() - start_time, 2),
+                    }
 
-                page.screenshot(
-                    path=str(target_file),
-                    clip={"x": clip_x, "y": clip_y, "width": clip_w, "height": clip_h},
-                )
-        else:
-            page.screenshot(path=str(target_file), full_page=full_page)
+            if wait_ms > 0:
+                page.wait_for_timeout(wait_ms)
 
-        page_title = page.title()
-        browser.close()
+            # Handle selector-based capture
+            if selector:
+                locators = page.locator(selector).all()
+                if not locators:
+                    return {
+                        "success": False,
+                        "url": url,
+                        "error": f"Selector '{selector}' matched 0 elements.",
+                        "elapsed_seconds": round(time.time() - start_time, 2),
+                    }
+
+                if len(locators) == 1:
+                    locators[0].screenshot(path=str(target_file))
+                else:
+                    # Union bounding boxes of matched elements
+                    boxes = [loc.bounding_box() for loc in locators]
+                    valid_boxes = [b for b in boxes if b and b["width"] > 0 and b["height"] > 0]
+                    if not valid_boxes:
+                        return {
+                            "success": False,
+                            "url": url,
+                            "error": f"Selector '{selector}' matched elements with no visible dimensions.",
+                            "elapsed_seconds": round(time.time() - start_time, 2),
+                        }
+                    min_x = min(b["x"] for b in valid_boxes) - padding
+                    min_y = min(b["y"] for b in valid_boxes) - padding
+                    max_x = max(b["x"] + b["width"] for b in valid_boxes) + padding
+                    max_y = max(b["y"] + b["height"] for b in valid_boxes) + padding
+
+                    clip_x = max(0, min_x)
+                    clip_y = max(0, min_y)
+                    clip_w = max_x - clip_x
+                    clip_h = max_y - clip_y
+
+                    page.screenshot(
+                        path=str(target_file),
+                        clip={"x": clip_x, "y": clip_y, "width": clip_w, "height": clip_h},
+                    )
+            else:
+                page.screenshot(path=str(target_file), full_page=full_page)
+
+            page_title = page.title()
+        finally:
+            if context is not None:
+                with contextlib.suppress(Exception):
+                    context.close()
+            with contextlib.suppress(Exception):
+                browser.close()
 
     if not target_file.exists() or target_file.stat().st_size == 0:
         return {
@@ -200,12 +205,10 @@ def capture_screenshot(
     brain_dir = get_active_brain_dir(conv_id)
     brain_path = None
     if brain_dir and brain_dir.exists():
-        try:
+        with contextlib.suppress(OSError):
             dest_brain_file = brain_dir / target_file.name
             shutil.copy2(target_file, dest_brain_file)
             brain_path = str(dest_brain_file)
-        except Exception:
-            pass
 
     return {
         "success": True,
@@ -225,17 +228,17 @@ def capture_screenshot(
 
 def capture_and_deliver(
     url: str,
-    channel: Optional[str] = None,
-    caption: Optional[str] = None,
-    output_name: Optional[str] = None,
-    selector: Optional[str] = None,
+    channel: str | None = None,
+    caption: str | None = None,
+    output_name: str | None = None,
+    selector: str | None = None,
     full_page: bool = False,
     viewport: str = "desktop",
     color_scheme: str = "dark",
-    wait_selector: Optional[str] = None,
+    wait_selector: str | None = None,
     wait_ms: int = 1500,
-    conv_id: Optional[str] = None,
-) -> Dict[str, Any]:
+    conv_id: str | None = None,
+) -> dict[str, Any]:
     """Capture screenshot and optionally deliver directly to Discord."""
     res = capture_screenshot(
         url=url,
@@ -265,7 +268,7 @@ def capture_and_deliver(
             res["delivery_info"] = delivery
             if not delivery.get("success"):
                 res["delivery_error"] = delivery.get("error")
-        except Exception as de:
+        except Exception as de:  # noqa: BLE001
             res["delivered"] = False
             res["delivery_error"] = str(de)
     else:
@@ -290,7 +293,7 @@ def main():
 
   # Capture mobile viewport
   python3 tools/capture_screenshot.py "http://localhost:3000" --viewport mobile --name mobile_view
-"""
+""",
     )
     parser.add_argument("url", help="Target URL or local file path to capture")
     parser.add_argument("--name", "-n", help="Base filename for saved screenshot (e.g. homepage_cards)")
@@ -323,29 +326,28 @@ def main():
 
     if args.json:
         print(json.dumps(result, indent=2))
+    elif result.get("success"):
+        print("============================================================")
+        print(f"📸 UI PREVIEW CAPTURED: ✅ SUCCESS | {result['dimensions']} ({result['size_kb']} KB)")
+        print(f"URL:      {result['url']}")
+        print(f"Path:     {result['file_path']}")
+        if result.get("brain_path"):
+            print(f"Artifact: {result['brain_path']}")
+        if result.get("delivered"):
+            d_info = result["delivery_info"]
+            print(f"🚀 Delivered to #{d_info.get('channel')} ({d_info.get('message_id')})")
+            if d_info.get("attachments"):
+                print(f"Discord URL: {d_info['attachments'][0].get('url')}")
+        elif result.get("delivery_error"):
+            print(f"⚠️ Delivery Failed: {result.get('delivery_error')}")
+        print("============================================================")
     else:
-        if result.get("success"):
-            print("============================================================")
-            print(f"📸 UI PREVIEW CAPTURED: ✅ SUCCESS | {result['dimensions']} ({result['size_kb']} KB)")
-            print(f"URL:      {result['url']}")
-            print(f"Path:     {result['file_path']}")
-            if result.get("brain_path"):
-                print(f"Artifact: {result['brain_path']}")
-            if result.get("delivered"):
-                d_info = result["delivery_info"]
-                print(f"🚀 Delivered to #{d_info.get('channel')} ({d_info.get('message_id')})")
-                if d_info.get("attachments"):
-                    print(f"Discord URL: {d_info['attachments'][0].get('url')}")
-            elif result.get("delivery_error"):
-                print(f"⚠️ Delivery Failed: {result.get('delivery_error')}")
-            print("============================================================")
-        else:
-            print("============================================================")
-            print(f"📸 UI PREVIEW CAPTURED: ❌ FAILED")
-            print(f"URL:   {result.get('url')}")
-            print(f"Error: {result.get('error')}")
-            print("============================================================")
-            sys.exit(1)
+        print("============================================================")
+        print("📸 UI PREVIEW CAPTURED: ❌ FAILED")
+        print(f"URL:   {result.get('url')}")
+        print(f"Error: {result.get('error')}")
+        print("============================================================")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
