@@ -602,3 +602,100 @@ def test_plex_poll_fails_soft_without_breaking_watcher():
                 pass
 
     asyncio.run(scenario())
+
+
+def test_shelfmark_book_cards_registered_in_notify_and_bootstrap():
+    now = 1_700_000_000.0
+    clock = FakeClock(initial=now)
+    watcher = bsw.SeerrFastWatcher(clock=clock)
+
+    def make_shelfmark_msg(
+        msg_id: str,
+        title: str = "Book Request Automatically Approved: Cage of Souls (2019)",
+        status: str = "Processing",
+        author_name: str | None = "Shelfmark",
+    ) -> SimpleNamespace:
+        embed_dict = {
+            "title": title,
+            "fields": [
+                {"name": "Author", "value": "Adrian Tchaikovsky", "inline": True},
+                {"name": "Requested By", "value": "iacoley", "inline": True},
+                {"name": "Request Status", "value": status, "inline": True},
+            ],
+        }
+        author_obj = SimpleNamespace(name=author_name) if author_name is not None else None
+        return SimpleNamespace(
+            id=msg_id,
+            channel=SimpleNamespace(id=DEFAULT_CHANNEL_ID),
+            webhook_id="wh-shelfmark",
+            author=author_obj,
+            embeds=[FakeEmbed(embed_dict)],
+            created_at=datetime(2026, 12, 7, 12, 0, tzinfo=UTC),
+        )
+
+    # Active Shelfmark book & audiobook messages wake and register
+    assert watcher.notify_message(make_shelfmark_msg("sm-book")) is True
+    assert watcher.notify_message(
+        make_shelfmark_msg(
+            "sm-audio",
+            title="Audiobook Request Pending: Project Hail Mary",
+            status="Pending Approval",
+            author_name=None,
+        )
+    ) is True
+    # Non-Shelfmark author or terminal status ignored
+    assert watcher.notify_message(
+        make_shelfmark_msg("sm-wrong-author", author_name="Radarr")
+    ) is False
+    assert watcher.notify_message(
+        make_shelfmark_msg("sm-avail", status="Available")
+    ) is False
+    assert set(watcher._tracked.keys()) == {"sm-book", "sm-audio"}
+
+    # Bootstrap picks up recent Shelfmark webhook messages (with author.username or author.name)
+    raw_messages = [
+        {
+            "id": "sm-boot-1",
+            "webhook_id": "wh-1",
+            "author": {"username": "Shelfmark"},
+            "timestamp": datetime.fromtimestamp(now - 120.0, tz=UTC).isoformat(),
+            "embeds": [{
+                "title": "Book Request Automatically Approved: Dune (1965)",
+                "fields": [
+                    {"name": "Author", "value": "Frank Herbert", "inline": True},
+                    {"name": "Request Status", "value": "Processing", "inline": True},
+                ],
+            }],
+        },
+        {
+            "id": "sm-boot-2",
+            "webhook_id": "wh-1",
+            "author": {"name": "Shelfmark"},
+            "timestamp": datetime.fromtimestamp(now - 60.0, tz=UTC).isoformat(),
+            "embeds": [{
+                "title": "Audiobook Request Automatically Approved: The Lions of Al-Rassan (1995)",
+                "fields": [
+                    {"name": "Author", "value": "Guy Gavriel Kay", "inline": True},
+                    {"name": "Request Status", "value": "Processing", "inline": True},
+                ],
+            }],
+        },
+        {
+            "id": "sm-boot-ignored",
+            "webhook_id": "wh-1",
+            "author": {"username": "OtherBot"},
+            "timestamp": datetime.fromtimestamp(now - 60.0, tz=UTC).isoformat(),
+            "embeds": [{
+                "title": "Book Request Automatically Approved: Ignored",
+                "fields": [{"name": "Request Status", "value": "Processing", "inline": True}],
+            }],
+        },
+    ]
+
+    boot_watcher = bsw.SeerrFastWatcher(
+        fetch_messages_fn=lambda _ch, _lim: raw_messages,
+        clock=clock,
+    )
+    added = boot_watcher.bootstrap_recent()
+    assert added == 2
+    assert set(boot_watcher._tracked.keys()) == {"sm-boot-1", "sm-boot-2"}

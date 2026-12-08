@@ -3012,8 +3012,11 @@ def test_sync_seerr_cards_matches_plex_audiobooks_and_rewrites_title(monkeypatch
         plex_audiobook_fetcher=lambda: (_ for _ in ()).throw(RuntimeError("plex timeout")),
     )
     assert soft_res["errors"] == 0
-    assert soft_res["updated"] == 1
-    assert soft_res["skipped"] == 1
+    assert soft_res["updated"] == 2
+    assert {c["message_id"]: (c["old_status"], c["new_status"]) for c in soft_res["changes"]} == {
+        "msg-audiobook-1": ("Processing", "Processing"),
+        "msg-ebook-1": ("Processing", "Available"),
+    }
 
 
 def test_restore_attachment_urls_rewrites_cdn_and_preserves_external():
@@ -3057,12 +3060,37 @@ def test_restore_attachment_urls_rewrites_cdn_and_preserves_external():
     assert restored["author"]["icon_url"] == "attachment://banner_art.png"
     assert restored["footer"]["icon_url"] == "https://example.com/static/icon.png"
 
-    # External URLs and missing attachments are preserved unchanged
+    # External URLs are preserved unchanged; empty/None/partial attachments still rewrite CDN URLs
     external_embed = {
         "thumbnail": {"url": "https://image.tmdb.org/t/p/w600_and_h900_bestv2/poster.jpg"},
     }
     assert scs._restore_attachment_urls(external_embed, attachments) == external_embed
-    assert scs._restore_attachment_urls(embed, []) == embed
+
+    for missing_atts in ([], None, [{"id": "999", "filename": "unrelated.png", "url": "https://example.com/u.png"}]):
+        restored_no_atts = scs._restore_attachment_urls(embed, missing_atts)
+        assert restored_no_atts["thumbnail"]["url"] == "attachment://hardcover_445946.jpg"
+        assert restored_no_atts["image"]["url"] == "attachment://hardcover_445946.jpg"
+        assert restored_no_atts["author"]["icon_url"] == "attachment://banner_art.png"
+        assert restored_no_atts["footer"]["icon_url"] == "https://example.com/static/icon.png"
+
+    # URL-decoded filename, already-restored attachment://, and unsafe/non-CDN URL handling
+    edge_embed = {
+        "thumbnail": {
+            "url": "https://media.discordapp.net/attachments/1453427860793463000/1579378400739467325/hardcover%20445946.jpg?ex=1&is=2#frag",
+        },
+        "image": {"url": "attachment://already_set.jpg"},
+        "author": {
+            "icon_url": "https://cdn.discordapp.com/attachments/1453427860793463000/1579378400739467325/bad%2Ftraversal.jpg",
+        },
+        "footer": {
+            "icon_url": "https://cdn.discordapp.com/avatars/12345/avatar.png",
+        },
+    }
+    edge_restored = scs._restore_attachment_urls(edge_embed, [])
+    assert edge_restored["thumbnail"]["url"] == "attachment://hardcover 445946.jpg"
+    assert edge_restored["image"]["url"] == "attachment://already_set.jpg"
+    assert edge_restored["author"]["icon_url"] == edge_embed["author"]["icon_url"]
+    assert edge_restored["footer"]["icon_url"] == edge_embed["footer"]["icon_url"]
 
 
 def test_sync_seerr_cards_preserves_shelfmark_attachment_urls(monkeypatch):
@@ -3394,13 +3422,16 @@ def test_sync_seerr_cards_shelfmark_plex_link_and_now_available_publishing(monke
         f"{plex_url}/identity": {"MediaContainer": {"machineIdentifier": machine_id}},
     }
 
+    import tools.now_available_publisher as nap
+
     book_pub_calls: list[dict[str, Any]] = []
 
     def fake_book_pub(**kwargs: Any) -> dict[str, Any]:
         book_pub_calls.append(kwargs)
         return {"action": "posted"}
 
-    monkeypatch.setattr(scs, "publish_book_availability", fake_book_pub)
+    assert not hasattr(scs, "publish_book_availability")
+    monkeypatch.setattr(nap, "publish_book_availability", fake_book_pub)
 
     plex_books = [
         {
@@ -3412,7 +3443,7 @@ def test_sync_seerr_cards_shelfmark_plex_link_and_now_available_publishing(monke
     ]
     calibre_books = [{"title": "Cage of Souls", "author": "Adrian Tchaikovsky"}]
 
-    # dry_run=True and publish_now_available=False skip publish_book_availability
+    # dry_run=True and publish_now_available=False must NOT call publish_book_availability
     dry_client = FakeHttpClient(messages, webhooks, [], {}, arr_responses=arr_responses)
     dry_res = scs.sync_seerr_cards(
         dry_run=True,
@@ -3433,7 +3464,8 @@ def test_sync_seerr_cards_shelfmark_plex_link_and_now_available_publishing(monke
     )
     assert book_pub_calls == []
 
-    # Live run calls publish_book_availability for both + attaches Listen on Plex to audiobook card
+    # Live run also must NOT call publish_book_availability (Shelfmark webhooks already post #now-available),
+    # while still updating #media-requests cards and attaching Listen on Plex to audiobook card.
     live_client = FakeHttpClient(messages, webhooks, [], {}, arr_responses=arr_responses)
     live_res = scs.sync_seerr_cards(
         dry_run=False,
@@ -3443,27 +3475,11 @@ def test_sync_seerr_cards_shelfmark_plex_link_and_now_available_publishing(monke
     )
     assert live_res["errors"] == 0
     assert live_res["updated"] == 2
-    assert len(book_pub_calls) == 2
+    assert book_pub_calls == []
 
     expected_plex_url = (
         f"https://app.plex.tv/desktop#!/server/{machine_id}/details?key=%2Flibrary%2Fmetadata%2F450"
     )
-    audio_call, ebook_call = book_pub_calls
-    assert audio_call["source"] == "plex"
-    assert audio_call["rating_key"] == "450"
-    assert audio_call["plex_item"] == {
-        "title": "The Lions of Al-Rassan",
-        "parentTitle": "Guy Gavriel Kay",
-        "ratingKey": "450",
-        "thumb": "/library/metadata/450/thumb/1",
-    }
-    assert audio_call["cover_url"] is None  # Discord attachment URL is not leaked cross-channel
-    assert audio_call["action_url"] == expected_plex_url
-    assert audio_call["requested_by"] == "ryan"
-
-    assert ebook_call["source"] == "calibre"
-    assert ebook_call["cover_url"] == external_cover
-    assert ebook_call["requested_by"] == "laura"
 
     # #media-requests PATCH preserves attachment:// and attaches Listen on Plex for audiobook only
     _, audio_patch = live_client.patch_calls[0]
@@ -3479,22 +3495,352 @@ def test_sync_seerr_cards_shelfmark_plex_link_and_now_available_publishing(monke
     patched_ebook = ebook_patch["embeds"][0]
     assert all(f["name"].lower() != "plex" for f in patched_ebook["fields"])
 
-    # Fail soft if publish_book_availability raises
+
+def test_get_shelfmark_config_env_file_and_soft_fail(tmp_path, monkeypatch):
+    for key in ("SHELFMARK_BASE_URL", "SHELFMARK_USERNAME", "SHELFMARK_PASSWORD"):
+        monkeypatch.delenv(key, raising=False)
+
+    env_file = tmp_path / "env.json"
+    env_file.write_text(
+        json.dumps({
+            "SHELFMARK_BASE_URL": "http://198.51.100.30:8084/",
+            "SHELFMARK_USERNAME": "shelf-admin",
+            "SHELFMARK_PASSWORD": "shelf-password",
+        }),
+        encoding="utf-8",
+    )
+    assert scs.get_shelfmark_config(env_file) == (
+        "http://198.51.100.30:8084",
+        "shelf-admin",
+        "shelf-password",
+    )
+
+    monkeypatch.setenv("SHELFMARK_BASE_URL", "https://198.51.100.31:8084/")
+    assert scs.get_shelfmark_config(env_file) == (
+        "https://198.51.100.31:8084",
+        "shelf-admin",
+        "shelf-password",
+    )
+
+    monkeypatch.delenv("SHELFMARK_BASE_URL", raising=False)
+    bad_file = tmp_path / "bad.json"
+    bad_file.write_text("{not-json", encoding="utf-8")
+    assert scs.get_shelfmark_config(bad_file) is None
+    assert scs.get_shelfmark_config(tmp_path / "missing.json") is None
+
+
+def test_fetch_shelfmark_status_auth_and_soft_fail(monkeypatch):
+    base_url = "http://198.51.100.30:8084"
+    monkeypatch.setattr(scs, "get_shelfmark_config", lambda: None)
+    assert scs._fetch_shelfmark_status() == {}
+
+    monkeypatch.setattr(scs, "get_shelfmark_config", lambda: (base_url, "admin", "secret"))
+
+    class FakeShelfmarkSession:
+        def __init__(
+            self,
+            login_status: int = 200,
+            status_code: int = 200,
+            status_payload: Any = None,
+            raise_exc: Exception | None = None,
+        ):
+            self.login_status = login_status
+            self.status_code = status_code
+            self.status_payload = status_payload
+            self.raise_exc = raise_exc
+            self.cookies: dict[str, str] = {}
+            self.calls: list[tuple[str, str, Any]] = []
+            self.closed = False
+
+        def post(self, url: str, json: Any = None, timeout: int = 30) -> FakeResponse:
+            self.calls.append(("POST", url, json))
+            if self.raise_exc:
+                raise self.raise_exc
+            if self.login_status < 400:
+                self.cookies["session"] = "cookie-123"
+            return FakeResponse({"ok": True}, status_code=self.login_status)
+
+        def get(self, url: str, timeout: int = 30) -> FakeResponse:
+            self.calls.append(("GET", url, dict(self.cookies)))
+            if self.cookies.get("session") != "cookie-123":
+                return FakeResponse({"error": "unauthorized"}, status_code=401)
+            return FakeResponse(self.status_payload, status_code=self.status_code)
+
+        def close(self) -> None:
+            self.closed = True
+
+    ok_payload = {"downloading": {"t1": {"title": "Cage of Souls", "progress": 55}}}
+    session_holder: list[FakeShelfmarkSession] = []
+
+    def make_session() -> FakeShelfmarkSession:
+        s = FakeShelfmarkSession(status_payload=ok_payload)
+        session_holder.append(s)
+        return s
+
+    monkeypatch.setattr(scs.requests, "Session", make_session)
+    res = scs._fetch_shelfmark_status(http_client=None)
+    assert res == ok_payload
+    assert len(session_holder) == 1
+    assert session_holder[0].closed is True
+    assert session_holder[0].calls == [
+        ("POST", f"{base_url}/api/auth/login", {"username": "admin", "password": "secret"}),
+        ("GET", f"{base_url}/api/status", {"session": "cookie-123"}),
+    ]
+
+    # Fail soft on login error, status error, non-dict payload, or network exception
+    assert scs._fetch_shelfmark_status(FakeShelfmarkSession(login_status=401)) == {}
+    assert scs._fetch_shelfmark_status(FakeShelfmarkSession(status_code=500)) == {}
+    assert scs._fetch_shelfmark_status(FakeShelfmarkSession(status_payload=["not", "a", "dict"])) == {}
+    assert scs._fetch_shelfmark_status(FakeShelfmarkSession(raise_exc=RuntimeError("conn refused"))) == {}
+
+
+def test_compute_book_progress_stages_shapes_and_priorities():
+    book_card = {
+        "media_type": "book",
+        "request_kind": "book",
+        "title": "Cage of Souls",
+        "author": "Adrian Tchaikovsky",
+        "current_status": "Processing",
+    }
+    audio_card = {
+        "media_type": "book",
+        "request_kind": "audiobook",
+        "title": "The Lions of Al-Rassan",
+        "author": "Guy Gavriel Kay",
+        "current_status": "Processing",
+    }
+
+    # Terminal status -> None
+    assert scs.compute_book_progress({**book_card, "current_status": "Available"}, {}) == (None, False)
+
+    # Unmatched Processing vs Pending Approval
+    unmatched_prog, unmatched_active = scs.compute_book_progress(book_card, {})
+    assert unmatched_active is False
+    assert unmatched_prog == (
+        "⏳ Searching\n"
+        "⬜ Downloading\n"
+        "⬜ Importing\n"
+        "⬜ Available in Calibre"
+    )
+    pending_prog, pending_active = scs.compute_book_progress(
+        {**audio_card, "current_status": "Pending Approval"}, {}
+    )
+    assert pending_active is False
+    assert pending_prog == (
+        "⬜ Searching\n"
+        "⬜ Downloading\n"
+        "⬜ Importing\n"
+        "⬜ Available on Plex Audiobooks"
+    )
+
+    # Queued (list-of-dicts bucket)
+    queued_status = {
+        "queued": [{"title": "Cage of Souls", "author": "Adrian Tchaikovsky", "status_message": "Waiting slot"}],
+    }
+    q_prog, q_active = scs.compute_book_progress(book_card, queued_status)
+    assert q_active is True
+    assert q_prog == (
+        "⏳ Searching (Queued · Waiting slot)\n"
+        "⬜ Downloading\n"
+        "⬜ Importing\n"
+        "⬜ Available in Calibre"
+    )
+
+    # Locating / Resolving (dict-by-task-id bucket)
+    locating_status = {
+        "locating": {
+            "task-1": {
+                "title": "The Lions of Al-Rassan",
+                "author": "Guy Gavriel Kay",
+                "status_message": "Checking mirrors",
+                "retry_count": 2,
+                "max_retries": 3,
+            }
+        }
+    }
+    loc_prog, loc_active = scs.compute_book_progress(audio_card, locating_status)
+    assert loc_active is True
+    assert "⏳ Searching (Retry 2/3 · Checking mirrors)" in loc_prog
+    assert "⬜ Available on Plex Audiobooks" in loc_prog
+
+    # Downloading with percentage bar + status_message + clamping out-of-range/NaN
+    dl_status = {
+        "downloading": {
+            "task-2": {
+                "title": "Cage of Souls",
+                "author": "Adrian Tchaikovsky",
+                "progress": 64.6,
+                "status_message": "Mirror 2 (1.4 MB/s)",
+            }
+        }
+    }
+    dl_prog, dl_active = scs.compute_book_progress(book_card, dl_status)
+    assert dl_active is True
+    assert dl_prog == (
+        "✅ Searching\n"
+        "⏳ Downloading (Mirror 2 (1.4 MB/s))\n"
+        "▓▓▓▓▓▓░░░░ 65%\n"
+        "⬜ Importing\n"
+        "⬜ Available in Calibre"
+    )
+
+    for bad_val, expected_pct in ((float("nan"), "0%"), (None, "0%"), (-15, "0%"), (145, "100%"), ("40%", "40%")):
+        clamped_prog, _ = scs.compute_book_progress(
+            book_card,
+            {"downloading": [{"title": "Cage of Souls", "author": "Adrian Tchaikovsky", "progress": bad_val}]},
+        )
+        assert expected_pct in clamped_prog
+
+    # Complete -> Importing into Calibre/Plex
+    comp_prog, comp_active = scs.compute_book_progress(
+        audio_card,
+        {"complete": {"t3": {"title": "The Lions of Al-Rassan", "author": "Guy Gavriel Kay"}}},
+    )
+    assert comp_active is True
+    assert comp_prog == (
+        "✅ Searching\n"
+        "✅ Downloading\n"
+        "⏳ Importing\n"
+        "⬜ Available on Plex Audiobooks"
+    )
+
+    # Error -> has_active_queue=False, shows failure detail
+    err_prog, err_active = scs.compute_book_progress(
+        book_card,
+        {"error": [{"title": "Cage of Souls", "author": "Adrian Tchaikovsky", "status_message": "No sources found"}]},
+    )
+    assert err_active is False
+    assert err_prog == (
+        "✅ Searching\n"
+        "⚠️ Download Failed (No sources found)\n"
+        "⬜ Importing\n"
+        "⬜ Available in Calibre"
+    )
+
+    # Priority: downloading overrides error/queued for the same book
+    priority_status = {
+        "error": [{"title": "Cage of Souls", "author": "Adrian Tchaikovsky", "status_message": "Old fail"}],
+        "queued": [{"title": "Cage of Souls", "author": "Adrian Tchaikovsky"}],
+        "downloading": [{"title": "Cage of Souls", "author": "Adrian Tchaikovsky", "progress": 30}],
+    }
+    prio_prog, prio_active = scs.compute_book_progress(book_card, priority_status)
+    assert prio_active is True
+    assert "▓▓▓░░░░░░░ 30%" in prio_prog
+
+
+def test_sync_seerr_cards_shelfmark_live_progress_and_empty_attachments(monkeypatch):
+    monkeypatch.setattr(scs, "get_discord_token", lambda: TEST_DISCORD_TOKEN)
+    monkeypatch.setattr(scs.time, "sleep", lambda _sec: None)
     monkeypatch.setattr(
-        scs,
-        "publish_book_availability",
-        lambda **_kw: (_ for _ in ()).throw(RuntimeError("now-available down")),
+        scs.time,
+        "time",
+        lambda: datetime(2026, 12, 7, 12, 10, 0, tzinfo=UTC).timestamp(),
     )
-    soft_client = FakeHttpClient(messages, webhooks, [], {}, arr_responses=arr_responses)
-    soft_res = scs.sync_seerr_cards(
+
+    cdn_url = (
+        "https://cdn.discordapp.com/attachments/1453427860793463000/"
+        "1579378400739467325/hardcover_445946.jpg?ex=6b17&is=6b16&hm=abcd"
+    )
+    downloading_embed = _make_shelfmark_embed(
+        title="Book Request Automatically Approved: Cage of Souls (2019)",
+        author="Adrian Tchaikovsky",
+        requested_by="iacoley",
+        status="Processing",
+    )
+    downloading_embed["thumbnail"] = {"url": cdn_url, "width": 600, "height": 900}
+
+    error_embed = _make_shelfmark_embed(
+        title="Book Request Automatically Approved: Winds of Winter (2027)",
+        author="George R. R. Martin",
+        requested_by="ryan",
+        status="Processing",
+    )
+
+    messages = [
+        # Recent book downloading at 50% with empty attachments list (hidden Discord attachment)
+        {
+            "id": "msg-sm-dl",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "author": {"username": "Shelfmark"},
+            "timestamp": "2026-12-07T12:05:00Z",
+            "attachments": [],
+            "embeds": [downloading_embed],
+        },
+        # Older book (> 10m) in error bucket -> error progress kept, has_active_queue=False
+        {
+            "id": "msg-sm-err",
+            "webhook_id": scs.DEFAULT_WEBHOOK_ID,
+            "author": {"username": "Shelfmark"},
+            "timestamp": "2026-12-07T11:30:00Z",
+            "attachments": [],
+            "embeds": [error_embed],
+        },
+    ]
+    webhooks = [{"id": scs.DEFAULT_WEBHOOK_ID, "token": "wh-secret"}]
+
+    status_calls = 0
+
+    def fake_shelfmark_status() -> dict[str, Any]:
+        nonlocal status_calls
+        status_calls += 1
+        return {
+            "downloading": {
+                "t-dl": {
+                    "title": "Cage of Souls",
+                    "author": "Adrian Tchaikovsky",
+                    "progress": 50,
+                    "status_message": "Downloading mirror 1",
+                }
+            },
+            "error": [
+                {
+                    "title": "Winds of Winter",
+                    "author": "George R. R. Martin",
+                    "status_message": "Timeout",
+                }
+            ],
+        }
+
+    client = FakeHttpClient(messages, webhooks, [], {})
+    res = scs.sync_seerr_cards(
         dry_run=False,
-        http_client=soft_client,
-        calibre_fetcher=lambda: calibre_books,
-        plex_audiobook_fetcher=lambda: plex_books,
+        http_client=client,
+        calibre_fetcher=list,
+        plex_audiobook_fetcher=list,
+        shelfmark_status_fetcher=fake_shelfmark_status,
     )
-    assert soft_res["errors"] == 0
-    assert soft_res["updated"] == 2
-    assert len(soft_client.patch_calls) == 2
+
+    assert status_calls == 1
+    assert res["errors"] == 0
+    assert res["updated"] == 2
+    assert res["tracked_states"] == {
+        "msg-sm-dl": {
+            "status": "Processing",
+            "has_active_queue": True,
+            "has_progress": True,
+            "updated": True,
+        },
+        "msg-sm-err": {
+            "status": "Processing",
+            "has_active_queue": False,
+            "has_progress": True,
+            "updated": True,
+        },
+    }
+
+    assert len(client.patch_calls) == 2
+    _, dl_patch = client.patch_calls[0]
+    dl_embed = dl_patch["embeds"][0]
+    assert dl_embed["color"] == scs.COLOR_PROCESSING
+    assert dl_embed["thumbnail"] == {"url": "attachment://hardcover_445946.jpg"}
+    assert dl_embed["footer"]["text"].startswith("Status synced via Shelfmark • Processing (")
+    dl_fields = {f["name"]: f["value"] for f in dl_embed["fields"]}
+    assert "▓▓▓▓▓░░░░░ 50%" in dl_fields["Progress"]
+    assert "Downloading mirror 1" in dl_fields["Progress"]
+
+    _, err_patch = client.patch_calls[1]
+    err_fields = {f["name"]: f["value"] for f in err_patch["embeds"][0]["fields"]}
+    assert "⚠️ Download Failed (Timeout)" in err_fields["Progress"]
 
 
 

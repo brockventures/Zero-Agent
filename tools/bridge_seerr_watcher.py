@@ -34,6 +34,7 @@ try:
         _fetch_discord_messages,
         _parse_iso_ts,
         parse_seerr_embed,
+        parse_shelfmark_embed,
         sync_seerr_cards,
     )
 except ImportError:
@@ -46,6 +47,7 @@ except ImportError:
         _fetch_discord_messages,
         _parse_iso_ts,
         parse_seerr_embed,
+        parse_shelfmark_embed,
         sync_seerr_cards,
     )
 
@@ -83,6 +85,24 @@ def _extract_embed_dict(embed: Any) -> dict[str, Any] | None:
     if isinstance(embed, dict):
         return embed
     return None
+
+
+def _parse_syncable_card(
+    embed_dict: dict[str, Any],
+    message_ts: str,
+    author_name: str,
+) -> dict[str, Any] | None:
+    """Parse an active Seerr or Shelfmark embed if its status is syncable."""
+    parsed = parse_seerr_embed(embed_dict, message_ts=message_ts) or parse_shelfmark_embed(
+        embed_dict,
+        message_ts=message_ts,
+        author_name=author_name,
+    )
+    if not parsed:
+        return None
+    if parsed["current_status"].strip().lower() not in SYNCABLE_STATUSES:
+        return None
+    return parsed
 
 
 class SeerrFastWatcher:
@@ -136,14 +156,18 @@ class SeerrFastWatcher:
             else:
                 message_ts = str(getattr(msg, "timestamp", "") or "")
 
+            author_obj = getattr(msg, "author", None)
+            author_name = str(
+                getattr(author_obj, "name", None)
+                or getattr(author_obj, "username", None)
+                or ""
+            ).strip()
+
             for embed in raw_embeds:
                 embed_dict = _extract_embed_dict(embed)
                 if not embed_dict:
                     continue
-                parsed = parse_seerr_embed(embed_dict, message_ts=message_ts)
-                if not parsed:
-                    continue
-                if parsed["current_status"].strip().lower() not in SYNCABLE_STATUSES:
+                if not _parse_syncable_card(embed_dict, message_ts, author_name):
                     continue
 
                 now = float(self._clock())
@@ -192,14 +216,18 @@ class SeerrFastWatcher:
             if msg_ts is None or (now - msg_ts) > self.bootstrap_max_age:
                 continue
 
+            author_obj = msg.get("author")
+            author_name = (
+                str(author_obj.get("username") or author_obj.get("name") or "").strip()
+                if isinstance(author_obj, dict)
+                else ""
+            )
+
             for embed in msg.get("embeds") or []:
                 embed_dict = _extract_embed_dict(embed)
                 if not embed_dict:
                     continue
-                parsed = parse_seerr_embed(embed_dict, message_ts=ts_raw)
-                if not parsed:
-                    continue
-                if parsed["current_status"].strip().lower() not in SYNCABLE_STATUSES:
+                if not _parse_syncable_card(embed_dict, ts_raw, author_name):
                     continue
 
                 if msg_id not in self._tracked:

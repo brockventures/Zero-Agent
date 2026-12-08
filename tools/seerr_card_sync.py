@@ -55,7 +55,6 @@ try:
         build_plex_web_url,
         fetch_plex_machine_id,
         find_plex_item,
-        publish_book_availability,
         publish_seerr_availability,
     )
 except ImportError:
@@ -63,7 +62,6 @@ except ImportError:
         build_plex_web_url,
         fetch_plex_machine_id,
         find_plex_item,
-        publish_book_availability,
         publish_seerr_availability,
     )
 
@@ -123,6 +121,13 @@ _TRAILING_YEAR_RE = re.compile(r"^(.*?)\s*\((\d{4})\)\s*$")
 _PARENTHETICAL_RE = re.compile(r"\s*(?:\([^)]*\)|\[[^\]]*\])\s*$")
 _SUBTITLE_SEP_RE = re.compile(r"\s*(?::|\s[-–—]\s|\(|\[)")
 _ETA_RE = re.compile(r"^(?:(\d+)\.)?(\d{1,2}):(\d{2}):(\d{2})(?:\.\d+)?$")
+_DISCORD_CDN_ATTACHMENT_PATH_RE = re.compile(r"^/attachments/\d+/\d+/([^/]+)$")
+_DISCORD_CDN_HOSTS = frozenset({
+    "cdn.discordapp.com",
+    "media.discordapp.com",
+    "cdn.discordapp.net",
+    "media.discordapp.net",
+})
 
 
 def get_seerr_config(env_path: str | Path = "/secrets/env.json") -> tuple[str, str]:
@@ -203,6 +208,34 @@ def get_plex_config(
         return None
 
     return base_url.rstrip("/"), token
+
+
+def get_shelfmark_config(
+    env_path: str | Path = "/secrets/env.json",
+) -> tuple[str, str, str] | None:
+    """Resolve SHELFMARK_BASE_URL, SHELFMARK_USERNAME, and SHELFMARK_PASSWORD, failing soft."""
+    base_url = (os.environ.get("SHELFMARK_BASE_URL") or "").strip()
+    username = (os.environ.get("SHELFMARK_USERNAME") or "").strip()
+    password = (os.environ.get("SHELFMARK_PASSWORD") or "").strip()
+
+    secrets_file = Path(env_path)
+    if (not base_url or not username or not password) and secrets_file.exists():
+        try:
+            data = json.loads(secrets_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                if not base_url and data.get("SHELFMARK_BASE_URL"):
+                    base_url = str(data["SHELFMARK_BASE_URL"]).strip()
+                if not username and data.get("SHELFMARK_USERNAME"):
+                    username = str(data["SHELFMARK_USERNAME"]).strip()
+                if not password and data.get("SHELFMARK_PASSWORD"):
+                    password = str(data["SHELFMARK_PASSWORD"]).strip()
+        except (OSError, json.JSONDecodeError, TypeError) as exc:
+            logger.warning("Failed reading %s for shelfmark: %s", secrets_file, exc)
+
+    if not base_url or not username or not password:
+        return None
+
+    return base_url.rstrip("/"), username, password
 
 
 def _normalize_title(text: str) -> str:
@@ -287,6 +320,28 @@ def _match_attachment_filename(
     return None
 
 
+def _extract_cdn_attachment_filename(url: Any) -> str | None:
+    """Extract filename from a Discord attachment CDN URL, returning None if invalid."""
+    clean_url = str(url or "").strip()
+    if not clean_url or clean_url.startswith("attachment://"):
+        return None
+
+    parsed = urllib.parse.urlparse(clean_url)
+    if parsed.scheme.lower() != "https":
+        return None
+    if parsed.netloc.lower() not in _DISCORD_CDN_HOSTS:
+        return None
+
+    match = _DISCORD_CDN_ATTACHMENT_PATH_RE.match(parsed.path)
+    if not match:
+        return None
+
+    filename = urllib.parse.unquote(match.group(1)).strip()
+    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+        return None
+    return filename
+
+
 def _restore_attachment_urls(
     embed: dict[str, Any],
     attachments: list[dict[str, Any]] | None,
@@ -295,8 +350,7 @@ def _restore_attachment_urls(
     if not isinstance(embed, dict):
         return embed
     result = copy.deepcopy(embed)
-    if not isinstance(attachments, list) or not attachments:
-        return result
+    att_list = attachments if isinstance(attachments, list) else []
 
     for section_key, url_key in (
         ("thumbnail", "url"),
@@ -306,7 +360,12 @@ def _restore_attachment_urls(
     ):
         section = result.get(section_key)
         if isinstance(section, dict) and section.get(url_key):
-            matched_filename = _match_attachment_filename(section[url_key], attachments)
+            raw_url = section[url_key]
+            matched_filename = (
+                _match_attachment_filename(raw_url, att_list) if att_list else None
+            )
+            if not matched_filename:
+                matched_filename = _extract_cdn_attachment_filename(raw_url)
             if matched_filename:
                 section[url_key] = f"attachment://{matched_filename}"
 
@@ -1120,6 +1179,181 @@ def compute_media_progress(
     return progress_text
 
 
+_SHELFMARK_BUCKET_PRIORITY = (
+    "downloading",
+    "locating",
+    "resolving",
+    "queued",
+    "complete",
+    "error",
+)
+
+
+def _extract_shelfmark_bucket_tasks(raw_bucket: Any) -> list[dict[str, Any]]:
+    """Normalize a Shelfmark /api/status bucket (dict-by-id or list-of-dicts) into task dicts."""
+    if isinstance(raw_bucket, dict):
+        return [t for t in raw_bucket.values() if isinstance(t, dict)]
+    if isinstance(raw_bucket, list):
+        return [t for t in raw_bucket if isinstance(t, dict)]
+    return []
+
+
+def _format_shelfmark_detail(
+    task: dict[str, Any],
+    ignore_words: set[str] | None = None,
+) -> str:
+    """Extract a compact single-line status_message / retry detail from a Shelfmark task."""
+    raw_msg = ""
+    for key in ("status_message", "error", "error_message", "message", "detail"):
+        val = task.get(key)
+        if val is not None and str(val).strip():
+            raw_msg = str(val).strip()
+            break
+
+    clean_msg = re.sub(r"\s+", " ", raw_msg).strip()
+    if clean_msg and ignore_words and clean_msg.lower() in ignore_words:
+        clean_msg = ""
+
+    retry_num = _to_int(
+        task.get("retry_count")
+        if task.get("retry_count") is not None
+        else task.get("retries")
+    )
+    if retry_num is not None and retry_num > 0 and "retry" not in clean_msg.lower():
+        max_retries = _to_int(task.get("max_retries"))
+        retry_label = f"Retry {retry_num}/{max_retries}" if max_retries and max_retries > 0 else f"Retry {retry_num}"
+        clean_msg = f"{retry_label} · {clean_msg}" if clean_msg else retry_label
+
+    if len(clean_msg) > 48:
+        clean_msg = clean_msg[:45].rstrip() + "..."
+    return clean_msg
+
+
+def _find_shelfmark_task(
+    card: dict[str, Any],
+    shelfmark_status: dict[str, Any] | None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Find the highest-priority matching Shelfmark task for a parsed book card."""
+    if not isinstance(shelfmark_status, dict) or not shelfmark_status:
+        return None, None
+
+    for bucket_name in _SHELFMARK_BUCKET_PRIORITY:
+        tasks = _extract_shelfmark_bucket_tasks(shelfmark_status.get(bucket_name))
+        if not tasks:
+            continue
+        candidates: list[dict[str, Any]] = []
+        for task in tasks:
+            title = str(
+                task.get("title") or task.get("book_title") or task.get("name") or ""
+            ).strip()
+            if not title:
+                continue
+            raw_author = task.get("author")
+            if raw_author is None:
+                raw_author = task.get("authors")
+            if isinstance(raw_author, list):
+                author = ", ".join(str(a).strip() for a in raw_author if str(a).strip())
+            else:
+                author = str(raw_author or "").strip()
+            candidates.append({"title": title, "author": author, "_task": task})
+
+        matched = match_book_in_calibre(card, candidates)
+        if matched and isinstance(matched.get("_task"), dict):
+            return bucket_name, matched["_task"]
+
+    return None, None
+
+
+def compute_book_progress(
+    card: dict[str, Any],
+    shelfmark_status: dict[str, Any] | None = None,
+) -> tuple[str | None, bool]:
+    """Compute a 4-stage progress checklist and active-queue flag for a Shelfmark book card."""
+    if not isinstance(card, dict) or not card:
+        return None, False
+
+    norm_status = str(card.get("current_status") or "").strip().lower()
+    if norm_status in TERMINAL_STATUSES or (norm_status and norm_status not in SYNCABLE_STATUSES):
+        return None, False
+
+    request_kind = str(card.get("request_kind") or "book").strip().lower()
+    avail_label = (
+        "Available on Plex Audiobooks"
+        if request_kind == "audiobook"
+        else "Available in Calibre"
+    )
+
+    bucket, task = _find_shelfmark_task(card, shelfmark_status)
+
+    if bucket is None or task is None:
+        stage_1 = "⬜ Searching" if norm_status == "pending approval" else "⏳ Searching"
+        lines = [stage_1, "⬜ Downloading", "⬜ Importing", f"⬜ {avail_label}"]
+        return "\n".join(lines), False
+
+    if bucket == "queued":
+        detail = _format_shelfmark_detail(task, ignore_words={"queued", "in queue", "waiting"})
+        suffix = f" (Queued · {detail})" if detail else " (Queued)"
+        lines = [
+            f"⏳ Searching{suffix}",
+            "⬜ Downloading",
+            "⬜ Importing",
+            f"⬜ {avail_label}",
+        ]
+        return "\n".join(lines), True
+
+    if bucket in ("resolving", "locating"):
+        detail = _format_shelfmark_detail(task, ignore_words={"searching", "resolving", "locating"})
+        suffix = f" ({detail})" if detail else ""
+        lines = [
+            f"⏳ Searching{suffix}",
+            "⬜ Downloading",
+            "⬜ Importing",
+            f"⬜ {avail_label}",
+        ]
+        return "\n".join(lines), True
+
+    if bucket == "downloading":
+        raw_prog = task.get("progress")
+        if raw_prog is None:
+            raw_prog = task.get("percentage") if task.get("percentage") is not None else task.get("percent")
+        if isinstance(raw_prog, str):
+            raw_prog = raw_prog.strip().rstrip("%").strip()
+        pct_float = max(0.0, min(100.0, _to_float(raw_prog, 0.0)))
+        ratio = pct_float / 100.0
+        pct = round(pct_float)
+
+        detail = _format_shelfmark_detail(task, ignore_words={"downloading", "downloading..."})
+        suffix = f" ({detail})" if detail else ""
+        stage_2 = f"⏳ Downloading{suffix}\n{render_progress_bar(ratio)} {pct}%"
+        lines = [
+            "✅ Searching",
+            stage_2,
+            "⬜ Importing",
+            f"⬜ {avail_label}",
+        ]
+        return "\n".join(lines), True
+
+    if bucket == "complete":
+        lines = [
+            "✅ Searching",
+            "✅ Downloading",
+            "⏳ Importing",
+            f"⬜ {avail_label}",
+        ]
+        return "\n".join(lines), True
+
+    # bucket == "error"
+    detail = _format_shelfmark_detail(task, ignore_words={"error", "failed"})
+    stage_2 = f"⚠️ Download Failed ({detail})" if detail else "⚠️ Download Failed"
+    lines = [
+        "✅ Searching",
+        stage_2,
+        "⬜ Importing",
+        f"⬜ {avail_label}",
+    ]
+    return "\n".join(lines), False
+
+
 def build_updated_embed(
     orig_embed: dict[str, Any],
     new_status: str,
@@ -1678,6 +1912,46 @@ def _fetch_plex_audiobooks(
     return audiobooks
 
 
+def _fetch_shelfmark_status(http_client: Any = None) -> dict[str, Any]:
+    """Authenticate to Shelfmark and fetch GET /api/status buckets, failing soft with {}."""
+    cfg = get_shelfmark_config()
+    if not cfg:
+        return {}
+    base_url, username, password = cfg
+
+    own_session = http_client is None
+    client = http_client or requests.Session()
+    try:
+        login_resp = client.post(
+            f"{base_url}/api/auth/login",
+            json={"username": username, "password": password},
+            timeout=HTTP_TIMEOUT,
+        )
+        login_resp.raise_for_status()
+
+        status_resp = client.get(
+            f"{base_url}/api/status",
+            timeout=HTTP_TIMEOUT,
+        )
+        status_resp.raise_for_status()
+        payload = status_resp.json()
+    except (
+        requests.RequestException,
+        OSError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        AttributeError,
+    ) as exc:
+        logger.warning("Failed fetching Shelfmark status: %s", exc)
+        return {}
+    finally:
+        if own_session and hasattr(client, "close"):
+            client.close()
+
+    return payload if isinstance(payload, dict) else {}
+
+
 def _get_cached_plex_machine_id(
     http_client: Any,
     machine_id_cache: list[str | None] | None = None,
@@ -2027,7 +2301,10 @@ def _resolve_book_candidates(
     discord_token: str = "",
     dry_run: bool = False,
     publish_now_available: bool = True,
+    shelfmark_status: dict[str, Any] | None = None,
+    strip_stale_search: bool = True,
 ) -> list[dict[str, Any]]:
+    del discord_token, dry_run, publish_now_available
     pending_updates: list[dict[str, Any]] = []
     machine_id_cache: list[str | None] = []
     for item in book_candidate_items:
@@ -2045,18 +2322,52 @@ def _resolve_book_candidates(
                 matched_source = "plex"
 
         if not matched_book:
+            progress_text, has_active_queue = compute_book_progress(card, shelfmark_status)
+            is_error_progress = bool(progress_text and "⚠️" in progress_text)
+            if (
+                strip_stale_search
+                and progress_text is not None
+                and not has_active_queue
+                and not is_error_progress
+            ):
+                msg_ts = _parse_iso_ts(card.get("message_ts"))
+                if msg_ts is not None and (time.time() - msg_ts) > STALE_SEARCH_AGE_SECONDS:
+                    progress_text = None
+
+            state_entry: dict[str, Any] = {
+                "status": card["current_status"],
+                "has_active_queue": has_active_queue,
+                "has_progress": bool(progress_text),
+                "updated": False,
+            }
             if msg_id:
-                summary["tracked_states"][msg_id] = {
-                    "status": card["current_status"],
-                    "has_active_queue": False,
-                    "has_progress": bool(card.get("current_progress")),
-                    "updated": False,
-                }
-            summary["skipped"] += 1
+                summary["tracked_states"][msg_id] = state_entry
+
+            norm_new_progress = (progress_text or "").strip()
+            norm_old_progress = (card.get("current_progress") or "").strip()
+            progress_changed = norm_new_progress != norm_old_progress
+            if not progress_changed:
+                summary["skipped"] += 1
+                continue
+
+            current_status = card["current_status"] or "Processing"
+            pending_updates.append({
+                "item": item,
+                "state_entry": state_entry,
+                "request_id": None,
+                "new_status": current_status,
+                "new_color": COLOR_PROCESSING,
+                "footer_suffix": current_status,
+                "progress_text": progress_text,
+                "progress_changed": True,
+                "source_label": "Shelfmark",
+                "title_override": None,
+                "action_link": None,
+            })
             continue
 
         new_status = "Available"
-        state_entry: dict[str, Any] = {
+        state_entry = {
             "status": new_status,
             "has_active_queue": False,
             "has_progress": False,
@@ -2067,7 +2378,6 @@ def _resolve_book_candidates(
 
         rating_key = ""
         plex_web_url: str | None = None
-        plex_item_payload: dict[str, Any] | None = None
         title_override: str | None = None
         if matched_source == "plex":
             footer_suffix = "Available on Plex Audiobooks"
@@ -2079,16 +2389,6 @@ def _resolve_book_candidates(
             rating_key = str(
                 matched_book.get("rating_key") or matched_book.get("ratingKey") or ""
             ).strip()
-            thumb = str(matched_book.get("thumb") or "").strip()
-            if rating_key or thumb:
-                plex_item_payload = {
-                    "title": str(matched_book.get("title") or card["title"]).strip(),
-                    "parentTitle": str(matched_book.get("author") or card.get("author") or "").strip(),
-                }
-                if rating_key:
-                    plex_item_payload["ratingKey"] = rating_key
-                if thumb:
-                    plex_item_payload["thumb"] = thumb
             if rating_key:
                 plex_web_url = _build_plex_url_from_rating_key(
                     http_client, rating_key, machine_id_cache
@@ -2097,40 +2397,11 @@ def _resolve_book_candidates(
             footer_suffix = "Available in Calibre"
             source_label = "Calibre"
 
-        pub_res: dict[str, Any] | None = None
-        if publish_now_available and not dry_run:
-            try:
-                pub_res = publish_book_availability(
-                    http_client=http_client,
-                    discord_token=discord_token,
-                    title=str(matched_book.get("title") or card["title"]).strip(),
-                    author=str(matched_book.get("author") or card.get("author") or "").strip() or None,
-                    requested_by=str(card.get("requested_by") or "").strip() or None,
-                    description=str(item["embed"].get("description") or "").strip() or None,
-                    cover_url=_extract_external_book_cover(item["embed"], msg.get("attachments")),
-                    rating_key=rating_key or None,
-                    plex_item=plex_item_payload,
-                    action_url=plex_web_url,
-                    source="plex" if matched_source == "plex" else "calibre",
-                    dry_run=dry_run,
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Failed publishing #now-available book for %s: %s",
-                    card.get("title"),
-                    exc,
-                )
-
-        if matched_source == "plex" and not plex_web_url and isinstance(pub_res, dict):
-            pub_url = str(pub_res.get("plex_web_url") or "").strip()
-            if pub_url.startswith(("http://", "https://")):
-                plex_web_url = pub_url
-            elif pub_res.get("rating_key"):
-                plex_web_url = _build_plex_url_from_rating_key(
-                    http_client, pub_res.get("rating_key"), machine_id_cache
-                )
-
-        action_link = ("Listen on Plex", plex_web_url) if (matched_source == "plex" and plex_web_url) else None
+        action_link = (
+            ("Listen on Plex", plex_web_url)
+            if (matched_source == "plex" and plex_web_url)
+            else None
+        )
 
         norm_old_progress = (card.get("current_progress") or "").strip()
         pending_updates.append({
@@ -2242,6 +2513,7 @@ def sync_seerr_cards(
     calibre_fetcher: Callable[[], list[dict[str, Any]]] | None = None,
     publish_now_available: bool = True,
     plex_audiobook_fetcher: Callable[[], list[dict[str, Any]]] | None = None,
+    shelfmark_status_fetcher: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Scan Discord webhook cards in #media-requests and sync live statuses from Seerr/Calibre."""
     target_id_set: set[str] | None = None
@@ -2383,6 +2655,21 @@ def sync_seerr_cards(
                 logger.warning("Plex audiobook lookup failed; continuing without Plex: %s", exc)
                 plex_audiobooks = []
 
+            fetch_shelfmark = shelfmark_status_fetcher or (lambda: _fetch_shelfmark_status(http_client))
+            try:
+                raw_shelfmark_status = fetch_shelfmark()
+                shelfmark_status = raw_shelfmark_status if isinstance(raw_shelfmark_status, dict) else {}
+            except (
+                requests.RequestException,
+                OSError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                json.JSONDecodeError,
+            ) as exc:
+                logger.warning("Shelfmark status lookup failed; continuing without Shelfmark progress: %s", exc)
+                shelfmark_status = {}
+
             pending_updates.extend(
                 _resolve_book_candidates(
                     book_candidate_items,
@@ -2393,6 +2680,8 @@ def sync_seerr_cards(
                     discord_token=discord_token,
                     dry_run=dry_run,
                     publish_now_available=publish_now_available,
+                    shelfmark_status=shelfmark_status,
+                    strip_stale_search=strip_stale_search,
                 )
             )
 
