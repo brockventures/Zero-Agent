@@ -106,7 +106,9 @@ class TestBridgeHandlers(unittest.IsolatedAsyncioTestCase):
         view = bh.QuickChoiceView(options)
         self.assertEqual(len(view.children), 3)
         self.assertEqual(view.children[0].label, "Option A")
-        self.assertEqual(view.children[0].custom_id, "choice:Option A")
+        self.assertEqual(view.children[0].custom_id, "choice:0:Option A")
+        self.assertEqual(view.children[1].custom_id, "choice:1:Option B")
+        self.assertEqual(view.children[2].custom_id, "choice:2:Option C")
 
     def test_is_bridge_busy_detection(self):
         mock_home = MagicMock()

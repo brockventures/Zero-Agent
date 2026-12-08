@@ -384,23 +384,25 @@ class TestBridgeCommands(unittest.IsolatedAsyncioTestCase):
         interaction.followup = MagicMock()
         interaction.followup.send = AsyncMock()
 
-        # Autocomplete check
-        choices = await slash_run_autocomplete(interaction, "ev9")
-        self.assertTrue(any(c.value == "ev9" for c in choices))
+        # Pin active role to 'zero' so Zero /run commands are deterministic under Vulcan/Ivy workers
+        with patch("tools.bridge.get_active_agent_role", return_value="zero"):
+            # Autocomplete check
+            choices = await slash_run_autocomplete(interaction, "ev9")
+            self.assertTrue(any(c.value == "ev9" for c in choices))
 
-        # Kalshi isolation check via /run
-        await slash_run.callback(interaction, "kalshi")
-        interaction.followup.send.assert_awaited_once()
-        self.assertIn("exclusively operate in", interaction.followup.send.call_args[0][0])
+            # Kalshi isolation check via /run
+            await slash_run.callback(interaction, "kalshi")
+            interaction.followup.send.assert_awaited_once()
+            self.assertIn("exclusively operate in", interaction.followup.send.call_args[0][0])
 
-        # Valid job execution via /run
-        interaction.followup.send.reset_mock()
-        with patch.object(home_turn_queue, "put", new_callable=AsyncMock) as mock_put:
-            await slash_run.callback(interaction, "heartbeat")
-            mock_put.assert_awaited_once()
-            queued = mock_put.call_args[0][0]
-            self.assertIn("Run the infrastructure heartbeat check", queued["prompt"])
-            self.assertEqual(queued["mode"], "home")
+            # Valid job execution via /run
+            interaction.followup.send.reset_mock()
+            with patch.object(home_turn_queue, "put", new_callable=AsyncMock) as mock_put:
+                await slash_run.callback(interaction, "heartbeat")
+                mock_put.assert_awaited_once()
+                queued = mock_put.call_args[0][0]
+                self.assertIn("Run the infrastructure heartbeat check", queued["prompt"])
+                self.assertEqual(queued["mode"], "home")
 
     async def test_slash_quota_and_crab(self):
         from tools.bridge import slash_quota, slash_crab
