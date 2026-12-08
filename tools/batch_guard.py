@@ -545,12 +545,16 @@ def _get_agy_ancestor_pid() -> int:
 def _get_current_turn_Step_anchor(
     agy_pid: int | None = None,
     in_flight_file: str | None = None,
+    conversation_id: str | None = None,
+    transcript_path: str | None = None,
 ) -> str:
     """Return a deterministic per-turn anchor combining agy_pid, in_flight_turn metadata, and transcript USER_INPUT step."""
     if in_flight_file is None:
         in_flight_file = IN_FLIGHT_TURN_FILE
     if agy_pid is None:
         agy_pid = _get_agy_ancestor_pid()
+    conv_id_arg = str(conversation_id or "").strip()
+    tpath_arg = str(transcript_path or "").strip()
     cid = ""
     cid_from_proc = ""
     try:
@@ -599,30 +603,42 @@ def _get_current_turn_Step_anchor(
     except Exception:
         pass
 
+    if conv_id_arg:
+        if cid and conv_id_arg != cid:
+            # Subagent sharing parent agy_pid: isolate from parent conv_id and in_flight_sig
+            cid = conv_id_arg
+            in_flight_sig = ""
+        elif not cid:
+            cid = conv_id_arg
+            if cid_from_proc and conv_id_arg != cid_from_proc:
+                in_flight_sig = ""
+
     user_step = ""
     try:
         if not cid:
-            cmdline = open(f"/proc/{agy_pid}/cmdline", "r", encoding="utf-8", errors="ignore").read().replace("\x00", " ")
-            m = re.search(r"--conversation=([a-f0-9-]+)", cmdline)
-            if m:
-                cid = m.group(1)
-        if cid:
-            tpath = f"/root/.gemini/antigravity-cli/brain/{cid}/.system_generated/logs/transcript.jsonl"
-            if os.path.exists(tpath):
-                with open(tpath, "rb") as f:
-                    f.seek(0, os.SEEK_END)
-                    size = f.tell()
-                    f.seek(max(0, size - 524288))
-                    tail = f.read().decode("utf-8", errors="ignore").splitlines()
-                for line in reversed(tail):
-                    if '"USER_INPUT"' in line:
-                        try:
-                            d = json.loads(line)
-                            if d.get("type") == "USER_INPUT":
-                                user_step = str(d.get("step_index", 0))
-                                break
-                        except Exception:
-                            pass
+            cid = cid_from_proc
+        tpath = ""
+        if tpath_arg and os.path.exists(tpath_arg):
+            tpath = tpath_arg
+        elif cid:
+            candidate = f"/root/.gemini/antigravity-cli/brain/{cid}/.system_generated/logs/transcript.jsonl"
+            if os.path.exists(candidate):
+                tpath = candidate
+        if tpath:
+            with open(tpath, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 524288))
+                tail = f.read().decode("utf-8", errors="ignore").splitlines()
+            for line in reversed(tail):
+                if '"USER_INPUT"' in line:
+                    try:
+                        d = json.loads(line)
+                        if d.get("type") == "USER_INPUT":
+                            user_step = str(d.get("step_index", 0))
+                            break
+                    except Exception:
+                        pass
     except Exception:
         pass
 
@@ -636,13 +652,21 @@ def _get_current_turn_Step_anchor(
     return ":".join(parts)
 
 
-def _has_conv_id(turn_anchor: str, in_flight_file: str | None = None, agy_pid: int | None = None) -> bool:
+def _has_conv_id(
+    turn_anchor: str,
+    in_flight_file: str | None = None,
+    agy_pid: int | None = None,
+    conversation_id: str | None = None,
+) -> bool:
     """Check whether turn_anchor contains a conversation ID."""
     if not turn_anchor:
         return False
+    conv_id_arg = str(conversation_id or "").strip()
     parts = str(turn_anchor).split(":")
     if len(parts) >= 2:
         cand = parts[1]
+        if conv_id_arg and cand == conv_id_arg:
+            return True
         # Standard conversation ID: non-empty, not purely digits, and not a step index
         if cand and not cand.isdigit() and not re.match(r"^s\d+$", cand):
             return True
@@ -4014,7 +4038,11 @@ def _is_private_or_local_host(host: str) -> bool:
     """Return True if host resolves to localhost, RFC 1918/5737 private/documentation IP, or private LAN domain."""
     if not host:
         return False
-    host = host.lower().split(":")[0].strip("[]")
+    host = host.lower().strip()
+    if host.startswith("["):
+        host = host[1:].split("]")[0]
+    elif host.count(":") == 1:
+        host = host.split(":")[0]
     if host in ("localhost", "127.0.0.1", "::1"):
         return True
     if any(host.endswith(suffix) for suffix in (".local", ".lan", ".internal", ".home.arpa")):
@@ -4037,9 +4065,32 @@ def detect_web_taint_source(name: str, args: dict) -> str | None:
 
     if name == "run_command":
         cmd = args.get("CommandLine", "") or ""
-        # External web fetchers
-        for fetcher in ("reddit_extractor.py", "amazon_serpapi.py", "web_qa.py", "capture_screenshot.py"):
+        # Unconditional external web fetchers
+        for fetcher in ("reddit_extractor.py", "amazon_serpapi.py", "evaluate_repo.py"):
             if fetcher in cmd:
+                return f"external_fetcher:{fetcher}"
+
+        # Localhost/LAN-exemptable fetchers (exempt ONLY when explicit http(s):// URLs
+        # are present, no shell variable URL expansion ($VAR) exists, and ALL resolve
+        # to private/local hosts via _is_private_or_local_host()).
+        for fetcher in ("web_qa.py", "capture_screenshot.py", "pixel_browser.py"):
+            if fetcher in cmd:
+                urls = re.findall(r"https?://[^\s'\"`]+", cmd)
+                has_shell_var = bool(re.search(r"(?<!\\)\$[A-Za-z0-9_({]", cmd))
+                if urls and not has_shell_var:
+                    all_private = True
+                    for u in urls:
+                        try:
+                            parsed = urllib.parse.urlparse(u)
+                            host = parsed.hostname or ""
+                            if not _is_private_or_local_host(host):
+                                all_private = False
+                                break
+                        except Exception:
+                            all_private = False
+                            break
+                    if all_private:
+                        continue
                 return f"external_fetcher:{fetcher}"
 
         # curl or wget targeting public URLs
@@ -4195,13 +4246,25 @@ def check_tool_use(
     now: float | None = None,
     agy_pid: int | None = None,
     turn_type: str | None = None,
+    conversation_id: str | None = None,
+    transcript_path: str | None = None,
 ) -> tuple[bool, str]:
     if in_flight_file is None:
         in_flight_file = IN_FLIGHT_TURN_FILE
     if now is None or now <= 0.0:
         now = time.time()
-    turn_anchor = _get_current_turn_Step_anchor(agy_pid=agy_pid, in_flight_file=in_flight_file)
-    has_conv_id = _has_conv_id(turn_anchor, in_flight_file=in_flight_file, agy_pid=agy_pid)
+    turn_anchor = _get_current_turn_Step_anchor(
+        agy_pid=agy_pid,
+        in_flight_file=in_flight_file,
+        conversation_id=conversation_id,
+        transcript_path=transcript_path,
+    )
+    has_conv_id = _has_conv_id(
+        turn_anchor,
+        in_flight_file=in_flight_file,
+        agy_pid=agy_pid,
+        conversation_id=conversation_id,
+    )
     session_id = ":".join(str(turn_anchor).split(":")[:2]) if has_conv_id else str(turn_anchor)
     state = load_state(state_file, session_id=session_id)
     prev_anchor = str(state.get("agy_ppid") or "")
@@ -4944,6 +5007,8 @@ def main():
         name = tool_call.get("name", "")
         args = tool_call.get("args", {})
         cwd = payload.get("cwd", "/workspace")
+        conversation_id = str(payload.get("conversationId") or "").strip()
+        transcript_path = str(payload.get("transcriptPath") or "").strip()
 
         # 1. Unified Search Safety Gate (in-process, avoiding a second Python subprocess spawn)
         if name in ("grep_search", "find_by_name", "run_command"):
@@ -4998,10 +5063,22 @@ def main():
                 pass
 
         # 2. Tool Batching Guard (reset turn state automatically when a new agy process/turn starts)
+        agy_pid = None
+        sess_id = None
         try:
             agy_pid = _get_agy_ancestor_pid()
-            turn_anchor = _get_current_turn_Step_anchor(agy_pid, in_flight_file=IN_FLIGHT_TURN_FILE)
-            has_conv = _has_conv_id(turn_anchor, in_flight_file=IN_FLIGHT_TURN_FILE, agy_pid=agy_pid)
+            turn_anchor = _get_current_turn_Step_anchor(
+                agy_pid,
+                in_flight_file=IN_FLIGHT_TURN_FILE,
+                conversation_id=conversation_id or None,
+                transcript_path=transcript_path or None,
+            )
+            has_conv = _has_conv_id(
+                turn_anchor,
+                in_flight_file=IN_FLIGHT_TURN_FILE,
+                agy_pid=agy_pid,
+                conversation_id=conversation_id or None,
+            )
             sess_id = ":".join(str(turn_anchor).split(":")[:2]) if has_conv else str(turn_anchor)
             st = load_state(STATE_FILE, session_id=sess_id)
             # Reset turn state when a new user turn / prompt arrives (turn_anchor changes)
@@ -5017,16 +5094,36 @@ def main():
         except Exception:
             pass
 
-        allowed, reason = check_tool_use(name, args, cwd=cwd, agy_pid=agy_pid)
+        allowed, reason = check_tool_use(
+            name,
+            args,
+            state_file=STATE_FILE,
+            cwd=cwd,
+            agy_pid=agy_pid,
+            conversation_id=conversation_id or None,
+            transcript_path=transcript_path or None,
+        )
         if not allowed:
             print(json.dumps({"decision": "deny", "reason": reason}))
             return
         try:
-            st_after = load_state(STATE_FILE, session_id=sess_id)
-            st_after["agy_ppid"] = _get_current_turn_Step_anchor(
-                _get_agy_ancestor_pid(),
+            post_agy_pid = agy_pid if agy_pid is not None else _get_agy_ancestor_pid()
+            post_anchor = _get_current_turn_Step_anchor(
+                post_agy_pid,
                 in_flight_file=IN_FLIGHT_TURN_FILE,
+                conversation_id=conversation_id or None,
+                transcript_path=transcript_path or None,
             )
+            if sess_id is None:
+                has_conv_after = _has_conv_id(
+                    post_anchor,
+                    in_flight_file=IN_FLIGHT_TURN_FILE,
+                    agy_pid=post_agy_pid,
+                    conversation_id=conversation_id or None,
+                )
+                sess_id = ":".join(str(post_anchor).split(":")[:2]) if has_conv_after else str(post_anchor)
+            st_after = load_state(STATE_FILE, session_id=sess_id)
+            st_after["agy_ppid"] = post_anchor
             st_after["_session_id"] = sess_id
             save_state(st_after, STATE_FILE, session_id=sess_id)
         except Exception:
