@@ -1000,3 +1000,38 @@ def test_config_morning_inbox_sweep_and_always_summarize_newsletters(
     assert clamped.morning_inbox_sweep_lookback_days == 1
     assert clamped.morning_inbox_sweep_max_messages == 1
     assert clamped.always_summarize_newsletters == ["cloud chronicle", "room parent"]
+
+
+def test_config_session_model_defaults_and_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("BRIEF_OWNER_EMAILS", raising=False)
+
+    bare_cfg = BriefConfig()
+    assert bare_cfg.intake_model == "gemini-4-neon-medium"
+    assert bare_cfg.task_model == "gemini-4-neon-high"
+
+    loaded_defaults = BriefConfig.load(
+        state_dir=tmp_path / "s_models_default",
+        memory_dir=tmp_path / "m_models_default",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert loaded_defaults.intake_model == "gemini-4-neon-medium"
+    assert loaded_defaults.task_model == "gemini-4-neon-high"
+
+    custom_toml = tmp_path / "sessions_custom.toml"
+    custom_toml.write_text(
+        "[sessions]\n"
+        'intake_model = "gemini-4-neon-high"\n'
+        'task_model = "gemini-4-carbon-high"\n',
+        encoding="utf-8",
+    )
+    loaded_custom = BriefConfig.load(
+        config_path=custom_toml,
+        state_dir=tmp_path / "s_models_custom",
+        memory_dir=tmp_path / "m_models_custom",
+        secrets_path=tmp_path / "no-secrets.json",
+    )
+    assert loaded_custom.intake_model == "gemini-4-neon-high"
+    assert loaded_custom.task_model == "gemini-4-carbon-high"

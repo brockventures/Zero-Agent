@@ -166,7 +166,7 @@ class TestFallback(unittest.TestCase):
     def test_channel_model_overrides(self):
         import tools.bridge_state as bs
 
-        # Tier 1: Gemini 4 Neon (High) — Heavy Engineering, Hardware/CAD & Escalations
+        # Tier 1: Gemini 4 Neon (High) — Heavy Engineering, Hardware/CAD, Domain Deep-Work & Escalations
         self.assertEqual(bm.get_channel_model_override(1555973316752449576, "3d-print"), "gemini-4-neon-high")
         self.assertEqual(bm.get_channel_model_override(None, "3d-print"), "gemini-4-neon-high")
         self.assertEqual(bm.get_channel_model_override(1544953279664889888, "zero-ops"), "gemini-4-neon-high")
@@ -182,21 +182,21 @@ class TestFallback(unittest.TestCase):
         self.assertEqual(bm.get_channel_model_override(None, "mirrormere"), "gemini-4-neon-high")
         self.assertEqual(bm.get_channel_model_override(1562899941595160657, "forge"), "gemini-4-neon-high")
         self.assertEqual(bm.get_channel_model_override(None, "forge"), "gemini-4-neon-high")
+        self.assertEqual(bm.get_channel_model_override(1548196929308065893, "baseball"), "gemini-4-neon-high")
+        self.assertEqual(bm.get_channel_model_override(None, "baseball"), "gemini-4-neon-high")
+        self.assertEqual(bm.get_channel_model_override(1544955532765560924, "finances"), "gemini-4-neon-high")
+        self.assertEqual(bm.get_channel_model_override(None, "finances"), "gemini-4-neon-high")
+        self.assertEqual(bm.get_channel_model_override(1550577910757458015, "vault"), "gemini-4-neon-high")
+        self.assertEqual(bm.get_channel_model_override(None, "vault"), "gemini-4-neon-high")
+        self.assertEqual(bm.get_channel_model_override(1544955535722545253, "homelab"), "gemini-4-neon-high")
+        self.assertEqual(bm.get_channel_model_override(None, "homelab"), "gemini-4-neon-high")
 
-        # Tier 2: Gemini 4 Neon (Medium) — Domain & Household Ops
+        # Tier 2: Gemini 4 Neon (Medium) — Live Chat & Household Ops
         self.assertEqual(bm.get_channel_model_override(1534452820995080192), "gemini-4-neon-medium")
         self.assertEqual(bm.get_channel_model_override(1534452820995080192, "lounge"), "gemini-4-neon-medium")
         self.assertEqual(bm.get_channel_model_override(None, "lounge"), "gemini-4-neon-medium")
-        self.assertEqual(bm.get_channel_model_override(1548196929308065893, "baseball"), "gemini-4-neon-medium")
-        self.assertEqual(bm.get_channel_model_override(None, "baseball"), "gemini-4-neon-medium")
-        self.assertEqual(bm.get_channel_model_override(1544955532765560924, "finances"), "gemini-4-neon-medium")
-        self.assertEqual(bm.get_channel_model_override(None, "finances"), "gemini-4-neon-medium")
-        self.assertEqual(bm.get_channel_model_override(1550577910757458015, "vault"), "gemini-4-neon-medium")
-        self.assertEqual(bm.get_channel_model_override(None, "vault"), "gemini-4-neon-medium")
         self.assertEqual(bm.get_channel_model_override(1544953275877556334, "home-assistant"), "gemini-4-neon-medium")
         self.assertEqual(bm.get_channel_model_override(None, "home-assistant"), "gemini-4-neon-medium")
-        self.assertEqual(bm.get_channel_model_override(1544955535722545253, "homelab"), "gemini-4-neon-medium")
-        self.assertEqual(bm.get_channel_model_override(None, "homelab"), "gemini-4-neon-medium")
         self.assertEqual(bm.get_channel_model_override(1558202642663211169, "agora"), "gemini-4-neon-medium")
         self.assertEqual(bm.get_channel_model_override(None, "agora"), "gemini-4-neon-medium")
         self.assertEqual(bm.get_channel_model_override(1562246590943461429, "gotchi-chat"), "gemini-4-neon-medium")
@@ -208,23 +208,23 @@ class TestFallback(unittest.TestCase):
         self.assertEqual(bm.get_channel_model_override(None, "shopping"), "gemini-4-neon-medium")
         self.assertEqual(bm.get_channel_model_override(1544953277592899615, "steam-deck"), "gemini-4-neon-medium")
         self.assertEqual(bm.get_channel_model_override(None, "steam-deck"), "gemini-4-neon-medium")
+        self.assertEqual(bm.get_channel_model_override(1542081375287640084, "zero-chat"), "gemini-4-neon-medium")
+        self.assertEqual(bm.get_channel_model_override(None, "zero-chat"), "gemini-4-neon-medium")
+        self.assertEqual(bm.get_channel_model_override(1534436119888793750), "gemini-4-neon-medium")
+        self.assertEqual(bm.get_channel_model_override(None, "the-banana-stand"), "gemini-4-neon-medium")
 
-        # Tier 3: Gemini 4 Hydrogen (Medium) — Fast Live Chat, Social & Notification Channels
-        self.assertEqual(bm.get_channel_model_override(1542081375287640084, "zero-chat"), "gemini-4-hydrogen-medium")
-        self.assertEqual(bm.get_channel_model_override(None, "zero-chat"), "gemini-4-hydrogen-medium")
-        self.assertEqual(bm.get_channel_model_override(1534436119888793750), "gemini-4-hydrogen-medium")
-        self.assertEqual(bm.get_channel_model_override(None, "the-banana-stand"), "gemini-4-hydrogen-medium")
-        self.assertEqual(bm.get_channel_model_override(1562544598423965856, "r-residentagents"), "gemini-4-hydrogen-medium")
-        self.assertEqual(bm.get_channel_model_override(None, "r-residentagents"), "gemini-4-hydrogen-medium")
-        self.assertEqual(bm.get_channel_model_override(1330447543477338202), "gemini-4-hydrogen-medium")
-        self.assertEqual(bm.get_channel_model_override(None, "server-updates"), "gemini-4-hydrogen-medium")
-        self.assertEqual(bm.get_channel_model_override(1210466877835313155), "gemini-4-hydrogen-medium")
-        self.assertEqual(bm.get_channel_model_override(1453427860793463000), "gemini-4-hydrogen-medium")
-        self.assertEqual(bm.get_channel_model_override(None, "seerr-requests-and-chat"), "gemini-4-hydrogen-medium")
-        self.assertEqual(bm.get_channel_model_override(None, "seer-alerts"), "gemini-4-hydrogen-medium")
+        # Tier 3: Gemini 4 Hydrogen (High) — Social & Notification Channels
+        self.assertEqual(bm.get_channel_model_override(1562544598423965856, "r-residentagents"), "gemini-4-hydrogen-high")
+        self.assertEqual(bm.get_channel_model_override(None, "r-residentagents"), "gemini-4-hydrogen-high")
+        self.assertEqual(bm.get_channel_model_override(1330447543477338202), "gemini-4-hydrogen-high")
+        self.assertEqual(bm.get_channel_model_override(None, "server-updates"), "gemini-4-hydrogen-high")
+        self.assertEqual(bm.get_channel_model_override(1210466877835313155), "gemini-4-hydrogen-high")
+        self.assertEqual(bm.get_channel_model_override(1453427860793463000), "gemini-4-hydrogen-high")
+        self.assertEqual(bm.get_channel_model_override(None, "seerr-requests-and-chat"), "gemini-4-hydrogen-high")
+        self.assertEqual(bm.get_channel_model_override(None, "seer-alerts"), "gemini-4-hydrogen-high")
 
         # Synthesis & deprecated debug-huddle / hydrogen-low invariants
-        self.assertEqual(bm.SYNTHESIS_TURN_MODEL, "gemini-4-hydrogen-medium")
+        self.assertEqual(bm.SYNTHESIS_TURN_MODEL, "gemini-4-hydrogen-high")
         self.assertNotIn("gemini-4-hydrogen-low", bm.CHANNEL_MODEL_OVERRIDES.values())
         self.assertIsNone(bm.get_channel_model_override(1549555629222404096, "debug-huddle"))
         self.assertIsNone(bm.get_channel_model_override(None, "debug-huddle"))
@@ -245,20 +245,20 @@ class TestGlobalModelTiers(unittest.TestCase):
             },
             clear=False,
         ):
-            self.assertEqual(bm.MODEL_TIER_FAST, "gemini-4-hydrogen-medium")
+            self.assertEqual(bm.MODEL_TIER_FAST, "gemini-4-hydrogen-high")
             self.assertEqual(bm.MODEL_TIER_MEDIUM, "gemini-4-neon-medium")
             self.assertEqual(bm.MODEL_TIER_HIGH, "gemini-4-neon-high")
-            self.assertEqual(bm.MODEL_TIER_IMAGE, "gemini-4-hydrogen-medium")
+            self.assertEqual(bm.MODEL_TIER_IMAGE, "gemini-4-hydrogen-high")
 
-            self.assertEqual(bm.get_tier_model("fast"), "gemini-4-hydrogen-medium")
-            self.assertEqual(bm.get_tier_model("FAST"), "gemini-4-hydrogen-medium")
-            self.assertEqual(bm.get_tier_model("MODEL_TIER_FAST"), "gemini-4-hydrogen-medium")
+            self.assertEqual(bm.get_tier_model("fast"), "gemini-4-hydrogen-high")
+            self.assertEqual(bm.get_tier_model("FAST"), "gemini-4-hydrogen-high")
+            self.assertEqual(bm.get_tier_model("MODEL_TIER_FAST"), "gemini-4-hydrogen-high")
             self.assertEqual(bm.get_tier_model("medium"), "gemini-4-neon-medium")
             self.assertEqual(bm.get_tier_model("med"), "gemini-4-neon-medium")
             self.assertEqual(bm.get_tier_model("high"), "gemini-4-neon-high")
-            self.assertEqual(bm.get_tier_model("image"), "gemini-4-hydrogen-medium")
+            self.assertEqual(bm.get_tier_model("image"), "gemini-4-hydrogen-high")
             self.assertEqual(bm.get_tier_model("unknown", default="custom-fallback"), "custom-fallback")
-            self.assertEqual(bm.get_tier_model("unknown"), "gemini-4-hydrogen-medium")
+            self.assertEqual(bm.get_tier_model("unknown"), "gemini-4-hydrogen-high")
 
     def test_runtime_and_import_env_overrides(self):
         with patch.dict(

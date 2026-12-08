@@ -27,10 +27,10 @@ DEFAULT_FALLBACK_MODEL = "claude-sonnet-5-5-medium"
 CACHE_TTL_SECONDS = 600
 FORCED_REFRESH_MIN_AGE_SECONDS = 60
 
-DEFAULT_MODEL_TIER_FAST = "gemini-4-hydrogen-medium"
+DEFAULT_MODEL_TIER_FAST = "gemini-4-hydrogen-high"
 DEFAULT_MODEL_TIER_MEDIUM = "gemini-4-neon-medium"
 DEFAULT_MODEL_TIER_HIGH = "gemini-4-neon-high"
-DEFAULT_MODEL_TIER_IMAGE = "gemini-4-hydrogen-medium"
+DEFAULT_MODEL_TIER_IMAGE = "gemini-4-hydrogen-high"
 
 MODEL_TIER_FAST: str = os.environ.get("ZERO_MODEL_TIER_FAST", "").strip() or DEFAULT_MODEL_TIER_FAST
 MODEL_TIER_MEDIUM: str = os.environ.get("ZERO_MODEL_TIER_MEDIUM", "").strip() or DEFAULT_MODEL_TIER_MEDIUM
@@ -336,7 +336,7 @@ def set_fallback_model(model_id: str) -> None:
         json.dump(cfg, f, indent=2)
 
 CHANNEL_MODEL_OVERRIDES: dict[int, str] = {
-    # Tier 1: High — Heavy Engineering, Hardware/CAD & Escalations
+    # Tier 1: High — Heavy Engineering, Hardware/CAD, Domain Deep-Work & Escalations
     1555973316752449576: MODEL_TIER_HIGH,  # #3d-print
     1544953279664889888: MODEL_TIER_HIGH,  # #zero-ops / #harness-management
     1548196930788524094: MODEL_TIER_HIGH,  # #projects
@@ -344,21 +344,21 @@ CHANNEL_MODEL_OVERRIDES: dict[int, str] = {
     1561509863018856468: MODEL_TIER_HIGH,  # #gotchi
     1552732003076669460: MODEL_TIER_HIGH,  # #mirrormere
     1562899941595160657: MODEL_TIER_HIGH,  # #forge
-    # Tier 2: Medium — Domain & Household Ops
+    1548196929308065893: MODEL_TIER_HIGH,  # #baseball
+    1544955532765560924: MODEL_TIER_HIGH,  # #finances
+    1550577910757458015: MODEL_TIER_HIGH,  # #vault
+    1544955535722545253: MODEL_TIER_HIGH,  # #homelab
+    # Tier 2: Medium — Live Chat & Household Ops
     1534452820995080192: MODEL_TIER_MEDIUM,  # #lounge
-    1548196929308065893: MODEL_TIER_MEDIUM,  # #baseball
-    1544955532765560924: MODEL_TIER_MEDIUM,  # #finances
-    1550577910757458015: MODEL_TIER_MEDIUM,  # #vault
     1544953275877556334: MODEL_TIER_MEDIUM,  # #home-assistant
-    1544955535722545253: MODEL_TIER_MEDIUM,  # #homelab
     1558202642663211169: MODEL_TIER_MEDIUM,  # #agora
     1562246590943461429: MODEL_TIER_MEDIUM,  # #gotchi-chat / #gotchi-log
     1550577908811178095: MODEL_TIER_MEDIUM,  # #brock-house
     1544955538033348618: MODEL_TIER_MEDIUM,  # #shopping
     1544953277592899615: MODEL_TIER_MEDIUM,  # #steam-deck
-    # Tier 3: Fast — Live Chat, Social & Notification Channels
-    1542081375287640084: MODEL_TIER_FAST,  # #zero-chat
-    1534436119888793750: MODEL_TIER_FAST,  # #the-banana-stand
+    1542081375287640084: MODEL_TIER_MEDIUM,  # #zero-chat
+    1534436119888793750: MODEL_TIER_MEDIUM,  # #the-banana-stand
+    # Tier 3: Fast — Social & Notification Channels
     1562544598423965856: MODEL_TIER_FAST,  # #r-residentagents
     1330447543477338202: MODEL_TIER_FAST,  # #server-updates
     1210466877835313155: MODEL_TIER_FAST,  # #seerr-notifications
@@ -388,28 +388,26 @@ def get_channel_model_override(
             "gotchi",
             "mirrormere",
             "forge",
+            "baseball",
+            "finances",
+            "vault",
+            "homelab",
         ):
             return get_tier_model("high")
         if cname in (
             "lounge",
-            "baseball",
-            "finances",
-            "vault",
             "home-assistant",
-            "homelab",
             "agora",
             "gotchi-chat",
             "gotchi-log",
             "brock-house",
             "shopping",
             "steam-deck",
-        ):
-            return get_tier_model("medium")
-        if cname in (
             "zero-chat",
             "the-banana-stand",
-            "r-residentagents",
-        ) or cname == "server-updates" or cname.startswith("seer"):
+        ):
+            return get_tier_model("medium")
+        if cname in ("r-residentagents", "server-updates") or cname.startswith("seer"):
             return get_tier_model("fast")
     return None
 

@@ -302,8 +302,8 @@ class BriefConfig:
     email_grain: str = "thread"
     dm_max_turns: int = 40
     dm_max_days: int = 7
-    intake_model: str = "gemini-4-hydrogen-high"
-    task_model: str = "gemini-4-neon-medium"
+    intake_model: str = "gemini-4-neon-medium"
+    task_model: str = "gemini-4-neon-high"
 
     # [safety]
     dry_run: bool = True
@@ -753,8 +753,8 @@ class BriefConfig:
             email_grain=str(sessions.get("email_grain", "thread")),
             dm_max_turns=int(sessions.get("dm_max_turns", 40)),
             dm_max_days=int(sessions.get("dm_max_days", 7)),
-            intake_model=str(sessions.get("intake_model", "gemini-4-hydrogen-high")),
-            task_model=str(sessions.get("task_model", "gemini-4-neon-medium")),
+            intake_model=str(sessions.get("intake_model", "gemini-4-neon-medium")),
+            task_model=str(sessions.get("task_model", "gemini-4-neon-high")),
             dry_run=bool(safety.get("dry_run", True)),
             max_retries=int(safety.get("max_retries", 3)),
             stuck_delivery_seconds=int(safety.get("stuck_delivery_seconds", 300)),
