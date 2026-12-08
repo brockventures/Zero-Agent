@@ -372,20 +372,26 @@ class TestBridgeCommands(unittest.IsolatedAsyncioTestCase):
 
     async def test_slash_run_and_autocomplete(self):
         from tools.bridge import slash_run, slash_run_autocomplete, home_turn_queue
+        zero_home_channel_id = 1542081375287640084
         interaction = MagicMock()
         interaction.user.id = OWNER_USER_ID
-        interaction.channel_id = TARGET_CHANNEL_ID
-        interaction.channel.id = TARGET_CHANNEL_ID
+        interaction.channel_id = zero_home_channel_id
+        interaction.channel.id = zero_home_channel_id
         interaction.channel.category_id = None
         interaction.channel.parent_id = None
         interaction.channel.parent = None
         interaction.response = MagicMock()
+        interaction.response.is_done = MagicMock(return_value=False)
+        interaction.response.send_message = AsyncMock()
         interaction.response.defer = AsyncMock()
         interaction.followup = MagicMock()
         interaction.followup.send = AsyncMock()
 
-        # Pin active role to 'zero' so Zero /run commands are deterministic under Vulcan/Ivy workers
-        with patch("tools.bridge.get_active_agent_role", return_value="zero"):
+        # Pin active role and turf helpers to 'zero' so Zero /run auth and commands are deterministic under Vulcan/Ivy workers
+        with patch("tools.bridge.get_active_agent_role", return_value="zero"), \
+             patch("tools.bridge_state.get_active_agent_role", return_value="zero"), \
+             patch("tools.bridge_state.is_vulcan_agent", return_value=False), \
+             patch("tools.bridge_state.is_ivy_agent", return_value=False):
             # Autocomplete check
             choices = await slash_run_autocomplete(interaction, "ev9")
             self.assertTrue(any(c.value == "ev9" for c in choices))
