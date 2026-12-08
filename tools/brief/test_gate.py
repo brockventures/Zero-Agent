@@ -1737,3 +1737,212 @@ def test_daemon_script_invocation_does_not_shadow_stdlib_queue_and_logs_gate_err
     assert any("forced stage failure" in rec.message for rec in caplog.records)
 
 
+def test_tasks_reschedule_decision_card_copy_variants() -> None:
+    title_both, body_both = _build_decision_card_copy(
+        proposal_id="prop-tasks-resched-secret-1",
+        action="tasks.reschedule",
+        normalized_args={
+            "task_id": 10,
+            "title": "Pay water bill",
+            "due": "2026-12-08",
+        },
+        reason="Overdue task from yesterday's daily review.",
+        expires_ts=_ts_pt(2026, 12, 14, 9, 0),
+        urgent=False,
+        tz_name="America/Los_Angeles",
+    )
+    assert title_both == "Reschedule Task: Pay water bill"
+    assert body_both.splitlines() == [
+        "**Task:** Pay water bill (#10)",
+        "**New Due:** Tue Dec 8",
+        "**Why:** Overdue task from yesterday's daily review.",
+        "",
+        '**Approve Action:** Reschedule "Pay water bill" (#10) to Tue Dec 8',
+    ]
+    assert "Update Calendar" not in title_both
+    assert "Calendar Event" not in body_both
+    assert "tasks.reschedule" not in body_both
+    assert "prop-tasks-resched-secret-1" not in body_both
+
+    title_id_urgent, body_id_urgent = _build_decision_card_copy(
+        proposal_id="prop-tasks-resched-secret-2",
+        action="tasks.reschedule",
+        normalized_args={
+            "task_id": 42,
+            "due": "2026-12-08T14:30:00-08:00",
+        },
+        reason="Move overdue reminder to afternoon.",
+        expires_ts=_ts_pt(2026, 12, 14, 9, 0),
+        urgent=True,
+        tz_name="America/Los_Angeles",
+    )
+    assert title_id_urgent == "Reschedule Task #42"
+    assert body_id_urgent.splitlines() == [
+        "**[URGENT]**",
+        "**Task:** Task #42",
+        "**New Due:** Tue Dec 8, 2:30 PM PT",
+        "**Why:** Move overdue reminder to afternoon.",
+        "",
+        "**Approve Action:** Reschedule Task #42 to Tue Dec 8, 2:30 PM PT",
+    ]
+
+    title_only, body_only = _build_decision_card_copy(
+        proposal_id="prop-tasks-resched-secret-3",
+        action="tasks.reschedule",
+        normalized_args={
+            "title": "Submit permission slip",
+            "due": "2026-12-10",
+        },
+        reason="Owner requested Thursday.",
+        expires_ts=_ts_pt(2026, 12, 14, 9, 0),
+        urgent=False,
+        tz_name="America/Los_Angeles",
+    )
+    assert title_only == "Reschedule Task: Submit permission slip"
+    assert body_only.splitlines() == [
+        "**Task:** Submit permission slip",
+        "**New Due:** Thu Dec 10",
+        "**Why:** Owner requested Thursday.",
+        "",
+        '**Approve Action:** Reschedule "Submit permission slip" to Thu Dec 10',
+    ]
+
+
+def test_tasks_reschedule_staging_approve_edit_and_tamper_lifecycle(tmp_path: Path) -> None:
+    tasks_file = tmp_path / "tasks.json"
+    tasks_file.write_text(
+        json.dumps(
+            [
+                {
+                    "id": 5,
+                    "title": "Renew car registration",
+                    "priority": "p1",
+                    "status": "pending",
+                    "due": "2026-12-01",
+                },
+                {
+                    "id": 6,
+                    "title": "Book oil change",
+                    "priority": "p2",
+                    "status": "pending",
+                    "due": "2026-12-02",
+                },
+            ],
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = _make_config(tmp_path, dry_run=False)
+    cfg.personal_tasks_path = tasks_file
+    now_ts = _ts_pt(2026, 12, 7, 10, 0)
+
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        {
+            "id": "prop-task-resched-1",
+            "action": "tasks.reschedule",
+            "args": {"task_id": 5, "title": "Renew car registration", "due": "2026-12-10"},
+            "reason": "Overdue task.",
+            "expires_at": "2026-12-14T10:00:00-08:00",
+            "from_session": "intake/discord/brief",
+            "urgent": False,
+        },
+    )
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        {
+            "id": "prop-task-resched-edit",
+            "action": "tasks.reschedule",
+            "args": {"title": "Book oil change", "due": "2026-12-11"},
+            "reason": "Reschedule to later this week.",
+            "expires_at": "2026-12-14T10:00:00-08:00",
+            "from_session": "intake/discord/brief",
+            "urgent": False,
+        },
+    )
+    tamper_file = write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        {
+            "id": "prop-task-resched-tamper",
+            "action": "tasks.reschedule",
+            "args": {"task_id": 5, "due": "2026-12-12"},
+            "reason": "Tamper test.",
+            "expires_at": "2026-12-14T10:00:00-08:00",
+            "from_session": "intake/discord/brief",
+            "urgent": False,
+        },
+    )
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        {
+            "id": "prop-task-resched-missing",
+            "action": "tasks.reschedule",
+            "args": {"task_id": 999, "due": "2026-12-12"},
+            "reason": "Missing task failure test.",
+            "expires_at": "2026-12-14T10:00:00-08:00",
+            "from_session": "intake/discord/brief",
+            "urgent": False,
+        },
+    )
+
+    cards: dict[str, dict[str, Any]] = {}
+    alerts: list[str] = []
+    gate = BriefApprovalGate(
+        cfg,
+        stage_card_fn=lambda **kw: cards.setdefault(
+            kw["payload"]["proposal_id"],
+            {"decision_id": f"dec-{kw['payload']['proposal_id']}", **kw},
+        ),
+        now_fn=lambda: now_ts,
+        alert_fn=lambda msg: alerts.append(msg) or True,
+    )
+
+    scan_res = gate.scan_pending_proposals(now=now_ts)
+    assert scan_res["staged"] == 4
+    assert cards["prop-task-resched-1"]["title"] == "Reschedule Task: Renew car registration"
+    assert cards["prop-task-resched-1"]["payload"]["personal_tasks_path"] == str(tasks_file)
+
+    # 1. Snapshotted approval updates tasks.json cleanly
+    app_res = gate.approve_proposal("prop-task-resched-1", now=now_ts + 10)
+    assert app_res["ok"] is True
+    assert app_res["status"] == "executed"
+    assert app_res["receipt"]["task_id"] == 5
+    assert app_res["receipt"]["previous_due"] == "2026-12-01"
+    assert app_res["receipt"]["due"] == "2026-12-10"
+    assert (cfg.proposals_archive_dir / "prop-task-resched-1.executed.json").is_file()
+
+    # 2. Edited approval via FORGE entrypoint preserves personal_tasks_path
+    edit_res = handle_forge_decision_approve(
+        cards["prop-task-resched-edit"]["payload"],
+        edited_payload={"args": {"title": "Book oil change", "due": "2026-12-15T11:00:00"}},
+        now=now_ts + 20,
+    )
+    assert edit_res["ok"] is True
+    assert edit_res["status"] == "edited_executed"
+    assert edit_res["receipt"]["task_id"] == 6
+    assert edit_res["receipt"]["due"] == "2026-12-15"
+    assert edit_res["receipt"]["target_time_pt"] == "Tue Dec 15 @ 11:00 AM PT"
+
+    disk_tasks = json.loads(tasks_file.read_text(encoding="utf-8"))
+    assert disk_tasks[0]["due"] == "2026-12-10"
+    assert disk_tasks[1]["due"] == "2026-12-15"
+
+    # 3. Tamper detection refuses execution
+    tampered = json.loads(tamper_file.read_text(encoding="utf-8"))
+    tampered["args"]["due"] = "2099-01-01"
+    tamper_file.write_text(json.dumps(tampered), encoding="utf-8")
+    tamper_res = gate.approve_proposal("prop-task-resched-tamper", now=now_ts + 30)
+    assert tamper_res["ok"] is False
+    assert tamper_res["status"] == "tampered"
+    assert len(alerts) == 1
+
+    # 4. Missing task fails cleanly without leaving row stuck in 'executing'
+    miss_res = gate.approve_proposal("prop-task-resched-missing", now=now_ts + 40)
+    assert miss_res["ok"] is False
+    assert miss_res["status"] == "failed"
+    assert "999" in miss_res["error"]
+    miss_row = gate.gate_store.get_proposal("prop-task-resched-missing")
+    assert miss_row is not None and miss_row["status"] == "failed"
+
+

@@ -32,6 +32,7 @@ from tools.brief.actions import (
     WRITE_OAUTH_SCOPES,
     GoogleCalendarWriteClient,
     GoogleGmailDraftWriteClient,
+    LocalTasksWriteClient,
     build_oauth_consent_urls,
     canonical_proposal_hash,
     exchange_oauth_authorization_code,
@@ -147,6 +148,7 @@ def test_allowlist_and_canonical_proposal_hash_stability() -> None:
             "gmail.create_draft",
             "gmail.archive_thread",
             "gmail.archive_threads",
+            "tasks.reschedule",
         }
     )
 
@@ -1337,3 +1339,248 @@ def test_gmail_archive_threads_scope_dry_run_and_partial_errors(
         f"{GMAIL_API_BASE}/users/me/threads/thr-3/modify",
     ]
     assert all(json.loads(c["body"]) == {"removeLabelIds": ["INBOX"]} for c in modify_calls)
+
+
+def test_validate_action_args_tasks_reschedule() -> None:
+    # Date-only YYYY-MM-DD by task_id
+    by_id = validate_action_args(
+        "tasks.reschedule",
+        {"task_id": 7, "due": "2026-12-08"},
+    )
+    assert by_id == {"task_id": 7, "due": "2026-12-08"}
+
+    # Naive ISO-8601 datetime localized to config timezone (-08:00 in Dec PT)
+    by_title = validate_action_args(
+        "tasks.reschedule",
+        {"title": "  Pay water bill  ", "due": "2026-12-08T14:30:00"},
+    )
+    assert by_title == {
+        "title": "Pay water bill",
+        "due": "2026-12-08T14:30:00-08:00",
+    }
+
+    # UTC ISO-8601 timestamp converted to local timezone (crosses date boundary in PT)
+    utc_converted = validate_action_args(
+        "tasks.reschedule",
+        {"task_id": 3, "title": "Submit forms", "due": "2026-12-09T02:00:00Z"},
+    )
+    assert utc_converted == {
+        "task_id": 3,
+        "title": "Submit forms",
+        "due": "2026-12-08T18:00:00-08:00",
+    }
+
+    # Explicit None for unused selector is omitted when the other selector is valid
+    assert validate_action_args(
+        "tasks.reschedule",
+        {"task_id": None, "title": "Call dentist", "due": "2026-12-10"},
+    ) == {"title": "Call dentist", "due": "2026-12-10"}
+
+    # Unknown keys rejected
+    with pytest.raises(ValueError, match="Unsupported argument"):
+        validate_action_args(
+            "tasks.reschedule",
+            {"task_id": 1, "due": "2026-12-08", "priority": "p1"},
+        )
+
+    # Missing/null/empty/invalid/CRLF due rejected
+    with pytest.raises(ValueError, match="Missing required argument"):
+        validate_action_args("tasks.reschedule", {"task_id": 1})
+    with pytest.raises(TypeError, match="due"):
+        validate_action_args("tasks.reschedule", {"task_id": 1, "due": 20261208})
+    for bad_due in (None, "", "   ", "2026-02-30", "tomorrow"):
+        with pytest.raises(ValueError, match="due"):
+            validate_action_args("tasks.reschedule", {"task_id": 1, "due": bad_due})
+    for crlf_due in ("2026-12-08\r\n", "2026-12-08\n", "2026-12-08\x00"):
+        with pytest.raises(ValueError, match="CR, LF, or NUL"):
+            validate_action_args("tasks.reschedule", {"task_id": 1, "due": crlf_due})
+
+    # Missing both task_id and title rejected
+    for missing_target in (
+        {"due": "2026-12-08"},
+        {"task_id": None, "title": None, "due": "2026-12-08"},
+    ):
+        with pytest.raises(ValueError, match="requires either 'task_id' or 'title'"):
+            validate_action_args("tasks.reschedule", missing_target)
+
+    # Invalid task_id types and non-positive integers rejected
+    for bad_type_id in (True, "7", 1.5):
+        with pytest.raises(TypeError, match="task_id"):
+            validate_action_args("tasks.reschedule", {"task_id": bad_type_id, "due": "2026-12-08"})
+    for bad_val_id in (0, -3):
+        with pytest.raises(ValueError, match="task_id"):
+            validate_action_args("tasks.reschedule", {"task_id": bad_val_id, "due": "2026-12-08"})
+
+    # Invalid title rejected (CRLF, empty, non-str, oversized)
+    with pytest.raises(TypeError, match="title"):
+        validate_action_args("tasks.reschedule", {"title": 123, "due": "2026-12-08"})
+    for bad_title in ("", "   "):
+        with pytest.raises(ValueError, match="title"):
+            validate_action_args("tasks.reschedule", {"title": bad_title, "due": "2026-12-08"})
+    with pytest.raises(ValueError, match="CR, LF, or NUL"):
+        validate_action_args(
+            "tasks.reschedule", {"title": "Pay bill\r\n", "due": "2026-12-08"}
+        )
+    with pytest.raises(ValueError, match="title must be at most 500"):
+        validate_action_args(
+            "tasks.reschedule", {"title": "t" * 501, "due": "2026-12-08"}
+        )
+
+
+def test_execute_action_tasks_reschedule_dry_run_and_live_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tasks_file = tmp_path / "tasks.json"
+    initial_tasks = [
+        {
+            "id": 10,
+            "title": "Pay water bill",
+            "priority": "p1",
+            "status": "pending",
+            "due": "2026-12-01",
+            "target_time_pt": "Tue Dec 01 @ 9:00 AM PT",
+            "updated": "2026-11-30 10:00",
+        },
+        {
+            "id": 11,
+            "title": "Pay water bill",
+            "priority": "p2",
+            "status": "completed",
+            "due": "2026-10-01",
+            "updated": "2026-10-01 10:00",
+        },
+        {
+            "id": 12,
+            "title": "Follow up with school",
+            "priority": "p2",
+            "status": "pending",
+            "due": "2026-12-02",
+        },
+        {
+            "id": 13,
+            "title": "Follow up with school",
+            "priority": "p2",
+            "status": "in_progress",
+            "due": "2026-12-03",
+        },
+    ]
+    tasks_file.write_text(json.dumps(initial_tasks, indent=2), encoding="utf-8")
+    before_bytes = tasks_file.read_bytes()
+
+    # Dry-run must not mutate tasks.json or invoke google_tasks_sync
+    import tools.google_tasks_sync as gsync
+
+    def _forbid_sync(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("sync_tasks must not be called in dry-run or isolated tests")
+
+    monkeypatch.setattr(gsync, "sync_tasks", _forbid_sync)
+
+    cfg_dry = BriefConfig(
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        personal_tasks_path=tasks_file,
+        dry_run=True,
+    )
+    dry_receipt = execute_action(
+        "tasks.reschedule",
+        {"task_id": 10, "title": "Pay water bill", "due": "2026-12-08"},
+        cfg_dry,
+    )
+    assert dry_receipt == {
+        "dry_run": True,
+        "action": "tasks.reschedule",
+        "task_id": 10,
+        "title": "Pay water bill",
+        "due": "2026-12-08",
+        "due_iso": "2026-12-08",
+        "target_time_pt": "Tue Dec 08 @ 9:00 AM PT",
+        "synced": False,
+        "proposal_hash": canonical_proposal_hash(
+            "tasks.reschedule",
+            {"task_id": 10, "title": "Pay water bill", "due": "2026-12-08"},
+        ),
+    }
+    assert tasks_file.read_bytes() == before_bytes
+
+    # Live mode without personal_tasks_path fails closed instead of mutating host tasks.json
+    cfg_unconfigured = BriefConfig(
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        personal_tasks_path=None,
+        dry_run=False,
+    )
+    with pytest.raises(RuntimeError, match="personal_tasks_path is not configured"):
+        execute_action("tasks.reschedule", {"task_id": 10, "due": "2026-12-08"}, cfg_unconfigured)
+
+    # Live mode with isolated personal_tasks_path: reschedule by task_id
+    cfg_live = BriefConfig(
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        personal_tasks_path=tasks_file,
+        dry_run=False,
+    )
+    live_by_id = execute_action(
+        "tasks.reschedule",
+        {"task_id": 10, "due": "2026-12-09T15:45:00"},
+        cfg_live,
+    )
+    assert live_by_id["dry_run"] is False
+    assert live_by_id["action"] == "tasks.reschedule"
+    assert live_by_id["task_id"] == 10
+    assert live_by_id["title"] == "Pay water bill"
+    assert live_by_id["previous_due"] == "2026-12-01"
+    assert live_by_id["due"] == "2026-12-09"
+    assert live_by_id["due_iso"] == "2026-12-09T15:45:00-08:00"
+    assert live_by_id["target_time_pt"] == "Wed Dec 09 @ 3:45 PM PT"
+    assert live_by_id["synced"] is False
+
+    updated_list = json.loads(tasks_file.read_text(encoding="utf-8"))
+    assert updated_list[0]["due"] == "2026-12-09"
+    assert updated_list[0]["target_time_pt"] == "Wed Dec 09 @ 3:45 PM PT"
+    assert updated_list[1]["due"] == "2026-10-01"  # untouched completed task
+    assert list(tmp_path.glob("*.tmp*")) == []
+
+    # Live reschedule by unique active title (ignores completed duplicate #11)
+    live_by_title = execute_action(
+        "tasks.reschedule",
+        {"title": "  pay WATER bill ", "due": "2026-12-12"},
+        cfg_live,
+    )
+    assert live_by_title["task_id"] == 10
+    assert live_by_title["previous_due"] == "2026-12-09"
+    assert live_by_title["due"] == "2026-12-12"
+    assert live_by_title["target_time_pt"] == "Sat Dec 12 @ 9:00 AM PT"
+
+    # 0-match (missing task_id, missing title) and ambiguous multi-match rejected cleanly
+    before_err = tasks_file.read_bytes()
+    with pytest.raises(ValueError, match="Task #999 not found"):
+        execute_action("tasks.reschedule", {"task_id": 999, "due": "2026-12-15"}, cfg_live)
+    with pytest.raises(ValueError, match="No active task found"):
+        execute_action(
+            "tasks.reschedule", {"title": "Nonexistent task", "due": "2026-12-15"}, cfg_live
+        )
+    with pytest.raises(ValueError, match="Ambiguous task title"):
+        execute_action(
+            "tasks.reschedule",
+            {"title": "Follow up with school", "due": "2026-12-15"},
+            cfg_live,
+        )
+    assert tasks_file.read_bytes() == before_err
+
+    # Injectable sync_fn on LocalTasksWriteClient works cleanly
+    sync_calls: list[bool] = []
+    client_with_sync = LocalTasksWriteClient(
+        cfg_live,
+        sync_fn=lambda quiet=True: sync_calls.append(quiet) or {"ok": True},
+        now_fn=lambda: 1796697911.0,
+    )
+    synced_receipt = execute_action(
+        "tasks.reschedule",
+        {"task_id": 12, "due": "2026-12-14"},
+        cfg_live,
+        api_client=client_with_sync,
+    )
+    assert synced_receipt["synced"] is True
+    assert sync_calls == [True]
+    assert json.loads(tasks_file.read_text(encoding="utf-8"))[2]["due"] == "2026-12-14"

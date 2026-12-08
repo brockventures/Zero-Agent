@@ -131,6 +131,7 @@ _NON_DOMAIN_SUFFIXES = (
     ".update",
     ".delete",
     ".send",
+    ".reschedule",
     ".json",
     ".tmp",
     ".md",
@@ -1113,6 +1114,46 @@ def _build_decision_card_copy(
         )
         return title, "\n".join(lines)
 
+    if action == "tasks.reschedule":
+        task_id = normalized_args.get("task_id")
+        title_arg = str(normalized_args.get("title") or "").strip()
+        due_raw = normalized_args.get("due")
+        due_dt, due_date_only = _parse_readable_pt(due_raw, tz_name)
+        if due_dt is not None:
+            tz_label = "PT" if tz_name == "America/Los_Angeles" else (due_dt.tzname() or "PT")
+            due_str = (
+                _fmt_readable_date(due_dt)
+                if due_date_only
+                else f"{_fmt_readable_date(due_dt)}, {_fmt_readable_time(due_dt)} {tz_label}"
+            )
+        else:
+            due_str = str(due_raw or "").strip()
+
+        if title_arg and task_id is not None:
+            task_label = f"{title_arg} (#{task_id})"
+            card_title = f"Reschedule Task: {title_arg[:64]}"
+            approve_target = f'"{title_arg}" (#{task_id})'
+        elif title_arg:
+            task_label = title_arg
+            card_title = f"Reschedule Task: {title_arg[:64]}"
+            approve_target = f'"{title_arg}"'
+        else:
+            task_label = f"Task #{task_id}"
+            card_title = f"Reschedule Task #{task_id}"
+            approve_target = f"Task #{task_id}"
+
+        lines = []
+        if urgent:
+            lines.append("**[URGENT]**")
+        lines.append(f"**Task:** {task_label}")
+        if due_str:
+            lines.append(f"**New Due:** {due_str}")
+        lines.append(f"**Why:** {reason}")
+        lines.append("")
+        due_suffix = f" to {due_str}" if due_str else ""
+        lines.append(f"**Approve Action:** Reschedule {approve_target}{due_suffix}")
+        return card_title, "\n".join(lines)
+
     summary_text = str(normalized_args.get("summary") or "").strip()
     when_str = _format_readable_pt_range(
         normalized_args.get("start"),
@@ -1741,6 +1782,11 @@ class BriefApprovalGate:
                 "state_dir": str(self.config.state_dir),
                 "memory_dir": str(self.config.memory_dir),
                 "config_path": str(self.config.config_path) if self.config.config_path else None,
+                "personal_tasks_path": (
+                    str(self.config.personal_tasks_path)
+                    if self.config.personal_tasks_path
+                    else None
+                ),
                 "dry_run": bool(self.config.dry_run),
             }
             ttl_seconds = max(1.0, expires_ts - now_ts)
@@ -2226,6 +2272,9 @@ def _config_from_decision_payload(payload: Mapping[str, Any]) -> BriefConfig:
         state_dir=str(state_dir) if state_dir else None,
         memory_dir=str(memory_dir) if memory_dir else None,
     )
+    if "personal_tasks_path" in payload:
+        raw_tasks_path = payload.get("personal_tasks_path")
+        cfg.personal_tasks_path = Path(str(raw_tasks_path)) if raw_tasks_path else None
     if "dry_run" in payload and payload["dry_run"] is not None:
         cfg.dry_run = bool(payload["dry_run"])
     return cfg

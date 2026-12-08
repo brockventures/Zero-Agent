@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from tools.brief.config import BriefConfig
+from tools.brief.config import DEFAULT_PERSONAL_TASKS_PATH, BriefConfig
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,7 @@ ALLOWED_GATE_ACTIONS = frozenset(
         "gmail.create_draft",
         "gmail.archive_thread",
         "gmail.archive_threads",
+        "tasks.reschedule",
     }
 )
 GOOGLE_OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -69,6 +70,9 @@ _DRAFT_ALLOWED_KEYS = _DRAFT_REQUIRED_KEYS | _DRAFT_OPTIONAL_KEYS
 _ARCHIVE_ALLOWED_KEYS = frozenset({"thread_id"})
 _ARCHIVE_THREADS_ALLOWED_KEYS = frozenset({"thread_ids"})
 _MAX_BATCH_ARCHIVE_THREADS = 25
+_TASKS_RESCHEDULE_ALLOWED_KEYS = frozenset({"task_id", "title", "due"})
+_TASK_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_TASK_CLOSED_STATUSES = frozenset({"completed", "retired"})
 
 _EMAIL_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$")
 _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -92,6 +96,7 @@ __all__ = [
     "WRITE_OAUTH_SCOPES",
     "GoogleCalendarWriteClient",
     "GoogleGmailDraftWriteClient",
+    "LocalTasksWriteClient",
     "build_oauth_consent_urls",
     "canonical_proposal_hash",
     "exchange_oauth_authorization_code",
@@ -148,6 +153,44 @@ def _normalize_optional_text(raw_value: Any, field_name: str) -> str:
 def _reject_crlf(value: str, field_name: str) -> None:
     if "\r" in value or "\n" in value or "\x00" in value:
         raise ValueError(f"{field_name} must not contain CR, LF, or NUL characters")
+
+
+def _format_task_target_time(dt_local: datetime, tz_name: str) -> str:
+    tz_label = "PT" if tz_name == "America/Los_Angeles" else (dt_local.tzname() or "PT")
+    hour12 = dt_local.hour % 12 or 12
+    ampm = "AM" if dt_local.hour < 12 else "PM"
+    return f"{dt_local.strftime('%a %b %d')} @ {hour12}:{dt_local:%M} {ampm} {tz_label}"
+
+
+def _parse_and_normalize_task_due(raw_value: Any, tz: ZoneInfo) -> tuple[str, str, str]:
+    if raw_value is None:
+        raise ValueError("due cannot be null")
+    if not isinstance(raw_value, str):
+        raise TypeError("due must be a non-empty YYYY-MM-DD or ISO-8601 string")
+    _reject_crlf(raw_value, "due")
+    text = raw_value.strip()
+    if not text:
+        raise ValueError("due must be a non-empty YYYY-MM-DD or ISO-8601 string")
+
+    tz_name = getattr(tz, "key", "") or str(tz)
+    if _TASK_DATE_ONLY_RE.fullmatch(text):
+        try:
+            parsed_date = datetime.strptime(text, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise ValueError(f"due is not a valid YYYY-MM-DD date: {raw_value!r}") from exc
+        dt_local = datetime(parsed_date.year, parsed_date.month, parsed_date.day, 9, 0, tzinfo=tz)
+        date_iso = parsed_date.isoformat()
+        return date_iso, date_iso, _format_task_target_time(dt_local, tz_name)
+
+    normalized_input = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        dt = datetime.fromisoformat(normalized_input)
+    except ValueError as exc:
+        raise ValueError(
+            f"due is not a valid YYYY-MM-DD or ISO-8601 timestamp: {raw_value!r}"
+        ) from exc
+    dt_local = dt.replace(tzinfo=tz) if dt.tzinfo is None else dt.astimezone(tz)
+    return dt_local.isoformat(), dt_local.date().isoformat(), _format_task_target_time(dt_local, tz_name)
 
 
 def _validate_thread_id(raw_tid: Any) -> str:
@@ -352,6 +395,34 @@ def validate_action_args(
         if "thread_ids" not in args:
             raise ValueError("Missing required argument(s) for gmail.archive_threads: ['thread_ids']")
         return {"thread_ids": _validate_thread_id_list(args.get("thread_ids"))}
+
+    if action == "tasks.reschedule":
+        extra = raw_keys - _TASKS_RESCHEDULE_ALLOWED_KEYS
+        if extra:
+            raise ValueError(f"Unsupported argument(s) for tasks.reschedule: {sorted(extra)}")
+        if "due" not in args:
+            raise ValueError("Missing required argument(s) for tasks.reschedule: ['due']")
+
+        due_norm, _, _ = _parse_and_normalize_task_due(args.get("due"), tz)
+        normalized = {"due": due_norm}
+
+        if "task_id" in args and args["task_id"] is not None:
+            raw_tid = args["task_id"]
+            if isinstance(raw_tid, bool) or not isinstance(raw_tid, int):
+                raise TypeError("task_id must be a positive integer")
+            if raw_tid <= 0:
+                raise ValueError("task_id must be a positive integer")
+            normalized["task_id"] = raw_tid
+
+        if "title" in args and args["title"] is not None:
+            normalized["title"] = _validate_header_text(
+                args["title"], "title", max_len=_MAX_SUBJECT_LEN
+            )
+
+        if "task_id" not in normalized and "title" not in normalized:
+            raise ValueError("tasks.reschedule requires either 'task_id' or 'title'")
+
+        return normalized
 
     # action == "calendar.update"
     extra = raw_keys - _UPDATE_ALLOWED_KEYS
@@ -654,23 +725,33 @@ def _extract_auth_code(code_or_url: str) -> str:
     return raw
 
 
-def _write_json_atomic_0600(target_path: Path, payload: Mapping[str, Any]) -> None:
+def _write_json_atomic(
+    target_path: Path,
+    payload: Any,
+    *,
+    mode: int = 0o600,
+    sort_keys: bool = True,
+) -> None:
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target_path.with_name(
         f".{target_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
     )
-    serialized = json.dumps(dict(payload), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    serialized = json.dumps(payload, indent=2, sort_keys=sort_keys, ensure_ascii=False) + "\n"
     try:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(serialized)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_path, 0o600)
+        os.chmod(tmp_path, mode)
         os.replace(tmp_path, target_path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _write_json_atomic_0600(target_path: Path, payload: Mapping[str, Any]) -> None:
+    _write_json_atomic(target_path, dict(payload), mode=0o600, sort_keys=True)
 
 
 def exchange_oauth_authorization_code(
@@ -1114,6 +1195,121 @@ def _archive_threads_batch(
     return archived_thread_ids, errors
 
 
+class LocalTasksWriteClient:
+    """Host-side task rescheduler backed by `config.personal_tasks_path` and optional Google Tasks sync."""
+
+    def __init__(
+        self,
+        config: BriefConfig,
+        *,
+        tasks_path: Path | str | None = None,
+        sync_fn: Callable[..., dict[str, Any]] | None = None,
+        now_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self.config = config
+        resolved_path = tasks_path if tasks_path is not None else config.personal_tasks_path
+        self.tasks_path = Path(resolved_path) if resolved_path is not None else None
+        self._sync_fn = sync_fn
+        self._now_fn = now_fn or time.time
+
+    @staticmethod
+    def _normalize_title_key(raw_title: Any) -> str:
+        return " ".join(str(raw_title or "").split()).strip().lower()
+
+    def reschedule_task(
+        self,
+        *,
+        task_id: int | None = None,
+        title: str | None = None,
+        due: str,
+    ) -> dict[str, Any]:
+        if self.tasks_path is None:
+            raise RuntimeError(
+                "personal_tasks_path is not configured for tasks.reschedule."
+            )
+        if not self.tasks_path.is_file():
+            raise FileNotFoundError(f"Tasks file not found: {self.tasks_path}")
+
+        tz = ZoneInfo(self.config.timezone)
+        due_iso, due_date, target_time_pt = _parse_and_normalize_task_due(due, tz)
+
+        try:
+            raw_tasks = json.loads(self.tasks_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            raise RuntimeError(f"Failed to parse tasks JSON at {self.tasks_path}.") from exc
+        if not isinstance(raw_tasks, list):
+            raise TypeError(f"Tasks JSON at {self.tasks_path} must be a list.")
+
+        matched: dict[str, Any] | None = None
+        if task_id is not None:
+            id_matches = [
+                item
+                for item in raw_tasks
+                if isinstance(item, dict)
+                and not isinstance(item.get("id"), bool)
+                and item.get("id") == task_id
+            ]
+            if not id_matches:
+                raise ValueError(f"Task #{task_id} not found in {self.tasks_path}.")
+            if len(id_matches) > 1:
+                raise ValueError(
+                    f"Ambiguous task_id #{task_id}: matched {len(id_matches)} tasks."
+                )
+            matched = id_matches[0]
+        elif title is not None:
+            target_key = self._normalize_title_key(title)
+            title_matches = [
+                item
+                for item in raw_tasks
+                if isinstance(item, dict)
+                and str(item.get("status") or "pending").strip().lower()
+                not in _TASK_CLOSED_STATUSES
+                and self._normalize_title_key(item.get("title")) == target_key
+            ]
+            if not title_matches:
+                raise ValueError(f"No active task found matching title {title!r}.")
+            if len(title_matches) > 1:
+                matched_ids = [item.get("id") for item in title_matches]
+                raise ValueError(
+                    f"Ambiguous task title {title!r}: matched {len(title_matches)} active tasks "
+                    f"({matched_ids}); specify task_id."
+                )
+            matched = title_matches[0]
+        else:
+            raise ValueError("tasks.reschedule requires either 'task_id' or 'title'")
+
+        previous_due = str(matched.get("due") or "")
+        now_dt = datetime.fromtimestamp(float(self._now_fn()), tz=tz)
+        matched["due"] = due_date
+        matched["target_time_pt"] = target_time_pt
+        matched["updated"] = now_dt.strftime("%Y-%m-%d %H:%M")
+
+        _write_json_atomic(self.tasks_path, raw_tasks, mode=0o644, sort_keys=False)
+
+        synced = False
+        if self._sync_fn is not None:
+            sync_res = self._sync_fn(quiet=True)
+            synced = bool(isinstance(sync_res, Mapping) and sync_res.get("ok", True))
+        elif self.tasks_path.resolve() == DEFAULT_PERSONAL_TASKS_PATH.resolve():
+            try:
+                from tools.google_tasks_sync import sync_tasks
+
+                sync_res = sync_tasks(quiet=True)
+                synced = bool(isinstance(sync_res, Mapping) and sync_res.get("ok", True))
+            except Exception:
+                logger.warning("Google Tasks sync after tasks.reschedule failed.", exc_info=True)
+
+        return {
+            "task_id": matched.get("id"),
+            "title": str(matched.get("title") or title or ""),
+            "previous_due": previous_due,
+            "due": due_date,
+            "due_iso": due_iso,
+            "target_time_pt": target_time_pt,
+            "synced": synced,
+        }
+
+
 def _build_calendar_api_payload(
     action: str,
     normalized: Mapping[str, Any],
@@ -1269,6 +1465,47 @@ def execute_action(
             "archived_count": len(archived_thread_ids),
             "error_count": len(errors),
             "removed_labels": ["INBOX"],
+            "proposal_hash": proposal_hash,
+        }
+
+    if action == "tasks.reschedule":
+        tz = ZoneInfo(config.timezone)
+        due_iso, due_date, target_time_pt = _parse_and_normalize_task_due(normalized["due"], tz)
+        if effective_dry_run:
+            return {
+                "dry_run": True,
+                "action": action,
+                "task_id": normalized.get("task_id"),
+                "title": str(normalized.get("title") or ""),
+                "due": due_date,
+                "due_iso": due_iso,
+                "target_time_pt": target_time_pt,
+                "synced": False,
+                "proposal_hash": proposal_hash,
+            }
+
+        client = (
+            api_client
+            if api_client is not None and hasattr(api_client, "reschedule_task")
+            else LocalTasksWriteClient(config)
+        )
+        resp = client.reschedule_task(
+            task_id=normalized.get("task_id"),
+            title=normalized.get("title"),
+            due=str(normalized["due"]),
+        )
+        if not isinstance(resp, Mapping):
+            resp = {}
+        return {
+            "dry_run": False,
+            "action": action,
+            "task_id": resp.get("task_id", resp.get("id", normalized.get("task_id"))),
+            "title": str(resp.get("title") or normalized.get("title") or ""),
+            "previous_due": str(resp.get("previous_due") or ""),
+            "due": str(resp.get("due") or due_date),
+            "due_iso": str(resp.get("due_iso") or due_iso),
+            "target_time_pt": str(resp.get("target_time_pt") or target_time_pt),
+            "synced": bool(resp.get("synced", False)),
             "proposal_hash": proposal_hash,
         }
 
