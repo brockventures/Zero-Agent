@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import sys
@@ -22,6 +23,7 @@ from tools.brief.config import (
 )
 from tools.brief.harness import AgyCliHarness, BriefHarness, DryRunHarness
 from tools.brief.queue import BriefQueue, _normalize_sender
+from tools.brief.watchdog import BriefTypingHeartbeat
 
 logger = logging.getLogger(__name__)
 
@@ -445,35 +447,49 @@ class BriefRouter:
                     ],
                 )
 
+                is_discord_turn = (
+                    str(event.get("source") or "").strip().lower() == "discord"
+                    or tag == "intake/discord/brief"
+                )
+                typing_ctx = (
+                    BriefTypingHeartbeat(
+                        int(self.config.channel_id),
+                        dry_run=self.config.dry_run,
+                    )
+                    if is_discord_turn
+                    else contextlib.nullcontext()
+                )
+
                 used_conv_id: str | None = None
                 response = ""
-                if conv_id and not tag.startswith(("timer/", "internal/")):
-                    try:
-                        response = self.harness.send_message(str(conv_id), envelope, model=model)
-                        used_conv_id = str(conv_id)
-                    except Exception as exc:
-                        if not _is_missing_conversation_error(exc):
-                            raise
-                        logger.warning(
-                            "Session %s conversation %s not found (%s); clearing stale ID and starting fresh session",
-                            tag,
-                            conv_id,
-                            exc,
-                        )
-                        with self._db_lock:
-                            self.queue.clear_session_conversation(
+                with typing_ctx:
+                    if conv_id and not tag.startswith(("timer/", "internal/")):
+                        try:
+                            response = self.harness.send_message(str(conv_id), envelope, model=model)
+                            used_conv_id = str(conv_id)
+                        except Exception as exc:
+                            if not _is_missing_conversation_error(exc):
+                                raise
+                            logger.warning(
+                                "Session %s conversation %s not found (%s); clearing stale ID and starting fresh session",
                                 tag,
-                                reset_turn_count=True,
-                                now=now_ts,
+                                conv_id,
+                                exc,
                             )
+                            with self._db_lock:
+                                self.queue.clear_session_conversation(
+                                    tag,
+                                    reset_turn_count=True,
+                                    now=now_ts,
+                                )
 
-                if used_conv_id is None:
-                    system_prompt = self.build_system_prompt(tag)
-                    used_conv_id, response = self.harness.start_session(
-                        system_prompt,
-                        envelope,
-                        model=model,
-                    )
+                    if used_conv_id is None:
+                        system_prompt = self.build_system_prompt(tag)
+                        used_conv_id, response = self.harness.start_session(
+                            system_prompt,
+                            envelope,
+                            model=model,
+                        )
 
                 with self._db_lock:
                     self.queue.upsert_session(

@@ -9,6 +9,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from typing import Self
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -914,3 +915,181 @@ def test_router_recovers_missing_conversation_via_start_session(
     assert len(harness.start_calls) == 1
     other_sess = q.get_session(other_tag)
     assert other_sess is not None and other_sess["conversation_id"] == "conv-transient-err"
+
+
+def test_router_typing_heartbeat_only_for_interactive_discord_turns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tools.brief.router as brief_router_mod
+    import tools.brief.watchdog as brief_watchdog_mod
+
+    typing_calls: list[int] = []
+
+    def fake_send_typing(
+        channel_id: int,
+        *,
+        secrets_path: Path | str | None = None,
+        timeout: float = 5.0,
+    ) -> bool:
+        typing_calls.append(int(channel_id))
+        return True
+
+    monkeypatch.setattr(brief_watchdog_mod, "send_brief_typing_indicator", fake_send_typing)
+
+    heartbeat_events: list[dict[str, object]] = []
+    real_heartbeat_cls = brief_watchdog_mod.BriefTypingHeartbeat
+
+    class SpyHeartbeat:
+        def __init__(self, channel_id: int, *, dry_run: bool = False) -> None:
+            self._record: dict[str, object] = {
+                "channel_id": channel_id,
+                "dry_run": dry_run,
+                "entered": False,
+                "exited": False,
+            }
+            heartbeat_events.append(self._record)
+            self._inner = real_heartbeat_cls(channel_id, dry_run=dry_run)
+
+        def __enter__(self) -> Self:
+            self._record["entered"] = True
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+            self._record["exited"] = True
+            return self._inner.__exit__(exc_type, exc, tb)
+
+    monkeypatch.setattr(brief_router_mod, "BriefTypingHeartbeat", SpyHeartbeat)
+
+    active_during_harness: list[bool] = []
+
+    class ObservingHarness(DryRunHarness):
+        def start_session(
+            self,
+            system_prompt: str,
+            message: str,
+            model: str | None = None,
+        ) -> tuple[str, str]:
+            active_during_harness.append(
+                bool(heartbeat_events and heartbeat_events[-1]["entered"] and not heartbeat_events[-1]["exited"])
+            )
+            return super().start_session(system_prompt, message, model=model)
+
+        def send_message(self, conv_id: str, message: str, model: str | None = None) -> str:
+            active_during_harness.append(
+                bool(heartbeat_events and heartbeat_events[-1]["entered"] and not heartbeat_events[-1]["exited"])
+            )
+            return super().send_message(conv_id, message, model=model)
+
+    channel_id = 1574655816236269569
+    cfg_live = _make_config(tmp_path / "live", dry_run=False, channel_id=channel_id)
+    q_live = BriefQueue(cfg_live.db_path, allowlisted_senders=cfg_live.allowlisted_emails)
+    q_live.init_db()
+    router_live = BriefRouter(
+        cfg_live,
+        queue=q_live,
+        harness=ObservingHarness(),
+        alert_fn=lambda _: None,
+    )
+
+    now_ts = 1795490000.0
+    # 1. Interactive Discord turn (start_session) triggers typing heartbeat with dry_run=False
+    q_live.enqueue_event(
+        source="discord",
+        key="brief",
+        target_tag="intake/discord/brief",
+        external_id="disc-typing-1",
+        sender="owner@example.com",
+        body="First question in #brief",
+        received_at=now_ts,
+    )
+    res1 = router_live.process_one(now=now_ts + 1)
+    assert res1 is not None and res1["status"] == "done"
+    assert len(heartbeat_events) == 1
+    assert heartbeat_events[0] == {
+        "channel_id": channel_id,
+        "dry_run": False,
+        "entered": True,
+        "exited": True,
+    }
+    assert active_during_harness == [True]
+    assert typing_calls == [channel_id]
+
+    # 2. Follow-up Discord turn (send_message) also triggers typing heartbeat
+    q_live.enqueue_event(
+        source="discord",
+        key="brief",
+        target_tag="intake/discord/brief",
+        external_id="disc-typing-2",
+        sender="owner@example.com",
+        body="Follow-up in #brief",
+        received_at=now_ts + 2,
+    )
+    res2 = router_live.process_one(now=now_ts + 3)
+    assert res2 is not None and res2["status"] == "done"
+    assert len(heartbeat_events) == 2
+    assert active_during_harness == [True, True]
+    assert typing_calls == [channel_id, channel_id]
+
+    # 3. Non-Discord events (gmail, calendar, timer) NEVER trigger typing heartbeat
+    q_live.enqueue_event(
+        source="gmail",
+        key="thread-quiet",
+        target_tag="intake/gmail/thread-quiet",
+        external_id="gmail-typing-1",
+        sender="owner@example.com",
+        body="Background email",
+        received_at=now_ts + 4,
+    )
+    q_live.enqueue_event(
+        source="calendar",
+        key="ev-quiet",
+        target_tag="intake/calendar/ev-quiet",
+        external_id="cal-typing-1",
+        sender="owner@example.com",
+        body="Calendar update",
+        received_at=now_ts + 5,
+    )
+    q_live.enqueue_event(
+        source="timer",
+        key="morning-brief",
+        target_tag="timer/morning-brief",
+        external_id="timer-typing-1",
+        sender="owner@example.com",
+        body="Morning brief payload",
+        received_at=now_ts + 6,
+    )
+    for offset in (7, 8, 9):
+        res_bg = router_live.process_one(now=now_ts + offset)
+        assert res_bg is not None and res_bg["status"] == "done"
+
+    assert len(heartbeat_events) == 2
+    assert typing_calls == [channel_id, channel_id]
+
+    # 4. dry_run=True suppresses actual typing HTTP calls even on intake/discord/brief
+    cfg_dry = _make_config(tmp_path / "dry", dry_run=True, channel_id=channel_id)
+    q_dry = BriefQueue(cfg_dry.db_path, allowlisted_senders=cfg_dry.allowlisted_emails)
+    q_dry.init_db()
+    router_dry = BriefRouter(
+        cfg_dry,
+        queue=q_dry,
+        harness=DryRunHarness(),
+        alert_fn=lambda _: None,
+    )
+    q_dry.enqueue_event(
+        source="discord",
+        key="brief",
+        target_tag="intake/discord/brief",
+        external_id="disc-dry-1",
+        sender="owner@example.com",
+        body="Dry-run question",
+        received_at=now_ts + 10,
+    )
+    res_dry = router_dry.process_one(now=now_ts + 11)
+    assert res_dry is not None and res_dry["status"] == "done"
+    assert len(heartbeat_events) == 3
+    assert heartbeat_events[2]["dry_run"] is True
+    assert heartbeat_events[2]["entered"] is True
+    assert heartbeat_events[2]["exited"] is True
+    assert typing_calls == [channel_id, channel_id]
