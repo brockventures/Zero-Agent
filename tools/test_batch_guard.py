@@ -3146,7 +3146,7 @@ def test_combined_cross_module_turn_type_exit_gate_matrix(tmp_path, monkeypatch)
     Asserts:
     1. Every gate fires iff turn_type is in that gate's declared allowlist.
     2. Zero undeclared turn types exist.
-    3. All 9 security/boundary gates in batch_guard fire unconditionally across all 5 turn types.
+    3. All 10 security/boundary gates in batch_guard fire unconditionally across all 5 turn types.
     4. End-to-end Discord output per turn type matches protocol expectations.
     """
     import batch_guard
@@ -3241,6 +3241,32 @@ def test_combined_cross_module_turn_type_exit_gate_matrix(tmp_path, monkeypatch)
             turn_type=tt,
         )
         assert (not ok_can) is (tt in batch_guard.GATE_TURN_TYPE_ALLOWLISTS["check_canary_honeypot_tripwire"])
+
+        # 6b. check_quarantined_subagent_gate (Security non-bypass -> fires for all 5)
+        bg_observed_gates.add("check_quarantined_subagent_gate")
+        quar_transcript = tmp_path / f"bg_quar_transcript_{tt}.jsonl"
+        quar_transcript.write_text(
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "content": f"{batch_guard.QUARANTINED_PROMPT_SENTINEL} Scrape example.com",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ok_quar, r_quar = check_tool_use(
+            "invoke_subagent",
+            {"TypeName": "research", "Role": "Helper", "Prompt": "help"},
+            state_file=str(tmp_path / f"bg_quar_state_{tt}.json"),
+            cwd="/workspace",
+            transcript_path=str(quar_transcript),
+            quarantine_file=str(tmp_path / f"bg_quar_{tt}.json"),
+            turn_type=tt,
+        )
+        assert (not ok_quar) is (tt in batch_guard.GATE_TURN_TYPE_ALLOWLISTS["check_quarantined_subagent_gate"]), r_quar
+        assert "Quarantined Subagent Gate Triggered" in r_quar
 
         # 7. check_web_ipi_taint_gate (Security non-bypass -> fires for all 5)
         bg_observed_gates.add("check_web_ipi_taint_gate")
