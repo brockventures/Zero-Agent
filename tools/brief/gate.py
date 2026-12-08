@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import sys
 import threading
@@ -49,6 +51,11 @@ GATE_STATUSES = (
 
 _SAFE_PROPOSAL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _DEFAULT_RECEIPT_TAG = "intake/discord/brief"
+_DEFAULT_OWNER_CONFIRM_TTL_SECONDS = 900.0
+
+
+def _hash_owner_confirm_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
 
 __all__ = [
     "GATE_STATUSES",
@@ -436,6 +443,19 @@ class BriefGateStore:
 
                 CREATE INDEX IF NOT EXISTS idx_brief_dismissal_strikes_review
                     ON brief_dismissal_strikes(surfaced_in_review_at, dismissed_at);
+
+                CREATE TABLE IF NOT EXISTS owner_confirm_tokens (
+                    token_sha256 TEXT PRIMARY KEY,
+                    action_scope TEXT NOT NULL DEFAULT '',
+                    source_cid TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    consumed_at REAL,
+                    consumed_by_proposal_id TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_owner_confirm_tokens_expires
+                    ON owner_confirm_tokens(expires_at);
                 """
             )
 
@@ -867,6 +887,97 @@ class BriefGateStore:
                 tuple(params),
             )
             return int(cur.rowcount)
+
+    def mint_owner_confirm_token(
+        self,
+        *,
+        ttl_seconds: float = _DEFAULT_OWNER_CONFIRM_TTL_SECONDS,
+        allowed_actions: Sequence[str] | str | None = None,
+        source_cid: str = "",
+        now: float | None = None,
+    ) -> str:
+        """Mint a single-use cryptographic confirmation token, persisting only its SHA-256 digest."""
+        ttl = float(ttl_seconds)
+        if ttl <= 0:
+            raise ValueError("ttl_seconds must be positive")
+        if allowed_actions is None:
+            scope_items: list[str] = []
+        elif isinstance(allowed_actions, str):
+            scope_items = [part.strip() for part in allowed_actions.split(",") if part.strip()]
+        else:
+            scope_items = [str(part).strip() for part in allowed_actions if str(part).strip()]
+        for act in scope_items:
+            if act not in ALLOWED_GATE_ACTIONS:
+                raise ValueError(f"Unsupported action in owner_confirm_token scope: {act!r}")
+        scope_str = ",".join(sorted(set(scope_items)))
+
+        raw_token = secrets.token_urlsafe(24)
+        token_sha256 = _hash_owner_confirm_token(raw_token)
+        now_ts = time.time() if now is None else float(now)
+        expires_at = now_ts + ttl
+        clean_cid = str(source_cid or "").strip()[:120]
+
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO owner_confirm_tokens (
+                    token_sha256, action_scope, source_cid,
+                    created_at, expires_at, consumed_at, consumed_by_proposal_id
+                )
+                VALUES (?, ?, ?, ?, ?, NULL, NULL)
+                """,
+                (token_sha256, scope_str, clean_cid, now_ts, expires_at),
+            )
+        return raw_token
+
+    def consume_owner_confirm_token(
+        self,
+        raw_token: str,
+        *,
+        action: str = "",
+        proposal_id: str = "",
+        now: float | None = None,
+    ) -> bool:
+        """Atomically verify and consume a single-use owner confirmation token."""
+        if not isinstance(raw_token, str) or not raw_token.strip():
+            return False
+        token_sha256 = _hash_owner_confirm_token(raw_token)
+        now_ts = time.time() if now is None else float(now)
+        clean_action = str(action or "").strip()
+        clean_pid = str(proposal_id or "").strip()
+
+        with self._tx() as conn:
+            row = conn.execute(
+                """
+                SELECT action_scope, expires_at, consumed_at
+                FROM owner_confirm_tokens
+                WHERE token_sha256 = ?
+                """,
+                (token_sha256,),
+            ).fetchone()
+            if row is None:
+                return False
+            if row["consumed_at"] is not None:
+                return False
+            if float(row["expires_at"]) <= now_ts:
+                return False
+            scope_raw = str(row["action_scope"] or "").strip()
+            if scope_raw:
+                allowed = {part.strip() for part in scope_raw.split(",") if part.strip()}
+                if not clean_action or clean_action not in allowed:
+                    return False
+            cur = conn.execute(
+                """
+                UPDATE owner_confirm_tokens
+                SET consumed_at = ?, consumed_by_proposal_id = ?
+                WHERE token_sha256 = ?
+                  AND consumed_at IS NULL
+                  AND expires_at > ?
+                RETURNING token_sha256
+                """,
+                (now_ts, clean_pid or None, token_sha256, now_ts),
+            )
+            return cur.fetchone() is not None
 
 
 def _sanitize_brief_sys_path() -> None:
@@ -1524,6 +1635,29 @@ class BriefApprovalGate:
         )
         return old_row
 
+    def _apply_supersedes_for_proposal(
+        self,
+        *,
+        proposal_id: str,
+        supersedes_proposal_id: str | None,
+        now_ts: float,
+        summary: dict[str, Any],
+        deferred_supersedes: list[tuple[str, str]],
+    ) -> None:
+        if supersedes_proposal_id is None:
+            return
+        if self.gate_store.has_proposal(supersedes_proposal_id):
+            superseded_row = self._supersede_prior_proposal(
+                supersedes_proposal_id,
+                superseded_by=proposal_id,
+                now_ts=now_ts,
+            )
+            if superseded_row is not None:
+                summary["superseded"] += 1
+                summary["superseded_ids"].append(supersedes_proposal_id)
+        else:
+            deferred_supersedes.append((proposal_id, supersedes_proposal_id))
+
     def scan_pending_proposals(self, now: float | None = None) -> dict[str, Any]:
         """Scan proposals/pending/*.json, validate schemas, snapshot hashes, and stage cards."""
         now_ts = float(self._now_fn() if now is None else now)
@@ -1532,6 +1666,7 @@ class BriefApprovalGate:
         summary: dict[str, Any] = {
             "scanned": 0,
             "staged": 0,
+            "auto_executed": 0,
             "skipped_existing": 0,
             "rejected": 0,
             "expired": 0,
@@ -1539,6 +1674,7 @@ class BriefApprovalGate:
             "deferred_quiet_hours": 0,
             "deferred_budget": 0,
             "staged_ids": [],
+            "auto_executed_ids": [],
             "rejected_ids": [],
             "expired_ids": [],
             "superseded_ids": [],
@@ -1763,6 +1899,48 @@ class BriefApprovalGate:
                 summary["skipped_existing"] += 1
                 continue
 
+            raw_confirm_token = data.get("owner_confirm_token")
+            owner_confirmed = False
+            if (
+                is_owner_session
+                and isinstance(raw_confirm_token, str)
+                and raw_confirm_token.strip()
+            ):
+                owner_confirmed = self.gate_store.consume_owner_confirm_token(
+                    raw_confirm_token,
+                    action=action,
+                    proposal_id=proposal_id,
+                    now=now_ts,
+                )
+
+            if owner_confirmed:
+                approve_res = self.approve_proposal(proposal_id, now=now_ts)
+                self._apply_supersedes_for_proposal(
+                    proposal_id=proposal_id,
+                    supersedes_proposal_id=supersedes_proposal_id,
+                    now_ts=now_ts,
+                    summary=summary,
+                    deferred_supersedes=deferred_supersedes,
+                )
+                self._record_proactive_send(
+                    now_ts,
+                    urgent=urgent,
+                    owner_initiated=is_owner_session,
+                    overnight_bypass=used_overnight_bypass,
+                )
+                if approve_res.get("ok"):
+                    summary["auto_executed"] += 1
+                    summary["auto_executed_ids"].append(proposal_id)
+                else:
+                    err_detail = str(approve_res.get("error") or "owner-confirmed execution failed")
+                    logger.warning(
+                        "Auto-execution failed for owner-confirmed proposal %s: %s",
+                        proposal_id,
+                        err_detail,
+                    )
+                    summary["errors"].append(f"{proposal_id}: {err_detail}")
+                continue
+
             title, card_summary = _build_decision_card_copy(
                 proposal_id=proposal_id,
                 action=action,
@@ -1832,18 +2010,13 @@ class BriefApprovalGate:
             if decision_id:
                 self.gate_store.update_decision_id(proposal_id, decision_id)
 
-            if supersedes_proposal_id is not None:
-                if self.gate_store.has_proposal(supersedes_proposal_id):
-                    superseded_row = self._supersede_prior_proposal(
-                        supersedes_proposal_id,
-                        superseded_by=proposal_id,
-                        now_ts=now_ts,
-                    )
-                    if superseded_row is not None:
-                        summary["superseded"] += 1
-                        summary["superseded_ids"].append(supersedes_proposal_id)
-                else:
-                    deferred_supersedes.append((proposal_id, supersedes_proposal_id))
+            self._apply_supersedes_for_proposal(
+                proposal_id=proposal_id,
+                supersedes_proposal_id=supersedes_proposal_id,
+                now_ts=now_ts,
+                summary=summary,
+                deferred_supersedes=deferred_supersedes,
+            )
 
             self._record_proactive_send(
                 now_ts,

@@ -3853,5 +3853,279 @@ def test_delivery_gate_next_step_buttons_live_and_deferred_flush(
         clear_webhook_cache()
 
 
+def test_build_brief_next_step_components_filters_unsupported_actions_and_falls_back() -> None:
+    from tools.brief.daemon import (
+        build_brief_fyi_components,
+        build_brief_next_step_components,
+    )
+
+    # 1. Drops unsupported capabilities (send/forward/delete/cancel/RSVP/buy/order/call/text/book)
+    #    while preserving supported BRIEF capabilities.
+    tid = "18f1122334455667"
+    mixed_rows = build_brief_next_step_components(
+        [
+            "Send email",
+            "Delete email",
+            "Buy on Amazon",
+            "Call dentist",
+            "Archive email",
+            "Draft reply",
+            "Reschedule overdue tasks",
+            "Track Amazon order",
+            "Reschedule Book oil change",
+        ],
+        tag=f"intake/gmail/{tid}",
+        event={"source": "gmail", "key": tid},
+    )
+    assert len(mixed_rows) == 2
+    assert [b["label"] for b in mixed_rows[0]["components"]] == [
+        "Archive email",
+        "Draft reply",
+        "Reschedule overdue tasks",
+        "Track Amazon order",
+        "Reschedule Book oil change",
+    ]
+    assert mixed_rows[1]["components"][0]["label"] == "Open in Gmail"
+
+    more_unsupported = build_brief_next_step_components(
+        [
+            "Forward email to Alex",
+            "Reply and send",
+            "Delete event",
+            "Cancel meeting",
+            "RSVP Yes",
+            "Make a purchase",
+            "Order groceries",
+            "Pay invoice",
+            "Text Sarah",
+            "Book flight",
+            "Unsubscribe",
+            "Check calendar",
+            "Add reminder",
+            "Summarize thread",
+            "Dismiss",
+        ],
+        tag="timer/morning-brief",
+        event={"source": "timer", "type": "morning_brief"},
+    )
+    assert len(more_unsupported) == 1
+    assert [b["label"] for b in more_unsupported[0]["components"]] == [
+        "Check calendar",
+        "Add reminder",
+        "Summarize thread",
+        "Dismiss",
+    ]
+
+    # 2. When all labels are unsupported on a Gmail card, fall back to build_brief_fyi_components.
+    gmail_text = "**School Form**\nTurn in by Friday at 3pm."
+    all_dropped_gmail = build_brief_next_step_components(
+        ["Send reply", "Delete email", "Call school", "Pay fee"],
+        tag=f"intake/gmail/{tid}",
+        event={"source": "gmail", "key": tid},
+        formatted_text=gmail_text,
+        kind="inform",
+    )
+    assert all_dropped_gmail == build_brief_fyi_components(
+        gmail_text,
+        tag=f"intake/gmail/{tid}",
+        event={"source": "gmail", "key": tid},
+        kind="inform",
+    )
+
+    # 3. When all labels are unsupported on a non-Gmail card, render no buttons.
+    assert (
+        build_brief_next_step_components(
+            ["Send email", "Delete event", "Make a phone call"],
+            tag="timer/evening-radar",
+            event={"source": "timer", "type": "evening_radar"},
+        )
+        == []
+    )
+
+
+def test_owner_confirm_token_direct_execution_and_security_invariants(tmp_path: Path) -> None:
+    import sqlite3
+
+    from tools.brief.gate import (
+        BriefApprovalGate,
+        BriefGateStore,
+        write_proposal_atomic,
+    )
+
+    tasks_file = tmp_path / "tasks.json"
+    tasks_file.write_text(
+        json.dumps(
+            [
+                {
+                    "id": 11,
+                    "title": "Submit immunization form",
+                    "status": "pending",
+                    "priority": 1,
+                    "due": "2026-12-01",
+                    "area": "personal",
+                    "tags": [],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cfg = _make_cfg(tmp_path / "gate_direct", dry_run=False)
+    cfg.runtime_mode = "gate"
+    cfg.personal_tasks_path = tasks_file
+    now_ts = _pt_ts(2026, 12, 7, 10, 0)
+
+    store = BriefGateStore(cfg.gate_db_path)
+    store.init_db()
+
+    # 1. Mint token: raw token is NOT stored in SQLite; only its SHA-256 digest is persisted.
+    valid_token = store.mint_owner_confirm_token(
+        ttl_seconds=900.0,
+        source_cid="brief_next:0:abcd1234",
+        now=now_ts,
+    )
+    with sqlite3.connect(cfg.gate_db_path) as conn:
+        rows = conn.execute("SELECT token_sha256, expires_at, consumed_at FROM owner_confirm_tokens").fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] != valid_token
+    assert len(rows[0][0]) == 64
+    assert rows[0][2] is None
+
+    # Also mint an expired token and a scoped token
+    expired_token = store.mint_owner_confirm_token(ttl_seconds=60.0, now=now_ts - 120.0)
+    scoped_token = store.mint_owner_confirm_token(
+        ttl_seconds=900.0,
+        allowed_actions=["tasks.reschedule"],
+        now=now_ts,
+    )
+
+    staged_cards: list[dict[str, Any]] = []
+    gate = BriefApprovalGate(
+        cfg,
+        gate_store=store,
+        stage_card_fn=lambda **kw: staged_cards.append(kw) or {"decision_id": f"dec-{len(staged_cards)}"},
+        now_fn=lambda: now_ts,
+    )
+    assert gate.queue is None  # Works in split gate mode without queue
+
+    # 2. Valid owner_confirm_token + intake/discord/brief executes immediately without Decision Card.
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        {
+            "id": "prop-direct-ok",
+            "action": "tasks.reschedule",
+            "args": {"task_id": 11, "due": "2026-12-09"},
+            "reason": "Owner clicked Reschedule overdue tasks.",
+            "expires_at": "2026-12-14T10:00:00-08:00",
+            "from_session": "intake/discord/brief",
+            "urgent": False,
+            "owner_confirm_token": valid_token,
+        },
+    )
+
+    # 3. Reusing the same token must fall back to Decision Card staging.
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        {
+            "id": "prop-reuse-fallback",
+            "action": "tasks.reschedule",
+            "args": {"task_id": 11, "due": "2026-12-10"},
+            "reason": "Attempted token reuse.",
+            "expires_at": "2026-12-14T10:00:00-08:00",
+            "from_session": "intake/discord/brief",
+            "urgent": False,
+            "owner_confirm_token": valid_token,
+        },
+    )
+
+    # 4. Expired token must fall back to Decision Card staging.
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        {
+            "id": "prop-expired-fallback",
+            "action": "tasks.reschedule",
+            "args": {"task_id": 11, "due": "2026-12-11"},
+            "reason": "Expired token.",
+            "expires_at": "2026-12-14T10:00:00-08:00",
+            "from_session": "intake/discord/brief",
+            "urgent": False,
+            "owner_confirm_token": expired_token,
+        },
+    )
+
+    # 5. Plain boolean `owner_confirmed: true` without valid token MUST NOT bypass staging.
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        {
+            "id": "prop-plain-bool-fallback",
+            "action": "tasks.reschedule",
+            "args": {"task_id": 11, "due": "2026-12-12"},
+            "reason": "Plain boolean must be ignored.",
+            "expires_at": "2026-12-14T10:00:00-08:00",
+            "from_session": "intake/discord/brief",
+            "urgent": False,
+            "owner_confirmed": True,
+        },
+    )
+
+    # 6. Untrusted email session MUST NOT consume scoped_token or auto-execute.
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        {
+            "id": "prop-untrusted-session",
+            "action": "tasks.reschedule",
+            "args": {"task_id": 11, "due": "2026-12-13"},
+            "reason": "Untrusted email session.",
+            "expires_at": "2026-12-14T10:00:00-08:00",
+            "from_session": "intake/gmail/18f0000000000001",
+            "urgent": False,
+            "owner_confirm_token": scoped_token,
+        },
+    )
+
+    # 7. Action outside token scope must fall back to staging without consuming scoped_token.
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        {
+            "id": "prop-wrong-scope",
+            "action": "gmail.archive_thread",
+            "args": {"thread_id": "18f0000000000001"},
+            "reason": "Wrong action scope.",
+            "expires_at": "2026-12-14T10:00:00-08:00",
+            "from_session": "intake/discord/brief",
+            "urgent": False,
+            "owner_confirm_token": scoped_token,
+        },
+    )
+
+    scan_res = gate.scan_pending_proposals(now=now_ts)
+    assert scan_res["auto_executed"] == 1
+    assert scan_res["auto_executed_ids"] == ["prop-direct-ok"]
+    assert scan_res["staged"] == 5
+    assert sorted(scan_res["staged_ids"]) == [
+        "prop-expired-fallback",
+        "prop-plain-bool-fallback",
+        "prop-reuse-fallback",
+        "prop-untrusted-session",
+        "prop-wrong-scope",
+    ]
+    assert len(staged_cards) == 5
+    assert all(c["payload"]["proposal_id"] != "prop-direct-ok" for c in staged_cards)
+
+    # Verify direct execution effects: tasks.json updated, archived, gate_proposals='executed', receipt spooled
+    disk_tasks = json.loads(tasks_file.read_text(encoding="utf-8"))
+    assert disk_tasks[0]["due"] == "2026-12-09"
+    assert (cfg.proposals_archive_dir / "prop-direct-ok.executed.json").is_file()
+    row = store.get_proposal("prop-direct-ok")
+    assert row is not None and row["status"] == "executed"
+    receipt_files = list(cfg.receipts_pending_dir.glob("*.json"))
+    assert any("prop-direct-ok" in f.read_text(encoding="utf-8") for f in receipt_files)
+
+    # Verify scoped_token is STILL unconsumed and valid for its intended action!
+    assert store.consume_owner_confirm_token(
+        scoped_token, action="tasks.reschedule", proposal_id="prop-final", now=now_ts
+    ) is True
+
+
+
 
 

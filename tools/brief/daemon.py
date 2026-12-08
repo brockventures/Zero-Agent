@@ -128,6 +128,61 @@ _BRIEF_CHOICES_TRAILING_RE = re.compile(
 )
 _MAX_BRIEF_NEXT_STEP_BUTTONS = 5
 _MAX_DISCORD_BUTTON_LABEL_CHARS = 80
+_UNSUPPORTED_BRIEF_NEXT_STEP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Sending / forwarding email or messages directly (only drafting is allowed)
+    re.compile(
+        r"^(?:send|email|mail|forward|fwd|text|sms|dm|slack|tweet)\b"
+        r"(?!\s+(?:summary|note|digest)\s+to\s+brief\b)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:send|forward)\s+(?:an?\s+|the\s+|this\s+)?(?:email|reply|response|message|mail|thread|sms|text|now|it|directly)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:reply|approve)\s*(?:&|and)\s*send\b",
+        re.IGNORECASE,
+    ),
+    # Deleting / trashing / canceling events / RSVPing directly
+    re.compile(
+        r"^(?:delete|trash|erase|purge|rsvp|unsubscribe)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:delete|trash|erase|permanently\s+remove)\s+(?:an?\s+|the\s+|this\s+|all\s+)?(?:email|thread|message|event|meeting|calendar|task|item)s?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bcancel\s+(?:the\s+|this\s+)?(?:event|meeting|appointment|invite|calendar)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:accept|decline|confirm)\s+(?:the\s+|this\s+)?(?:invite|rsvp|meeting|calendar\s+invite)\b",
+        re.IGNORECASE,
+    ),
+    # Purchases, orders, payments, bookings, phone calls
+    re.compile(
+        r"^(?:buy|purchase|pay|checkout|venmo|zelle|donate|subscribe|call|phone|dial)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:place\s+(?:an?\s+)?order|order\s+(?:now|online|groceries|food|delivery|replacement|from\b|on\b))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:make|place|submit)\s+(?:a\s+|an\s+)?(?:purchase|payment|order|phone\s+call|call)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:buy|purchase|pay\s+for)\s+(?:now|this|it|tickets?|gifts?|online)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bbook\s+(?:a\s+|the\s+)?(?:flight|hotel|table|reservation|ride|uber|lyft|trip|tickets?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bclick\s+unsubscribe\b", re.IGNORECASE),
+)
 _DELIVERY_SIGNAL_RE = re.compile(
     r"(?<![-\w])(?:"
     r"shipping|shipped|delivery|delivered|out for delivery|amazon|ups|fedex|usps|dhl|ontrac"
@@ -672,8 +727,12 @@ def build_brief_fyi_components(
     return [{"type": 1, "components": buttons}]
 
 
-def _normalize_brief_next_step_labels(raw_labels: Sequence[str]) -> list[str]:
-    """Trim, collapse whitespace, truncate to 80 chars, deduplicate, and cap at 5 choices."""
+def _normalize_brief_next_step_labels(
+    raw_labels: Sequence[str],
+    *,
+    max_items: int | None = _MAX_BRIEF_NEXT_STEP_BUTTONS,
+) -> list[str]:
+    """Trim, collapse whitespace, truncate to 80 chars, deduplicate, and optionally cap."""
     labels: list[str] = []
     seen: set[str] = set()
     for raw in raw_labels:
@@ -689,9 +748,17 @@ def _normalize_brief_next_step_labels(raw_labels: Sequence[str]) -> list[str]:
             continue
         seen.add(key)
         labels.append(cleaned)
-        if len(labels) >= _MAX_BRIEF_NEXT_STEP_BUTTONS:
+        if max_items is not None and len(labels) >= max_items:
             break
     return labels
+
+
+def _is_supported_brief_next_step_label(label: str) -> bool:
+    """Return False when a button label requests an unsupported or prohibited capability."""
+    cleaned = " ".join(str(label or "").split()).strip()
+    if not cleaned:
+        return False
+    return not any(pattern.search(cleaned) for pattern in _UNSUPPORTED_BRIEF_NEXT_STEP_PATTERNS)
 
 
 def extract_brief_next_step_buttons(text: str) -> tuple[str, list[str]]:
@@ -714,7 +781,11 @@ def build_brief_next_step_components(
     kind: str = "",
 ) -> list[dict[str, Any]]:
     """Build contextual `brief_next:` ActionRows, preserving Gmail link access and FYI fallback."""
-    normalized_labels = _normalize_brief_next_step_labels(labels)
+    normalized_labels = [
+        lbl
+        for lbl in _normalize_brief_next_step_labels(labels, max_items=None)
+        if _is_supported_brief_next_step_label(lbl)
+    ][:_MAX_BRIEF_NEXT_STEP_BUTTONS]
     if not normalized_labels:
         return build_brief_fyi_components(
             formatted_text,

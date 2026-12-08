@@ -1945,6 +1945,42 @@ def _is_missing_gmail_modify_error(err_msg: str) -> bool:
     )
 
 
+async def _execute_direct_brief_archive_thread(
+    interaction: Any,
+    *,
+    raw_cid: str,
+    thread_id: str,
+    cfg: Any,
+) -> tuple[bool, dict[str, Any] | str]:
+    """Execute `gmail.archive_thread` directly, updating button state and sending ephemeral feedback."""
+    from tools.brief.actions import execute_action
+
+    try:
+        result = await asyncio.to_thread(
+            execute_action,
+            "gmail.archive_thread",
+            {"thread_id": thread_id},
+            cfg,
+        )
+    except Exception as exc:
+        err_str = str(exc)
+        if _is_missing_gmail_modify_error(err_str):
+            await _send_brief_followup(
+                interaction,
+                f"⚠️ Cannot archive Gmail thread `{thread_id}`: BRIEF's gate write OAuth token needs re-auth with `gmail.modify` permission. Finish the gate token re-auth and try Archive again.",
+            )
+        else:
+            await _send_brief_followup(
+                interaction,
+                f"⚠️ Failed to archive Gmail thread `{thread_id}`: {err_str}",
+            )
+        return False, err_str
+
+    await _apply_brief_button_disabled_state(interaction, raw_cid, "Archived")
+    await _send_brief_followup(interaction, "Archived Gmail thread.")
+    return True, result
+
+
 async def handle_brief_fyi_button_interaction(
     interaction: discord.Interaction,
     bot: discord.Client | None = None,
@@ -1978,7 +2014,6 @@ async def handle_brief_fyi_button_interaction(
         )
         return {"ok": False, "action": action, "thread_id": thread_id, "error": "missing_config"}
 
-    from tools.brief.actions import execute_action
     from tools.brief.config import BriefConfig, is_kill_switch_active
 
     cfg = await asyncio.to_thread(
@@ -1996,34 +2031,19 @@ async def handle_brief_fyi_button_interaction(
         return {"ok": False, "action": action, "thread_id": thread_id, "error": "kill_switch_active"}
 
     if action == "archive":
-        try:
-            result = await asyncio.to_thread(
-                execute_action,
-                "gmail.archive_thread",
-                {"thread_id": thread_id},
-                cfg,
-            )
-        except Exception as exc:
-            err_str = str(exc)
-            if _is_missing_gmail_modify_error(err_str):
-                await _send_brief_followup(
-                    interaction,
-                    f"⚠️ Cannot archive Gmail thread `{thread_id}`: BRIEF's gate write OAuth token needs re-auth with `gmail.modify` permission. Finish the gate token re-auth and try Archive again.",
-                )
-            else:
-                await _send_brief_followup(
-                    interaction,
-                    f"⚠️ Failed to archive Gmail thread `{thread_id}`: {err_str}",
-                )
-            return {"ok": False, "action": action, "thread_id": thread_id, "error": err_str}
-
-        await _apply_brief_button_disabled_state(interaction, raw_cid, "Archived")
-        await _send_brief_followup(interaction, "Archived Gmail thread.")
+        ok, outcome = await _execute_direct_brief_archive_thread(
+            interaction,
+            raw_cid=raw_cid,
+            thread_id=thread_id,
+            cfg=cfg,
+        )
+        if not ok:
+            return {"ok": False, "action": action, "thread_id": thread_id, "error": outcome}
         return {
             "ok": True,
             "action": action,
             "thread_id": thread_id,
-            "result": result,
+            "result": outcome,
         }
 
     card_ctx = _extract_brief_card_context(getattr(interaction, "message", None))
@@ -2098,6 +2118,63 @@ async def handle_brief_fyi_button_interaction(
 
 _BRIEF_NEXT_IDX_RE = re.compile(r"^[0-9]+$")
 _BRIEF_NEXT_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_GMAIL_OPEN_URL_RE = re.compile(
+    r"^https://mail\.google\.com/mail/u/\d+/#all/([A-Za-z0-9_-]{1,80})(?:[/?#].*)?$"
+)
+_BRIEF_SINGLE_ARCHIVE_LABEL_RE = re.compile(
+    r"^archive(?:\s+this)?(?:\s+(?:email|thread|message))?$",
+    re.IGNORECASE,
+)
+
+
+def _extract_gmail_thread_id_from_message(message: Any) -> str | None:
+    """Extract a validated Gmail thread_id from an 'Open in Gmail' Link button URL."""
+    if message is None:
+        return None
+    rows = getattr(message, "components", None) or ()
+    for row in rows:
+        if isinstance(row, dict):
+            children = row.get("components") or row.get("children") or ()
+            candidates = [row, *children]
+        else:
+            children = getattr(row, "children", None) or getattr(row, "components", None) or ()
+            candidates = [row, *children]
+        for comp in candidates:
+            url = comp.get("url") if isinstance(comp, dict) else getattr(comp, "url", None)
+            if not isinstance(url, str):
+                continue
+            match = _GMAIL_OPEN_URL_RE.fullmatch(url.strip())
+            if match is None:
+                continue
+            tid = match.group(1).strip()
+            if tid and tid not in {".", ".."} and "@" not in tid:
+                return tid
+    return None
+
+
+def _is_single_email_archive_label(label: str) -> bool:
+    """Return True only for single-thread archive labels (not multi-thread digest labels)."""
+    cleaned = " ".join(str(label or "").split()).strip()
+    if not cleaned:
+        return False
+    return _BRIEF_SINGLE_ARCHIVE_LABEL_RE.fullmatch(cleaned) is not None
+
+
+def _mint_brief_owner_confirm_token(
+    cfg: Any,
+    *,
+    source_cid: str,
+    ttl_seconds: float = 900.0,
+) -> str:
+    """Mint a short-TTL single-use owner confirmation token in gate.db."""
+    from tools.brief.gate import BriefGateStore
+
+    store = BriefGateStore(cfg.gate_db_path)
+    store.init_db()
+    return store.mint_owner_confirm_token(
+        ttl_seconds=ttl_seconds,
+        source_cid=source_cid,
+    )
 
 
 def parse_brief_next_custom_id(raw_cid: str) -> tuple[int, str] | None:
@@ -2227,6 +2304,54 @@ async def handle_brief_next_step_button_interaction(
         )
         return {"ok": False, "index": idx, "nonce": nonce, "error": "kill_switch_active"}
 
+    thread_id = _extract_gmail_thread_id_from_message(message)
+    if thread_id is not None and _is_single_email_archive_label(clicked_label):
+        ok, outcome = await _execute_direct_brief_archive_thread(
+            interaction,
+            raw_cid=raw_cid,
+            thread_id=thread_id,
+            cfg=cfg,
+        )
+        if not ok:
+            return {
+                "ok": False,
+                "index": idx,
+                "nonce": nonce,
+                "label": clicked_label,
+                "action": "gmail.archive_thread",
+                "thread_id": thread_id,
+                "error": outcome,
+            }
+        return {
+            "ok": True,
+            "index": idx,
+            "nonce": nonce,
+            "label": clicked_label,
+            "action": "gmail.archive_thread",
+            "thread_id": thread_id,
+            "direct_executed": True,
+            "result": outcome,
+        }
+
+    try:
+        owner_confirm_token = await asyncio.to_thread(
+            _mint_brief_owner_confirm_token,
+            cfg,
+            source_cid=raw_cid,
+        )
+    except Exception as exc:
+        await _send_brief_followup(
+            interaction,
+            f"⚠️ Failed to authorize BRIEF next step `{clicked_label}`: {exc}",
+        )
+        return {
+            "ok": False,
+            "index": idx,
+            "nonce": nonce,
+            "label": clicked_label,
+            "error": str(exc),
+        }
+
     await _apply_brief_button_disabled_state(
         interaction,
         raw_cid,
@@ -2250,10 +2375,28 @@ async def handle_brief_next_step_button_interaction(
         "Author: Ryan (via BRIEF Next-Step button)",
         "",
         f"[NEXT-STEP BUTTON CLICKED]: {clicked_label}",
-        "",
-        "[ORIGINAL BRIEF CARD CONTEXT]:",
-        card_ctx if card_ctx else "(none)",
+        f"[OWNER_CONFIRM_TOKEN]: {owner_confirm_token}",
     ]
+    if thread_id is not None:
+        body_lines.append(f"[GMAIL_THREAD_ID]: {thread_id}")
+    body_lines.extend(
+        [
+            "",
+            "[DIRECT EXECUTION INSTRUCTION]:",
+            (
+                "The owner confirmed this next step by clicking the #brief button. "
+                "To execute an allowlisted action (`calendar.create`, `calendar.update`, "
+                "`gmail.create_draft`, `gmail.archive_thread`, `gmail.archive_threads`, "
+                "`tasks.reschedule`) immediately without staging a second Approve/Edit/Dismiss card, "
+                "write the proposal JSON atomically to `[proposals_pending_dir: ...]` with "
+                '`"from_session": "intake/discord/brief"` and include '
+                '`"owner_confirm_token": "<token above>"`.'
+            ),
+            "",
+            "[ORIGINAL BRIEF CARD CONTEXT]:",
+            card_ctx if card_ctx else "(none)",
+        ]
+    )
 
     try:
         event_id = await asyncio.to_thread(
