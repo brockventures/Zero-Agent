@@ -57,6 +57,7 @@ from tools.brief.harness import DryRunHarness
 from tools.brief.queue import BriefQueue
 from tools.brief.router import BriefRouter
 from tools.brief.timer_runner import (
+    build_morning_inbox_sweep_cards,
     enqueue_birthday_reminder,
     enqueue_core_friends_reconnect,
     enqueue_daily_review,
@@ -67,6 +68,7 @@ from tools.brief.timer_runner import (
     enqueue_morning_inbox_sweep,
     enqueue_social_last_seen_review,
     enqueue_weekly_proactive_digest,
+    extract_newsletter_summary_bullets,
 )
 from tools.brief.watchdog import (
     _atomic_write_json,
@@ -345,11 +347,67 @@ def is_quiet_hours(cfg: BriefConfig, now: float | datetime | None = None) -> boo
     return cur_min >= start_min or cur_min < end_min
 
 
+def parse_morning_inbox_sweep_cards_payload(response_text: str) -> list[dict[str, Any]] | None:
+    """Parse structured multi-card Morning Inbox Sweep JSON, or return None if not sweep cards."""
+    text = str(response_text or "").strip()
+    if not (text.startswith("{") and text.endswith("}")):
+        return None
+    try:
+        parsed = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    payload_type = str(parsed.get("type") or "").strip().lower()
+    if payload_type != "morning_inbox_sweep_cards":
+        return None
+    verdict = str(parsed.get("verdict") or "INFORM").strip().upper()
+    if verdict in {"IGNORE", "NO_REPLY", "[NO_REPLY]", "NONE", "SILENT"}:
+        return []
+    raw_cards = parsed.get("cards")
+    if not isinstance(raw_cards, list):
+        return []
+
+    normalized: list[dict[str, Any]] = []
+    for raw_card in raw_cards:
+        if not isinstance(raw_card, Mapping):
+            continue
+        title = " ".join(str(raw_card.get("title") or "").split()).strip()
+        description = str(raw_card.get("description") or "").strip()
+        if not title or not description:
+            continue
+        card: dict[str, Any] = {
+            "kind": str(raw_card.get("kind") or "sweep").strip() or "sweep",
+            "title": title,
+            "description": description,
+            "action_label": " ".join(str(raw_card.get("action_label") or "Archive").split()).strip()
+            or "Archive",
+        }
+        tid = _normalize_gmail_thread_id(raw_card.get("thread_id"))
+        if tid is not None:
+            card["thread_id"] = tid
+        raw_tids = raw_card.get("thread_ids")
+        if isinstance(raw_tids, list):
+            clean_tids = [
+                norm
+                for item in raw_tids
+                if (norm := _normalize_gmail_thread_id(item)) is not None
+            ]
+            if clean_tids:
+                card["thread_ids"] = clean_tids
+        normalized.append(card)
+    return normalized
+
+
 def should_deliver_response(response_text: str) -> tuple[bool, str]:
     """Classify a BRIEF router response into `(should_deliver, kind)`."""
     text = str(response_text or "").strip()
     if not text:
         return False, "ignore"
+
+    sweep_cards = parse_morning_inbox_sweep_cards_payload(text)
+    if sweep_cards is not None:
+        return (True, "inform") if sweep_cards else (False, "ignore")
 
     if text.startswith("{") and text.endswith("}"):
         try:
@@ -404,7 +462,12 @@ def _replace_backtick_timestamps(text: str) -> str:
 
 def _format_discord_message(response_text: str, max_chars: int = _MAX_DISCORD_CHARS) -> str:
     text = str(response_text or "").strip()
-    if text.startswith("{") and text.endswith("}"):
+    sweep_cards = parse_morning_inbox_sweep_cards_payload(text)
+    if sweep_cards is not None:
+        text = "\n\n".join(
+            f"**{card['title']}**\n{card['description']}" for card in sweep_cards
+        ).strip()
+    elif text.startswith("{") and text.endswith("}"):
         try:
             parsed = json.loads(text)
         except (json.JSONDecodeError, ValueError):
@@ -808,9 +871,13 @@ def build_brief_next_step_components(
     ev = event or {}
     source = str(ev.get("source") or "").strip().lower()
     clean_tag = str(tag or "").strip().lower()
+    is_sweep_single_thread = (
+        clean_tag.startswith("timer/morning-inbox-sweep")
+        or str(ev.get("type") or "").strip().lower() == "morning_inbox_sweep"
+    ) and _normalize_gmail_thread_id(ev.get("thread_id")) is not None
     thread_id = (
         extract_gmail_thread_id(tag=tag, event=ev)
-        if (source == "gmail" or clean_tag.startswith("intake/gmail/"))
+        if (source == "gmail" or clean_tag.startswith("intake/gmail/") or is_sweep_single_thread)
         else None
     )
     if not thread_id:
@@ -1106,6 +1173,181 @@ class BriefDeliveryGate:
             timeout=self.timeout,
         )
 
+    def _deliver_sweep_cards(
+        self,
+        sweep_cards: list[dict[str, Any]],
+        *,
+        tag: str,
+        event: Mapping[str, Any] | None,
+        is_owner: bool,
+        is_urgent: bool,
+        quiet: bool,
+        limit: int,
+        date_key: str,
+        now_ts: float,
+    ) -> dict[str, Any]:
+        event_source = str((event or {}).get("source") or "").strip().lower()
+        if not sweep_cards:
+            with self._lock:
+                used = self._get_proactive_count_unlocked(date_key)
+            return {
+                "delivered": False,
+                "status": "suppressed_ignore",
+                "kind": "inform",
+                "quiet_hours": quiet,
+                "budget_used": used,
+                "budget_limit": limit,
+            }
+
+        with self._lock:
+            used = self._get_proactive_count_unlocked(date_key)
+            overnight_used = self._get_overnight_bypass_count_unlocked(date_key)
+            overnight_limit = max(0, int(self.config.max_overnight_bypasses))
+            bypass_granted = False
+            bypass_reason = ""
+
+            if quiet and not is_owner:
+                eligible, bypass_reason = is_quiet_hours_bypass_eligible(
+                    self.config,
+                    tag=tag,
+                    event=event,
+                    now=now_ts,
+                )
+                if not eligible or overnight_used >= overnight_limit:
+                    defer_reason = (
+                        "quiet_hours_bypass_cap"
+                        if eligible and overnight_used >= overnight_limit
+                        else "quiet_hours"
+                    )
+                    items = self._load_deferred_unlocked()
+                    for card in sweep_cards:
+                        card_body = _wrap_urls_in_angles(
+                            _replace_backtick_timestamps(
+                                f"**{card['title']}**\n{card['description']}"
+                            )
+                        )
+                        action_label = str(card.get("action_label") or "Archive").strip()
+                        deferred_content = f"{card_body}\n\n[CHOICES: {action_label}]"
+                        items.append(
+                            {
+                                "id": uuid.uuid4().hex[:12],
+                                "kind": "inform",
+                                "tag": tag,
+                                "event_id": (event or {}).get("id"),
+                                "source": event_source,
+                                "sender": str((event or {}).get("sender") or ""),
+                                "key": str((event or {}).get("key") or ""),
+                                "external_id": str((event or {}).get("external_id") or ""),
+                                "thread_id": str(card.get("thread_id") or ""),
+                                "urgent": bool(is_urgent),
+                                "content": deferred_content,
+                                "queued_at": now_ts,
+                                "queued_at_pt": _format_pt_timestamp(
+                                    now_ts, tz_name=self.config.timezone
+                                ),
+                                "reason": defer_reason,
+                            }
+                        )
+                    self._save_deferred_unlocked(items)
+                    return {
+                        "delivered": False,
+                        "status": "deferred_quiet_hours",
+                        "kind": "inform",
+                        "quiet_hours": True,
+                        "budget_used": used,
+                        "budget_limit": limit,
+                        "overnight_bypasses_used": overnight_used,
+                        "overnight_bypasses_limit": overnight_limit,
+                        "bypass_reason": defer_reason,
+                        "card_count": len(sweep_cards),
+                    }
+                bypass_granted = True
+
+            is_proactive = not is_owner and not is_urgent and not bypass_granted
+            if is_proactive and limit > 0 and used >= limit:
+                return {
+                    "delivered": False,
+                    "status": "suppressed_budget",
+                    "kind": "inform",
+                    "quiet_hours": quiet,
+                    "budget_used": used,
+                    "budget_limit": limit,
+                }
+
+            sent_cards: list[str] = []
+            for card in sweep_cards:
+                card_display = _wrap_urls_in_angles(
+                    _replace_backtick_timestamps(
+                        f"**{card['title']}**\n{card['description']}"
+                    )
+                )
+                card_event = dict(event or {})
+                card_event["type"] = "morning_inbox_sweep"
+                single_tid = _normalize_gmail_thread_id(card.get("thread_id"))
+                if single_tid is not None:
+                    card_event["thread_id"] = single_tid
+                else:
+                    card_event.pop("thread_id", None)
+
+                embed = build_brief_discord_embed(
+                    card_display,
+                    tag=tag,
+                    event=card_event,
+                    kind="inform",
+                    urgent=is_urgent,
+                    tz_name=self.config.timezone,
+                    now=now_ts,
+                )
+                action_label = str(card.get("action_label") or "Archive").strip()
+                components = build_brief_next_step_components(
+                    [action_label],
+                    tag=tag,
+                    event=card_event,
+                    formatted_text=card_display,
+                    kind="inform",
+                )
+                if not self._dispatch_discord(
+                    card_display,
+                    embeds=[embed],
+                    components=components or None,
+                ):
+                    if not sent_cards:
+                        return {
+                            "delivered": False,
+                            "status": "send_failed",
+                            "kind": "inform",
+                            "quiet_hours": quiet,
+                            "budget_used": used,
+                            "budget_limit": limit,
+                        }
+                    break
+                sent_cards.append(card_display)
+
+            record_overnight_bypass = bool(quiet and not is_owner and bypass_granted)
+            new_used = self._record_send_unlocked(
+                date_key,
+                now_ts,
+                proactive=is_proactive,
+                urgent=is_urgent,
+                owner_initiated=is_owner,
+                overnight_bypass=record_overnight_bypass,
+            )
+            result: dict[str, Any] = {
+                "delivered": True,
+                "status": "dry_run" if self.config.dry_run and self._post_fn is None else "sent",
+                "kind": "inform",
+                "quiet_hours": quiet,
+                "budget_used": new_used,
+                "budget_limit": limit,
+                "content": "\n\n".join(sent_cards),
+                "card_count": len(sent_cards),
+            }
+            if record_overnight_bypass:
+                result["overnight_bypasses_used"] = overnight_used + 1
+                result["overnight_bypasses_limit"] = overnight_limit
+                result["bypass_reason"] = bypass_reason
+            return result
+
     def deliver(
         self,
         response_text: str,
@@ -1145,6 +1387,21 @@ class BriefDeliveryGate:
         )
         # Untrusted external emails MUST NEVER bypass quiet hours via LLM output text.
         is_urgent = False if quiet else _is_response_urgent(response_text, urgent=urgent)
+
+        sweep_cards = parse_morning_inbox_sweep_cards_payload(response_text)
+        if sweep_cards is not None:
+            return self._deliver_sweep_cards(
+                sweep_cards,
+                tag=tag,
+                event=event,
+                is_owner=is_owner,
+                is_urgent=is_urgent,
+                quiet=quiet,
+                limit=limit,
+                date_key=date_key,
+                now_ts=now_ts,
+            )
+
         formatted = _format_discord_message(response_text)
 
         with self._lock:
@@ -1596,6 +1853,46 @@ def ingest_pending_receipts(
     return summary
 
 
+_MORNING_SWEEP_SYSTEM_PROMPT = """You are BRIEF's Morning Inbox Sweep summarizer.
+Select ONLY safe-to-archive inbox threads from `candidates` (newsletters, automated notifications, promotions, routine receipts, already-handled updates).
+NEVER include threads where `is_vip` is true, `is_allowlisted` is true, or the thread is a personal human message, school/family action item, pending reply, upcoming appointment/deadline, or unresolved order exception.
+NEVER run tools, NEVER call `cli propose`, and NEVER stage any Decision Card.
+
+Return ONLY a single JSON object (no surrounding prose) with this exact schema:
+{
+  "verdict": "INFORM",
+  "type": "morning_inbox_sweep_cards",
+  "cards": [
+    {
+      "kind": "newsletter",
+      "thread_id": "<thread_id>",
+      "title": "<Sender> — <Subject>",
+      "bullets": [
+        "<short bullet summarizing actual newsletter content>",
+        "<short bullet summarizing actual newsletter content>"
+      ]
+    },
+    {
+      "kind": "low_signal_group",
+      "title": "Morning Inbox Sweep — <N> Low-Signal Threads",
+      "threads": [
+        {
+          "thread_id": "<thread_id>",
+          "sender": "<Sender>",
+          "subject": "<Subject>",
+          "reason": "<short reason like promo, receipt, or notification>"
+        }
+      ]
+    }
+  ]
+}
+
+Rules:
+- Break EACH newsletter into its own separate `"kind": "newsletter"` card with 2 to 4 short, plain-English bullet points summarizing the newsletter's actual content (use `body_text` when provided; never invent content, never include raw thread IDs, tables, or backtick timestamps).
+- Group ALL remaining non-newsletter low-signal threads into ONE `"kind": "low_signal_group"` card (omit `"low_signal_group"` if there are none).
+- If no threads are safe to archive, return `{"verdict": "IGNORE", "type": "morning_inbox_sweep_cards", "cards": []}`."""
+
+
 class BriefDaemonRunner:
     """Single-process or split-privilege coordinator running BRIEF ticks."""
 
@@ -2039,6 +2336,343 @@ class BriefDaemonRunner:
                         event_dict[key] = row.get(key)
         return event_dict
 
+    def _peek_next_pending_event_tag(self, now_ts: float) -> str | None:
+        if self.queue is None or not hasattr(self.queue, "_tx"):
+            return None
+        try:
+            with self.queue._tx() as conn:
+                row = conn.execute(
+                    """
+                    SELECT target_tag
+                    FROM events
+                    WHERE status = 'pending'
+                      AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                    ORDER BY received_at ASC, id ASC
+                    LIMIT 1
+                    """,
+                    (now_ts,),
+                ).fetchone()
+            return str(row["target_tag"] or "").strip() if row is not None else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _requeue_claimed_event(self, event_id: int, now_ts: float) -> None:
+        if self.queue is None or not hasattr(self.queue, "_tx"):
+            return
+        with self.queue._tx() as conn:
+            conn.execute(
+                """
+                UPDATE events
+                SET status = 'pending',
+                    claimed_at = NULL,
+                    attempts = MAX(0, attempts - 1),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (now_ts, event_id),
+            )
+
+    @staticmethod
+    def _validate_llm_morning_sweep_cards(
+        raw_text: str,
+        payload: Mapping[str, Any],
+    ) -> list[dict[str, Any]] | None:
+        text = str(raw_text or "").strip()
+        if not text:
+            return None
+        if text.startswith("```"):
+            lines = text.splitlines()
+            if len(lines) >= 3 and lines[-1].strip().startswith("```"):
+                text = "\n".join(lines[1:-1]).strip()
+        start = text.find("{")
+        end = text.rfind("}") + 1
+        if start == -1 or end <= start:
+            return None
+        try:
+            parsed = json.loads(text[start:end])
+        except (json.JSONDecodeError, ValueError):
+            return None
+        if not isinstance(parsed, Mapping):
+            return None
+
+        verdict = str(parsed.get("verdict") or "INFORM").strip().upper()
+        if verdict in {"IGNORE", "NO_REPLY", "[NO_REPLY]", "NONE", "SILENT"}:
+            return []
+
+        raw_cards = parsed.get("cards")
+        if not isinstance(raw_cards, list):
+            return None
+
+        candidates_by_tid: dict[str, Mapping[str, Any]] = {}
+        for cand in payload.get("candidates") or ():
+            if not isinstance(cand, Mapping):
+                continue
+            tid = _normalize_gmail_thread_id(cand.get("thread_id"))
+            if tid is not None:
+                candidates_by_tid[tid] = cand
+
+        nl_contents = payload.get("newsletter_contents") or {}
+        if not isinstance(nl_contents, Mapping):
+            nl_contents = {}
+
+        seen_tids: set[str] = set()
+        cards: list[dict[str, Any]] = []
+        low_signal_threads: list[dict[str, str]] = []
+
+        for raw_card in raw_cards:
+            if not isinstance(raw_card, Mapping):
+                continue
+            kind = str(raw_card.get("kind") or "").strip().lower()
+            if kind == "newsletter":
+                tid = _normalize_gmail_thread_id(raw_card.get("thread_id"))
+                cand = candidates_by_tid.get(tid) if tid is not None else None
+                if tid is None or cand is None or tid in seen_tids:
+                    continue
+                if cand.get("is_vip") or cand.get("is_allowlisted"):
+                    continue
+                seen_tids.add(tid)
+
+                sender = " ".join(str(cand.get("sender") or "(unknown)").split()).strip()
+                subject = " ".join(str(cand.get("subject") or "(no subject)").split()).strip()
+                raw_bullets = raw_card.get("bullets")
+                bullets: list[str] = []
+                if isinstance(raw_bullets, list):
+                    for item in raw_bullets:
+                        cleaned = " ".join(str(item or "").lstrip("-*• ").split()).strip()
+                        if cleaned:
+                            bullets.append(_truncate_embed_text(cleaned, 160))
+                        if len(bullets) >= 4:
+                            break
+                if not bullets:
+                    body_src = str(nl_contents.get(tid) or cand.get("snippet") or "").strip()
+                    bullets = extract_newsletter_summary_bullets(
+                        body_src,
+                        snippet=str(cand.get("snippet") or ""),
+                        subject=subject,
+                        max_bullets=4,
+                    )
+                title = " ".join(str(raw_card.get("title") or "").split()).strip()
+                if not title:
+                    title = (
+                        subject
+                        if sender.casefold() in subject.casefold()
+                        else f"{sender} — {subject}"
+                    )
+                description = "\n".join(f"- {b}" for b in bullets) if bullets else f"- {subject}"
+                cards.append(
+                    {
+                        "kind": "newsletter",
+                        "title": _truncate_embed_text(title, 200),
+                        "description": description,
+                        "bullets": bullets,
+                        "thread_id": tid,
+                        "sender": sender,
+                        "subject": subject,
+                        "action_label": "Archive",
+                    }
+                )
+            elif kind == "low_signal_group":
+                raw_threads = raw_card.get("threads")
+                if isinstance(raw_threads, list):
+                    entries = raw_threads
+                elif isinstance(raw_card.get("thread_ids"), list):
+                    entries = list(raw_card.get("thread_ids") or ())
+                else:
+                    entries = []
+                for entry in entries:
+                    if isinstance(entry, Mapping):
+                        tid = _normalize_gmail_thread_id(entry.get("thread_id"))
+                        reason = " ".join(str(entry.get("reason") or "").split()).strip()
+                    else:
+                        tid = _normalize_gmail_thread_id(entry)
+                        reason = ""
+                    cand = candidates_by_tid.get(tid) if tid is not None else None
+                    if tid is None or cand is None or tid in seen_tids:
+                        continue
+                    if cand.get("is_vip") or cand.get("is_allowlisted"):
+                        continue
+                    seen_tids.add(tid)
+                    sender = " ".join(str(cand.get("sender") or "(unknown)").split()).strip()
+                    subject = " ".join(str(cand.get("subject") or "(no subject)").split()).strip()
+                    low_signal_threads.append(
+                        {
+                            "thread_id": tid,
+                            "sender": sender,
+                            "subject": subject,
+                            "reason": reason,
+                        }
+                    )
+
+        if low_signal_threads:
+            lines = [
+                f"- **{item['sender']}** — {item['subject']}"
+                + (f" ({item['reason']})" if item["reason"] else "")
+                for item in low_signal_threads
+            ]
+            count = len(low_signal_threads)
+            noun = "Thread" if count == 1 else "Threads"
+            group_card: dict[str, Any] = {
+                "kind": "low_signal_group",
+                "title": f"Morning Inbox Sweep — {count} Low-Signal {noun}",
+                "description": "\n".join(lines),
+                "thread_ids": [item["thread_id"] for item in low_signal_threads],
+                "threads": low_signal_threads,
+                "action_label": "Archive" if count == 1 else f"Archive all {count}",
+            }
+            if count == 1:
+                group_card["thread_id"] = low_signal_threads[0]["thread_id"]
+            cards.append(group_card)
+
+        return cards
+
+    def _write_morning_sweep_memory(
+        self,
+        cards: Sequence[Mapping[str, Any]],
+        *,
+        date_str: str,
+    ) -> None:
+        if not cards:
+            return
+        mem_path = (self.config.memory_dir / "timer" / "morning-inbox-sweep.md").resolve()
+        mem_root = self.config.memory_dir.resolve()
+        if not mem_path.is_relative_to(mem_root):
+            return
+        lines = [
+            f"# Morning Inbox Sweep ({date_str or 'latest'})",
+            "",
+            "Archive candidates surfaced on `#brief` cards:",
+        ]
+        for card in cards:
+            kind = str(card.get("kind") or "")
+            if kind == "newsletter":
+                tid = str(card.get("thread_id") or "").strip()
+                sender = str(card.get("sender") or "").strip()
+                subject = str(card.get("subject") or "").strip()
+                lines.append(f"- [newsletter] `{tid}` | {sender} — {subject}")
+            elif kind == "low_signal_group":
+                for item in card.get("threads") or ():
+                    if not isinstance(item, Mapping):
+                        continue
+                    tid = str(item.get("thread_id") or "").strip()
+                    sender = str(item.get("sender") or "").strip()
+                    subject = str(item.get("subject") or "").strip()
+                    lines.append(f"- [low_signal] `{tid}` | {sender} — {subject}")
+        mem_path.parent.mkdir(parents=True, exist_ok=True)
+        mem_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _process_morning_inbox_sweep_event(
+        self,
+        event: Mapping[str, Any],
+        *,
+        now_ts: float,
+    ) -> dict[str, Any]:
+        assert self.queue is not None
+        assert self.router is not None
+        event_id = int(event["id"])
+        tag = str(event.get("target_tag") or "timer/morning-inbox-sweep").strip()
+        source = str(event.get("source") or "timer").strip()
+
+        try:
+            payload = json.loads(str(event.get("body") or "{}"))
+            if not isinstance(payload, Mapping):
+                payload = {}
+
+            cards: list[dict[str, Any]] | None = None
+            if not isinstance(self.router.harness, DryRunHarness):
+                nl_contents = payload.get("newsletter_contents") or {}
+                if not isinstance(nl_contents, Mapping):
+                    nl_contents = {}
+                compact_candidates = []
+                for cand in payload.get("candidates") or ():
+                    if not isinstance(cand, Mapping):
+                        continue
+                    tid = str(cand.get("thread_id") or "").strip()
+                    entry = dict(cand)
+                    if tid and nl_contents.get(tid):
+                        entry["body_text"] = str(nl_contents[tid])[:4000]
+                    compact_candidates.append(entry)
+                user_prompt = json.dumps(
+                    {
+                        "date": payload.get("date"),
+                        "candidates": compact_candidates,
+                    },
+                    ensure_ascii=False,
+                )
+                conv_id: str | None = None
+                try:
+                    conv_id, raw_reply = self.router.harness.start_session(
+                        _MORNING_SWEEP_SYSTEM_PROMPT,
+                        user_prompt,
+                        model=self.router.select_model(tag),
+                    )
+                    cards = self._validate_llm_morning_sweep_cards(raw_reply, payload)
+                except Exception:
+                    logger.warning(
+                        "Morning Inbox Sweep LLM summarization failed; falling back to deterministic cards",
+                        exc_info=True,
+                    )
+                    cards = None
+                finally:
+                    if conv_id:
+                        with contextlib.suppress(Exception):
+                            self.router.harness.close_session(conv_id)
+
+            if cards is None:
+                cards = build_morning_inbox_sweep_cards(payload, config=self.config)
+
+            self._write_morning_sweep_memory(
+                cards,
+                date_str=str(payload.get("date") or ""),
+            )
+            response_text = (
+                "[NO_REPLY]"
+                if not cards
+                else json.dumps(
+                    {
+                        "verdict": "INFORM",
+                        "type": "morning_inbox_sweep_cards",
+                        "cards": cards,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            self.queue.mark_done(event_id, now=now_ts)
+            return {
+                "event_id": event_id,
+                "source": source,
+                "tag": tag,
+                "status": "done",
+                "response": response_text,
+            }
+        except Exception as exc:  # noqa: BLE001
+            outcome = self.queue.mark_failed_or_retry(
+                event_id,
+                str(exc),
+                max_retries=self.config.max_retries,
+                now=now_ts,
+            )
+            return {
+                "event_id": event_id,
+                "source": source,
+                "tag": tag,
+                "status": outcome or "failed",
+                "error": str(exc),
+            }
+
+    def _drain_next_router_outcome(self, now_ts: float) -> dict[str, Any] | None:
+        assert self.router is not None
+        if (
+            self.queue is not None
+            and isinstance(self.router, BriefRouter)
+            and self._peek_next_pending_event_tag(now_ts) == "timer/morning-inbox-sweep"
+        ):
+            claimed = self.queue.claim_next_event(now=now_ts)
+            if claimed is not None:
+                if str(claimed.get("target_tag") or "").strip() == "timer/morning-inbox-sweep":
+                    return self._process_morning_inbox_sweep_event(claimed, now_ts=now_ts)
+                self._requeue_claimed_event(int(claimed["id"]), now_ts)
+        return self.router.process_one(now=now_ts)
+
     def _run_reader_tick(self, now_ts: float) -> dict[str, Any]:
         assert self.queue is not None
         assert self.gmail_watcher is not None
@@ -2100,7 +2734,7 @@ class BriefDaemonRunner:
             spooled_count = 0
             for _ in range(_MAX_ROUTER_DRAIN_PER_TICK):
                 try:
-                    outcome = self.router.process_one(now=now_ts)
+                    outcome = self._drain_next_router_outcome(now_ts)
                 except Exception as exc:
                     logger.exception("BriefRouter.process_one failed")
                     errors["router"] = str(exc)
@@ -2343,7 +2977,7 @@ class BriefDaemonRunner:
             }
             for _ in range(_MAX_ROUTER_DRAIN_PER_TICK):
                 try:
-                    outcome = self.router.process_one(now=now_ts)
+                    outcome = self._drain_next_router_outcome(now_ts)
                 except Exception as exc:
                     logger.exception("BriefRouter.process_one failed")
                     errors["router"] = str(exc)

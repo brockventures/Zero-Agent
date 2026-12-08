@@ -4126,6 +4126,506 @@ def test_owner_confirm_token_direct_execution_and_security_invariants(tmp_path: 
     ) is True
 
 
+def test_morning_inbox_sweep_per_newsletter_cards_and_grouped_low_signal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    from tools.brief.watchers import CALENDAR_API_BASE, GMAIL_API_BASE
+
+    clear_webhook_cache()
+    monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "sweep-cards-test-token")
+
+    def _b64(text: str) -> str:
+        return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii").rstrip("=")
+
+    posted: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(self._payload).encode("utf-8")
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+        del timeout
+        if req.get_method() == "GET":
+            return _FakeResp([{"id": "wh-sweep", "type": 1, "name": "BRIEF", "token": "tok-sweep"}])
+        posted.append(
+            {
+                "url": req.full_url,
+                "body": json.loads(req.data.decode("utf-8")),
+            }
+        )
+        return _FakeResp({"id": f"msg-sweep-{len(posted)}"})
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    nl1_html = (
+        "<p>View in browser | Unsubscribe</p>"
+        "<ul>"
+        "<li>Spring science fair projects are due Friday at 3pm in Room 12.</li>"
+        "<li>Picture retake day is scheduled for Tuesday morning.</li>"
+        "<li>Volunteer signups for the reading garden close next Wednesday.</li>"
+        "</ul>"
+    )
+    nl2_plain = (
+        "Good morning!\n"
+        "AI inference costs dropped 40% across edge clusters this quarter.\n"
+        "SQLite WAL benchmarks show zero lock contention under steady polling.\n"
+        "Unsubscribe anytime from email preferences."
+    )
+
+    messages: dict[str, dict[str, Any]] = {
+        "m-nl-1": {
+            "id": "m-nl-1",
+            "threadId": "18f0000000000101",
+            "labelIds": ["INBOX", "CATEGORY_UPDATES"],
+            "snippet": "Spring science fair and picture day updates",
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "Cloud Chronicle <mbowdoin@rcsdk8.net>"},
+                    {"name": "Subject", "value": "Cloud Chronicle Weekly"},
+                ],
+                "parts": [
+                    {"mimeType": "text/html", "body": {"data": _b64(nl1_html)}},
+                ],
+            },
+        },
+        "m-nl-2": {
+            "id": "m-nl-2",
+            "threadId": "18f0000000000102",
+            "labelIds": ["INBOX", "CATEGORY_PROMOTIONS"],
+            "snippet": "Systems engineering digest",
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "Systems Digest <digest@example.org>"},
+                    {"name": "Subject", "value": "Systems Digest #42"},
+                ],
+                "parts": [
+                    {"mimeType": "text/plain", "body": {"data": _b64(nl2_plain)}},
+                ],
+            },
+        },
+        "m-promo-1": {
+            "id": "m-promo-1",
+            "threadId": "18f0000000000103",
+            "labelIds": ["INBOX", "CATEGORY_PROMOTIONS"],
+            "snippet": "40% off sitewide this weekend only",
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "Outdoor Gear <deals@shop.example>"},
+                    {"name": "Subject", "value": "Weekend Flash Sale 40% Off"},
+                ]
+            },
+        },
+        "m-receipt-1": {
+            "id": "m-receipt-1",
+            "threadId": "18f0000000000104",
+            "labelIds": ["INBOX"],
+            "snippet": "Your Amazon order #123 has shipped",
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "Amazon <ship-confirm@amazon.com>"},
+                    {"name": "Subject", "value": "Your Amazon order has shipped"},
+                ]
+            },
+        },
+        "m-vip-1": {
+            "id": "m-vip-1",
+            "threadId": "18f0000000000105",
+            "labelIds": ["INBOX", "UNREAD"],
+            "snippet": "Can you pick up groceries tonight?",
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "Partner <vip@example.org>"},
+                    {"name": "Subject", "value": "Dinner tonight"},
+                ]
+            },
+        },
+    }
+
+    class _FakeGmailClient:
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            del params
+            if url == f"{GMAIL_API_BASE}/users/me/messages":
+                return {"messages": [{"id": mid} for mid in messages]}
+            mid = url.rsplit("/", 1)[-1]
+            return messages.get(mid, {})
+
+    class _FakeCalClient:
+        def get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            del params
+            assert url.startswith(CALENDAR_API_BASE)
+            return {"items": []}
+
+    class _FakeGmailWatcher:
+        def __init__(self, client: Any) -> None:
+            self.client = client
+
+        def poll_once(self) -> dict[str, Any]:
+            return {"status": "ok", "enqueued": 0}
+
+    class _FakeCalWatcher:
+        def __init__(self, client: Any) -> None:
+            self.client = client
+
+        def poll_once(self) -> dict[str, Any]:
+            return {"status": "ok", "enqueued": 0}
+
+    try:
+        cfg = BriefConfig(
+            allowlisted_emails=["owner@example.com"],
+            vip_senders=["vip@example.org"],
+            dry_run=False,
+            readonly_token_path=tmp_path / "missing_ro.json",
+            allow_shared_readonly_fallback=False,
+            state_dir=tmp_path / "state",
+            memory_dir=tmp_path / "memory",
+            prompts_dir=REPO_ROOT / "prompts" / "brief",
+            enable_morning_inbox_sweep=True,
+            enable_evening_radar=False,
+            enable_marketing_sweep=False,
+            enable_dated_reminders=False,
+            enable_weekly_digest=False,
+            enable_birthday_reminder=False,
+            enable_social_review=False,
+            enable_core_friends_reminder=False,
+            skip_empty_daily_review=True,
+        )
+        queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+        queue.init_db()
+
+        now_ts = _pt_ts(2026, 12, 8, 7, 5)
+        runner = BriefDaemonRunner(
+            cfg,
+            queue=queue,
+            gmail_watcher=_FakeGmailWatcher(_FakeGmailClient()),  # type: ignore[arg-type]
+            calendar_watcher=_FakeCalWatcher(_FakeCalClient()),  # type: ignore[arg-type]
+            router=BriefRouter(cfg, queue=queue, harness=DryRunHarness(), now_fn=lambda: now_ts),
+            watchdog_fn=lambda _c, _q, **_kw: {"healthy": True},
+            now_fn=lambda: now_ts,
+        )
+        # Focus this tick on morning_inbox_sweep only.
+        runner._last_morning_brief_date = "2026-12-08"
+
+        tick = runner.run_tick(now=now_ts)
+        assert tick["errors"] == {}
+        assert tick["timers"]["morning_inbox_sweep"] is not None
+        assert tick["routed"] == 1
+        assert tick["delivered"] == 1
+        # Zero Decision Cards staged — direct action buttons live on the sweep cards themselves.
+        assert tick["gate"]["staged"] == 0
+        assert list(cfg.proposals_pending_dir.glob("*.json")) == []
+
+        # 3 separate Discord cards posted: 2 newsletters + 1 grouped low-signal card.
+        assert len(posted) == 3
+
+        # Card 1: Cloud Chronicle newsletter
+        nl1_body = posted[0]["body"]
+        nl1_embed = nl1_body["embeds"][0]
+        assert nl1_embed["color"] == BRIEF_EMBED_COLORS["Inbox"]
+        assert "Cloud Chronicle" in nl1_embed["title"]
+        nl1_bullets = [ln for ln in nl1_embed["description"].splitlines() if ln.startswith("- ")]
+        assert 2 <= len(nl1_bullets) <= 4
+        assert "science fair" in nl1_embed["description"].lower()
+        assert "unsubscribe" not in nl1_embed["description"].lower()
+        assert "18f0000000000101" not in nl1_embed["description"]
+        nl1_btns = nl1_body["components"][0]["components"]
+        assert [b["label"] for b in nl1_btns] == ["Open in Gmail", "Archive"]
+        assert nl1_btns[0]["style"] == 5
+        assert nl1_btns[0]["url"] == "https://mail.google.com/mail/u/0/#all/18f0000000000101"
+        assert nl1_btns[1]["custom_id"].startswith("brief_next:0:")
+
+        # Card 2: Systems Digest newsletter
+        nl2_body = posted[1]["body"]
+        nl2_embed = nl2_body["embeds"][0]
+        assert nl2_embed["color"] == BRIEF_EMBED_COLORS["Inbox"]
+        assert "Systems Digest" in nl2_embed["title"]
+        nl2_bullets = [ln for ln in nl2_embed["description"].splitlines() if ln.startswith("- ")]
+        assert 2 <= len(nl2_bullets) <= 4
+        assert "inference costs" in nl2_embed["description"].lower()
+        nl2_btns = nl2_body["components"][0]["components"]
+        assert [b["label"] for b in nl2_btns] == ["Open in Gmail", "Archive"]
+        assert nl2_btns[0]["url"] == "https://mail.google.com/mail/u/0/#all/18f0000000000102"
+        assert nl2_btns[1]["custom_id"].startswith("brief_next:0:")
+
+        # Card 3: Grouped low-signal non-newsletter threads
+        grp_body = posted[2]["body"]
+        grp_embed = grp_body["embeds"][0]
+        assert grp_embed["color"] == BRIEF_EMBED_COLORS["Inbox"]
+        assert "2 Low-Signal Threads" in grp_embed["title"]
+        assert "Outdoor Gear" in grp_embed["description"]
+        assert "Amazon" in grp_embed["description"]
+        assert "Dinner tonight" not in grp_embed["description"]
+        grp_btns = grp_body["components"][0]["components"]
+        assert [b["label"] for b in grp_btns] == ["Archive all 2"]
+        assert grp_btns[0]["custom_id"].startswith("brief_next:0:")
+
+        # Memory index persisted for intake/discord/brief Archive-all lookup.
+        mem_file = cfg.memory_dir / "timer" / "morning-inbox-sweep.md"
+        assert mem_file.is_file()
+        mem_text = mem_file.read_text(encoding="utf-8")
+        assert "18f0000000000103" in mem_text
+        assert "18f0000000000104" in mem_text
+        assert "18f0000000000105" not in mem_text
+    finally:
+        clear_webhook_cache()
 
 
+def test_morning_inbox_sweep_llm_validation_split_mode_and_quiet_hours_flush(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.brief.harness import BriefHarness
+
+    clear_webhook_cache()
+    monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "sweep-llm-test-token")
+
+    posted: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(self._payload).encode("utf-8")
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+        del timeout
+        if req.get_method() == "GET":
+            return _FakeResp([{"id": "wh-llm", "type": 1, "name": "BRIEF", "token": "tok-llm"}])
+        posted.append({"url": req.full_url, "body": json.loads(req.data.decode("utf-8"))})
+        return _FakeResp({"id": f"msg-llm-{len(posted)}"})
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    class _FakeSweepHarness(BriefHarness):
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def start_session(
+            self,
+            system_prompt: str,
+            message: str,
+            model: str | None = None,
+        ) -> tuple[str, str]:
+            self.calls.append({"system_prompt": system_prompt, "message": message, "model": model})
+            # Attempt to sneak a VIP thread and unknown thread ID; validator must drop both.
+            reply = json.dumps(
+                {
+                    "verdict": "INFORM",
+                    "type": "morning_inbox_sweep_cards",
+                    "cards": [
+                        {
+                            "kind": "newsletter",
+                            "thread_id": "18f0000000000201",
+                            "title": "Local Gazette — Weekend Edition",
+                            "bullets": [
+                                "Farmers market moves to Main Plaza on Saturday.",
+                                "Library book sale opens at 9am.",
+                            ],
+                        },
+                        {
+                            "kind": "newsletter",
+                            "thread_id": "18f0000000000299",
+                            "title": "VIP Attempt",
+                            "bullets": ["Should be filtered out"],
+                        },
+                        {
+                            "kind": "low_signal_group",
+                            "title": "Low Signal",
+                            "threads": [
+                                {"thread_id": "18f0000000000202", "sender": "Shop", "subject": "Promo", "reason": "promo"},
+                                {"thread_id": "18f0000000000999", "sender": "Ghost", "subject": "Fake", "reason": "unknown"},
+                            ],
+                        },
+                    ],
+                }
+            )
+            return "conv-sweep-1", reply
+
+        def send_message(self, conv_id: str, message: str, model: str | None = None) -> str:
+            del conv_id, message, model
+            return ""
+
+        def close_session(self, conv_id: str) -> None:
+            del conv_id
+
+    class _NoopWatcher:
+        def poll_once(self) -> dict[str, Any]:
+            return {"status": "ok", "enqueued": 0}
+
+    try:
+        # 1. Split reader -> gate mode with custom LLM harness.
+        cfg_reader = _make_cfg(tmp_path / "split", runtime_mode="reader", dry_run=False, max_proactive=10)
+        queue = BriefQueue(cfg_reader.db_path, allowlisted_senders=cfg_reader.allowlisted_emails)
+        queue.init_db()
+        sweep_payload = {
+            "type": "morning_inbox_sweep",
+            "date": "2026-12-08",
+            "candidates": [
+                {
+                    "thread_id": "18f0000000000201",
+                    "message_id": "m-201",
+                    "sender": "Local Gazette",
+                    "sender_email": "news@gazette.example",
+                    "subject": "Weekend Edition",
+                    "date_pt": "2026-12-08 06:30 PT",
+                    "is_unread": True,
+                    "labels": ["INBOX", "CATEGORY_UPDATES"],
+                    "snippet": "Farmers market and book sale",
+                    "is_vip": False,
+                    "is_allowlisted": False,
+                },
+                {
+                    "thread_id": "18f0000000000202",
+                    "message_id": "m-202",
+                    "sender": "Shop",
+                    "sender_email": "deals@shop.example",
+                    "subject": "25% off flash sale",
+                    "date_pt": "2026-12-08 06:00 PT",
+                    "is_unread": True,
+                    "labels": ["INBOX", "CATEGORY_PROMOTIONS"],
+                    "snippet": "Use code SAVE25",
+                    "is_vip": False,
+                    "is_allowlisted": False,
+                },
+                {
+                    "thread_id": "18f0000000000299",
+                    "message_id": "m-299",
+                    "sender": "VIP",
+                    "sender_email": "vip@example.org",
+                    "subject": "Important question",
+                    "date_pt": "2026-12-08 06:15 PT",
+                    "is_unread": True,
+                    "labels": ["INBOX", "UNREAD"],
+                    "snippet": "Please reply",
+                    "is_vip": True,
+                    "is_allowlisted": False,
+                },
+            ],
+            "newsletter_contents": {"18f0000000000201": "Farmers market moves to Main Plaza."},
+        }
+        day_ts = _pt_ts(2026, 12, 8, 8, 0)
+        queue.enqueue_event(
+            source="timer",
+            key="morning-inbox-sweep",
+            target_tag="timer/morning-inbox-sweep",
+            external_id="morning-inbox-sweep-2026-12-08",
+            sender="brief-timer",
+            body=json.dumps(sweep_payload),
+            received_at=day_ts - 10,
+        )
+
+        harness = _FakeSweepHarness()
+        router = BriefRouter(cfg_reader, queue=queue, harness=harness, now_fn=lambda: day_ts)
+        reader_runner = BriefDaemonRunner(
+            cfg_reader,
+            mode="reader",
+            queue=queue,
+            gmail_watcher=_NoopWatcher(),  # type: ignore[arg-type]
+            calendar_watcher=_NoopWatcher(),  # type: ignore[arg-type]
+            router=router,
+            now_fn=lambda: day_ts,
+        )
+        reader_runner._last_morning_brief_date = "2026-12-08"
+        reader_runner._last_morning_inbox_sweep_date = "2026-12-08"
+
+        reader_tick = reader_runner.run_tick(now=day_ts)
+        assert reader_tick["routed"] == 1
+        assert reader_tick["spooled"] == 1
+        assert len(harness.calls) == 1
+        assert "NEVER call `cli propose`" in harness.calls[0]["system_prompt"]
+
+        cfg_gate = _make_cfg(tmp_path / "split", runtime_mode="gate", dry_run=False, max_proactive=10)
+        gate_runner = BriefDaemonRunner(
+            cfg_gate,
+            mode="gate",
+            watchdog_fn=lambda _c, _q, **_kw: {"healthy": True},
+            now_fn=lambda: day_ts + 5,
+        )
+        gate_tick = gate_runner.run_tick(now=day_ts + 5)
+        assert gate_tick["delivered"] == 1
+        assert gate_tick["gate"]["staged"] == 0
+        assert len(posted) == 2
+
+        assert posted[0]["body"]["embeds"][0]["title"] == "Local Gazette — Weekend Edition"
+        assert [b["label"] for b in posted[0]["body"]["components"][0]["components"]] == [
+            "Open in Gmail",
+            "Archive",
+        ]
+        # Only 1 valid low-signal thread survived validation -> single-thread card gets Open in Gmail + Archive.
+        assert "1 Low-Signal Thread" in posted[1]["body"]["embeds"][0]["title"]
+        assert "Ghost" not in posted[1]["body"]["embeds"][0]["description"]
+        assert [b["label"] for b in posted[1]["body"]["components"][0]["components"]] == [
+            "Open in Gmail",
+            "Archive",
+        ]
+
+        # 2. Quiet hours deferral stores per-card items and flush_deferred posts each card cleanly.
+        posted.clear()
+        night_ts = _pt_ts(2026, 12, 8, 23, 30)
+        morning_ts = _pt_ts(2026, 12, 9, 7, 15)
+        gate = BriefDeliveryGate(_make_cfg(tmp_path / "quiet_sweep", dry_run=False, max_proactive=10))
+        multi_payload = json.dumps(
+            {
+                "verdict": "INFORM",
+                "type": "morning_inbox_sweep_cards",
+                "cards": [
+                    {
+                        "kind": "newsletter",
+                        "title": "Newsletter A",
+                        "description": "- Bullet one\n- Bullet two",
+                        "thread_id": "18f0000000000301",
+                        "action_label": "Archive",
+                    },
+                    {
+                        "kind": "low_signal_group",
+                        "title": "Morning Inbox Sweep — 2 Low-Signal Threads",
+                        "description": "- **Promo A** — Sale\n- **Receipt B** — Order",
+                        "thread_ids": ["18f0000000000302", "18f0000000000303"],
+                        "action_label": "Archive all 2",
+                    },
+                ],
+            }
+        )
+        defer_res = gate.deliver(
+            multi_payload,
+            tag="timer/morning-inbox-sweep",
+            event={"id": 42, "source": "timer", "type": "morning_inbox_sweep"},
+            now=night_ts,
+        )
+        assert defer_res["status"] == "deferred_quiet_hours"
+        assert defer_res["card_count"] == 2
+        assert posted == []
+
+        flush_res = gate.flush_deferred(now=morning_ts)
+        assert flush_res["flushed"] == 2
+        assert len(posted) == 2
+        assert [b["label"] for b in posted[0]["body"]["components"][0]["components"]] == [
+            "Open in Gmail",
+            "Archive",
+        ]
+        assert [b["label"] for b in posted[1]["body"]["components"][0]["components"]] == [
+            "Archive all 2",
+        ]
+    finally:
+        clear_webhook_cache()
 

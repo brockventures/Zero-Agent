@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import csv
 import fcntl
@@ -43,6 +44,7 @@ from tools.brief.watchers import (
     GMAIL_API_BASE,
     GoogleReadonlyApiClient,
     _extract_email_set,
+    _extract_gmail_body_text,
     _extract_html_text,
     _extract_http_status,
     _format_calendar_when,
@@ -489,12 +491,17 @@ def _gmail_list_messages(
     return stubs
 
 
-def _gmail_get_message(client: Any, msg_id: str) -> Mapping[str, Any] | None:
+def _gmail_get_message(
+    client: Any,
+    msg_id: str,
+    *,
+    msg_format: str = "metadata",
+) -> Mapping[str, Any] | None:
     encoded_id = urllib.parse.quote(msg_id, safe="")
     url = f"{GMAIL_API_BASE}/users/me/messages/{encoded_id}"
     try:
         if hasattr(client, "get"):
-            msg = client.get(url, params={"format": "metadata"})
+            msg = client.get(url, params={"format": msg_format})
         elif hasattr(client, "get_message"):
             msg = client.get_message(msg_id)
         else:
@@ -555,6 +562,413 @@ _TRANSACTIONAL_TRIAGE_KEYWORDS = (
     "tracking",
 )
 _PROMO_ALWAYS_DROP_LABELS = frozenset({"SENT", "DRAFT", "TRASH", "SPAM"})
+
+_SWEEP_NEWSLETTER_KEYWORDS = (
+    *_NEWSLETTER_TRIAGE_KEYWORDS,
+    "substack",
+    "beehiiv",
+    "briefing",
+    "dispatch",
+    "gazette",
+)
+_SWEEP_NEWSLETTER_DOMAINS = (
+    "substack.com",
+    "beehiiv.com",
+    "mailchi.mp",
+    "convertkit.com",
+    "buttondown.email",
+    "ghost.io",
+    "revue.email",
+    "medium.com",
+    "patreon.com",
+)
+_SWEEP_NON_NEWSLETTER_ACTIONABLE_KEYWORDS = (
+    "ready for store pickup",
+    "ready for pickup",
+    "action required",
+    "library notice",
+    "due back",
+    "enrollment confirmation",
+    "finish creating",
+    "complete your account",
+    "invitation",
+    "rsvp",
+    "appointment",
+    "urgent",
+    "early dismissal",
+)
+_SWEEP_PROMO_DISCOUNT_KEYWORDS = (
+    "% off",
+    "flash sale",
+    "coupon",
+    "clearance",
+    "discount",
+)
+_SWEEP_LOW_SIGNAL_PROMO_KEYWORDS = (
+    *_SWEEP_PROMO_DISCOUNT_KEYWORDS,
+    "sale",
+    "promo",
+    "promotion",
+    "offer",
+    "deal",
+    "rewards",
+    "unsubscribe",
+    "marketing",
+)
+_SWEEP_AUTOMATED_SENDER_HINTS = (
+    "noreply",
+    "no-reply",
+    "donotreply",
+    "do-not-reply",
+    "notifications@",
+    "notification@",
+    "updates@",
+    "automated@",
+    "mailer@",
+    "info@",
+    "support@",
+    "orders@",
+    "shipment",
+)
+_NEWSLETTER_URL_RE = re.compile(r"https?://\S+")
+_NEWSLETTER_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)")
+_NEWSLETTER_BULLET_PREFIX_RE = re.compile(r"^(?:[-*•▪·‣]+|\d+[.)])\s*")
+_NEWSLETTER_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_HTML_BLOCK_BREAK_RE = re.compile(
+    r"(?i)<(?:br\s*/?|/(?:p|div|li|tr|h[1-6]|section|article))>"
+)
+
+
+def _decode_b64url_utf8(raw_data: str) -> str:
+    padded = raw_data + ("=" * ((4 - len(raw_data) % 4) % 4))
+    try:
+        return base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8", errors="replace")
+    except (ValueError, UnicodeDecodeError):
+        return ""
+
+
+def _extract_newsletter_body_text(
+    payload: Mapping[str, Any] | None,
+    *,
+    snippet: str = "",
+    max_chars: int = 6000,
+) -> str:
+    """Extract readable newsletter text while preserving paragraph/list line breaks."""
+    plain_chunks: list[str] = []
+    html_chunks: list[str] = []
+
+    def _walk(part: Mapping[str, Any] | None) -> None:
+        if not isinstance(part, Mapping):
+            return
+        mime = str(part.get("mimeType") or "").lower()
+        body_data = str((part.get("body") or {}).get("data") or "")
+        if body_data:
+            decoded = _decode_b64url_utf8(body_data)
+            if mime == "text/html":
+                html_chunks.append(decoded)
+            elif mime == "text/plain" or not mime.startswith("multipart/"):
+                plain_chunks.append(decoded)
+        for child in part.get("parts") or ():
+            _walk(child)
+
+    _walk(payload)
+    if html_chunks and not any(c.strip() for c in plain_chunks):
+        joined_html = "\n".join(html_chunks)
+        with_breaks = _HTML_BLOCK_BREAK_RE.sub("\n", joined_html)
+        lines = [_extract_html_text(line) for line in with_breaks.splitlines()]
+        text = "\n".join(line for line in lines if line)
+        if text:
+            return text[:max_chars] if len(text) > max_chars else text
+    return _extract_gmail_body_text(payload, snippet=snippet, max_chars=max_chars)
+_NEWSLETTER_BOILERPLATE_RE = re.compile(
+    r"(?:"
+    r"view\s+(?:this\s+email\s+)?in\s+(?:your\s+)?browser"
+    r"|view\s+online"
+    r"|read\s+in\s+(?:the\s+)?app"
+    r"|open\s+in\s+(?:the\s+)?app"
+    r"|unsubscribe"
+    r"|manage\s+(?:your\s+)?(?:email\s+)?preferences"
+    r"|update\s+(?:your\s+)?(?:email\s+)?preferences"
+    r"|email\s+preferences"
+    r"|privacy\s+policy"
+    r"|terms\s+of\s+(?:service|use)"
+    r"|all\s+rights\s+reserved"
+    r"|copyright\s*©?"
+    r"|©\s*\d{4}"
+    r"|you(?:'re|\s+are)\s+receiving\s+this"
+    r"|forwarded\s+this\s+email"
+    r"|click\s+here"
+    r"|advertisement"
+    r"|sponsored\s+by"
+    r"|sent\s+via\s+substack"
+    r"|follow\s+us\s+on"
+    r")",
+    re.IGNORECASE,
+)
+_NEWSLETTER_GREETING_RE = re.compile(
+    r"^(?:hi|hello|hey|dear|good\s+(?:morning|afternoon|evening)|happy\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b[^.!?]{0,40}[,!]?$",
+    re.IGNORECASE,
+)
+
+
+def classify_morning_sweep_candidate(
+    candidate: Mapping[str, Any],
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """Classify a morning sweep candidate into `('skip'|'newsletter'|'low_signal', reason)`."""
+    if candidate.get("is_vip") or candidate.get("is_allowlisted"):
+        return ("skip", "protected_sender")
+
+    sender = str(candidate.get("sender") or "")
+    sender_email = str(candidate.get("sender_email") or "").strip().lower()
+    subject = str(candidate.get("subject") or "")
+    snippet = str(candidate.get("snippet") or "")
+    labels = {
+        str(lbl).strip().upper()
+        for lbl in (candidate.get("labels") or ())
+        if str(lbl).strip()
+    }
+    s_low = f"{sender} {sender_email}".lower()
+    sub_low = subject.lower()
+    snip_low = snippet.lower()
+    hdrs = headers or {}
+    has_list_id = bool(str(hdrs.get("list-id") or "").strip())
+    has_list_unsub = bool(str(hdrs.get("list-unsubscribe") or "").strip())
+
+    if any(kw in sub_low or kw in snip_low for kw in _SWEEP_NON_NEWSLETTER_ACTIONABLE_KEYWORDS):
+        return ("skip", "actionable")
+
+    explicit_nl = any(
+        kw in s_low or kw in sub_low or kw in snip_low for kw in _SWEEP_NEWSLETTER_KEYWORDS
+    )
+    domain_nl = any(
+        sender_email.endswith((f"@{dom}", f".{dom}"))
+        for dom in _SWEEP_NEWSLETTER_DOMAINS
+    )
+    promo_discount = any(
+        kw in sub_low or kw in snip_low for kw in _SWEEP_PROMO_DISCOUNT_KEYWORDS
+    )
+
+    if (explicit_nl or domain_nl or has_list_id) and not (
+        promo_discount
+        and not domain_nl
+        and "newsletter" not in sub_low
+        and "digest" not in sub_low
+        and "chronicle" not in sub_low
+    ):
+        return ("newsletter", "newsletter")
+
+    if any(kw in s_low or kw in sub_low for kw in _TRANSACTIONAL_TRIAGE_KEYWORDS):
+        return ("low_signal", "receipt")
+
+    if (
+        promo_discount
+        or "CATEGORY_PROMOTIONS" in labels
+        or any(kw in sub_low or kw in snip_low for kw in _SWEEP_LOW_SIGNAL_PROMO_KEYWORDS)
+    ):
+        return ("low_signal", "promo")
+
+    if (
+        labels & {"CATEGORY_SOCIAL", "CATEGORY_FORUMS", "CATEGORY_UPDATES"}
+        or has_list_unsub
+        or any(hint in sender_email for hint in _SWEEP_AUTOMATED_SENDER_HINTS)
+    ):
+        return ("low_signal", "notification")
+
+    return ("skip", "human_or_unknown")
+
+
+def _truncate_bullet_text(text: str, max_chars: int = 140) -> str:
+    cleaned = " ".join(text.split()).strip(" -|•▪·")
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 3:
+        return cleaned[:max_chars]
+    sliced = cleaned[: max_chars - 3].rstrip()
+    if " " in sliced and len(sliced) > 40:
+        sliced = sliced.rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return sliced + "..."
+
+
+def extract_newsletter_summary_bullets(
+    body_text: str,
+    *,
+    snippet: str = "",
+    subject: str = "",
+    max_bullets: int = 4,
+) -> list[str]:
+    """Extract 2-4 concise, mobile-friendly bullet points from newsletter content."""
+    raw = str(body_text or "").strip() or str(snippet or "").strip()
+    if not raw:
+        fallback = _truncate_bullet_text(str(subject or "Newsletter summary"), max_chars=140)
+        return [fallback] if fallback else []
+
+    if "<" in raw and ">" in raw:
+        raw = _extract_html_text(raw)
+    raw = _NEWSLETTER_MD_LINK_RE.sub(r"\1", raw)
+    raw = _NEWSLETTER_URL_RE.sub("", raw)
+
+    subject_norm = " ".join(str(subject or "").split()).strip().casefold()
+    candidates: list[str] = []
+    for raw_line in raw.splitlines():
+        line = _NEWSLETTER_BULLET_PREFIX_RE.sub("", raw_line).strip()
+        if not line:
+            continue
+        if "|" in line and len(line) > 100:
+            segments = [seg.strip() for seg in line.split("|") if seg.strip()]
+        else:
+            segments = [line]
+        for seg in segments:
+            for sent in _NEWSLETTER_SENTENCE_SPLIT_RE.split(seg):
+                part = _NEWSLETTER_BULLET_PREFIX_RE.sub("", sent).strip()
+                if part:
+                    candidates.append(part)
+
+    bullets: list[str] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        cleaned = " ".join(cand.split()).strip(" -|•▪·")
+        if len(cleaned) < 16:
+            continue
+        if _NEWSLETTER_BOILERPLATE_RE.search(cleaned):
+            continue
+        if _NEWSLETTER_GREETING_RE.match(cleaned):
+            continue
+        if subject_norm and cleaned.casefold() == subject_norm:
+            continue
+        capped = _truncate_bullet_text(cleaned, max_chars=140)
+        key = capped.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        bullets.append(capped)
+        if len(bullets) >= max(1, int(max_bullets)):
+            break
+
+    if len(bullets) == 1 and ("; " in raw or " — " in raw):
+        split_parts = re.split(r";\s+|\s+—\s+", bullets[0])
+        if len(split_parts) >= 2:
+            refined = [
+                _truncate_bullet_text(p, max_chars=140)
+                for p in split_parts
+                if len(p.strip()) >= 14 and not _NEWSLETTER_BOILERPLATE_RE.search(p)
+            ]
+            if len(refined) >= 2:
+                bullets = refined[: max(1, int(max_bullets))]
+
+    if not bullets:
+        fallback_src = str(snippet or "").strip() or raw or str(subject or "")
+        fallback = _truncate_bullet_text(
+            _NEWSLETTER_URL_RE.sub("", fallback_src),
+            max_chars=140,
+        )
+        if fallback:
+            bullets.append(fallback)
+
+    return bullets
+
+
+def build_morning_inbox_sweep_cards(
+    sweep_scan: Mapping[str, Any],
+    *,
+    newsletter_contents: Mapping[str, str] | None = None,
+    candidate_headers: Mapping[str, Mapping[str, str]] | None = None,
+    config: BriefConfig | None = None,
+    max_newsletter_cards: int = 10,
+) -> list[dict[str, Any]]:
+    """Build per-newsletter cards and one grouped low-signal card for Morning Inbox Sweep."""
+    del config
+    candidates = [
+        c for c in (sweep_scan.get("candidates") or ()) if isinstance(c, Mapping)
+    ]
+    nl_contents = newsletter_contents or sweep_scan.get("newsletter_contents") or {}
+    if not isinstance(nl_contents, Mapping):
+        nl_contents = {}
+    hdrs_by_tid = candidate_headers or sweep_scan.get("candidate_headers") or {}
+    if not isinstance(hdrs_by_tid, Mapping):
+        hdrs_by_tid = {}
+
+    newsletters: list[Mapping[str, Any]] = []
+    low_signal: list[tuple[Mapping[str, Any], str]] = []
+    for cand in candidates:
+        tid = str(cand.get("thread_id") or "").strip()
+        if not tid:
+            continue
+        cand_hdrs = hdrs_by_tid.get(tid) if isinstance(hdrs_by_tid.get(tid), Mapping) else None
+        category, reason = classify_morning_sweep_candidate(cand, headers=cand_hdrs)
+        if category == "newsletter":
+            newsletters.append(cand)
+        elif category == "low_signal":
+            low_signal.append((cand, reason))
+
+    cards: list[dict[str, Any]] = []
+    for cand in newsletters[: max(1, int(max_newsletter_cards))]:
+        tid = str(cand.get("thread_id") or "").strip()
+        sender = _clean_capped_text(cand.get("sender") or "(unknown)", max_chars=80) or "(unknown)"
+        subject = _clean_capped_text(cand.get("subject") or "(no subject)", max_chars=120) or "(no subject)"
+        raw_body = str(nl_contents.get(tid) or cand.get("body_text") or "").strip()
+        snippet = str(cand.get("snippet") or "").strip()
+        bullets = extract_newsletter_summary_bullets(
+            raw_body,
+            snippet=snippet,
+            subject=subject,
+            max_bullets=4,
+        )
+        if not bullets and snippet:
+            bullets = [_truncate_bullet_text(snippet, max_chars=140)]
+        title = (
+            subject
+            if sender.casefold() in subject.casefold()
+            else f"{sender} — {subject}"
+        )
+        description = "\n".join(f"- {b}" for b in bullets) if bullets else f"- {subject}"
+        cards.append(
+            {
+                "kind": "newsletter",
+                "title": _clean_capped_text(title, max_chars=200),
+                "description": description,
+                "bullets": bullets,
+                "thread_id": tid,
+                "sender": sender,
+                "subject": subject,
+                "action_label": "Archive",
+            }
+        )
+
+    if low_signal:
+        thread_items: list[dict[str, str]] = []
+        lines: list[str] = []
+        for cand, reason in low_signal:
+            tid = str(cand.get("thread_id") or "").strip()
+            sender = _clean_capped_text(cand.get("sender") or "(unknown)", max_chars=60) or "(unknown)"
+            subject = _clean_capped_text(cand.get("subject") or "(no subject)", max_chars=100) or "(no subject)"
+            thread_items.append(
+                {
+                    "thread_id": tid,
+                    "sender": sender,
+                    "subject": subject,
+                    "reason": reason,
+                }
+            )
+            reason_suffix = f" ({reason})" if reason else ""
+            lines.append(f"- **{sender}** — {subject}{reason_suffix}")
+
+        count = len(thread_items)
+        noun = "Thread" if count == 1 else "Threads"
+        group_card: dict[str, Any] = {
+            "kind": "low_signal_group",
+            "title": f"Morning Inbox Sweep — {count} Low-Signal {noun}",
+            "description": "\n".join(lines),
+            "thread_ids": [item["thread_id"] for item in thread_items],
+            "threads": thread_items,
+            "action_label": "Archive" if count == 1 else f"Archive all {count}",
+        }
+        if count == 1:
+            group_card["thread_id"] = thread_items[0]["thread_id"]
+        cards.append(group_card)
+
+    return cards
 
 
 def fetch_unread_inbox_triage(
@@ -826,6 +1240,53 @@ def enqueue_morning_inbox_sweep(
     if skip_if_empty and not candidates:
         return None
 
+    client = _resolve_readonly_api_client(gmail_client, config, label="morning_inbox_sweep")
+    newsletter_contents: dict[str, str] = {}
+    candidate_headers: dict[str, dict[str, str]] = {}
+    for cand in candidates:
+        tid = str(cand.get("thread_id") or "").strip()
+        msg_id = str(cand.get("message_id") or tid).strip()
+        if not tid or not msg_id:
+            continue
+        category, _ = classify_morning_sweep_candidate(cand)
+        if category == "newsletter" and client is not None:
+            try:
+                full_msg = _gmail_get_message(client, msg_id, msg_format="full")
+            except Exception:
+                logger.warning(
+                    "BRIEF morning inbox sweep full fetch failed for message %s",
+                    msg_id,
+                    exc_info=True,
+                )
+                full_msg = None
+            if isinstance(full_msg, Mapping):
+                full_payload = (
+                    full_msg.get("payload")
+                    if isinstance(full_msg.get("payload"), Mapping)
+                    else {}
+                )
+                full_hdrs = _normalize_headers_map(full_payload.get("headers") or [])
+                if full_hdrs:
+                    candidate_headers[tid] = {
+                        k: v
+                        for k, v in full_hdrs.items()
+                        if k in {"list-id", "list-unsubscribe", "precedence"} and v
+                    }
+                extracted = _extract_newsletter_body_text(
+                    full_payload,
+                    snippet=str(full_msg.get("snippet") or cand.get("snippet") or ""),
+                    max_chars=6000,
+                )
+                if extracted:
+                    newsletter_contents[tid] = extracted
+
+    sweep_cards = build_morning_inbox_sweep_cards(
+        sweep_scan,
+        newsletter_contents=newsletter_contents,
+        candidate_headers=candidate_headers,
+        config=config,
+    )
+
     payload_dict: dict[str, Any] = {
         "type": "morning_inbox_sweep",
         "date": date_str,
@@ -835,6 +1296,8 @@ def enqueue_morning_inbox_sweep(
         "scanned_count": sweep_scan["scanned_count"],
         "candidate_count": len(candidates),
         "candidates": candidates,
+        "newsletter_contents": newsletter_contents,
+        "sweep_cards": sweep_cards,
     }
     payload = json.dumps(payload_dict, sort_keys=True)
     return queue.enqueue_event(
