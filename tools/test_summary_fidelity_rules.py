@@ -1,13 +1,21 @@
 """Regression tests for summary fidelity rules and scraper subagent contract."""
 
 import re
+import sys
 from pathlib import Path
 
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.brief.daemon import _MORNING_SWEEP_SYSTEM_PROMPT
+
 SUMMARY_FIDELITY_RULE = REPO_ROOT / ".agents" / "rules" / "summary_fidelity.md"
 SCRAPER_QUARANTINE_RULE = REPO_ROOT / ".agents" / "rules" / "untrusted_scraper_quarantine.md"
+BRIEF_BASE_PROMPT = REPO_ROOT / "prompts" / "brief" / "base.md"
+BRIEF_INTAKE_PROMPT = REPO_ROOT / "prompts" / "brief" / "intake.md"
 
 
 def _parse_frontmatter(text: str) -> tuple[dict, str]:
@@ -106,3 +114,40 @@ def test_untrusted_scraper_quarantine_preserves_recipe_and_adds_fidelity() -> No
     assert "hedged" in prompt_line or "flat" in prompt_line
     assert "syndicated" in prompt_line
     assert "independent confirmation" in prompt_line
+
+
+def test_brief_base_and_intake_prompts_include_summary_fidelity() -> None:
+    base_text = BRIEF_BASE_PROMPT.read_text(encoding="utf-8")
+    base_lower = base_text.lower()
+    assert "9. **summary fidelity & attribution:**" in base_lower
+    for qualifier in ("may", "tentative", "pending", "under review", "proposed"):
+        assert qualifier in base_lower
+    assert "scope" in base_lower
+    assert "tense" in base_lower
+    assert "verbatim" in base_lower
+    assert "stated sender facts" in base_lower
+    assert "inference" in base_lower
+    assert "syndicated" in base_lower
+    assert "independent confirmation" in base_lower
+
+    intake_text = BRIEF_INTAKE_PROMPT.read_text(encoding="utf-8")
+    newsletter_section = intake_text.split("## Always-Summarize Weekly Newsletters", 1)[1].split(
+        "## Morning Brief", 1
+    )[0]
+    newsletter_lower = newsletter_section.lower()
+    assert "tentative" in newsletter_lower
+    assert "pending" in newsletter_lower
+    assert "qualifiers" in newsletter_lower
+    assert "confirmed facts" in newsletter_lower
+
+
+def test_morning_sweep_prompt_includes_summary_fidelity() -> None:
+    rules_section = _MORNING_SWEEP_SYSTEM_PROMPT.split("Rules:", 1)[1].lower()
+    assert "scope" in rules_section
+    assert "tense" in rules_section
+    assert "tentative" in rules_section
+    assert "verbatim" in rules_section
+    assert "hedged" in rules_section
+    assert "flat facts" in rules_section
+    assert "syndicated" in rules_section
+    assert "independent confirmation" in rules_section
