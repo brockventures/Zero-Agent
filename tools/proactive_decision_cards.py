@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+# ruff: noqa: BLE001, S110, S112
 """Workday Proactive Decision Cards Engine.
 
 Wires all 7 event-driven workday Decision Card workflows:
@@ -18,16 +18,17 @@ to avoid posting nominal noise to Discord channels.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, time as dt_time, timedelta
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import sys
-from typing import Any, Optional
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta
+from datetime import time as dt_time
+from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 # Ensure tools and workspace are on sys.path
@@ -219,7 +220,7 @@ def _get_triage_seen_path() -> Path:
     return local_data / "triage_card_seen.json"
 
 
-def _load_seen_triage_ids(seen_path: Optional[Path] = None) -> set[str]:
+def _load_seen_triage_ids(seen_path: Path | None = None) -> set[str]:
     """Load seen message IDs from triage_card_seen.json."""
     target_path = seen_path or _get_triage_seen_path()
     if not target_path.exists():
@@ -236,14 +237,14 @@ def _load_seen_triage_ids(seen_path: Optional[Path] = None) -> set[str]:
     return set()
 
 
-def _save_seen_triage_ids(seen_ids: set[str], seen_path: Optional[Path] = None) -> None:
+def _save_seen_triage_ids(seen_ids: set[str], seen_path: Path | None = None) -> None:
     """Persist seen message IDs to triage_card_seen.json."""
     target_path = seen_path or _get_triage_seen_path()
     try:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "updated_at": datetime.now(PT).isoformat(),
-            "seen_ids": sorted(list(seen_ids)),
+            "seen_ids": sorted(seen_ids),
         }
         target_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     except Exception:
@@ -266,7 +267,7 @@ def _get_calendar_seen_path() -> Path:
     return local_data / "calendar_radar_seen.json"
 
 
-def _load_seen_calendar_keys(seen_path: Optional[Path] = None) -> set[str]:
+def _load_seen_calendar_keys(seen_path: Path | None = None) -> set[str]:
     """Load seen issue keys from calendar_radar_seen.json."""
     target_path = seen_path or _get_calendar_seen_path()
     if not target_path.exists():
@@ -283,14 +284,14 @@ def _load_seen_calendar_keys(seen_path: Optional[Path] = None) -> set[str]:
     return set()
 
 
-def _save_seen_calendar_keys(seen_keys: set[str], seen_path: Optional[Path] = None) -> None:
+def _save_seen_calendar_keys(seen_keys: set[str], seen_path: Path | None = None) -> None:
     """Persist seen issue keys to calendar_radar_seen.json."""
     target_path = seen_path or _get_calendar_seen_path()
     try:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "updated_at": datetime.now(PT).isoformat(),
-            "seen_keys": sorted(list(seen_keys)),
+            "seen_keys": sorted(seen_keys),
         }
         target_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     except Exception:
@@ -361,7 +362,7 @@ def _is_dropoff_pickup_block(ev: dict[str, Any]) -> bool:
     return False
 
 
-def _classify_comms_item(item: dict[str, Any]) -> Optional[str]:
+def _classify_comms_item(item: dict[str, Any]) -> str | None:
     """Classify a communication item into one of the 5 actionable categories."""
     raw_cat = str(item.get("category", "")).strip().lower().replace(" ", "_").replace("/", "_")
     if raw_cat:
@@ -473,7 +474,7 @@ def run_inbox_rcs_action_triage_card(
     test: bool = False,
     db_path: Path | str = FORGE_DB_PATH,
     post_to_discord: bool = True,
-    items_override: Optional[list[dict[str, Any]]] = None,
+    items_override: list[dict[str, Any]] | None = None,
     stage: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Scan unread actionable Gmail/RCS items and post a clean alert to #zero-chat.
@@ -489,22 +490,21 @@ def run_inbox_rcs_action_triage_card(
     candidates: list[dict[str, Any]] = []
     if items_override is not None:
         candidates = list(items_override)
-    elif not test:
+    elif not test and gmail_search is not None:
         # In live run, query Gmail if workspace_mcp is available
-        if gmail_search is not None:
-            try:
-                raw_gmail = gmail_search("is:unread", max_results=25)
-                data = json.loads(raw_gmail) if isinstance(raw_gmail, str) else raw_gmail
-                for msg in data.get("messages", []):
-                    candidates.append({
-                        "id": msg.get("id"),
-                        "source": "gmail",
-                        "sender": msg.get("from", ""),
-                        "subject": msg.get("subject", ""),
-                        "snippet": msg.get("snippet", ""),
-                    })
-            except Exception:
-                pass
+        try:
+            raw_gmail = gmail_search("is:unread", max_results=25)
+            data = json.loads(raw_gmail) if isinstance(raw_gmail, str) else raw_gmail
+            for msg in data.get("messages", []):
+                candidates.append({
+                    "id": msg.get("id"),
+                    "source": "gmail",
+                    "sender": msg.get("from", ""),
+                    "subject": msg.get("subject", ""),
+                    "snippet": msg.get("snippet", ""),
+                })
+        except Exception:
+            pass
 
     # 2. Filter & classify actionable items
     actionable_items: list[dict[str, Any]] = []
@@ -514,7 +514,7 @@ def run_inbox_rcs_action_triage_card(
         raw_id = item.get("id") or item.get("message_id")
         if not raw_id:
             h = hashlib.sha256(
-                f"{item.get('source')}:{item.get('sender')}:{item.get('subject')}".encode("utf-8")
+                f"{item.get('source')}:{item.get('sender')}:{item.get('subject')}".encode()
             ).hexdigest()[:16]
             raw_id = f"gen-{h}"
         item_id = str(raw_id)
@@ -550,7 +550,7 @@ def run_inbox_rcs_action_triage_card(
         subj = it.get("subject") or it.get("snippet") or it.get("text") or "(no subject)"
         summary_lines.append(f"• **[{cat_disp}]** `{sender}`: {subj[:80]}")
         if stage:
-            summary_lines.append(f"  **Approve Action:** Create task to follow up with {sender}")
+            summary_lines.append(f"  **Approve Action:** Add follow-up task for {sender}.")
     if count > 10:
         summary_lines.append(f"• *... and {count - 10} additional items*")
 
@@ -570,7 +570,7 @@ def run_inbox_rcs_action_triage_card(
 
     # 6. Direct message mode (default)
     if not stage:
-        discord_msg_id: Optional[int] = None
+        discord_msg_id: int | None = None
         if should_post:
             discord_msg_id = _post_channel_message_rest(CHANNEL_ZERO_CHAT, summary_text)
         _save_seen_triage_ids(new_seen_ids)
@@ -596,10 +596,9 @@ def run_inbox_rcs_action_triage_card(
         card_title = f"📬 [{cat_disp}] Follow-up: {sender}"
         task_title = f"Follow up with {sender} on {cat_disp}: {subj[:60]}"
         card_summary = (
-            f"### 📬 Comms Action Triage ({cat_disp})\n"
             f"**From:** {sender}\n"
             f"**Message:** {subj[:120]}\n\n"
-            f"**Approve Action:** Create task in task manager: '{task_title}'"
+            f"**Approve Action:** Add follow-up task for {sender}."
         )
         cmd = f"python3 /workspace/tools/task_manager.py add {_shlex.quote(task_title)} --priority p2"
         payload = {
@@ -643,7 +642,7 @@ def run_family_calendar_radar_card(
     test: bool = False,
     db_path: Path | str = FORGE_DB_PATH,
     post_to_discord: bool = True,
-    events_override: Optional[list[dict[str, Any]]] = None,
+    events_override: list[dict[str, Any]] | None = None,
     window_hours: int = 24,
     stage: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
@@ -661,19 +660,18 @@ def run_family_calendar_radar_card(
     raw_events: list[dict[str, Any]] = []
     if events_override is not None:
         raw_events = list(events_override)
-    elif not test:
-        if calendar_list_events is not None:
-            try:
-                res = calendar_list_events(
-                    calendar_id="all",
-                    time_min_iso=now_pt.isoformat(),
-                    time_max_iso=window_end_pt.isoformat(),
-                    max_results=50,
-                )
-                data = json.loads(res) if isinstance(res, str) else res
-                raw_events = data.get("events", [])
-            except Exception:
-                pass
+    elif not test and calendar_list_events is not None:
+        try:
+            res = calendar_list_events(
+                calendar_id="all",
+                time_min_iso=now_pt.isoformat(),
+                time_max_iso=window_end_pt.isoformat(),
+                max_results=50,
+            )
+            data = json.loads(res) if isinstance(res, str) else res
+            raw_events = data.get("events", [])
+        except Exception:
+            pass
 
     # 2. Parse & normalize events within window
     normalized_events: list[dict[str, Any]] = []
@@ -883,7 +881,7 @@ def run_family_calendar_radar_card(
 
     # 7. Direct message mode (default): post clean markdown summary once to #brock-house
     if not stage:
-        discord_msg_id: Optional[int] = None
+        discord_msg_id: int | None = None
         if should_post:
             discord_msg_id = _post_channel_message_rest(CHANNEL_BROCK_HOUSE, summary_text)
 
@@ -917,9 +915,8 @@ def run_family_calendar_radar_card(
         t_title = f"Prep for {ev_summary} ({issue.get('details', '').split(' requires')[0]})"
         card_title = f"🗓️ {issue['title']}"
         card_summary = (
-            f"### 🗓️ Calendar Radar Alert\n"
             f"{issue['details']}\n\n"
-            f"**Approve Action:** Create task in task manager: '{t_title}'"
+            "**Approve Action:** Add calendar task."
         )
         cmd = f"python3 /workspace/tools/task_manager.py add {_shlex.quote(t_title)} --priority p1"
         payload = {
@@ -996,8 +993,8 @@ def run_dinner_pivot_card(
     test: bool = False,
     db_path: Path | str = FORGE_DB_PATH,
     post_to_discord: bool = True,
-    plan_override: Optional[dict[str, Any]] = None,
-    events_override: Optional[list[dict[str, Any]]] = None,
+    plan_override: dict[str, Any] | None = None,
+    events_override: list[dict[str, Any]] | None = None,
     stage: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Check tonight's Mealie dinner against evening calendar density (16:30-20:00 PT).
@@ -1128,18 +1125,20 @@ def run_dinner_pivot_card(
 
     # 5. Format alert summary
     title = f"🍽️ Dinner Pivot: High evening density ({len(evening_events)} events) vs '{recipe_name}' ({recipe_minutes}m)"
-    summary_lines = [
-        "### 🍽️ Dinner Pivot Alert",
+    summary_lines: list[str] = []
+    if not stage:
+        summary_lines.append("### 🍽️ Dinner Pivot Alert")
+    summary_lines.extend([
         f"**Collision Detected:** {trigger_reason}",
         "",
         "• **Planned Recipe:** " + f"{recipe_name} ({recipe_minutes} minutes)",
         "• **Colliding Events:** " + ", ".join(f"'{e['summary']}'" for e in evening_events),
         "• **Recommendation:** Swap tonight's recipe with a 15-minute quick meal or push to tomorrow.",
-    ]
+    ])
     if stage:
         summary_lines.extend([
             "",
-            f"**Approve Action:** Create task in task manager: 'Dinner pivot: Quick alternative or takeout (replace {recipe_name})'",
+            "**Approve Action:** Add dinner pivot task.",
         ])
 
     summary_text = "\n".join(summary_lines)
@@ -1158,7 +1157,7 @@ def run_dinner_pivot_card(
 
     # 7. Direct message mode (default)
     if not stage:
-        discord_msg_id: Optional[int] = None
+        discord_msg_id: int | None = None
         if should_post:
             discord_msg_id = _post_channel_message_rest(CHANNEL_BROCK_HOUSE, summary_text)
         return True, summary_text, {
@@ -1249,7 +1248,7 @@ def run_actual_budget_anomaly_card(
     test: bool = False,
     db_path: Path | str = FORGE_DB_PATH,
     post_to_discord: bool = True,
-    anomalies_override: Optional[list[dict[str, Any]]] = None,
+    anomalies_override: list[dict[str, Any]] | None = None,
     stage: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Scan Actual Budget ledger for uncategorized merchants, utility spikes (>25%), or cash reserve drift.
@@ -1363,7 +1362,7 @@ def run_actual_budget_anomaly_card(
     should_post = post_to_discord and not test
 
     if not stage:
-        discord_msg_id: Optional[int] = None
+        discord_msg_id: int | None = None
         if should_post:
             discord_msg_id = _post_channel_message_rest(CHANNEL_FINANCES, summary_text)
         return True, summary_text, {
@@ -1410,9 +1409,8 @@ def run_actual_budget_anomaly_card(
             detail_line = f"Anomaly detected: {anomaly}"
 
         card_summary = (
-            f"### 💳 Budget Anomaly Alert\n"
             f"{detail_line}\n\n"
-            f"**Approve Action:** Create task in task manager: '{task_title}'"
+            "**Approve Action:** Add budget review task."
         )
         cmd = f"python3 /workspace/tools/task_manager.py add {_shlex.quote(task_title)} --priority p2"
         payload = {
@@ -1443,7 +1441,7 @@ def run_actual_budget_anomaly_card(
     }
 
 
-def _get_ha_credentials() -> tuple[Optional[str], Optional[str]]:
+def _get_ha_credentials() -> tuple[str | None, str | None]:
     """Resolve HA_BASE_URL and HA_ACCESS_TOKEN from os.environ or /secrets/env.json."""
     base_url = os.environ.get("HA_BASE_URL")
     token = os.environ.get("HA_ACCESS_TOKEN")
@@ -1524,7 +1522,7 @@ def run_weather_energy_card(
     test: bool = False,
     db_path: Path | str = FORGE_DB_PATH,
     post_to_discord: bool = True,
-    weather_override: Optional[dict[str, Any]] = None,
+    weather_override: dict[str, Any] | None = None,
     stage: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Evaluate weather conditions and post a clean pre-adjustment alert to #home-assistant (1544953275877556334).
@@ -1637,7 +1635,7 @@ def run_weather_energy_card(
     should_post = post_to_discord and not test
 
     if not stage:
-        discord_msg_id: Optional[int] = None
+        discord_msg_id: int | None = None
         if should_post:
             discord_msg_id = _post_channel_message_rest(CHANNEL_HOME_ASSISTANT, summary_text)
         return True, summary_text, {
@@ -1675,9 +1673,8 @@ def run_weather_energy_card(
             detail_line = f"Weather trigger: {t}"
 
         card_summary = (
-            f"### 🌡️ Weather & Energy Alert\n"
             f"{detail_line}\n\n"
-            f"**Approve Action:** Create task in task manager: '{task_title}'"
+            "**Approve Action:** Add weather/energy alert task."
         )
         cmd = f"python3 /workspace/tools/task_manager.py add {_shlex.quote(task_title)} --priority p2"
         payload = {
@@ -1710,7 +1707,7 @@ def run_weather_energy_card(
 
 # ==============================================================================
 # Workflow 6: Mid-Week Staple & Voice Grocery Card
-def _post_channel_message_rest(channel_id: int, content: str) -> Optional[int]:
+def _post_channel_message_rest(channel_id: int, content: str) -> int | None:
     """Post a full-length markdown message directly to a Discord channel via REST API v10.
 
     Automatically splits into multiple messages only if content exceeds Discord's 2,000-character limit.
@@ -1754,7 +1751,7 @@ def _post_channel_message_rest(channel_id: int, content: str) -> Optional[int]:
         "User-Agent": "DiscordBot (https://zero, 1.0)",
     }
     url = f"https://discord.com/api/v10/channels/{int(channel_id)}/messages"
-    first_msg_id: Optional[int] = None
+    first_msg_id: int | None = None
     for ch_text in chunks:
         try:
             data = json.dumps({"content": ch_text}).encode("utf-8")
@@ -1777,7 +1774,7 @@ def run_midweek_grocery_card(
     test: bool = False,
     db_path: Path | str = FORGE_DB_PATH,
     post_to_discord: bool = True,
-    items_override: Optional[dict[str, Any] | list[dict[str, Any]]] = None,
+    items_override: dict[str, Any] | list[dict[str, Any]] | None = None,
     stage: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Aggregate Thursday mid-week grocery task additions and due staples in #shopping (1544955538033348618).
@@ -1935,7 +1932,7 @@ def run_midweek_grocery_card(
     should_post = post_to_discord and not test
 
     if not stage:
-        discord_msg_id: Optional[int] = None
+        discord_msg_id: int | None = None
         if should_post:
             discord_msg_id = _post_channel_message_rest(CHANNEL_SHOPPING, direct_message_text)
         return True, summary_text, {
@@ -2012,14 +2009,14 @@ def run_evening_pm_build_card(
     test: bool = False,
     db_path: Path | str = FORGE_DB_PATH,
     post_to_discord: bool = True,
-    candidate_override: Optional[dict[str, Any]] = None,
+    candidate_override: dict[str, Any] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Scan backlog candidates and stage an evening PM hobby build Decision Card in #projects (1548196930788524094).
 
     Writes a valid ForgePlan JSON to /workspace/data/forge_plans/.
     Strictly event-driven: returns (True, '', {'cards_staged': 0}) when 0 candidates.
     """
-    candidate: Optional[dict[str, Any]] = None
+    candidate: dict[str, Any] | None = None
     if candidate_override is not None:
         candidate = candidate_override
     elif not test:

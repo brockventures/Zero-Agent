@@ -1751,3 +1751,108 @@ def test_cli_entrypoint_single_workflow_dry_run(test_db: Path, capsys: pytest.Ca
         main()
     captured = capsys.readouterr()
     assert "[BUDGET] OK" in captured.out
+
+
+def test_staged_proactive_decision_cards_clean_format(
+    test_db: Path, isolate_triage_seen: Path
+) -> None:
+    """Staged Decision Cards omit redundant ### headers and use concise Approve Action lines."""
+    now_pt = datetime.now(PT)
+    today = now_pt.date()
+
+    # 1. Comms triage card
+    run_inbox_rcs_action_triage_card(
+        slot="morning",
+        test=True,
+        db_path=test_db,
+        post_to_discord=False,
+        items_override=[
+            {
+                "id": "school-clean-1",
+                "source": "gmail",
+                "sender": "director@preschool.org",
+                "subject": "Preschool early dismissal reminder",
+            }
+        ],
+        stage=True,
+    )
+
+    # 2. Calendar radar card
+    run_family_calendar_radar_card(
+        test=True,
+        db_path=test_db,
+        post_to_discord=False,
+        events_override=[
+            {
+                "id": "ev-prep-clean",
+                "summary": "Summer Camp Check-in",
+                "start": (now_pt + timedelta(hours=10)).isoformat(),
+                "end": (now_pt + timedelta(hours=12)).isoformat(),
+            }
+        ],
+        stage=True,
+    )
+
+    # 3. Dinner pivot card
+    run_dinner_pivot_card(
+        test=True,
+        db_path=test_db,
+        post_to_discord=False,
+        plan_override={"name": "Homemade Lasagna", "total_time": 60},
+        events_override=[
+            {
+                "summary": "Soccer Practice",
+                "start": datetime(today.year, today.month, today.day, 16, 30, tzinfo=PT).isoformat(),
+                "end": datetime(today.year, today.month, today.day, 17, 30, tzinfo=PT).isoformat(),
+            },
+            {
+                "summary": "School Board Meeting",
+                "start": datetime(today.year, today.month, today.day, 18, 0, tzinfo=PT).isoformat(),
+                "end": datetime(today.year, today.month, today.day, 19, 30, tzinfo=PT).isoformat(),
+            },
+        ],
+        stage=True,
+    )
+
+    # 4. Budget anomaly card
+    run_actual_budget_anomaly_card(
+        test=True,
+        db_path=test_db,
+        post_to_discord=False,
+        anomalies_override=[
+            {
+                "type": "uncategorized_merchant",
+                "merchant": "Pacific Hardware Supply",
+                "amount": 78.45,
+                "account": "Chase Checking",
+            }
+        ],
+        stage=True,
+    )
+
+    # 5. Weather / energy card
+    run_weather_energy_card(
+        test=True,
+        db_path=test_db,
+        post_to_discord=False,
+        weather_override={"rain_inches": 0.45},
+        stage=True,
+    )
+
+    conn = sqlite3.connect(test_db)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute("SELECT category, summary FROM forge_decisions ORDER BY rowid").fetchall()
+    conn.close()
+
+    by_category = {r["category"]: r["summary"] for r in rows}
+    assert set(by_category) == {"comms", "calendar", "mealie", "finances", "home_assistant"}
+
+    for cat, summary in by_category.items():
+        assert "### " not in summary, f"Redundant ### header in {cat}: {summary}"
+        assert "Create task in task manager:" not in summary, f"Verbose Approve Action in {cat}: {summary}"
+
+    assert "**Approve Action:** Add follow-up task for director@preschool.org." in by_category["comms"]
+    assert "**Approve Action:** Add calendar task." in by_category["calendar"]
+    assert "**Approve Action:** Add dinner pivot task." in by_category["mealie"]
+    assert "**Approve Action:** Add budget review task." in by_category["finances"]
+    assert "**Approve Action:** Add weather/energy alert task." in by_category["home_assistant"]

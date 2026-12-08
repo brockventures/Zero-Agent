@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 voice_quick_tools_auditor.py — Weekly Voice Quick-Tools Promotion Auditor Sidecar
 =================================================================================
@@ -93,6 +92,7 @@ KNOWN_COVERED_OR_HEAVY_SKILLS: frozenset[str] = frozenset({
     "pixel-browser",
     "plex-audiobook-enricher",
     "print3d-image-gen",
+    "pulse-mesh",
     "remote-transfer",
     "repo-evaluator",
     "scar-to-skill",
@@ -238,7 +238,7 @@ def _parse_skill_frontmatter(skill_md_path: Path) -> tuple[str, str]:
     """Extract `name` and `description` from YAML frontmatter of a SKILL.md file."""
     try:
         text = skill_md_path.read_text(encoding="utf-8", errors="replace")
-    except Exception:
+    except OSError:
         return skill_md_path.parent.name, ""
 
     name_val = skill_md_path.parent.name
@@ -270,7 +270,7 @@ def _parse_tool_docstring(py_path: Path) -> str:
         tree = ast.parse(source)
         doc = ast.get_docstring(tree) or ""
         return " ".join(doc.strip().split())[:400]
-    except Exception:
+    except (OSError, SyntaxError, UnicodeDecodeError):
         return ""
 
 
@@ -315,7 +315,7 @@ def discover_skills_and_tools(
             if not py_file.is_file():
                 continue
             stem = py_file.stem
-            if stem.startswith("test_") or stem.startswith("_"):
+            if stem.startswith(("test_", "_")):
                 continue
             doc = _parse_tool_docstring(py_file)
             tools_list.append({
@@ -384,7 +384,7 @@ def scan_voice_gateway_logs(
             if size > max_bytes:
                 f.seek(size - max_bytes)
             raw_text = f.read().decode("utf-8", errors="replace")
-    except Exception:
+    except OSError:
         return {
             "playbook_counts": playbook_counts,
             "handoff_counts": handoff_counts,
@@ -462,9 +462,10 @@ def _is_suitable_for_fast_inline_voice(item: dict[str, Any], log_triggers: int) 
     if any(kw in combined for kw in HEAVY_EXCLUSION_KEYWORDS):
         return False, "Excluded heavy/long-running execution dependency"
 
-    if kind == "tool":
-        # Exclude internal adapters, sidecars, tests, migrations, servers, and build scripts
-        if any(
+    if (
+        kind == "tool"
+        and log_triggers < 2
+        and any(
             pat in name.lower()
             for pat in (
                 "adapter",
@@ -490,20 +491,18 @@ def _is_suitable_for_fast_inline_voice(item: dict[str, Any], log_triggers: int) 
                 "sync",
                 "backup",
             )
-        ):
-            if log_triggers < 2:
-                return False, "Internal infrastructure/sidecar module"
+        )
+    ):
+        return False, "Internal infrastructure/sidecar module"
 
     if log_triggers >= 2:
         return True, f"Repeated voice log trigger ({log_triggers}x in gotchi_gateway.log)"
 
     # Check if description explicitly highlights <3s / inline / fast voice suitability
-    if kind == "skill":
-        if any(kw in combined for kw in FAST_INLINE_CANDIDATE_KEYWORDS):
-            return True, "Fast (<3s) inline voice candidate skill"
-    elif kind == "tool":
-        if any(kw in combined for kw in ("<3s", "<2s", "<1.5s", "<1s", "quick tool", "inline voice")):
-            return True, "Explicit <3s inline voice tool candidate"
+    if kind == "skill" and any(kw in combined for kw in FAST_INLINE_CANDIDATE_KEYWORDS):
+        return True, "Fast (<3s) inline voice candidate skill"
+    if kind == "tool" and any(kw in combined for kw in ("<3s", "<2s", "<1.5s", "<1s", "quick tool", "inline voice")):
+        return True, "Explicit <3s inline voice tool candidate"
 
     return False, "Does not meet <3s inline voice promotion criteria"
 
@@ -601,11 +600,12 @@ def identify_promotion_candidates(
     for sk_name, count in sorted(playbook_counts.items(), key=lambda x: (-x[1], x[0])):
         norm = sk_name.lower().strip()
         norm_underscore = norm.replace("-", "_")
-        if count >= min_log_triggers and norm not in seen_candidates:
-            if norm in {t.lower() for t in active_inline_tools} or norm_underscore in {
-                t.lower() for t in active_inline_tools
-            }:
-                continue
+        if (
+            count >= min_log_triggers
+            and norm not in seen_candidates
+            and norm not in {t.lower() for t in active_inline_tools}
+            and norm_underscore not in {t.lower() for t in active_inline_tools}
+        ):
             seen_candidates.add(norm)
             candidates.append({
                 "name": sk_name,
@@ -649,10 +649,10 @@ def stage_quick_tools_promotion_card(
     ).strip()
 
     summary = (
-        f"Identified **{len(candidates)}** candidate skill(s)/tool(s) suitable for `<3s` inline "
-        f"voice Quick-Tool promotion in `tools/gotchi_zero_adapter.py`:\n"
+        f"Identified **{len(candidates)}** candidate skill(s)/tool(s) for `<3s` inline "
+        f"voice Quick-Tool promotion:\n"
         + "\n".join(bullet_lines)
-        + f"\n\n**Approve Action:** Enqueue FORGE Quick-Tool promotion build for {names_csv} (`{approve_cmd}`)"
+        + f"\n\n**Approve Action:** Enqueue FORGE Quick-Tool promotion build for {names_csv}."
     )
 
     payload = {
@@ -706,7 +706,7 @@ def ensure_weekly_schedule_registered(
         if s_path.exists():
             try:
                 raw = json.loads(s_path.read_text(encoding="utf-8"))
-            except Exception:
+            except (OSError, json.JSONDecodeError, ValueError):
                 raw = []
         else:
             s_path.parent.mkdir(parents=True, exist_ok=True)

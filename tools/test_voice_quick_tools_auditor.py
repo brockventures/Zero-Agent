@@ -262,7 +262,13 @@ def test_stage_quick_tools_promotion_card_stages_atomic_decision_card() -> None:
         assert kws["category"] == "voice_quick_tools"
         assert kws["channel_id"] == TARGET_CHANNEL_ID
         assert kws["handler_type"] == "shell"
-        assert "**Approve Action:**" in kws["summary"]
+        assert (
+            "**Approve Action:** Enqueue FORGE Quick-Tool promotion build for ev-battery-quick."
+            in kws["summary"]
+        )
+        assert "tools/gotchi_zero_adapter.py" not in kws["summary"]
+        assert "--promote" not in kws["summary"]
+        assert "python3 /workspace/tools/" not in kws["summary"]
         assert "ev-battery-quick" in kws["summary"]
         assert "--promote ev-battery-quick" in kws["payload"]["command"]
 

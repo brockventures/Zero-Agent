@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Monthly persistent virtualenv update checker and gated upgrader for Zero & Ivy."""
 
 from __future__ import annotations
@@ -167,14 +166,14 @@ def check_updates(quiet: bool = False) -> None:
         examples = _format_examples(safe + major)
         example_str = f" — e.g. {examples}" if examples else ""
         venv_lines.append(
-            f"• **{target['name']}** (`{target['venv_path']}`): {len(safe)} safe, {len(major)} major{example_str}"
+            f"• **{target['name']}**: {len(safe)} safe, {len(major)} major{example_str}"
         )
 
     msg = "\n".join(["📦 **Persistent Agent Virtualenv Updates Available!**\n", *venv_lines])
     summary = "\n".join([
         f"Outdated packages detected across {len(findings)} persistent virtualenv(s):",
         *venv_lines,
-        "**Approve Action:** Upgrades safe minor/patch packages across the persistent virtualenvs and runs import smoke tests (skipping major-version jumps).",
+        "**Approve Action:** Upgrade safe minor/patch packages and run smoke tests.",
     ])
 
     decision_staged = False
