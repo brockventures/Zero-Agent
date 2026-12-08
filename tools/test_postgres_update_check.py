@@ -175,9 +175,16 @@ def test_check_updates_stages_one_atomic_card_per_outdated_host(capsys):
         "command": "python3 /workspace/tools/postgres_update_check.py upgrade --host host1",
         "cwd": "/workspace",
     }
-    assert "**Approve Action:**" in staged[0]["summary"]
-    assert "pg_dumpall" in staged[0]["summary"]
+    assert "**Approve Action:** Back up database and patch Host 1 Arr DB to latest postgres:16-alpine." in staged[0]["summary"]
+    assert "Host 1 Arr DB" in staged[0]["summary"]
+    assert "postgres-arr" in staged[0]["summary"]
+    assert "PostgreSQL 16.4" in staged[0]["summary"]
     assert "postgres:16-alpine" in staged[0]["summary"]
+    assert "sha256:" not in staged[0]["summary"]
+    assert "pg_dumpall" not in staged[0]["summary"]
+    assert "gzip" not in staged[0]["summary"]
+    assert "pg_isready" not in staged[0]["summary"]
+    assert "docker compose" not in staged[0]["summary"]
     assert "baseball_db" not in staged[0]["summary"]
 
     assert staged[1]["category"] == "ops_upgrade"
@@ -186,9 +193,16 @@ def test_check_updates_stages_one_atomic_card_per_outdated_host(capsys):
         "command": "python3 /workspace/tools/postgres_update_check.py upgrade --host host2",
         "cwd": "/workspace",
     }
-    assert "**Approve Action:**" in staged[1]["summary"]
-    assert "pg_dumpall" in staged[1]["summary"]
+    assert "**Approve Action:** Back up database and patch Host 2 Baseball DB to latest postgres:15." in staged[1]["summary"]
+    assert "Host 2 Baseball DB" in staged[1]["summary"]
+    assert "baseball_db" in staged[1]["summary"]
+    assert "PostgreSQL 15.8" in staged[1]["summary"]
     assert "postgres:15" in staged[1]["summary"]
+    assert "sha256:" not in staged[1]["summary"]
+    assert "pg_dumpall" not in staged[1]["summary"]
+    assert "gzip" not in staged[1]["summary"]
+    assert "pg_isready" not in staged[1]["summary"]
+    assert "docker compose" not in staged[1]["summary"]
     assert "postgres-arr" not in staged[1]["summary"]
 
 

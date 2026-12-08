@@ -267,11 +267,11 @@ class TestRedditFantasyScanner(unittest.TestCase):
 
     @patch("tools.forge.stage_decision")
     def test_stage_fantasy_decision_includes_approve_action_and_cli_args(self, mock_forge_stage):
-        """Verify stage_fantasy_decision builds an explicit Approve Action without truncating text at 280 chars and passes thread_url, thing_id, author, and draft."""
+        """Verify stage_fantasy_decision formats a concise card with Thread, Replying To, Proposed Draft blockquote, explicit Approve Action, and CLI args."""
         mock_forge_stage.return_value = {"ok": True, "decision_id": "dec-456-reddit"}
         long_dilemma = (
             "Should I keep Chourio or Merrill in a 12-team 5x5 roto league? "
-            + ("Here is extra league context that pushes the dilemma well beyond 280 characters. " * 4)
+            + ("Here is extra league context that pushes the dilemma well beyond 220 characters. " * 4)
             + "END_OF_UNCLIPPED_DILEMMA"
         )
         cand = {
@@ -287,8 +287,16 @@ class TestRedditFantasyScanner(unittest.TestCase):
         mock_forge_stage.assert_called_once()
         kwargs = mock_forge_stage.call_args.kwargs
         self.assertEqual(kwargs["category"], "reddit_fantasy")
-        self.assertIn("END_OF_UNCLIPPED_DILEMMA", kwargs["summary"])
-        self.assertIn("**Approve Action:** Post this reply to `r/fantasybaseball` via `u/prime416`", kwargs["summary"])
+        summary = kwargs["summary"]
+        self.assertIn("**Thread:** [Nightly Anything Goes Thread](<https://www.reddit.com/r/fantasybaseball/comments/abc123/nightly/>)", summary)
+        self.assertIn('**Replying To:** u/KeeperKing: "Should I keep Chourio or Merrill', summary)
+        self.assertIn('..."', summary)
+        self.assertNotIn("END_OF_UNCLIPPED_DILEMMA", summary)
+        self.assertIn("**Proposed Draft:**\n> Merrill gives you the higher batting average floor, while Chourio has the 30/30 ceiling.", summary)
+        self.assertIn("**Approve Action:** Post reply in r/fantasybaseball as u/prime416.", summary)
+        self.assertNotIn("**Reddit Thread:**", summary)
+        self.assertNotIn("**Author:**", summary)
+        self.assertNotIn("**Dilemma:**", summary)
         cmd = kwargs["payload"]["command"]
         self.assertIn("--post-draft", cmd)
         self.assertIn("--author KeeperKing", cmd)

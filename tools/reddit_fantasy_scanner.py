@@ -633,15 +633,23 @@ def stage_fantasy_decision(
         thread_url = candidate.get("thread_url", "https://www.reddit.com/r/fantasybaseball/")
         raw_id = str(candidate.get("raw_id") or "")
         thing_id = raw_id if (raw_id.startswith("t1_") or (raw_id and "::" not in raw_id and not raw_id.startswith("http"))) else str(candidate.get("thing_id") or "")
-        text_snip = candidate.get("text", "").strip()
+        raw_text = re.sub(r"\s+", " ", (candidate.get("text") or "").strip())
+        text_snip = raw_text[:220].rstrip() + ("..." if len(raw_text) > 220 else "")
+        draft_clean = (draft or "").strip()
+        draft_quote = _compact_dilemma_text(draft_clean) or "> (empty)"
+        replying_to_line = (
+            f'**Replying To:** u/{author}: "{text_snip}"'
+            if text_snip
+            else f"**Replying To:** u/{author}"
+        )
         cid = channel_id or ZERO_CHAT_CHANNEL_ID
 
         summary = (
-            f"**Reddit Thread:** [{thread_title}](<{thread_url}>)\n"
-            f"**Author:** u/{author}\n"
-            f"**Dilemma:** \"{text_snip}\"\n\n"
-            f"**Proposed Draft:** \"{draft}\"\n\n"
-            f"**Approve Action:** Post this reply to `r/fantasybaseball` via `u/prime416`"
+            f"**Thread:** [{thread_title}](<{thread_url}>)\n"
+            f"{replying_to_line}\n\n"
+            f"**Proposed Draft:**\n"
+            f"{draft_quote}\n\n"
+            f"**Approve Action:** Post reply in r/fantasybaseball as u/prime416."
         )
         cmd_parts = [
             "python3",

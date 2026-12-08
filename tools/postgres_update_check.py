@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 postgres_update_check.py — Monthly PostgreSQL minor-patch checker & backup-first upgrader.
 
@@ -218,7 +217,6 @@ def check_updates(quiet: bool = False) -> dict[str, Any]:
         host_ip = _get_host_ip(target)
         tag = target["tag"]
         container = target["container"]
-        service = target["service"]
         label = target["label"]
         eol_date = target["eol_date"]
 
@@ -233,8 +231,6 @@ def check_updates(quiet: bool = False) -> dict[str, Any]:
 
         if is_outdated:
             any_outdated = True
-            hub_preview = min(hub_digests)[:19]
-            running_preview = min(host_digests)[:19]
             eol_notice = ""
             if eol_warn:
                 eol_notice = (
@@ -244,14 +240,10 @@ def check_updates(quiet: bool = False) -> dict[str, Any]:
 
             title = f"Backup & Patch {label} (postgres:{tag})"
             summary = (
-                f"**{label}** (`{container}`, pinned `postgres:{tag}`) has a newer minor patch on Docker Hub "
-                f"(updated `{updated or 'unknown'}`, hub `{hub_preview}...`, running `{running_preview}...`).\n"
+                f"**{label}** (`{container}`, `postgres:{tag}`) has a minor-patch update available.\n"
                 f"• **Running Version:** `{pg_version}`"
                 f"{eol_notice}\n\n"
-                f"**Approve Action:** Clicking Approve creates a logical `pg_dumpall` backup (local + USB) with "
-                f"`gzip -t` verification (aborting safely before any container changes if backup fails), runs scoped "
-                f"`docker compose pull {service} && docker compose up -d {service}` on pinned `postgres:{tag}` only, "
-                f"and verifies readiness via `pg_isready`."
+                f"**Approve Action:** Back up database and patch {label} to latest postgres:{tag}."
             )
 
             try:
