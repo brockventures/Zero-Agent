@@ -1488,12 +1488,19 @@ def get_session_parent_id(sess_key: str) -> str | None:
 
 # Active model selection persistence
 ACTIVE_MODEL = os.getenv("AGY_MODEL", "gemini-4-hydrogen-medium")
+_CHANNEL_RUNTIME_MODELS: dict[str, str] = {}
 if CONFIG_FILE.exists():
     try:
         with open(CONFIG_FILE) as f:
             cfg = json.load(f)
-            if cfg.get("model"):
-                ACTIVE_MODEL = cfg["model"]
+            if isinstance(cfg, dict):
+                if cfg.get("model"):
+                    ACTIVE_MODEL = cfg["model"]
+                raw_channel_overrides = cfg.get("channel_model_overrides")
+                if isinstance(raw_channel_overrides, dict):
+                    for k, v in raw_channel_overrides.items():
+                        if k is not None and v:
+                            _CHANNEL_RUNTIME_MODELS[str(k).strip()] = str(v).strip()
     except Exception:
         pass
 
@@ -1518,8 +1525,62 @@ def set_active_model(model_name: str) -> str:
     return ACTIVE_MODEL
 
 
-def save_runtime_config():
-    """Save runtime settings (like active model) to persistent storage."""
+def get_channel_runtime_model(channel_id: int | str | None) -> str | None:
+    """Return the persisted runtime model override for a specific channel, or None."""
+    if channel_id is None or isinstance(channel_id, bool):
+        return None
+    cid_key = str(channel_id).strip()
+    if not cid_key:
+        return None
+    if _is_live_workspace_data_write_blocked(CONFIG_FILE):
+        val = _CHANNEL_RUNTIME_MODELS.get(cid_key)
+        return str(val).strip() if val else None
+    if CONFIG_FILE.exists():
+        try:
+            with open(CONFIG_FILE) as f:
+                cfg = json.load(f)
+            if isinstance(cfg, dict):
+                raw_overrides = cfg.get("channel_model_overrides")
+                _CHANNEL_RUNTIME_MODELS.clear()
+                if isinstance(raw_overrides, dict):
+                    for k, v in raw_overrides.items():
+                        if k is not None and v:
+                            _CHANNEL_RUNTIME_MODELS[str(k).strip()] = str(v).strip()
+        except Exception:
+            pass
+    val = _CHANNEL_RUNTIME_MODELS.get(cid_key)
+    return str(val).strip() if val else None
+
+
+def set_channel_runtime_model(channel_id: int | str | None, model_name: str | None) -> str | None:
+    """Persist or clear a per-channel runtime model override in runtime_config.json."""
+    if channel_id is None or isinstance(channel_id, bool):
+        return None
+    cid_key = str(channel_id).strip()
+    if not cid_key:
+        return None
+    normalized_model = str(model_name).strip() if model_name else None
+    if not _is_live_workspace_data_write_blocked(CONFIG_FILE) and CONFIG_FILE.exists():
+        try:
+            with open(CONFIG_FILE) as f:
+                cfg = json.load(f)
+            if isinstance(cfg, dict) and isinstance(cfg.get("channel_model_overrides"), dict):
+                _CHANNEL_RUNTIME_MODELS.clear()
+                for k, v in cfg["channel_model_overrides"].items():
+                    if k is not None and v:
+                        _CHANNEL_RUNTIME_MODELS[str(k).strip()] = str(v).strip()
+        except Exception:
+            pass
+    if normalized_model:
+        _CHANNEL_RUNTIME_MODELS[cid_key] = normalized_model
+    else:
+        _CHANNEL_RUNTIME_MODELS.pop(cid_key, None)
+    save_runtime_config(channel_overrides_authoritative=True)
+    return normalized_model
+
+
+def save_runtime_config(channel_overrides_authoritative: bool = False):
+    """Save runtime settings (like active model and channel overrides) to persistent storage."""
     if _is_live_workspace_data_write_blocked(CONFIG_FILE):
         return
     try:
@@ -1533,20 +1594,41 @@ def save_runtime_config():
             except Exception:
                 cfg = {}
         cfg["model"] = ACTIVE_MODEL
+        if channel_overrides_authoritative:
+            overrides = {
+                str(k).strip(): str(v).strip()
+                for k, v in _CHANNEL_RUNTIME_MODELS.items()
+                if k is not None and v
+            }
+        else:
+            overrides = {}
+            raw_existing = cfg.get("channel_model_overrides")
+            if isinstance(raw_existing, dict):
+                for k, v in raw_existing.items():
+                    if k is not None and v:
+                        overrides[str(k).strip()] = str(v).strip()
+            for k, v in _CHANNEL_RUNTIME_MODELS.items():
+                if k is not None and v:
+                    overrides[str(k).strip()] = str(v).strip()
+        if overrides:
+            cfg["channel_model_overrides"] = overrides
+        else:
+            cfg.pop("channel_model_overrides", None)
         with open(CONFIG_FILE, "w") as f:
             json.dump(cfg, f, indent=2)
-        for spath, nested in [("/root/.gemini/antigravity-cli/settings.json", False), ("/root/.gemini/config/config.json", True)]:
-            try:
-                with open(spath) as sf:
-                    sdata = json.load(sf)
-                if nested:
-                    sdata.setdefault("userSettings", {})["model"] = ACTIVE_MODEL
-                else:
-                    sdata["model"] = ACTIVE_MODEL
-                with open(spath, "w") as sf:
-                    json.dump(sdata, sf, indent=2)
-            except Exception:
-                pass
+        if not _is_test_runtime():
+            for spath, nested in [("/root/.gemini/antigravity-cli/settings.json", False), ("/root/.gemini/config/config.json", True)]:
+                try:
+                    with open(spath) as sf:
+                        sdata = json.load(sf)
+                    if nested:
+                        sdata.setdefault("userSettings", {})["model"] = ACTIVE_MODEL
+                    else:
+                        sdata["model"] = ACTIVE_MODEL
+                    with open(spath, "w") as sf:
+                        json.dump(sdata, sf, indent=2)
+                except Exception:
+                    pass
     except Exception as e:
         print(f"[BridgeState] Failed saving runtime config: {e}")
 

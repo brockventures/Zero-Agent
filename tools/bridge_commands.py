@@ -49,6 +49,7 @@ from tools.bridge_state import (
     mark_pending_choice_button_turn,
     record_restart_intent,
     set_active_model,
+    set_channel_runtime_model,
 )
 
 PROCESSED_INTERACTIONS: set[int] = set()
@@ -1247,14 +1248,33 @@ async def handle_operator_command(
 
     # Handle model query & switching commands
     if content.lower().startswith("/model"):
-        current_model = active_model_getter() if active_model_getter else get_active_model()
+        from tools.bridge_models import (
+            format_channel_model_status_line,
+            get_channel_model_override,
+            get_fallback_model,
+            list_available_models,
+            normalize_channel_id,
+            resolve_effective_channel_model,
+            resolve_model,
+            set_fallback_model,
+        )
+
+        global_model = active_model_getter() if active_model_getter else get_active_model()
+        raw_cid = getattr(msg.channel, "id", None)
+        raw_cname = getattr(msg.channel, "name", None)
+        valid_cid = normalize_channel_id(raw_cid)
+        safe_cname = raw_cname if isinstance(raw_cname, str) else None
         parts = content.split(maxsplit=1)
         if len(parts) == 1:
-            from tools.bridge_models import get_fallback_model, list_available_models
+            effective_model, source, tier_pin = resolve_effective_channel_model(
+                valid_cid,
+                safe_cname,
+                global_model=global_model,
+            )
             available = await asyncio.to_thread(list_available_models, True)
             fallback = get_fallback_model(available) if available else None
             help_lines = [
-                f"🤖 **Current Active Model:** `{current_model}`",
+                format_channel_model_status_line(effective_model, source, tier_pin, global_model),
                 f"🛟 **Fallback Model:** `{fallback or 'unavailable'}`",
                 "",
             ]
@@ -1265,12 +1285,25 @@ async def handle_operator_command(
                 help_lines.append("*Shortcuts:* `neon`, `neon-med`, `neon-low`, `neon-xhigh`, `hydrogen`, `hydrogen-med`, `hydrogen-low`, `hydrogen-xhigh`, `carbon`, `carbon-med`, `carbon-low`, `flash`, `sonnet`, `sonnet-medium`, `opus`")
             else:
                 help_lines.append("⚠️ Could not fetch the live model list from the CLI. Try again in a moment.")
-            help_lines.append("*Switch with:* `/model <name>` | *Set fallback with:* `/model fallback <name>`")
+            help_lines.append("*Switch with:* `/model <name>` | *Reset channel:* `/model reset` | *Set fallback with:* `/model fallback <name>`")
             await msg.reply("\n".join(help_lines))
             return True
 
         target_m = parts[1].strip()
-        from tools.bridge_models import get_fallback_model, list_available_models, resolve_model, set_fallback_model
+        if target_m.lower() in ("reset", "default"):
+            if valid_cid is not None:
+                set_channel_runtime_model(valid_cid, None)
+            try:
+                bd = sys.modules.get("tools.bridge_daemons")
+                dm = getattr(bd, "daemon_manager", None)
+                if dm:
+                    await dm.recycle_all()
+            except Exception as de:
+                print(f"[BridgeCommands] Error recycling workers: {de}")
+            reverted_model = get_channel_model_override(valid_cid, safe_cname) or global_model
+            await msg.reply(f"🔄 Cleared channel model override; reverted to **`{reverted_model}`** and recycled persistent workers.")
+            return True
+
         available = await asyncio.to_thread(list_available_models, True)
         if not available:
             await msg.reply("⚠️ Couldn't fetch the live model list from the CLI, so the model was not changed. Try again in a moment.")
@@ -1293,6 +1326,8 @@ async def handle_operator_command(
             await msg.reply(f"🛟 Fallback model set to **`{resolved}`**. It is used (with a notice in chat) whenever the active model is unavailable.")
             return True
 
+        if valid_cid is not None:
+            set_channel_runtime_model(valid_cid, resolved)
         if active_model_setter:
             active_model_setter(resolved)
         else:

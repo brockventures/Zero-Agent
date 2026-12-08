@@ -82,6 +82,8 @@ from tools.bridge_state import (  # noqa: F401
     PersistentTurnQueue,
     get_active_model,
     set_active_model,
+    get_channel_runtime_model,
+    set_channel_runtime_model,
     get_runtime_rules,
     is_reload_intent,
     is_container_restart_intent,
@@ -511,21 +513,59 @@ async def slash_reset(interaction: discord.Interaction):
 
 
 @bot.tree.command(name="model", description="View or switch the active AI model")
-@app_commands.describe(model_name="Model name or alias (e.g. neon, neon-med, hydrogen, hydrogen-med, carbon, flash, sonnet, opus)")
+@app_commands.describe(model_name="Model name, alias (neon, hydrogen, sonnet, opus), or 'reset' to revert channel default")
 async def slash_model(interaction: discord.Interaction, model_name: str = ""):
     ok, err = _check_slash_authorized(interaction)
     if not ok:
         await _send_ephemeral_denial(interaction, err)
         return
     await interaction.response.defer()
-    current_model = _get_active_model()
-    from tools.bridge_models import get_fallback_model, list_available_models, resolve_model, set_fallback_model
+    from tools.bridge_models import (
+        format_channel_model_status_line,
+        get_channel_model_override,
+        get_fallback_model,
+        list_available_models,
+        normalize_channel_id,
+        resolve_effective_channel_model,
+        resolve_model,
+        set_fallback_model,
+    )
+
+    global_model = _get_active_model()
+    raw_cid = getattr(interaction, "channel_id", None)
+    raw_ch = getattr(interaction, "channel", None)
+    raw_cname = getattr(raw_ch, "name", None) if raw_ch is not None else None
+    valid_cid = normalize_channel_id(raw_cid)
+    safe_cname = raw_cname if isinstance(raw_cname, str) else None
+
+    target_m = model_name.strip() if model_name else ""
+    if target_m.lower() in ("reset", "default"):
+        if valid_cid is not None:
+            set_channel_runtime_model(valid_cid, None)
+        try:
+            bd = sys.modules.get("tools.bridge_daemons")
+            dm = getattr(bd, "daemon_manager", None)
+            if dm:
+                await dm.recycle_all()
+        except Exception as de:
+            print(f"[SlashModel] Error recycling workers: {de}")
+        reverted_model = get_channel_model_override(valid_cid, safe_cname) or global_model
+        await interaction.followup.send(
+            f"🔄 Cleared channel model override; reverted to **`{reverted_model}`** and recycled persistent workers."
+        )
+        return
+
     available = await asyncio.to_thread(list_available_models, True)
     fallback = get_fallback_model(available) if available else None
 
-    if not model_name:
+    if not target_m:
+        effective_model, source, tier_pin = resolve_effective_channel_model(
+            valid_cid,
+            safe_cname,
+            global_model=global_model,
+        )
         help_lines = [
-            f"🤖 **Current Active Model:** `{current_model}`",
+            format_channel_model_status_line(effective_model, source, tier_pin, global_model),
             f"🛟 **Fallback Model:** `{fallback or 'unavailable'}`",
             "",
         ]
@@ -536,7 +576,7 @@ async def slash_model(interaction: discord.Interaction, model_name: str = ""):
             help_lines.append("*Shortcuts:* `neon`, `neon-med`, `neon-low`, `neon-xhigh`, `hydrogen`, `hydrogen-med`, `hydrogen-low`, `hydrogen-xhigh`, `carbon`, `carbon-med`, `carbon-low`, `flash`, `sonnet`, `sonnet-medium`, `opus`")
         else:
             help_lines.append("⚠️ Could not fetch the live model list from the CLI. Try again in a moment.")
-        help_lines.append("*Switch with:* `/model <name>` | *Set fallback with:* `/model fallback <name>`")
+        help_lines.append("*Switch with:* `/model <name>` | *Reset channel:* `/model reset` | *Set fallback with:* `/model fallback <name>`")
         await interaction.followup.send("\n".join(help_lines))
         return
 
@@ -544,7 +584,6 @@ async def slash_model(interaction: discord.Interaction, model_name: str = ""):
         await interaction.followup.send("⚠️ Couldn't fetch the live model list from the CLI, so the model was not changed. Try again in a moment.")
         return
 
-    target_m = model_name.strip()
     is_fallback_cmd = target_m.lower().split()[0] == "fallback"
     name = target_m.split(maxsplit=1)[1].strip() if is_fallback_cmd and len(target_m.split(maxsplit=1)) > 1 else ("" if is_fallback_cmd else target_m)
     if is_fallback_cmd and not name:
@@ -563,6 +602,8 @@ async def slash_model(interaction: discord.Interaction, model_name: str = ""):
         await interaction.followup.send(f"🛟 Fallback model set to **`{resolved}`**. It is used (with a notice in chat) whenever the active model is unavailable.")
         return
 
+    if valid_cid is not None:
+        set_channel_runtime_model(valid_cid, resolved)
     _set_active_model(resolved)
     try:
         bd = sys.modules.get("tools.bridge_daemons")
@@ -600,6 +641,7 @@ async def slash_model_autocomplete(interaction: discord.Interaction, current: st
         ("sonnet (Claude Sonnet 5.5 High)", "sonnet"),
         ("sonnet-medium (Claude Sonnet 5.5 Medium)", "sonnet-medium"),
         ("opus (Claude Opus 5.5 High)", "opus"),
+        ("reset (Revert channel to default tier pin)", "reset"),
     ]
     cur = current.lower().strip()
     for label, val in shortcuts:

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: EXE001
 """Tests for tools/bridge_models.py (live model registry, alias resolution, fallback)."""
 
 import importlib
@@ -183,6 +184,9 @@ class TestFallback(unittest.TestCase):
         self.assertEqual(bm.get_channel_model_override(None, "forge"), "gemini-4-neon-high")
 
         # Tier 2: Gemini 4 Neon (Medium) — Domain & Household Ops
+        self.assertEqual(bm.get_channel_model_override(1534452820995080192), "gemini-4-neon-medium")
+        self.assertEqual(bm.get_channel_model_override(1534452820995080192, "lounge"), "gemini-4-neon-medium")
+        self.assertEqual(bm.get_channel_model_override(None, "lounge"), "gemini-4-neon-medium")
         self.assertEqual(bm.get_channel_model_override(1548196929308065893, "baseball"), "gemini-4-neon-medium")
         self.assertEqual(bm.get_channel_model_override(None, "baseball"), "gemini-4-neon-medium")
         self.assertEqual(bm.get_channel_model_override(1544955532765560924, "finances"), "gemini-4-neon-medium")
@@ -208,8 +212,6 @@ class TestFallback(unittest.TestCase):
         # Tier 3: Gemini 4 Hydrogen (Medium) — Fast Live Chat, Social & Notification Channels
         self.assertEqual(bm.get_channel_model_override(1542081375287640084, "zero-chat"), "gemini-4-hydrogen-medium")
         self.assertEqual(bm.get_channel_model_override(None, "zero-chat"), "gemini-4-hydrogen-medium")
-        self.assertEqual(bm.get_channel_model_override(1534452820995080192), "gemini-4-hydrogen-medium")
-        self.assertEqual(bm.get_channel_model_override(None, "lounge"), "gemini-4-hydrogen-medium")
         self.assertEqual(bm.get_channel_model_override(1534436119888793750), "gemini-4-hydrogen-medium")
         self.assertEqual(bm.get_channel_model_override(None, "the-banana-stand"), "gemini-4-hydrogen-medium")
         self.assertEqual(bm.get_channel_model_override(1562544598423965856, "r-residentagents"), "gemini-4-hydrogen-medium")
@@ -307,6 +309,83 @@ class TestGlobalModelTiers(unittest.TestCase):
         self.assertEqual(forge_mod.ESCALATION_WORKER_MODEL, bm.MODEL_TIER_MEDIUM)
         self.assertEqual(forge_mod.FINAL_ESCALATION_WORKER_MODEL, bm.MODEL_TIER_HIGH)
         self.assertEqual(forge_mod.PREFLIGHT_ARCHITECT_MODEL, bm.MODEL_TIER_MEDIUM)
+
+
+class TestChannelRuntimeModelOverrides(unittest.TestCase):
+    def setUp(self):
+        import tools.bridge_state as bs
+
+        self.bs = bs
+        self._orig_overrides = dict(bs._CHANNEL_RUNTIME_MODELS)
+        self._orig_active_model = bs.ACTIVE_MODEL
+        self._orig_config_file = bs.CONFIG_FILE
+        bs._CHANNEL_RUNTIME_MODELS.clear()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_cfg = Path(self.tmp.name) / "runtime_config.json"
+
+    def tearDown(self):
+        self.bs._CHANNEL_RUNTIME_MODELS.clear()
+        self.bs._CHANNEL_RUNTIME_MODELS.update(self._orig_overrides)
+        self.bs.ACTIVE_MODEL = self._orig_active_model
+        self.bs.CONFIG_FILE = self._orig_config_file
+        self.tmp.cleanup()
+
+    def test_in_memory_set_and_reset_when_live_writes_blocked(self):
+        # Default CONFIG_FILE points into live /workspace/data, which is write-blocked under pytest
+        self.assertIsNone(self.bs.get_channel_runtime_model(None))
+        self.assertIsNone(self.bs.set_channel_runtime_model(None, "claude-sonnet-5-5-high"))
+        self.assertNotIn("None", self.bs._CHANNEL_RUNTIME_MODELS)
+        self.assertIsNone(self.bs.set_channel_runtime_model(True, "claude-sonnet-5-5-high"))
+
+        self.assertEqual(
+            self.bs.set_channel_runtime_model(1534452820995080192, "claude-sonnet-5-5-high"),
+            "claude-sonnet-5-5-high",
+        )
+        self.assertEqual(self.bs.get_channel_runtime_model(1534452820995080192), "claude-sonnet-5-5-high")
+        self.assertEqual(self.bs.get_channel_runtime_model("1534452820995080192"), "claude-sonnet-5-5-high")
+
+        # Precedence beats hardcoded default tier pin, and reset reverts
+        eff, src, tier = bm.resolve_effective_channel_model(1534452820995080192, "lounge", global_model="gemini-4-hydrogen-medium")
+        self.assertEqual((eff, src, tier), ("claude-sonnet-5-5-high", "channel_override", "gemini-4-neon-medium"))
+
+        self.assertIsNone(self.bs.set_channel_runtime_model(1534452820995080192, None))
+        self.assertIsNone(self.bs.get_channel_runtime_model(1534452820995080192))
+
+        eff, src, tier = bm.resolve_effective_channel_model(1534452820995080192, "lounge", global_model="gemini-4-hydrogen-medium")
+        self.assertEqual((eff, src, tier), ("gemini-4-neon-medium", "tier_pin", "gemini-4-neon-medium"))
+
+    def test_persists_channel_overrides_and_preserves_other_keys(self):
+        self.bs.CONFIG_FILE = self.tmp_cfg
+        self.tmp_cfg.write_text(json.dumps({"model": "gemini-4-hydrogen-medium", "fallback_model": "claude-sonnet-5-5-medium"}))
+
+        self.bs.set_channel_runtime_model(1534452820995080192, "gemini-4-neon-high")
+        saved = json.loads(self.tmp_cfg.read_text())
+        self.assertEqual(saved["fallback_model"], "claude-sonnet-5-5-medium")
+        self.assertEqual(saved["channel_model_overrides"], {"1534452820995080192": "gemini-4-neon-high"})
+
+        # save_runtime_config via set_active_model preserves channel_model_overrides
+        self.bs.set_active_model("claude-opus-5-5-high")
+        saved = json.loads(self.tmp_cfg.read_text())
+        self.assertEqual(saved["model"], "claude-opus-5-5-high")
+        self.assertEqual(saved["channel_model_overrides"], {"1534452820995080192": "gemini-4-neon-high"})
+
+        # External edit on disk is visible immediately
+        saved["channel_model_overrides"]["1542081375287640084"] = "gemini-4-neon-medium"
+        self.tmp_cfg.write_text(json.dumps(saved))
+        self.assertEqual(self.bs.get_channel_runtime_model(1542081375287640084), "gemini-4-neon-medium")
+
+        # Resetting one channel keeps other channel overrides
+        self.bs.set_channel_runtime_model(1534452820995080192, None)
+        saved = json.loads(self.tmp_cfg.read_text())
+        self.assertEqual(saved["channel_model_overrides"], {"1542081375287640084": "gemini-4-neon-medium"})
+        self.assertIsNone(self.bs.get_channel_runtime_model(1534452820995080192))
+
+    def test_creating_fresh_config_file_preserves_in_memory_overrides(self):
+        self.bs._CHANNEL_RUNTIME_MODELS["1534452820995080192"] = "claude-sonnet-5-5-high"
+        self.bs.CONFIG_FILE = self.tmp_cfg
+        self.bs.set_active_model("gemini-4-neon-medium")
+        saved = json.loads(self.tmp_cfg.read_text())
+        self.assertEqual(saved["channel_model_overrides"], {"1534452820995080192": "claude-sonnet-5-5-high"})
 
 
 if __name__ == "__main__":

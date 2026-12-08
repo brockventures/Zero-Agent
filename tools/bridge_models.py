@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: BLE001, EXE001, PLW1510, S110
 """Live model registry, alias resolution, and fallback selection for the Discord bridge.
 
 The `agy` CLI validates `--model` against a model list it fetches at runtime, and that list
@@ -20,6 +21,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
+from typing import Any
 
 DEFAULT_FALLBACK_MODEL = "claude-sonnet-5-5-medium"
 CACHE_TTL_SECONDS = 600
@@ -343,6 +345,7 @@ CHANNEL_MODEL_OVERRIDES: dict[int, str] = {
     1552732003076669460: MODEL_TIER_HIGH,  # #mirrormere
     1562899941595160657: MODEL_TIER_HIGH,  # #forge
     # Tier 2: Medium — Domain & Household Ops
+    1534452820995080192: MODEL_TIER_MEDIUM,  # #lounge
     1548196929308065893: MODEL_TIER_MEDIUM,  # #baseball
     1544955532765560924: MODEL_TIER_MEDIUM,  # #finances
     1550577910757458015: MODEL_TIER_MEDIUM,  # #vault
@@ -355,7 +358,6 @@ CHANNEL_MODEL_OVERRIDES: dict[int, str] = {
     1544953277592899615: MODEL_TIER_MEDIUM,  # #steam-deck
     # Tier 3: Fast — Live Chat, Social & Notification Channels
     1542081375287640084: MODEL_TIER_FAST,  # #zero-chat
-    1534452820995080192: MODEL_TIER_FAST,  # #lounge
     1534436119888793750: MODEL_TIER_FAST,  # #the-banana-stand
     1562544598423965856: MODEL_TIER_FAST,  # #r-residentagents
     1330447543477338202: MODEL_TIER_FAST,  # #server-updates
@@ -389,6 +391,7 @@ def get_channel_model_override(
         ):
             return get_tier_model("high")
         if cname in (
+            "lounge",
             "baseball",
             "finances",
             "vault",
@@ -404,9 +407,59 @@ def get_channel_model_override(
             return get_tier_model("medium")
         if cname in (
             "zero-chat",
-            "lounge",
             "the-banana-stand",
             "r-residentagents",
         ) or cname == "server-updates" or cname.startswith("seer"):
             return get_tier_model("fast")
     return None
+
+
+def normalize_channel_id(channel_id: Any) -> int | str | None:
+    """Return a valid int or digit-string channel ID, or None for booleans/mocks/invalid values."""
+    if isinstance(channel_id, int) and not isinstance(channel_id, bool):
+        return channel_id
+    if isinstance(channel_id, str) and channel_id.strip().isdigit():
+        return channel_id.strip()
+    return None
+
+
+def resolve_effective_channel_model(
+    channel_id: Any = None,
+    channel_name: Any = None,
+    global_model: str | None = None,
+) -> tuple[str | None, str, str | None]:
+    """Resolve (effective_model, source, default_tier_pin) for a channel.
+
+    Precedence:
+      1. Live per-channel runtime override (get_channel_runtime_model) -> source="channel_override"
+      2. Hardcoded default channel tier pin (get_channel_model_override) -> source="tier_pin"
+      3. Global active model fallback -> source="global"
+    """
+    from tools.bridge_state import get_active_model, get_channel_runtime_model
+
+    valid_cid = normalize_channel_id(channel_id)
+    safe_name = channel_name if isinstance(channel_name, str) else None
+    runtime_override = get_channel_runtime_model(valid_cid) if valid_cid is not None else None
+    tier_pin = get_channel_model_override(valid_cid, safe_name)
+    fallback_global = global_model if global_model is not None else get_active_model()
+
+    if runtime_override:
+        return runtime_override, "channel_override", tier_pin
+    if tier_pin:
+        return tier_pin, "tier_pin", tier_pin
+    return fallback_global, "global", None
+
+
+def format_channel_model_status_line(
+    effective_model: str | None,
+    source: str,
+    tier_pin: str | None,
+    global_model: str | None,
+) -> str:
+    """Format the status header line for /model queries."""
+    if source == "channel_override":
+        default_label = tier_pin or global_model or "none"
+        return f"🤖 **Current Active Model:** `{effective_model}` (live channel override; default: `{default_label}`)"
+    if source == "tier_pin":
+        return f"🤖 **Current Active Model:** `{effective_model}` (default channel tier pin; global: `{global_model}`)"
+    return f"🤖 **Current Active Model:** `{effective_model}`"

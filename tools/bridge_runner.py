@@ -29,6 +29,7 @@ from tools.bridge_state import (
     reset_session_meta,
     check_compaction_needed,
     get_active_model,
+    get_channel_runtime_model,
     update_beacon,
     sync_credentials,
     record_in_flight,
@@ -298,7 +299,13 @@ async def execute_agy_turn(
             is_model_error,
             list_available_models,
         )
-        active_model = forced_retry_model or model_override or get_channel_model_override(channel_id, ch_name_label) or get_active_model()
+        active_model = (
+            forced_retry_model
+            or model_override
+            or get_channel_runtime_model(channel_id)
+            or get_channel_model_override(channel_id, ch_name_label)
+            or get_active_model()
+        )
         if active_model:
             cmd.append(f"--model={active_model}")
 

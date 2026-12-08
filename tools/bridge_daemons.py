@@ -33,6 +33,7 @@ from tools.bridge_state import (
     reset_session_meta,
     check_compaction_needed,
     get_active_model,
+    get_channel_runtime_model,
     update_beacon,
     record_in_flight,
     consume_pending_choice_button_turn,
@@ -331,10 +332,15 @@ class PersistentChannelWorker:
                 attempted_conv_id = self.conv_id
 
                 from tools.bridge_models import get_channel_model_override
-                active_model = getattr(self, "_forced_model", None) or get_channel_model_override(self.channel_id, self.name) or get_active_model()
+                active_model = (
+                    getattr(self, "_forced_model", None)
+                    or get_channel_runtime_model(self.channel_id)
+                    or get_channel_model_override(self.channel_id, self.name)
+                    or get_active_model()
+                )
                 cmd = _build_agy_worker_cmd(conv_id=self.conv_id, active_model=active_model)
 
-                print(f"[BridgeDaemon] Spawning persistent worker for #{self.name} (conv={self.conv_id or 'new'})...")
+                print(f"[BridgeDaemon] Spawning persistent worker for #{self.name} (conv={self.conv_id or 'new'}, model={active_model})...")
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     cwd="/workspace",
