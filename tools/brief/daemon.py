@@ -2218,6 +2218,7 @@ Return ONLY a single JSON object (no surrounding prose) with this exact schema:
 
 Rules:
 - Break EACH newsletter into its own separate `"kind": "newsletter"` card with 2 to 4 short, plain-English bullet points summarizing the newsletter's actual content (use `body_text` when provided; never invent content, never include raw thread IDs, tables, or backtick timestamps).
+- Preserve original scope, tense, and uncertainty or tentative qualifiers (`may`, `tentative`, `pending`, `under review`) verbatim in newsletter bullets without hardening hedged items into flat facts or treating syndicated or forwarded rewrites as independent confirmation.
 - Group ALL remaining non-newsletter low-signal threads into ONE `"kind": "low_signal_group"` card (omit `"low_signal_group"` if there are none).
 - If no threads are safe to archive, return `{"verdict": "IGNORE", "type": "morning_inbox_sweep_cards", "cards": []}`."""
 
