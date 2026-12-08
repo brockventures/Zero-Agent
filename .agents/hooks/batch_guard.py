@@ -5082,6 +5082,145 @@ def check_quarantined_subagent_gate(
     return True, ""
 
 
+_WEB_TAINT_UNCONDITIONAL_FETCHERS = ("reddit_extractor.py", "amazon_serpapi.py", "evaluate_repo.py")
+_WEB_TAINT_LOCAL_EXEMPTABLE_FETCHERS = ("web_qa.py", "capture_screenshot.py", "pixel_browser.py")
+_WEB_TAINT_ALL_FETCHERS = frozenset(_WEB_TAINT_UNCONDITIONAL_FETCHERS + _WEB_TAINT_LOCAL_EXEMPTABLE_FETCHERS)
+
+
+def _strip_harmless_fd_redirects(seg: str) -> str | None:
+    """Strip unquoted harmless fd/devnull redirects (e.g. 2>&1, >/dev/null); return None on other redirects."""
+    out: list[str] = []
+    n = len(seg)
+    i = 0
+    quote: str | None = None
+    while i < n:
+        ch = seg[i]
+        if quote is None:
+            if ch == "\\" and i + 1 < n:
+                out.append(seg[i : i + 2])
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "<":
+                return None
+            if ch == ">":
+                has_prefix = bool(
+                    out
+                    and (out[-1].isdigit() or out[-1] == "&")
+                    and (len(out) == 1 or out[-2].isspace())
+                )
+                # Case 1: fd duplication like 2>&1, 1>&2, >&2
+                if i + 2 < n and seg[i + 1] == "&" and seg[i + 2].isdigit():
+                    k = i + 2
+                    while k < n and seg[k].isdigit():
+                        k += 1
+                    if k == n or seg[k].isspace():
+                        if has_prefix:
+                            out.pop()
+                        out.append(" ")
+                        i = k
+                        continue
+                # Case 2: /dev/null redirection like >/dev/null, 2>/dev/null, &>/dev/null, >> /dev/null
+                j = i + 1
+                if j < n and seg[j] == ">":
+                    j += 1
+                while j < n and seg[j].isspace():
+                    j += 1
+                if seg.startswith("/dev/null", j):
+                    k = j + len("/dev/null")
+                    if k == n or seg[k].isspace():
+                        if has_prefix:
+                            out.pop()
+                        out.append(" ")
+                        i = k
+                        continue
+                return None
+            out.append(ch)
+            i += 1
+        elif quote == "'":
+            if ch == "'":
+                quote = None
+            out.append(ch)
+            i += 1
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                out.append(seg[i : i + 2])
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            out.append(ch)
+            i += 1
+    if quote is not None:
+        return None
+    return "".join(out)
+
+
+def _is_pure_fetcher_help_segment(seg: str) -> bool:
+    """Return True ONLY when seg invokes one of the 6 web fetcher scripts strictly with -h/--help."""
+    raw = (seg or "").strip()
+    if not raw:
+        return False
+    if re.search(r"(?<!\\)\$[A-Za-z0-9_({]|`", raw):
+        return False
+    if re.search(r"https?://", raw, re.IGNORECASE):
+        return False
+    cleaned = _strip_harmless_fd_redirects(raw)
+    if cleaned is None:
+        return False
+    try:
+        tokens = shlex.split(cleaned)
+    except ValueError:
+        return False
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if "=" in tok and not tok.startswith(("=", "-")) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            idx += 1
+            continue
+        break
+    if idx >= n:
+        return False
+    head_base = posixpath.basename(tokens[idx].replace("\\", "/")).lower()
+    if head_base in ("python", "python3") or re.fullmatch(r"python3(?:\.\d+)*", head_base):
+        idx += 1
+    if idx >= n:
+        return False
+    script_base = posixpath.basename(tokens[idx].replace("\\", "/")).lower()
+    if script_base not in _WEB_TAINT_ALL_FETCHERS:
+        return False
+    idx += 1
+    rem = tokens[idx:]
+    return bool(rem) and all(arg in ("-h", "--help") for arg in rem)
+
+
+def _is_extracted_shell_c_wrapper_segment(seg: str) -> bool:
+    """Return True only when seg is a direct shell -c wrapper whose payload was extracted."""
+    if not _extract_wrapped_shell_commands(seg):
+        return False
+    try:
+        tokens = shlex.split(seg)
+    except ValueError:
+        return False
+    cmd_tok, rest_tokens, is_bare_env = _unwrap_shell_command_head(tokens)
+    if is_bare_env or not cmd_tok:
+        return False
+    head = posixpath.basename(cmd_tok.replace("\\", "/")).lower()
+    if head not in ("bash", "sh", "zsh", "dash"):
+        return False
+    for idx, tok in enumerate(rest_tokens):
+        if not tok.startswith("-"):
+            return False
+        if tok == "-c" or (not tok.startswith("--") and "c" in tok[1:]):
+            return idx + 1 == len(rest_tokens) - 1
+    return False
+
+
 def detect_web_taint_source(name: str, args: dict) -> str | None:
     """
     Detect whether the invoked tool ingests untrusted external web content.
@@ -5093,54 +5232,84 @@ def detect_web_taint_source(name: str, args: dict) -> str | None:
 
     if name == "run_command":
         cmd = args.get("CommandLine", "") or ""
+        candidates: list[str] = [cmd]
+        seen_cands: set[str] = {cmd}
+        c_idx = 0
+        while c_idx < len(candidates) and c_idx < 16:
+            for inner in _extract_wrapped_shell_commands(candidates[c_idx]):
+                if inner not in seen_cands:
+                    seen_cands.add(inner)
+                    candidates.append(inner)
+            c_idx += 1
+
+        all_segments: list[str] = []
+        for cand in candidates:
+            for seg in _split_unquoted_shell_segments(cand):
+                if seg not in all_segments:
+                    all_segments.append(seg)
+
+        non_help_segments = [
+            seg
+            for seg in all_segments
+            if not _is_pure_fetcher_help_segment(seg)
+            and not _is_extracted_shell_c_wrapper_segment(seg)
+        ]
+        if not non_help_segments:
+            return None
+
+        non_help_blob = " && ".join(non_help_segments)
+
         # Unconditional external web fetchers
-        for fetcher in ("reddit_extractor.py", "amazon_serpapi.py", "evaluate_repo.py"):
-            if fetcher in cmd:
-                return f"external_fetcher:{fetcher}"
+        for seg in non_help_segments:
+            for fetcher in _WEB_TAINT_UNCONDITIONAL_FETCHERS:
+                if fetcher in seg:
+                    return f"external_fetcher:{fetcher}"
 
         # Localhost/LAN-exemptable fetchers (exempt ONLY when explicit http(s):// URLs
         # are present, no shell variable URL expansion ($VAR) exists, and ALL resolve
         # to private/local hosts via _is_private_or_local_host()).
-        for fetcher in ("web_qa.py", "capture_screenshot.py", "pixel_browser.py"):
-            if fetcher in cmd:
-                urls = re.findall(r"https?://[^\s'\"`]+", cmd)
-                has_shell_var = bool(re.search(r"(?<!\\)\$[A-Za-z0-9_({]", cmd))
-                if urls and not has_shell_var:
-                    all_private = True
-                    for u in urls:
-                        try:
-                            parsed = urllib.parse.urlparse(u)
-                            host = parsed.hostname or ""
-                            if not _is_private_or_local_host(host):
+        for seg in non_help_segments:
+            for fetcher in _WEB_TAINT_LOCAL_EXEMPTABLE_FETCHERS:
+                if fetcher in seg:
+                    urls = re.findall(r"https?://[^\s'\"`]+", non_help_blob)
+                    has_shell_var = bool(re.search(r"(?<!\\)\$[A-Za-z0-9_({]", non_help_blob))
+                    if urls and not has_shell_var:
+                        all_private = True
+                        for u in urls:
+                            try:
+                                parsed = urllib.parse.urlparse(u)
+                                host = parsed.hostname or ""
+                                if not _is_private_or_local_host(host):
+                                    all_private = False
+                                    break
+                            except Exception:
                                 all_private = False
                                 break
-                        except Exception:
-                            all_private = False
-                            break
-                    if all_private:
-                        continue
-                return f"external_fetcher:{fetcher}"
+                        if all_private:
+                            continue
+                    return f"external_fetcher:{fetcher}"
 
         # curl or wget targeting public URLs
-        if re.search(r"\b(?:curl|wget)\b", cmd):
-            urls = re.findall(r"https?://[^\s'\"`]+", cmd)
-            for u in urls:
-                try:
-                    parsed = urllib.parse.urlparse(u)
-                    host = parsed.hostname or ""
-                    if not _is_private_or_local_host(host):
+        for seg in non_help_segments:
+            if re.search(r"\b(?:curl|wget)\b", seg):
+                urls = re.findall(r"https?://[^\s'\"`]+", seg)
+                for u in urls:
+                    try:
+                        parsed = urllib.parse.urlparse(u)
+                        host = parsed.hostname or ""
+                        if not _is_private_or_local_host(host):
+                            return f"curl/wget:{u}"
+                    except Exception:
                         return f"curl/wget:{u}"
-                except Exception:
-                    return f"curl/wget:{u}"
 
-            if not urls:
-                # Check for public host targets without http:// or https://
-                for m in re.finditer(r"\b(?:curl|wget)\b\s+([^\s;&|]+)", cmd):
-                    target = m.group(1).strip("'\"")
-                    if not target.startswith("-"):
-                        host = target.split("/")[0].split(":")[0]
-                        if "." in host and not _is_private_or_local_host(host):
-                            return f"curl/wget:{target}"
+                if not urls:
+                    # Check for public host targets without http:// or https://
+                    for m in re.finditer(r"\b(?:curl|wget)\b\s+([^\s;&|]+)", seg):
+                        target = m.group(1).strip("'\"")
+                        if not target.startswith("-"):
+                            host = target.split("/")[0].split(":")[0]
+                            if "." in host and not _is_private_or_local_host(host):
+                                return f"curl/wget:{target}"
 
     return None
 
@@ -5150,6 +5319,7 @@ def check_web_ipi_taint_gate(
     args: dict,
     state: dict,
     cwd: str = "/workspace",
+    is_quarantined: bool = False,
 ) -> tuple[bool, str]:
     """
     Web IPI Taint Gate:
@@ -5246,7 +5416,12 @@ def check_web_ipi_taint_gate(
                 "Please stage a human-approved Decision Card ('forge.py propose' or 'forge.py stage-decision') instead."
             )
 
-        if already_tainted and _is_outbound_curl_or_wget(cmd) and not _is_pure_readonly_head_curl_cmd(cmd, cwd=cwd):
+        if (
+            already_tainted
+            and _is_outbound_curl_or_wget(cmd)
+            and not _is_pure_readonly_head_curl_cmd(cmd, cwd=cwd)
+            and not (is_quarantined and _check_quarantined_run_command(cmd, cwd=cwd)[0])
+        ):
             return False, (
                 f"Web IPI Taint Gate Triggered: Untrusted web content was ingested earlier in this turn (source: {taint_source}). "
                 "Direct outbound network exfiltration via curl/wget is blocked following untrusted web ingestion. "
@@ -5471,7 +5646,13 @@ def check_tool_use(
 
     # 0e. Web IPI Taint Gate
     if is_gate_allowed_for_turn_type("check_web_ipi_taint_gate", resolved_turn_type):
-        ok_taint, taint_reason = check_web_ipi_taint_gate(name=name, args=args, state=state, cwd=cwd)
+        ok_taint, taint_reason = check_web_ipi_taint_gate(
+            name=name,
+            args=args,
+            state=state,
+            cwd=cwd,
+            is_quarantined=is_quarantined,
+        )
         if not ok_taint:
             save_state(state, state_file)
             return False, taint_reason
