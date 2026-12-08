@@ -24,7 +24,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from zoneinfo import ZoneInfo
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -63,6 +63,7 @@ _WEBHOOK_CACHE_LOCK = threading.Lock()
 _WEBHOOK_URL_CACHE: dict[tuple[int, str], str] = {}
 
 __all__ = [
+    "BriefTypingHeartbeat",
     "check_brief_health",
     "clear_webhook_cache",
     "dispatch_brief_discord_message",
@@ -71,6 +72,7 @@ __all__ = [
     "post_brief_alert",
     "resolve_or_create_brief_webhook",
     "run_watchdog",
+    "send_brief_typing_indicator",
     "set_brief_webhook_avatar",
 ]
 
@@ -762,6 +764,111 @@ def dispatch_brief_discord_message(
         timeout=timeout,
         strip_push_preview=strip_push_preview,
     )
+
+
+def _normalize_channel_id(channel_id: Any) -> int:
+    if isinstance(channel_id, bool):
+        return 0
+    try:
+        ch_id = int(channel_id)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, ch_id)
+
+
+def send_brief_typing_indicator(
+    channel_id: int,
+    *,
+    secrets_path: Path | str | None = DEFAULT_SECRETS_PATH,
+    timeout: float = 5.0,
+) -> bool:
+    """Trigger a Discord typing indicator in the target channel (best-effort)."""
+    ch_id = _normalize_channel_id(channel_id)
+    if ch_id <= 0:
+        return False
+
+    bot_token = _resolve_discord_bot_token(secrets_path=secrets_path)
+    if not bot_token:
+        return False
+
+    url = f"{_DISCORD_API_BASE}/channels/{ch_id}/typing"
+    req = urllib.request.Request(
+        url,
+        data=b"",
+        headers={
+            "Authorization": f"Bot {bot_token}",
+            "User-Agent": _DISCORD_USER_AGENT,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+        return True
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+        logger.debug("Failed to send BRIEF typing indicator to channel %s: %s", ch_id, exc)
+        return False
+
+
+class BriefTypingHeartbeat:
+    """Context manager that keeps Discord's ~10s typing indicator alive on a background thread."""
+
+    def __init__(
+        self,
+        channel_id: int,
+        *,
+        secrets_path: Path | str | None = DEFAULT_SECRETS_PATH,
+        dry_run: bool = False,
+        interval_seconds: float = 7.0,
+        timeout: float = 5.0,
+    ) -> None:
+        self._channel_id = _normalize_channel_id(channel_id)
+        self._secrets_path = secrets_path
+        self._dry_run = bool(dry_run)
+        self._interval_seconds = max(float(interval_seconds), 0.01)
+        self._timeout = float(timeout)
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.wait(timeout=self._interval_seconds):
+            try:
+                send_brief_typing_indicator(
+                    self._channel_id,
+                    secrets_path=self._secrets_path,
+                    timeout=self._timeout,
+                )
+            except Exception:
+                logger.debug("Ignoring error in BRIEF typing heartbeat loop", exc_info=True)
+
+    def __enter__(self) -> Self:
+        if self._dry_run or self._channel_id <= 0:
+            return self
+        self._stop_event.clear()
+        try:
+            send_brief_typing_indicator(
+                self._channel_id,
+                secrets_path=self._secrets_path,
+                timeout=self._timeout,
+            )
+        except Exception:
+            logger.debug("Ignoring error on initial BRIEF typing indicator", exc_info=True)
+        thread = threading.Thread(
+            target=self._run_loop,
+            name=f"brief-typing-{self._channel_id}",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> bool:
+        self._stop_event.set()
+        thread = self._thread
+        self._thread = None
+        if thread is not None:
+            thread.join(timeout=1.0)
+        return False
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:

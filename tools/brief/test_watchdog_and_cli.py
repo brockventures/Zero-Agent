@@ -24,6 +24,7 @@ from tools.brief.config import (
 )
 from tools.brief.queue import BriefQueue
 from tools.brief.watchdog import (
+    BriefTypingHeartbeat,
     _generate_brief_avatar_png_pure,
     check_brief_health,
     clear_webhook_cache,
@@ -32,6 +33,7 @@ from tools.brief.watchdog import (
     post_brief_alert,
     resolve_or_create_brief_webhook,
     run_watchdog,
+    send_brief_typing_indicator,
     set_brief_webhook_avatar,
 )
 
@@ -2994,6 +2996,154 @@ def test_dispatch_brief_discord_message_push_preview_strip_and_patch_restore(
         assert bot_patch_fail_calls == [("POST", {"content": "---"})]
     finally:
         clear_webhook_cache()
+
+
+def test_send_brief_typing_indicator_success_validation_and_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import urllib.error
+
+    assert "send_brief_typing_indicator" in watchdog.__all__
+    assert "BriefTypingHeartbeat" in watchdog.__all__
+
+    # 1. Invalid / non-positive channel_id returns False without resolving token or calling urlopen.
+    def _forbid_resolve(*_args: Any, **_kwargs: Any) -> str:
+        raise AssertionError("_resolve_discord_bot_token should not be called for invalid channel_id")
+
+    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("urlopen should not be called")
+
+    monkeypatch.setattr(watchdog, "_resolve_discord_bot_token", _forbid_resolve)
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_urlopen)
+
+    for bad_id in (0, -1, "not-an-int", None, True, False):
+        assert send_brief_typing_indicator(bad_id, secrets_path=None) is False  # type: ignore[arg-type]
+
+    monkeypatch.undo()
+    monkeypatch.delenv("DISCORD_BOT_TOKEN", raising=False)
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_urlopen)
+
+    # 2. Missing bot token returns False without calling urlopen.
+    missing_secrets = tmp_path / "missing_secrets.json"
+    assert send_brief_typing_indicator(123456, secrets_path=missing_secrets) is False
+
+    # 3. Valid token sends POST /channels/{id}/typing with Bot auth and empty body.
+    captured: list[dict[str, Any]] = []
+
+    class _FakeEmptyResp:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b""
+
+    def _fake_urlopen_ok(req: urllib.request.Request, timeout: float = 0.0) -> _FakeEmptyResp:
+        captured.append(
+            {
+                "url": req.full_url,
+                "method": req.get_method(),
+                "headers": {k.lower(): v for k, v in req.header_items()},
+                "data": req.data,
+                "timeout": timeout,
+            }
+        )
+        return _FakeEmptyResp()
+
+    secrets_file = tmp_path / "env.json"
+    secrets_file.write_text(json.dumps({"DISCORD_BOT_TOKEN": "secret-typing-tok"}), encoding="utf-8")
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen_ok)
+
+    assert send_brief_typing_indicator(987654, secrets_path=secrets_file, timeout=3.5) is True
+    assert captured == [
+        {
+            "url": "https://discord.com/api/v10/channels/987654/typing",
+            "method": "POST",
+            "headers": {
+                "authorization": "Bot secret-typing-tok",
+                "user-agent": watchdog._DISCORD_USER_AGENT,
+            },
+            "data": b"",
+            "timeout": 3.5,
+        }
+    ]
+
+    # 4. Network / HTTP failures return False cleanly without raising.
+    for exc in (
+        urllib.error.HTTPError("https://discord.com/api/v10/channels/987654/typing", 429, "Rate Limited", {}, io.BytesIO(b"")),
+        urllib.error.URLError("network down"),
+        TimeoutError("timed out"),
+        OSError("socket closed"),
+    ):
+        def _fake_urlopen_err(*_args: Any, _exc: Exception = exc, **_kwargs: Any) -> Any:
+            raise _exc
+
+        monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen_err)
+        assert send_brief_typing_indicator(987654, secrets_path=secrets_file) is False
+
+
+def test_brief_typing_heartbeat_lifecycle_and_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import time
+
+    calls: list[tuple[int, Any, float]] = []
+    tick_event = threading.Event()
+
+    def _fake_send(
+        channel_id: int,
+        *,
+        secrets_path: Path | str | None = watchdog.DEFAULT_SECRETS_PATH,
+        timeout: float = 5.0,
+    ) -> bool:
+        calls.append((channel_id, secrets_path, timeout))
+        if len(calls) >= 3:
+            tick_event.set()
+        return True
+
+    monkeypatch.setattr(watchdog, "send_brief_typing_indicator", _fake_send)
+
+    # 1. dry_run=True and invalid channel_id do not send or spawn threads.
+    with BriefTypingHeartbeat(12345, dry_run=True, interval_seconds=0.02) as hb_dry:
+        assert hb_dry._thread is None
+    with BriefTypingHeartbeat(0, dry_run=False, interval_seconds=0.02) as hb_zero:
+        assert hb_zero._thread is None
+    with BriefTypingHeartbeat(-10, dry_run=False, interval_seconds=0.02) as hb_neg:
+        assert hb_neg._thread is None
+    assert calls == []
+
+    # 2. Active heartbeat fires immediately on enter, refreshes on daemon thread, and stops on exit.
+    with BriefTypingHeartbeat(555111, interval_seconds=0.02, timeout=2.5) as hb:
+        assert hb._thread is not None
+        assert hb._thread.daemon is True
+        assert tick_event.wait(timeout=1.5), f"Expected >=3 typing calls, got {len(calls)}"
+
+    count_at_exit = len(calls)
+    assert count_at_exit >= 3
+    assert calls[0] == (555111, watchdog.DEFAULT_SECRETS_PATH, 2.5)
+    assert hb._thread is None
+    time.sleep(0.08)
+    assert len(calls) == count_at_exit
+
+    # 3. Exceptions inside context propagate normally while stopping heartbeat cleanly,
+    #    and exceptions from send_brief_typing_indicator are swallowed.
+    def _boom_send(*_args: Any, **_kwargs: Any) -> bool:
+        raise RuntimeError("typing transport boom")
+
+    monkeypatch.setattr(watchdog, "send_brief_typing_indicator", _boom_send)
+    with (
+        pytest.raises(ValueError, match="inner failure"),
+        BriefTypingHeartbeat(555111, interval_seconds=0.02) as hb_err,
+    ):
+        assert hb_err._thread is not None
+        time.sleep(0.05)
+        raise ValueError("inner failure")
+    assert hb_err._thread is None
 
 
 
