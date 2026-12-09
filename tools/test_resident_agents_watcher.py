@@ -641,8 +641,10 @@ def test_post_reddit_comment_human_paced(tmp_path: Path) -> None:
                 registry[selector] = FakeLocator(selector, registry)
             return registry[selector]
 
-        # Pre-wire top-level form, inline reply form, error spans, and Save button
-        top_form = _get_loc("form.usertext:not(.child *):not(.sitetable *)")
+        # Pre-wire top-level form (.commentarea > form.usertext), fallback selector, inline reply form, error spans, and Save button
+        fallback_top_form = _get_loc("form.usertext:not(.child *):not(.sitetable *)")
+        fallback_top_form.exists = False
+        top_form = _get_loc(".commentarea > form.usertext")
         top_form.exists = top_form_exists
         top_textarea = top_form.locator("textarea[name='text']")
         top_textarea.exists = top_form_exists
@@ -948,4 +950,62 @@ def test_seeding_dwell_and_no_auto_vote_in_poll() -> None:
     src = inspect.getsource(poll_and_remediate_via_pixel)
     assert "/api/vote" not in src
     assert "_human_scroll_and_dwell(page, min_dwell_sec=10.0, max_dwell_sec=20.0)" in src
+
+
+def test_locate_comment_form_skips_hidden_sidebar_textarea() -> None:
+    from tools.resident_agents_watcher import _locate_comment_form_and_textarea
+
+    class _Textarea:
+        def __init__(self, visible: bool) -> None:
+            self._visible = visible
+
+        @property
+        def first(self):
+            return self
+
+        def count(self) -> int:
+            return 1
+
+        def is_visible(self) -> bool:
+            return self._visible
+
+    class _Form:
+        def __init__(self, name: str, textarea_visible: bool) -> None:
+            self.name = name
+            self._ta = _Textarea(textarea_visible)
+
+        def is_visible(self) -> bool:
+            return True
+
+        def locator(self, _sel: str):
+            return self._ta
+
+    class _FormList:
+        def __init__(self, items) -> None:
+            self._items = items
+
+        def count(self) -> int:
+            return len(self._items)
+
+        @property
+        def first(self):
+            return self._items[0]
+
+        def nth(self, idx: int):
+            return self._items[idx]
+
+    sidebar_form = _Form("sidebar", textarea_visible=False)
+    comment_form = _Form("commentarea", textarea_visible=True)
+
+    class _Page:
+        def locator(self, selector: str):
+            if selector == ".commentarea > form.usertext":
+                return _FormList([])
+            return _FormList([sidebar_form, comment_form])
+
+    found_form, found_ta, err = _locate_comment_form_and_textarea(_Page(), "t3_1xbzkxr")
+    assert err is None
+    assert found_form is comment_form
+    assert found_ta is comment_form._ta
+
 
