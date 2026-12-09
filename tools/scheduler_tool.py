@@ -377,8 +377,8 @@ DEFAULT_JOBS = [
         "name": "Host 1 Local USB Backup",
         "enabled": True,
         "schedule_type": "daily",
-        "hour_pt": 3,
-        "minute_pt": 45,
+        "hour_pt": 1,
+        "minute_pt": 15,
         "prompt": "Run the Host 1 local USB backup using /workspace/tools/sidecars.py backup_host1. Silent sidecar execution (silent unless error).",
         "catchup_if_missed": True,
         "catchup_window_seconds": 14400
