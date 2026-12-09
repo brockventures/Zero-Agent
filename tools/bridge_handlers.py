@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import os
 import re
@@ -1958,6 +1959,15 @@ def _enqueue_brief_discord_message(
                 '"context": "<relevant context from memory, referenced card, or thread>", '
                 '"reason": "<brief reason why this requires Zero>"}'
             ),
+            "",
+            "[COMPLETION RECEIPT RULE]:",
+            (
+                "If a straightforward routine action (archiving email, setting a reminder/event, "
+                "updating a task due date, or completing a Next-Step button) succeeds cleanly with "
+                "no errors, partial failures, or clarifying questions needed, reply with ONLY "
+                "`[REACT: ✅]` so BRIEF adds a ✅ reaction instead of posting a redundant Done message. "
+                "For errors, partial failures, clarifying questions, or requested info, reply with normal text."
+            ),
         ]
     )
 
@@ -2106,6 +2116,22 @@ def _is_missing_gmail_modify_error(err_msg: str) -> bool:
     )
 
 
+async def _add_brief_message_reaction(message: Any, emoji: str = "✅") -> bool:
+    """Add an emoji reaction to a Discord message, returning True on success."""
+    if message is None:
+        return False
+    add_fn = getattr(message, "add_reaction", None)
+    if not callable(add_fn):
+        return False
+    try:
+        res = add_fn(emoji)
+        if inspect.isawaitable(res):
+            await res
+        return True
+    except Exception:
+        return False
+
+
 async def _execute_direct_brief_archive_thread(
     interaction: Any,
     *,
@@ -2113,7 +2139,7 @@ async def _execute_direct_brief_archive_thread(
     thread_id: str,
     cfg: Any,
 ) -> tuple[bool, dict[str, Any] | str]:
-    """Execute `gmail.archive_thread` directly, updating button state and sending ephemeral feedback."""
+    """Execute `gmail.archive_thread` directly, updating button state and reacting with ✅."""
     from tools.brief.actions import execute_action
 
     try:
@@ -2137,8 +2163,20 @@ async def _execute_direct_brief_archive_thread(
             )
         return False, err_str
 
+    if isinstance(result, dict):
+        err_count = int(result.get("error_count") or 0)
+        errors_list = result.get("errors") or []
+        if err_count > 0 or errors_list or result.get("archived") is False:
+            await _send_brief_followup(
+                interaction,
+                f"⚠️ Failed to archive Gmail thread `{thread_id}` cleanly.",
+            )
+            return False, result
+
     await _apply_brief_button_disabled_state(interaction, raw_cid, "Archived")
-    await _send_brief_followup(interaction, "Archived Gmail thread.")
+    reacted = await _add_brief_message_reaction(getattr(interaction, "message", None), "✅")
+    if not reacted:
+        await _send_brief_followup(interaction, "Archived Gmail thread.")
     return True, result
 
 
@@ -2532,6 +2570,25 @@ async def handle_brief_next_step_button_interaction(
         else f"brief_next:{idx}:{nonce}:{int(time.time() * 1000)}:{uuid.uuid4().hex[:6]}"
     )
 
+    raw_msg_id = getattr(message, "id", None)
+    msg_id_str = (
+        str(raw_msg_id).strip()
+        if isinstance(raw_msg_id, (int, str))
+        and not isinstance(raw_msg_id, bool)
+        and str(raw_msg_id).strip()
+        else ""
+    )
+    raw_ch_id = getattr(interaction, "channel_id", None) or getattr(
+        getattr(message, "channel", None), "id", None
+    )
+    ch_id_str = (
+        str(raw_ch_id).strip()
+        if isinstance(raw_ch_id, (int, str))
+        and not isinstance(raw_ch_id, bool)
+        and str(raw_ch_id).strip()
+        else ""
+    )
+
     body_lines = [
         "Author: Ryan (via BRIEF Next-Step button)",
         "",
@@ -2540,6 +2597,10 @@ async def handle_brief_next_step_button_interaction(
     ]
     if thread_id is not None:
         body_lines.append(f"[GMAIL_THREAD_ID]: {thread_id}")
+    if ch_id_str:
+        body_lines.append(f"[DISCORD_CHANNEL_ID]: {ch_id_str}")
+    if msg_id_str:
+        body_lines.append(f"[DISCORD_MESSAGE_ID]: {msg_id_str}")
     body_lines.extend(
         [
             "",
@@ -2551,7 +2612,10 @@ async def handle_brief_next_step_button_interaction(
                 "`tasks.reschedule`) immediately without staging a second Approve/Edit/Dismiss card, "
                 "write the proposal JSON atomically to `[proposals_pending_dir: ...]` with "
                 '`"from_session": "intake/discord/brief"` and include '
-                '`"owner_confirm_token": "<token above>"`.'
+                '`"owner_confirm_token": "<token above>"`. '
+                "When execution succeeds cleanly with no errors, partial failures, or follow-up "
+                "questions needed, reply with ONLY `[REACT: ✅]` so BRIEF reacts with ✅ on this card "
+                "instead of posting a redundant Done message."
             ),
             "",
             "[ORIGINAL BRIEF CARD CONTEXT]:",
@@ -2581,8 +2645,7 @@ async def handle_brief_next_step_button_interaction(
             "error": str(exc),
         }
 
-    await _send_brief_followup(interaction, f"Sent to BRIEF: {clicked_label}")
-    return {
+    result_payload: dict[str, Any] = {
         "ok": True,
         "index": idx,
         "nonce": nonce,
@@ -2590,6 +2653,9 @@ async def handle_brief_next_step_button_interaction(
         "event_id": event_id,
         "external_id": external_id,
     }
+    if msg_id_str:
+        result_payload["message_id"] = msg_id_str
+    return result_payload
 
 
 async def _maybe_route_brief_channel_message(

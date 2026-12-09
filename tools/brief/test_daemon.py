@@ -5366,3 +5366,452 @@ def test_bridge_handlers_brief_zero_escalation_routing_and_loop_guard(
 
     asyncio.run(_run_scenario())
 
+
+def test_brief_direct_archive_and_next_step_buttons_use_checkmark_without_chatter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from discord.components import _component_factory
+
+    import tools.bridge_handlers as bh
+
+    state_dir = tmp_path / "brief_state"
+    memory_dir = tmp_path / "brief_memory"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = memory_dir / "config.toml"
+    cfg_path.write_text(
+        f'[runtime]\nmode = "gate"\n\n[channel]\nchannel_id = {DEFAULT_CHANNEL_ID}\n\n[owner]\nallowlisted_emails = ["owner@example.com"]\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("TESTING", "1")
+    monkeypatch.setattr(bh, "BRIEF_CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(bh, "BRIEF_STATE_DIR", state_dir)
+    monkeypatch.setattr(bh, "BRIEF_MEMORY_DIR", memory_dir)
+    monkeypatch.setattr(bh, "BRIEF_SECRETS_PATH", None)
+
+    def _make_button_interaction(
+        custom_id: str,
+        *,
+        components: list[Any],
+        msg_id: int = 555001,
+        interaction_id: int = 777001,
+        add_reaction_mock: AsyncMock | None = None,
+    ) -> MagicMock:
+        inter = MagicMock()
+        inter.id = interaction_id
+        inter.channel_id = DEFAULT_CHANNEL_ID
+        inter.data = {"custom_id": custom_id}
+        inter.user = MagicMock(id=bh.OWNER_USER_ID)
+        inter.message = MagicMock()
+        inter.message.id = msg_id
+        inter.message.channel = SimpleNamespace(id=DEFAULT_CHANNEL_ID)
+        inter.message.components = components
+        inter.message.embeds = [
+            SimpleNamespace(title="School Newsletter", description="Weekly update.")
+        ]
+        inter.message.content = ""
+        inter.message.edit = AsyncMock()
+        inter.message.add_reaction = add_reaction_mock or AsyncMock()
+        inter.edit_original_response = AsyncMock()
+        inter.response = MagicMock()
+        inter.response.is_done = MagicMock(return_value=False)
+        inter.response.defer = AsyncMock()
+        inter.response.send_message = AsyncMock()
+        inter.followup = MagicMock()
+        inter.followup.send = AsyncMock()
+        return inter
+
+    # 1. Direct brief_fyi:archive button succeeds with ✅ reaction and zero followup text.
+    tid = "18f1122334455667"
+    fyi_row = _component_factory(
+        {
+            "type": 1,
+            "components": [
+                {"type": 2, "style": 5, "label": "Open in Gmail", "url": f"https://mail.google.com/mail/u/0/#all/{tid}"},
+                {"type": 2, "style": 2, "label": "Archive", "custom_id": f"brief_fyi:archive:{tid}"},
+            ],
+        }
+    )
+    fyi_inter = _make_button_interaction(f"brief_fyi:archive:{tid}", components=[fyi_row], msg_id=555001)
+    with patch("tools.brief.actions.execute_action", return_value={"archived": True, "thread_id": tid}) as mock_exec:
+        fyi_res = asyncio.run(
+            bh.handle_brief_fyi_button_interaction(
+                fyi_inter,
+                None,
+                brief_config_path=cfg_path,
+                brief_state_dir=state_dir,
+                brief_memory_dir=memory_dir,
+                brief_secrets_path=None,
+            )
+        )
+    assert fyi_res["ok"] is True
+    mock_exec.assert_called_once()
+    fyi_inter.response.defer.assert_awaited_once()
+    fyi_inter.edit_original_response.assert_awaited_once()
+    fyi_inter.message.add_reaction.assert_awaited_once_with("✅")
+    fyi_inter.followup.send.assert_not_awaited()
+
+    # 2. Direct single-email archive via brief_next: button also uses ✅ reaction without 'Archived Gmail thread.'
+    next_archive_row = _component_factory(
+        {
+            "type": 1,
+            "components": [
+                {"type": 2, "style": 5, "label": "Open in Gmail", "url": f"https://mail.google.com/mail/u/0/#all/{tid}"},
+                {"type": 2, "style": 2, "label": "Archive email", "custom_id": "brief_next:0:cafe1234"},
+            ],
+        }
+    )
+    next_archive_inter = _make_button_interaction(
+        "brief_next:0:cafe1234",
+        components=[next_archive_row],
+        msg_id=555002,
+    )
+    with patch("tools.brief.actions.execute_action", return_value={"archived": True, "thread_id": tid}):
+        next_arch_res = asyncio.run(
+            bh.handle_brief_next_step_button_interaction(
+                next_archive_inter,
+                None,
+                brief_config_path=cfg_path,
+                brief_state_dir=state_dir,
+                brief_memory_dir=memory_dir,
+                brief_secrets_path=None,
+            )
+        )
+    assert next_arch_res["ok"] is True
+    assert next_arch_res["direct_executed"] is True
+    next_archive_inter.message.add_reaction.assert_awaited_once_with("✅")
+    next_archive_inter.followup.send.assert_not_awaited()
+
+    # 3. Reaction failure falls back gracefully to ephemeral text; archive failure sends error text without ✅.
+    fallback_row = _component_factory(
+        {
+            "type": 1,
+            "components": [
+                {"type": 2, "style": 2, "label": "Archive", "custom_id": f"brief_fyi:archive:{tid}"},
+            ],
+        }
+    )
+    fallback_inter = _make_button_interaction(
+        f"brief_fyi:archive:{tid}",
+        components=[fallback_row],
+        msg_id=555003,
+        add_reaction_mock=AsyncMock(side_effect=RuntimeError("Missing Add Reactions permission")),
+    )
+    with patch("tools.brief.actions.execute_action", return_value={"archived": True, "thread_id": tid}):
+        fb_res = asyncio.run(
+            bh.handle_brief_fyi_button_interaction(
+                fallback_inter,
+                None,
+                brief_config_path=cfg_path,
+                brief_state_dir=state_dir,
+                brief_memory_dir=memory_dir,
+                brief_secrets_path=None,
+            )
+        )
+    assert fb_res["ok"] is True
+    fallback_inter.followup.send.assert_awaited_once_with("Archived Gmail thread.", ephemeral=True)
+
+    err_row = _component_factory(
+        {
+            "type": 1,
+            "components": [
+                {"type": 2, "style": 2, "label": "Archive", "custom_id": f"brief_fyi:archive:{tid}"},
+            ],
+        }
+    )
+    err_inter = _make_button_interaction(f"brief_fyi:archive:{tid}", components=[err_row], msg_id=555004)
+    with patch("tools.brief.actions.execute_action", side_effect=RuntimeError("Gmail API 500")):
+        err_res = asyncio.run(
+            bh.handle_brief_fyi_button_interaction(
+                err_inter,
+                None,
+                brief_config_path=cfg_path,
+                brief_state_dir=state_dir,
+                brief_memory_dir=memory_dir,
+                brief_secrets_path=None,
+            )
+        )
+    assert err_res["ok"] is False
+    err_inter.message.add_reaction.assert_not_awaited()
+    err_inter.followup.send.assert_awaited_once()
+    assert "Failed to archive" in err_inter.followup.send.await_args.args[0]
+
+    # 4. Forwarded brief_next: Next-Step click does NOT post 'Sent to BRIEF: ...', passes message_id, and keeps error followups.
+    fwd_row = _component_factory(
+        {
+            "type": 1,
+            "components": [
+                {"type": 2, "style": 2, "label": "Archive all 4", "custom_id": "brief_next:0:beef5678"},
+            ],
+        }
+    )
+    fwd_inter = _make_button_interaction(
+        "brief_next:0:beef5678",
+        components=[fwd_row],
+        msg_id=555005,
+        interaction_id=777005,
+    )
+    fwd_res = asyncio.run(
+        bh.handle_brief_next_step_button_interaction(
+            fwd_inter,
+            None,
+            brief_config_path=cfg_path,
+            brief_state_dir=state_dir,
+            brief_memory_dir=memory_dir,
+            brief_secrets_path=None,
+        )
+    )
+    assert fwd_res["ok"] is True
+    assert fwd_res["message_id"] == "555005"
+    fwd_inter.response.defer.assert_awaited_once()
+    fwd_inter.edit_original_response.assert_awaited_once()
+    fwd_inter.followup.send.assert_not_awaited()
+
+    q = BriefQueue(state_dir / "inbox.db", allowlisted_senders=["owner@example.com"])
+    claimed = q.claim_next_event()
+    assert claimed is not None
+    assert f"[DISCORD_CHANNEL_ID]: {DEFAULT_CHANNEL_ID}" in claimed["body"]
+    assert "[DISCORD_MESSAGE_ID]: 555005" in claimed["body"]
+    assert "[REACT: ✅]" in claimed["body"]
+
+    # Enqueue failure still posts visible error followup.
+    with patch.object(bh, "_enqueue_trusted_brief_queue_event", side_effect=RuntimeError("db locked")):
+        fwd_err_inter = _make_button_interaction(
+            "brief_next:0:beef5678",
+            components=[fwd_row],
+            msg_id=555006,
+            interaction_id=777006,
+        )
+        fwd_err_res = asyncio.run(
+            bh.handle_brief_next_step_button_interaction(
+                fwd_err_inter,
+                None,
+                brief_config_path=cfg_path,
+                brief_state_dir=state_dir,
+                brief_memory_dir=memory_dir,
+                brief_secrets_path=None,
+            )
+        )
+    assert fwd_err_res["ok"] is False
+    fwd_err_inter.followup.send.assert_awaited_once()
+    assert "Failed to queue BRIEF next step" in fwd_err_inter.followup.send.await_args.args[0]
+
+
+def test_brief_react_directive_rest_helper_gate_and_runner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.brief.daemon import (
+        add_brief_discord_reaction,
+        parse_brief_react_directive,
+        resolve_brief_reaction_target,
+    )
+    from tools.brief.harness import BriefHarness
+
+    # 1. Directive parsing & classification
+    assert parse_brief_react_directive("[REACT: ✅]") == "✅"
+    assert parse_brief_react_directive("  [react: 👍]\n") == "👍"
+    assert parse_brief_react_directive("Done! [REACT: ✅]") is None
+    assert parse_brief_react_directive("[NO_REPLY]") is None
+    assert should_deliver_response("[REACT: ✅]") == (True, "react")
+    assert should_deliver_response("Which calendar should I use?") == (True, "summary")
+
+    # 2. Target resolution from typed Discord external_id and Next-Step body markers
+    assert resolve_brief_reaction_target(
+        {"external_id": "discord:9001"},
+        default_channel_id=DEFAULT_CHANNEL_ID,
+    ) == (DEFAULT_CHANNEL_ID, "9001")
+    assert resolve_brief_reaction_target(
+        {
+            "external_id": "brief_next:0:abcd1234:888",
+            "body": f"[DISCORD_CHANNEL_ID]: {DEFAULT_CHANNEL_ID}\n[DISCORD_MESSAGE_ID]: 9002\n",
+        },
+        default_channel_id=DEFAULT_CHANNEL_ID,
+    ) == (DEFAULT_CHANNEL_ID, "9002")
+    assert resolve_brief_reaction_target({"external_id": "gmail-123"}, default_channel_id=DEFAULT_CHANNEL_ID) is None
+
+    # 3. Discord REST reaction helper issues PUT .../reactions/%E2%9C%85/@me
+    rest_calls: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: Any = None) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b"" if self._payload is None else json.dumps(self._payload).encode("utf-8")
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+        headers = {k.lower(): v for k, v in req.header_items()}
+        rest_calls.append({"method": req.get_method(), "url": req.full_url, "headers": headers, "timeout": timeout})
+        if req.get_method() == "PUT":
+            return _FakeResp()
+        if req.get_method() == "GET" and "/webhooks" in req.full_url:
+            return _FakeResp([{"id": "wh-r1", "type": 1, "name": "BRIEF", "token": "tok-r1"}])
+        return _FakeResp({"id": "msg-text-1"})
+
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "brief-react-token")
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    clear_webhook_cache()
+    try:
+        assert add_brief_discord_reaction(DEFAULT_CHANNEL_ID, "9001", "✅", secrets_path=None) is True
+        assert len(rest_calls) == 1
+        assert rest_calls[0]["method"] == "PUT"
+        assert (
+            rest_calls[0]["url"]
+            == f"https://discord.com/api/v10/channels/{DEFAULT_CHANNEL_ID}/messages/9001/reactions/%E2%9C%85/@me"
+        )
+        assert rest_calls[0]["headers"]["authorization"] == "Bot brief-react-token"
+
+        # 4. BriefDeliveryGate delivers [REACT: ✅] via reaction without posting an embed,
+        # suppresses untrusted reactions, and still posts text for errors/clarifications.
+        cfg = _make_cfg(tmp_path / "gate_live", dry_run=False, max_proactive=2)
+        gate = BriefDeliveryGate(cfg)
+        day_ts = _pt_ts(2026, 12, 9, 10, 0)
+
+        res_react = gate.deliver(
+            "[REACT: ✅]",
+            tag="intake/discord/brief",
+            event={"id": 1, "source": "discord", "trusted": True, "external_id": "discord:9003"},
+            now=day_ts,
+        )
+        assert res_react["delivered"] is True
+        assert res_react["status"] == "reacted"
+        assert res_react["kind"] == "react"
+        assert res_react["reaction"] == "✅"
+        assert res_react["message_id"] == "9003"
+        assert len(rest_calls) == 2
+        assert rest_calls[1]["url"].endswith("/messages/9003/reactions/%E2%9C%85/@me")
+        # No webhook GET/POST was made for [REACT: ✅]
+        assert not any("/webhooks" in c["url"] for c in rest_calls)
+
+        res_untrusted = gate.deliver(
+            "[REACT: ✅]",
+            tag="intake/gmail/18f999",
+            event={"id": 2, "source": "gmail", "trusted": False, "external_id": "discord:9004"},
+            now=day_ts + 5,
+        )
+        assert res_untrusted["delivered"] is False
+        assert res_untrusted["status"] == "suppressed_untrusted_react"
+        assert len(rest_calls) == 2
+
+        res_clarify = gate.deliver(
+            "Which day should I move the dentist reminder to?",
+            tag="intake/discord/brief",
+            event={"id": 3, "source": "discord", "trusted": True, "external_id": "discord:9005"},
+            now=day_ts + 10,
+        )
+        assert res_clarify["delivered"] is True
+        assert res_clarify["status"] == "sent"
+        assert any("/webhooks/wh-r1/tok-r1" in c["url"] for c in rest_calls)
+    finally:
+        clear_webhook_cache()
+
+    # 5. BriefDaemonRunner interactive prompt guidance + split reader/gate [REACT: ✅] end-to-end
+    seen_prompts: list[tuple[str, str]] = []
+
+    class _InteractiveHarness(BriefHarness):
+        def start_session(
+            self,
+            system_prompt: str,
+            message: str,
+            model: str | None = None,
+        ) -> tuple[str, str]:
+            del model
+            seen_prompts.append((system_prompt, message))
+            return "conv-brief-1", "[REACT: ✅]"
+
+        def send_message(self, conv_id: str, message: str, model: str | None = None) -> str:
+            del conv_id, model
+            seen_prompts.append(("", message))
+            return "Could not reschedule: missing task ID."
+
+        def close_session(self, conv_id: str) -> None:
+            del conv_id
+
+    split_cfg = _make_cfg(tmp_path / "split", runtime_mode="reader", dry_run=True)
+    split_q = BriefQueue(split_cfg.db_path, allowlisted_senders=split_cfg.allowlisted_emails)
+    split_q.init_db()
+    t_now = _pt_ts(2026, 12, 9, 11, 0)
+    split_q.enqueue_event(
+        source="discord",
+        key="brief",
+        target_tag="intake/discord/brief",
+        external_id="discord:9101",
+        sender="owner@example.com",
+        body="Author: Ryan\n\nArchive that Konstella thread",
+        received_at=t_now - 5,
+    )
+    split_q.enqueue_event(
+        source="discord",
+        key="brief",
+        target_tag="intake/discord/brief",
+        external_id="discord:9102",
+        sender="owner@example.com",
+        body="Author: Ryan\n\nReschedule the missing task",
+        received_at=t_now - 1,
+    )
+
+    class _NoopWatcher:
+        def poll_once(self) -> dict[str, Any]:
+            return {"status": "ok", "enqueued": 0}
+
+    class _NoopGate:
+        def scan_pending_proposals(self, now: float | None = None) -> dict[str, Any]:
+            del now
+            return {}
+
+        def expire_stale_proposals(self, now: float | None = None) -> list[str]:
+            del now
+            return []
+
+    reader = BriefDaemonRunner(
+        split_cfg,
+        mode="reader",
+        queue=split_q,
+        gmail_watcher=_NoopWatcher(),  # type: ignore[arg-type]
+        calendar_watcher=_NoopWatcher(),  # type: ignore[arg-type]
+        router=BriefRouter(split_cfg, queue=split_q, harness=_InteractiveHarness(), now_fn=lambda: t_now),
+        now_fn=lambda: t_now,
+    )
+    reader._last_morning_brief_date = "2026-12-09"
+    reader._last_morning_inbox_sweep_date = "2026-12-09"
+    reader_tick = reader.run_tick(now=t_now)
+    assert reader_tick["routed"] == 2
+    assert reader_tick["spooled"] == 2
+    assert "[REACT: ✅]" in seen_prompts[0][0]
+    # Non-#brief session tags do NOT receive the interactive #brief reaction guidance.
+    assert "[REACT: ✅]" not in reader.router.build_system_prompt("intake/gmail/thread-1")
+
+    posted_msgs: list[tuple[int, str]] = []
+    reacted_msgs: list[tuple[int, str, str]] = []
+    gate_runner = BriefDaemonRunner(
+        split_cfg,
+        mode="gate",
+        delivery_gate=BriefDeliveryGate(
+            split_cfg,
+            post_fn=lambda ch, msg: posted_msgs.append((ch, msg)) or True,
+            react_fn=lambda ch, msg_id, emoji: reacted_msgs.append((ch, msg_id, emoji)) or True,
+        ),
+        approval_gate=_NoopGate(),  # type: ignore[arg-type]
+        watchdog_fn=lambda _c, _q, **_kw: {"healthy": True},
+        now_fn=lambda: t_now,
+    )
+    gate_tick = gate_runner.run_tick(now=t_now)
+    assert gate_tick["errors"] == {}
+    assert gate_tick["delivered"] == 2
+    assert reacted_msgs == [(DEFAULT_CHANNEL_ID, "9101", "✅")]
+    assert len(posted_msgs) == 1
+    assert "Could not reschedule" in posted_msgs[0][1]
+

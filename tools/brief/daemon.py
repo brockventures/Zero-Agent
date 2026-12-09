@@ -14,6 +14,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
@@ -73,8 +76,11 @@ from tools.brief.timer_runner import (
     resolve_newsletter_max_bullets,
 )
 from tools.brief.watchdog import (
+    _DISCORD_API_BASE,
+    _DISCORD_USER_AGENT,
     _atomic_write_json,
     _format_pt_timestamp,
+    _resolve_discord_bot_token,
     _wrap_urls_in_angles,
     dispatch_brief_discord_message,
     run_watchdog,
@@ -116,6 +122,22 @@ _HANDOFF_FENCE_RE = re.compile(
     re.IGNORECASE,
 )
 _BRIEF_PROTOCOL_MARKER = "[ZERO ESCALATION PROTOCOL"
+_BRIEF_REACT_ONLY_RE = re.compile(
+    r"^\s*\[\s*REACT\s*:\s*([^\]]+?)\s*\]\s*$",
+    re.IGNORECASE,
+)
+_DISCORD_CHANNEL_ID_LINE_RE = re.compile(
+    r"^\[DISCORD_CHANNEL_ID\]:\s*(\d+)\s*$",
+    re.MULTILINE,
+)
+_DISCORD_MESSAGE_ID_LINE_RE = re.compile(
+    r"^\[DISCORD_MESSAGE_ID\]:\s*([A-Za-z0-9_-]+)\s*$",
+    re.MULTILINE,
+)
+_DISCORD_MSG_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_BRIEF_DISCORD_INTERACTIVE_GUIDANCE = """## Interactive `#brief` Completion Reactions (`[REACT: ✅]`)
+- When handling a straightforward routine `#brief` action (archiving email(s), creating a calendar event or reminder, rescheduling a task, or completing a forwarded Next-Step button) that succeeds cleanly with no errors, partial failures, or clarifying follow-up questions needed, reply with ONLY `[REACT: ✅]` (nothing else) so BRIEF adds a `✅` reaction directly to the originating message or card instead of posting a redundant `'Done'` embed.
+- Whenever there is an error, partial failure, ambiguity, or clarifying question needed (or when the owner asks a question expecting information or details), post a normal concise text reply."""
 
 BRIEF_EMBED_COLORS: dict[str, int] = {
     "Urgent": 0xEF4444,
@@ -613,11 +635,169 @@ def build_brief_zero_escalation_message(
     return rendered[: max(0, max_chars - 3)].rstrip() + "..."
 
 
+def parse_brief_react_directive(response_text: str) -> str | None:
+    """Parse a stand-alone `[REACT: <emoji>]` directive, or return None."""
+    raw = str(response_text or "")
+    match = _BRIEF_REACT_ONLY_RE.fullmatch(raw)
+    if match is None:
+        return None
+    emoji = match.group(1).strip()
+    if not emoji or len(emoji) > 64 or "\n" in emoji or "\r" in emoji or "[" in emoji or "]" in emoji:
+        return None
+    return emoji
+
+
+def resolve_brief_reaction_target(
+    event: Mapping[str, Any] | None,
+    *,
+    default_channel_id: int,
+) -> tuple[int, str] | None:
+    """Resolve `(channel_id, message_id)` for a `#brief` reaction from an event payload."""
+    if not isinstance(event, Mapping):
+        return None
+
+    channel_id = 0
+    raw_ch = event.get("channel_id")
+    if raw_ch is not None and not isinstance(raw_ch, bool):
+        try:
+            channel_id = int(str(raw_ch).strip())
+        except (TypeError, ValueError):
+            channel_id = 0
+
+    body = str(event.get("body") or "")
+    if channel_id <= 0 and body:
+        ch_match = _DISCORD_CHANNEL_ID_LINE_RE.search(body)
+        if ch_match is not None:
+            try:
+                channel_id = int(ch_match.group(1))
+            except (TypeError, ValueError):
+                channel_id = 0
+
+    if channel_id <= 0:
+        try:
+            channel_id = int(default_channel_id)
+        except (TypeError, ValueError):
+            return None
+    if channel_id <= 0:
+        return None
+
+    msg_id = ""
+    raw_msg = event.get("message_id")
+    if raw_msg is not None and not isinstance(raw_msg, bool):
+        cand = str(raw_msg).strip()
+        if _DISCORD_MSG_ID_RE.fullmatch(cand):
+            msg_id = cand
+
+    if not msg_id and body:
+        msg_match = _DISCORD_MESSAGE_ID_LINE_RE.search(body)
+        if msg_match is not None:
+            cand = msg_match.group(1).strip()
+            if _DISCORD_MSG_ID_RE.fullmatch(cand):
+                msg_id = cand
+
+    if not msg_id:
+        ext_id = str(event.get("external_id") or "").strip()
+        if ext_id.startswith("discord:"):
+            cand = ext_id[len("discord:") :].strip()
+            if _DISCORD_MSG_ID_RE.fullmatch(cand):
+                msg_id = cand
+
+    if not msg_id:
+        return None
+    return channel_id, msg_id
+
+
+def add_brief_discord_reaction(
+    channel_id: int,
+    message_id: int | str,
+    emoji: str = "✅",
+    *,
+    secrets_path: Path | str | None = DEFAULT_SECRETS_PATH,
+    timeout: float = 15.0,
+) -> bool:
+    """Add an emoji reaction to a Discord message via REST API (`PUT .../reactions/{emoji}/@me`)."""
+    if isinstance(channel_id, bool) or isinstance(message_id, bool):
+        return False
+    try:
+        ch_id = int(channel_id)
+    except (TypeError, ValueError):
+        return False
+    if ch_id <= 0:
+        return False
+
+    msg_id = str(message_id or "").strip()
+    if not msg_id or not _DISCORD_MSG_ID_RE.fullmatch(msg_id):
+        return False
+
+    clean_emoji = str(emoji or "").strip()
+    if clean_emoji.startswith("<") and clean_emoji.endswith(">") and ":" in clean_emoji:
+        inner = clean_emoji[1:-1]
+        if inner.startswith("a:"):
+            inner = inner[2:]
+        elif inner.startswith(":"):
+            inner = inner[1:]
+        clean_emoji = inner.strip()
+    if not clean_emoji:
+        return False
+
+    bot_token = _resolve_discord_bot_token(secrets_path=secrets_path)
+    if not bot_token:
+        logger.warning("DISCORD_BOT_TOKEN not configured; cannot add BRIEF Discord reaction.")
+        return False
+
+    encoded_emoji = urllib.parse.quote(clean_emoji, safe="")
+    url = f"{_DISCORD_API_BASE}/channels/{ch_id}/messages/{msg_id}/reactions/{encoded_emoji}/@me"
+    req = urllib.request.Request(
+        url,
+        data=b"",
+        headers={
+            "Authorization": f"Bot {bot_token}",
+            "User-Agent": _DISCORD_USER_AGENT,
+            "Content-Length": "0",
+        },
+        method="PUT",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+            resp.read()
+        return True
+    except (
+        urllib.error.HTTPError,
+        urllib.error.URLError,
+        OSError,
+        TimeoutError,
+        ValueError,
+    ) as exc:
+        logger.warning(
+            "Failed to add BRIEF Discord reaction %r on %s/%s: %s",
+            clean_emoji,
+            ch_id,
+            msg_id,
+            exc,
+        )
+        return False
+
+
+def append_brief_discord_interactive_guidance(system_prompt: str, *, tag: str) -> str:
+    """Append interactive `#brief` completion-reaction guidance for `intake/discord/brief`."""
+    base = str(system_prompt or "").strip()
+    if str(tag or "").strip() != "intake/discord/brief":
+        return base
+    if "[REACT: ✅]" in base:
+        return base
+    if not base:
+        return _BRIEF_DISCORD_INTERACTIVE_GUIDANCE
+    return f"{base}\n\n{_BRIEF_DISCORD_INTERACTIVE_GUIDANCE}"
+
+
 def should_deliver_response(response_text: str) -> tuple[bool, str]:
     """Classify a BRIEF router response into `(should_deliver, kind)`."""
     text = str(response_text or "").strip()
     if not text:
         return False, "ignore"
+
+    if parse_brief_react_directive(text) is not None:
+        return True, "react"
 
     sweep_cards = parse_morning_inbox_sweep_cards_payload(text)
     if sweep_cards is not None:
@@ -1244,12 +1424,14 @@ class BriefDeliveryGate:
         secrets_path: Path | str | None = DEFAULT_SECRETS_PATH,
         now_fn: Callable[[], float] | None = None,
         post_fn: Callable[[int, str], bool] | None = None,
+        react_fn: Callable[[int, str, str], bool] | None = None,
         timeout: float = 15.0,
     ) -> None:
         self.config = config
         self.secrets_path = secrets_path
         self._now_fn = now_fn or time.time
         self._post_fn = post_fn
+        self._react_fn = react_fn
         self.timeout = float(timeout)
         self._lock = threading.Lock()
 
@@ -1368,6 +1550,86 @@ class BriefDeliveryGate:
 
     def _save_deferred_unlocked(self, items: list[dict[str, Any]]) -> None:
         _atomic_write_json(deferred_deliveries_path(self.config), {"items": items})
+
+    def _react_discord(self, channel_id: int, message_id: str, emoji: str) -> bool:
+        if self._react_fn is not None:
+            return bool(self._react_fn(int(channel_id), str(message_id), str(emoji)))
+        if self.config.dry_run:
+            return True
+        return add_brief_discord_reaction(
+            int(channel_id),
+            str(message_id),
+            str(emoji),
+            secrets_path=self.secrets_path,
+            timeout=self.timeout,
+        )
+
+    def _deliver_reaction(
+        self,
+        emoji: str,
+        *,
+        tag: str,
+        event: Mapping[str, Any] | None,
+        quiet: bool,
+        limit: int,
+        date_key: str,
+        now_ts: float,
+    ) -> dict[str, Any]:
+        target = resolve_brief_reaction_target(
+            event,
+            default_channel_id=int(self.config.channel_id),
+        )
+        if target is None:
+            with self._lock:
+                used = self._get_proactive_count_unlocked(date_key)
+            return {
+                "delivered": False,
+                "status": "suppressed_missing_reaction_target",
+                "kind": "react",
+                "reaction": emoji,
+                "tag": tag,
+                "quiet_hours": quiet,
+                "budget_used": used,
+                "budget_limit": limit,
+            }
+
+        ch_id, msg_id = target
+        with self._lock:
+            used = self._get_proactive_count_unlocked(date_key)
+            ok = self._react_discord(ch_id, msg_id, emoji)
+            if not ok:
+                return {
+                    "delivered": False,
+                    "status": "send_failed",
+                    "kind": "react",
+                    "reaction": emoji,
+                    "channel_id": ch_id,
+                    "message_id": msg_id,
+                    "tag": tag,
+                    "quiet_hours": quiet,
+                    "budget_used": used,
+                    "budget_limit": limit,
+                }
+            new_used = self._record_send_unlocked(
+                date_key,
+                now_ts,
+                proactive=False,
+                urgent=False,
+                owner_initiated=True,
+                overnight_bypass=False,
+            )
+            return {
+                "delivered": True,
+                "status": "dry_run" if self.config.dry_run and self._react_fn is None else "reacted",
+                "kind": "react",
+                "reaction": emoji,
+                "channel_id": ch_id,
+                "message_id": msg_id,
+                "tag": tag,
+                "quiet_hours": quiet,
+                "budget_used": new_used,
+                "budget_limit": limit,
+            }
 
     def _dispatch_discord(
         self,
@@ -1690,6 +1952,30 @@ class BriefDeliveryGate:
         )
         # Untrusted external emails MUST NEVER bypass quiet hours via LLM output text.
         is_urgent = False if quiet else _is_response_urgent(response_text, urgent=urgent)
+
+        react_emoji = parse_brief_react_directive(response_text)
+        if react_emoji is not None:
+            if not is_owner:
+                with self._lock:
+                    used = self._get_proactive_count_unlocked(date_key)
+                return {
+                    "delivered": False,
+                    "status": "suppressed_untrusted_react",
+                    "kind": "react",
+                    "reaction": react_emoji,
+                    "quiet_hours": quiet,
+                    "budget_used": used,
+                    "budget_limit": limit,
+                }
+            return self._deliver_reaction(
+                react_emoji,
+                tag=tag,
+                event=event,
+                quiet=quiet,
+                limit=limit,
+                date_key=date_key,
+                now_ts=now_ts,
+            )
 
         escalation = parse_zero_escalation_payload(response_text)
         if escalation is not None:
@@ -2079,6 +2365,8 @@ def drain_outbox_spool(
                     "suppressed_budget",
                     "suppressed_untrusted_escalation",
                     "suppressed_escalation_loop",
+                    "suppressed_untrusted_react",
+                    "suppressed_missing_reaction_target",
                 }:
                     summary["skipped"] += 1
                     _archive_spool_file(entry, archive_dir)
@@ -2225,6 +2513,16 @@ Rules:
 - If no threads are safe to archive, return `{"verdict": "IGNORE", "type": "morning_inbox_sweep_cards", "cards": []}`."""
 
 
+class _BriefDaemonRouter(BriefRouter):
+    """BriefRouter subclass appending interactive `#brief` guidance."""
+
+    def build_system_prompt(self, tag: str) -> str:
+        return append_brief_discord_interactive_guidance(
+            super().build_system_prompt(tag),
+            tag=tag,
+        )
+
+
 class BriefDaemonRunner:
     """Single-process or split-privilege coordinator running BRIEF ticks."""
 
@@ -2287,10 +2585,18 @@ class BriefDaemonRunner:
                 sleep_fn=self._sleep_fn,
             )
             if router is not None:
+                if isinstance(router, BriefRouter) and not isinstance(router, _BriefDaemonRouter):
+                    orig_build_prompt = router.build_system_prompt
+                    router.build_system_prompt = (  # type: ignore[method-assign]
+                        lambda tag, _orig=orig_build_prompt: append_brief_discord_interactive_guidance(
+                            _orig(tag),
+                            tag=tag,
+                        )
+                    )
                 self.router = router
             else:
                 harness = DryRunHarness() if effective_config.dry_run else None
-                self.router = BriefRouter(
+                self.router = _BriefDaemonRouter(
                     effective_config,
                     queue=self.queue,
                     harness=harness,
