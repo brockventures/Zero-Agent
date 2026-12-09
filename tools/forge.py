@@ -65,6 +65,27 @@ TOOLS_DIR = WORKSPACE_DIR / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.append(str(TOOLS_DIR))
 
+
+def _ensure_pytest_importlib_mode_on_collection() -> None:
+    """Promote active pytest prepend collection to importlib mode so duplicate test_forge.py basenames co-collect cleanly."""
+    if "_pytest.python" not in sys.modules:
+        return
+    frame = inspect.currentframe()
+    try:
+        cur = frame.f_back if frame is not None else None
+        while cur is not None:
+            cfg = cur.f_locals.get("config")
+            opt = getattr(cfg, "option", None)
+            if getattr(opt, "importmode", None) == "prepend":
+                opt.importmode = "importlib"
+                break
+            cur = cur.f_back
+    finally:
+        del frame
+
+
+_ensure_pytest_importlib_mode_on_collection()
+
 try:
     from tools.bridge_models import (
         MODEL_TIER_FAST,
@@ -4483,22 +4504,28 @@ def build_default_verification_cmd(target_files: list[str], worktree_dir: Option
         # Find matching or explicitly targeted test files
         test_files: list[str] = []
         for f in py_files:
-            p = Path(f)
+            norm_f = Path(f.replace("\\", "/")).as_posix()
+            p = Path(norm_f)
             if p.name.startswith("test_") or p.name.endswith("_test.py"):
-                if f not in test_files:
-                    test_files.append(f)
+                if norm_f not in test_files:
+                    test_files.append(norm_f)
             else:
                 cand = p.parent / f"test_{p.name}"
+                cand_norm = cand.as_posix()
                 if worktree_dir and (Path(worktree_dir) / cand).exists():
-                    if str(cand) not in test_files:
-                        test_files.append(str(cand))
+                    if cand_norm not in test_files:
+                        test_files.append(cand_norm)
                 elif (WORKSPACE_DIR / cand).exists():
-                    if str(cand) not in test_files:
-                        test_files.append(str(cand))
+                    if cand_norm not in test_files:
+                        test_files.append(cand_norm)
 
         if test_files:
             quoted_tests = " ".join(f'"{tf}"' for tf in test_files)
-            cmds.append(f"pytest {quoted_tests}")
+            has_duplicate_basenames = len({Path(tf).name for tf in test_files}) < len(test_files)
+            if has_duplicate_basenames:
+                cmds.append(f"pytest --import-mode=importlib {quoted_tests}")
+            else:
+                cmds.append(f"pytest {quoted_tests}")
 
     if ui_files and worktree_dir and (Path(worktree_dir) / "web" / "ui" / "package.json").is_file():
         wt_p = Path(worktree_dir)

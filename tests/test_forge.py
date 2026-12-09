@@ -21,6 +21,7 @@ from tools.forge import (
     _check_oversized_class_symbol,
     _format_shell_decision_receipt,
     _is_explicit_approval_prompt,
+    build_default_verification_cmd,
     evaluate_plan_approval_gate,
     execute_decision,
     format_decision_card_text,
@@ -799,5 +800,81 @@ def test_audit_and_prune_skills_uses_temp_cfile(tmp_path: Path, monkeypatch) -> 
     )
     assert cli_proc.returncode == 0, cli_proc.stdout + cli_proc.stderr
     assert not (scripts_dir / "__pycache__").exists()
+
+
+# ==============================================================================
+# 6. build_default_verification_cmd Duplicate-Basename Importlib Mode Tests
+# ==============================================================================
+
+
+def test_build_default_verification_cmd_duplicate_explicit_test_basenames() -> None:
+    """Explicit test files sharing a basename across directories trigger --import-mode=importlib."""
+    cmd = build_default_verification_cmd(
+        ["tests/test_forge.py", "tools/test_forge.py"],
+        worktree_dir=None,
+    )
+    assert 'pytest --import-mode=importlib "tests/test_forge.py" "tools/test_forge.py"' in cmd
+
+
+def test_build_default_verification_cmd_discovered_sibling_collides_with_explicit_test(tmp_path: Path) -> None:
+    """Auto-discovered sibling test colliding with an explicit test file in another dir triggers --import-mode=importlib."""
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tools" / "forge.py").write_text("def ok():\n    return True\n", encoding="utf-8")
+    (tmp_path / "tools" / "test_forge.py").write_text("def test_a():\n    assert True\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_forge.py").write_text("def test_b():\n    assert True\n", encoding="utf-8")
+
+    cmd = build_default_verification_cmd(
+        ["tools/forge.py", "tests/test_forge.py"],
+        worktree_dir=tmp_path,
+    )
+    assert 'pytest --import-mode=importlib "tools/test_forge.py" "tests/test_forge.py"' in cmd
+
+
+def test_build_default_verification_cmd_unique_basenames_omit_importlib(tmp_path: Path) -> None:
+    """Single and multi-file distinct test basenames omit --import-mode=importlib."""
+    cmd_single = build_default_verification_cmd(["tests/test_alpha.py"], worktree_dir=tmp_path)
+    assert 'pytest "tests/test_alpha.py"' in cmd_single
+    assert "--import-mode=importlib" not in cmd_single
+
+    cmd_multi = build_default_verification_cmd(
+        ["tests/test_alpha.py", "tools/test_beta.py"],
+        worktree_dir=tmp_path,
+    )
+    assert 'pytest "tests/test_alpha.py" "tools/test_beta.py"' in cmd_multi
+    assert "--import-mode=importlib" not in cmd_multi
+
+
+def test_build_default_verification_cmd_deduplicates_normalized_paths(tmp_path: Path) -> None:
+    """Equivalent relative paths (./prefix, backslashes) deduplicate and do not false-trigger importlib."""
+    cmd = build_default_verification_cmd(
+        ["./tools/test_foo.py", "tools/test_foo.py", r"tools\test_foo.py"],
+        worktree_dir=None,
+    )
+    assert 'pytest "tools/test_foo.py"' in cmd
+    assert "--import-mode=importlib" not in cmd
+
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "foo.py").write_text("def ok():\n    return True\n", encoding="utf-8")
+    (tmp_path / "tools" / "test_foo.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    cmd_sibling = build_default_verification_cmd(
+        ["./tools/foo.py", r"tools\test_foo.py"],
+        worktree_dir=tmp_path,
+    )
+    assert 'pytest "tools/test_foo.py"' in cmd_sibling
+    assert "--import-mode=importlib" not in cmd_sibling
+
+
+def test_co_collect_duplicate_test_forge_basenames_without_flag() -> None:
+    """Co-collecting tools/test_forge.py before tests/test_forge.py succeeds without ImportPathMismatchError."""
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "tools/test_forge.py", "tests/test_forge.py"],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "tests collected" in proc.stdout
 
 
