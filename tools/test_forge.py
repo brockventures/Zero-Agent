@@ -515,6 +515,59 @@ class TestForgeEngine(unittest.TestCase):
         self.assertIn("Verification command failed", err)
         self.assertIn("lint ratchet violation", err)
 
+    def test_04c_build_default_verification_cmd_duplicate_test_basenames(self):
+        wt_dir = Path(self.tmp_dir.name) / "wt_dup_test_basenames"
+        (wt_dir / "tools").mkdir(parents=True, exist_ok=True)
+        (wt_dir / "tests").mkdir(parents=True, exist_ok=True)
+        (wt_dir / "tools" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+        (wt_dir / "tools" / "test_mod.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+        (wt_dir / "tests" / "test_mod.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+
+        # 1. Explicit duplicate basenames across directories (Path, str, and None worktree_dir)
+        for wt_arg in (wt_dir, str(wt_dir), None):
+            cmd_dup = build_default_verification_cmd(
+                ["tests/test_mod.py", "tools/test_mod.py"],
+                worktree_dir=wt_arg,
+            )
+            self.assertEqual(
+                cmd_dup,
+                'python3 -m py_compile "tests/test_mod.py" "tools/test_mod.py" '
+                '&& pytest --import-mode=importlib "tests/test_mod.py" "tools/test_mod.py"',
+            )
+
+        # 2. Auto-discovered sibling test colliding with an explicit test in another directory
+        cmd_auto_dup = build_default_verification_cmd(
+            ["tools/mod.py", "tests/test_mod.py"],
+            worktree_dir=wt_dir,
+        )
+        self.assertEqual(
+            cmd_auto_dup,
+            'python3 -m py_compile "tools/mod.py" "tests/test_mod.py" '
+            '&& pytest --import-mode=importlib "tools/test_mod.py" "tests/test_mod.py"',
+        )
+
+        # 3. Unique basenames omit --import-mode=importlib
+        cmd_unique = build_default_verification_cmd(
+            ["tests/test_alpha.py", "tools/test_beta.py"],
+            worktree_dir=wt_dir,
+        )
+        self.assertEqual(
+            cmd_unique,
+            'python3 -m py_compile "tests/test_alpha.py" "tools/test_beta.py" '
+            '&& pytest "tests/test_alpha.py" "tools/test_beta.py"',
+        )
+
+        # 4. Normalized duplicate paths deduplicate cleanly without triggering importlib mode
+        cmd_dedup = build_default_verification_cmd(
+            ["./tools/test_mod.py", "tools\\test_mod.py", "tools/test_mod.py"],
+            worktree_dir=wt_dir,
+        )
+        self.assertEqual(
+            cmd_dedup,
+            'python3 -m py_compile "./tools/test_mod.py" "tools\\test_mod.py" "tools/test_mod.py" '
+            '&& pytest "tools/test_mod.py"',
+        )
+
     def test_05_native_forge_job_runner(self):
         tasks_tmp = Path(self.tmp_dir.name) / "tasks"
         tasks_tmp.mkdir(parents=True, exist_ok=True)
