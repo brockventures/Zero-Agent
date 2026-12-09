@@ -1629,5 +1629,27 @@ def strip_markdown_for_push_preview(
     return rebuilt_head
 
 
+def should_skip_push_preview(
+    text: str,
+    *,
+    channel=None,
+    channel_id=None,
+    guild=None,
+) -> bool:
+    """Return True when two-step push preview should be skipped to preserve Crab Cavern snowflakes."""
+    if not text or not _PUSH_PREVIEW_SNOWFLAKE_RE.search(text or ""):
+        return False
+    from tools.bridge_state import is_crab_cavern_channel
+
+    guild_id = getattr(guild, "id", None) if guild is not None else None
+    if guild_id is None and isinstance(guild, (int, str)) and not isinstance(guild, bool):
+        guild_id = guild
+    return is_crab_cavern_channel(
+        channel,
+        channel_id=channel_id,
+        guild_id=guild_id,
+    )
+
+
 
 

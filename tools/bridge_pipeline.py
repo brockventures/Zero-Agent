@@ -1545,7 +1545,10 @@ async def deliver_turn_output(
 
     try:
         if chunks:
-            from tools.bridge_formatting import strip_markdown_for_push_preview
+            from tools.bridge_formatting import (
+                should_skip_push_preview,
+                strip_markdown_for_push_preview,
+            )
 
             async def _reply_or_send(dest, text_chunk: str, view_obj=None, clean_push_preview: bool = True):
                 target_ch = getattr(dest, "channel", dest)
@@ -1564,10 +1567,20 @@ async def deliver_turn_output(
                     except Exception:
                         client_obj = None
 
+                skip_preview = (
+                    not clean_push_preview
+                    or is_banana_stand
+                    or should_skip_push_preview(
+                        text_chunk,
+                        channel=target_ch,
+                        channel_id=dest_cid,
+                        guild=guild,
+                    )
+                )
                 initial_payload = (
-                    strip_markdown_for_push_preview(text_chunk, guild=guild, bot=client_obj)
-                    if clean_push_preview and not is_banana_stand
-                    else text_chunk
+                    text_chunk
+                    if skip_preview
+                    else strip_markdown_for_push_preview(text_chunk, guild=guild, bot=client_obj)
                 )
                 sent_m = None
                 try:

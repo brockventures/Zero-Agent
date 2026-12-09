@@ -725,8 +725,14 @@ def dispatch_via_rest(omsg: dict) -> bool:
             chunks = [raw_content] if len(raw_content) <= 1900 else [raw_content[i:i+1900] for i in range(0, len(raw_content), 1900)]
 
         try:
-            from tools.bridge_formatting import strip_markdown_for_push_preview
+            from tools.bridge_formatting import (
+                should_skip_push_preview,
+                strip_markdown_for_push_preview,
+            )
         except Exception:
+            def should_skip_push_preview(x, **kwargs):
+                return False
+
             def strip_markdown_for_push_preview(x):
                 return x
 
@@ -736,7 +742,11 @@ def dispatch_via_rest(omsg: dict) -> bool:
             if chunk_idx > 0:
                 time.sleep(0.5)
             is_last = (chunk_idx == len(chunks) - 1)
-            initial_chunk = strip_markdown_for_push_preview(chunk) if not is_banana_stand else chunk
+            skip_preview = is_banana_stand or should_skip_push_preview(
+                chunk,
+                channel_id=target_cid,
+            )
+            initial_chunk = chunk if skip_preview else strip_markdown_for_push_preview(chunk)
             body_dict = {"content": initial_chunk}
             if is_last and choice_components:
                 body_dict["components"] = choice_components
@@ -915,11 +925,10 @@ def main():
     has_channel = bool(args.channel and str(args.channel).strip())
     has_message = bool(args.message and str(args.message).strip())
 
-    if channel_provided or message_provided:
-        if not has_channel or not has_message:
-            print("❌ Error: Both --channel and --message must be provided together.", file=sys.stderr)
-            parser.print_help(sys.stderr)
-            sys.exit(1)
+    if (channel_provided or message_provided) and (not has_channel or not has_message):
+        print("❌ Error: Both --channel and --message must be provided together.", file=sys.stderr)
+        parser.print_help(sys.stderr)
+        sys.exit(1)
 
     queued_record = None
     if has_channel and has_message:

@@ -112,6 +112,7 @@ CRAB_CAVERN_GUILD_ID = int(os.getenv("DISCORD_CRAB_CAVERN_GUILD_ID", "1486135733
 CRAB_CAVERN_CHANNEL_IDS = {
     1534436119888793750,  # #the-banana-stand
     1534452820995080192,  # #lounge
+    1549555629222404096,  # #debug-huddle
     1551465050072416286,  # #side-project
     1552732003076669460,  # #mirrormere
     1558202642663211169,  # #agora
@@ -478,6 +479,76 @@ def is_brock_guild(obj) -> bool:
     guild_id = getattr(guild, "id", None)
     if isinstance(guild_id, (int, str)) and str(guild_id).isdigit():
         return int(guild_id) == BROCK_GUILD_ID
+    return False
+
+
+def _coerce_snowflake_int(val: Any) -> int | None:
+    """Safely coerce an int or digit-only string to int, ignoring bools and mocks."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped.isdigit():
+            return int(stripped)
+    return None
+
+
+def _matches_crab_cavern_guild(obj: Any) -> bool:
+    """Return True if obj's guild_id or guild.id matches CRAB_CAVERN_GUILD_ID."""
+    if obj is None:
+        return False
+    if _coerce_snowflake_int(getattr(obj, "guild_id", None)) == CRAB_CAVERN_GUILD_ID:
+        return True
+    guild = getattr(obj, "guild", None)
+    if guild is None:
+        return False
+    g_id = _coerce_snowflake_int(guild)
+    if g_id is None:
+        g_id = _coerce_snowflake_int(getattr(guild, "id", None))
+    return g_id == CRAB_CAVERN_GUILD_ID
+
+
+def is_crab_cavern_channel(channel=None, *, channel_id=None, guild_id=None) -> bool:
+    """Return True when channel, channel_id, or guild/guild_id belongs to Crab Cavern."""
+    cid = _coerce_snowflake_int(channel_id)
+    if cid is not None and cid in CRAB_CAVERN_CHANNEL_IDS:
+        return True
+
+    gid = _coerce_snowflake_int(guild_id)
+    if gid is not None and gid == CRAB_CAVERN_GUILD_ID:
+        return True
+
+    if channel is None:
+        return False
+
+    direct_cid = _coerce_snowflake_int(channel)
+    if direct_cid is not None:
+        return direct_cid in CRAB_CAVERN_CHANNEL_IDS
+
+    try:
+        ch_id = _coerce_snowflake_int(getattr(channel, "id", None))
+        if ch_id is not None and ch_id in CRAB_CAVERN_CHANNEL_IDS:
+            return True
+
+        parent_id = _coerce_snowflake_int(getattr(channel, "parent_id", None))
+        if parent_id is not None and parent_id in CRAB_CAVERN_CHANNEL_IDS:
+            return True
+
+        if _matches_crab_cavern_guild(channel):
+            return True
+
+        parent = getattr(channel, "parent", None)
+        if parent is not None:
+            p_id = _coerce_snowflake_int(getattr(parent, "id", None))
+            if p_id is not None and p_id in CRAB_CAVERN_CHANNEL_IDS:
+                return True
+            if _matches_crab_cavern_guild(parent):
+                return True
+    except Exception:
+        return False
+
     return False
 
 

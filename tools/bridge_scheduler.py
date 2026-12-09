@@ -521,8 +521,14 @@ async def _send_with_push_preview(
 ):
     """Send a plain-text push preview first, then edit rich Markdown in place."""
     try:
-        from tools.bridge_formatting import strip_markdown_for_push_preview
+        from tools.bridge_formatting import (
+            should_skip_push_preview,
+            strip_markdown_for_push_preview,
+        )
     except Exception:
+        def should_skip_push_preview(t: str, **kwargs) -> bool:
+            return False
+
         def strip_markdown_for_push_preview(t: str, preview_chars: int = 280, **kwargs) -> str:
             return t
 
@@ -543,10 +549,15 @@ async def _send_with_push_preview(
     except Exception:
         client_obj = None
 
+    skip_preview = is_banana_stand or should_skip_push_preview(
+        content,
+        channel=channel,
+        guild=guild,
+    )
     initial_payload = (
-        strip_markdown_for_push_preview(content, guild=guild, bot=client_obj)
-        if not is_banana_stand
-        else content
+        content
+        if skip_preview
+        else strip_markdown_for_push_preview(content, guild=guild, bot=client_obj)
     )
     if not initial_payload or not initial_payload.strip():
         initial_payload = content

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import sys
 import tempfile
 import time
@@ -24,11 +26,13 @@ elif sys.path[0] != _REPO_ROOT:
     sys.path.insert(0, _REPO_ROOT)
 
 import tools.bridge_checklist as bc
+import tools.bridge_formatting as bf
 import tools.bridge_pipeline as bp
 import tools.bridge_scheduler as bshed
 import tools.bridge_state as bs
 import tools.channel_history as ch
 import tools.forge as forge_mod
+import tools.outbox as outbox_mod
 
 
 def _make_discord_context():
@@ -399,3 +403,297 @@ def test_forge_build_and_job_widgets_resolve_snowflakes_in_preview(tmp_path: Pat
     assert posts[1]["content"] == "Background Job: Sync #custom-ops with @user"
     assert "<#" not in posts[1]["content"]
     assert "<@" not in posts[1]["content"]
+
+
+def test_is_crab_cavern_channel_and_should_skip_push_preview():
+    r_residentagents_id = 1562544598423965856
+    lounge_id = 1534452820995080192
+    debug_huddle_id = 1549555629222404096
+
+    assert bs.is_crab_cavern_channel(channel_id=r_residentagents_id) is True
+    assert bs.is_crab_cavern_channel(channel_id=str(lounge_id)) is True
+    assert bs.is_crab_cavern_channel(channel_id=debug_huddle_id) is True
+    assert bs.is_crab_cavern_channel(SimpleNamespace(id=r_residentagents_id)) is True
+    assert bs.is_crab_cavern_channel(SimpleNamespace(id=900000000000000801, parent_id=lounge_id)) is True
+    assert bs.is_crab_cavern_channel(
+        SimpleNamespace(
+            id=900000000000000802,
+            guild=SimpleNamespace(id=bs.CRAB_CAVERN_GUILD_ID),
+        )
+    ) is True
+    assert bs.is_crab_cavern_channel(guild_id=bs.CRAB_CAVERN_GUILD_ID) is True
+    assert bs.is_crab_cavern_channel(channel_id=bs.TARGET_CHANNEL_ID) is False
+    assert bs.is_crab_cavern_channel(
+        SimpleNamespace(
+            id=900000000000000002,
+            guild=SimpleNamespace(id=bs.BROCK_GUILD_ID),
+        )
+    ) is False
+
+    # AsyncMock / SimpleNamespace without matching IDs must return False without warnings
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        assert bs.is_crab_cavern_channel(AsyncMock()) is False
+        assert bs.is_crab_cavern_channel(SimpleNamespace()) is False
+    assert [w for w in caught if "was never awaited" in str(w.message)] == []
+
+    # should_skip_push_preview checks both Crab Cavern membership AND presence of snowflakes
+    assert bf.should_skip_push_preview(
+        "Ping <@900000000000000011>",
+        channel_id=r_residentagents_id,
+    ) is True
+    assert bf.should_skip_push_preview(
+        "Ping <@!900000000000000011>",
+        channel_id=lounge_id,
+    ) is True
+    assert bf.should_skip_push_preview(
+        "Role <@&900000000000000033>",
+        channel=SimpleNamespace(id=900000000000000803, parent_id=r_residentagents_id),
+    ) is True
+    assert bf.should_skip_push_preview(
+        "See <#900000000000000001>",
+        channel=SimpleNamespace(id=900000000000000804),
+        guild=SimpleNamespace(id=bs.CRAB_CAVERN_GUILD_ID),
+    ) is True
+    assert bf.should_skip_push_preview(
+        "**Plain markdown update** without mentions",
+        channel_id=r_residentagents_id,
+    ) is False
+    assert bf.should_skip_push_preview(
+        "Ping <@900000000000000011> in <#900000000000000001>",
+        channel_id=bs.TARGET_CHANNEL_ID,
+        guild=SimpleNamespace(id=bs.BROCK_GUILD_ID),
+    ) is False
+
+
+class TestCrabCavernSkipPushPreview(unittest.IsolatedAsyncioTestCase):
+    async def test_scheduler_crab_cavern_with_snowflakes_skips_preview_and_edit(self):
+        crab_guild = SimpleNamespace(id=bs.CRAB_CAVERN_GUILD_ID)
+        channels = [
+            ("r-residentagents", 1562544598423965856, None, None),
+            ("lounge", 1534452820995080192, None, None),
+            ("lounge-thread", 900000000000000810, 1534452820995080192, crab_guild),
+        ]
+        msg = (
+            "## **Handoff**\n"
+            "Ping <@900000000000000011>, <@!900000000000000012>, "
+            "<@&900000000000000033>, and <#900000000000000001>."
+        )
+        for ch_name, ch_id, parent_id, guild in channels:
+            sent_msg = AsyncMock()
+            sent_msg.edit = AsyncMock()
+            channel = AsyncMock()
+            channel.id = ch_id
+            channel.name = ch_name
+            channel.parent_id = parent_id
+            channel.guild = guild
+            channel.send = AsyncMock(return_value=sent_msg)
+
+            res = await bshed._send_with_push_preview(channel, msg)
+            self.assertIs(res, sent_msg)
+            channel.send.assert_awaited_once_with(msg)
+            sent_msg.edit.assert_not_called()
+
+    async def test_scheduler_crab_cavern_without_snowflakes_keeps_two_step_preview(self):
+        crab_guild = SimpleNamespace(id=bs.CRAB_CAVERN_GUILD_ID)
+        channels = [
+            ("r-residentagents", 1562544598423965856, None, None),
+            ("lounge", 1534452820995080192, None, None),
+            ("lounge-thread", 900000000000000811, 1534452820995080192, crab_guild),
+        ]
+        rich_msg = "## **Status Update**\nAll checks are green."
+        for ch_name, ch_id, parent_id, guild in channels:
+            sent_msg = AsyncMock()
+            edited_msg = AsyncMock()
+            sent_msg.edit = AsyncMock(return_value=edited_msg)
+            channel = AsyncMock()
+            channel.id = ch_id
+            channel.name = ch_name
+            channel.parent_id = parent_id
+            channel.guild = guild
+            channel.send = AsyncMock(return_value=sent_msg)
+
+            res = await bshed._send_with_push_preview(channel, rich_msg)
+            self.assertIs(res, edited_msg)
+            initial_text = channel.send.call_args.args[0]
+            self.assertEqual(initial_text, "Status Update\nAll checks are green.")
+            sent_msg.edit.assert_awaited_once_with(content=rich_msg)
+
+    async def test_pipeline_deliver_turn_output_crab_cavern_snowflakes_vs_markdown(self):
+        crab_guild = SimpleNamespace(id=bs.CRAB_CAVERN_GUILD_ID)
+        cases = [
+            ("r-residentagents", 1562544598423965856, None, None),
+            ("lounge", 1534452820995080192, None, None),
+            ("crab-thread", 900000000000000812, 1562544598423965856, crab_guild),
+        ]
+        snowflake_text = (
+            "## **Sync**\n"
+            "Looping in <@900000000000000011> and <@!900000000000000012> "
+            "from <#900000000000000001> (<@&900000000000000033>)"
+        )
+        markdown_only_text = "## **Sync**\nAll workers are nominal."
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            with (
+                patch.object(bs, "DATA_DIR", tmp_path),
+                patch.object(bs, "SESSION_METADATA_FILE", tmp_path / "session_meta.json"),
+                patch.object(ch, "CHANNEL_WATERMARKS_FILE", tmp_path / "watermarks.json"),
+                patch.object(bp, "find_new_artifacts", return_value=[]),
+                patch.object(bp, "sync_credentials", return_value=None),
+                patch.object(bp, "increment_bot_messages", return_value=None),
+                patch.object(bp, "increment_gif_turn", return_value=1),
+            ):
+                for ch_name, ch_id, parent_id, guild in cases:
+                    # 1. WITH snowflakes -> skip two-step preview, keep raw snowflakes on POST, zero edit()
+                    target_ch = SimpleNamespace(
+                        id=ch_id,
+                        name=ch_name,
+                        parent_id=parent_id,
+                        guild=guild,
+                        send=AsyncMock(),
+                    )
+                    sent_msg = AsyncMock()
+                    sent_msg.edit = AsyncMock()
+                    reply_target = AsyncMock()
+                    reply_target.channel = target_ch
+                    reply_target.guild = guild
+                    reply_target.id = 900000000000000600
+                    reply_target.reply = AsyncMock(return_value=sent_msg)
+
+                    delivered = await bp.deliver_turn_output(
+                        output_text=snowflake_text,
+                        status_msg=None,
+                        reply_target=reply_target,
+                        mode="home",
+                        channel_id=ch_id,
+                        conv_id=f"conv-cc-sf-{ch_id}",
+                        turn_start_time=time.time(),
+                        bot=None,
+                    )
+                    self.assertEqual(len(delivered), 1)
+                    initial_post = reply_target.reply.call_args.args[0]
+                    self.assertEqual(initial_post, snowflake_text)
+                    self.assertIn("<@900000000000000011>", initial_post)
+                    self.assertIn("<@!900000000000000012>", initial_post)
+                    self.assertIn("<#900000000000000001>", initial_post)
+                    self.assertIn("<@&900000000000000033>", initial_post)
+                    sent_msg.edit.assert_not_called()
+
+                    # 2. WITHOUT snowflakes -> keep two-step plain-text push preview + edit()
+                    sent_msg_plain = AsyncMock()
+                    edited_msg_plain = AsyncMock()
+                    sent_msg_plain.edit = AsyncMock(return_value=edited_msg_plain)
+                    reply_target_plain = AsyncMock()
+                    reply_target_plain.channel = target_ch
+                    reply_target_plain.guild = guild
+                    reply_target_plain.id = 900000000000000601
+                    reply_target_plain.reply = AsyncMock(return_value=sent_msg_plain)
+
+                    delivered_plain = await bp.deliver_turn_output(
+                        output_text=markdown_only_text,
+                        status_msg=None,
+                        reply_target=reply_target_plain,
+                        mode="home",
+                        channel_id=ch_id,
+                        conv_id=f"conv-cc-md-{ch_id}",
+                        turn_start_time=time.time(),
+                        bot=None,
+                    )
+                    self.assertEqual(len(delivered_plain), 1)
+                    self.assertIs(delivered_plain[0], edited_msg_plain)
+                    initial_plain = reply_target_plain.reply.call_args.args[0]
+                    self.assertEqual(initial_plain, "Sync\nAll workers are nominal.")
+                    sent_msg_plain.edit.assert_awaited_once_with(content=markdown_only_text, view=None)
+
+
+def _run_outbox_rest_capture(omsg: dict) -> list[tuple[str, dict]]:
+    """Invoke outbox.dispatch_via_rest with mocked urllib and return (method, json_body) calls."""
+    calls: list[tuple[str, dict]] = []
+
+    class _MockResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            return False
+
+        def read(self) -> bytes:
+            return json.dumps({"id": "900000000000000999"}).encode("utf-8")
+
+    def _fake_urlopen(req, timeout=15):
+        calls.append((req.get_method(), json.loads(req.data.decode("utf-8"))))
+        return _MockResp()
+
+    with (
+        patch.dict(os.environ, {"DISCORD_BOT_TOKEN": "test_bot_token_123"}),
+        patch("tools.outbox.record_dispatched_history"),
+        patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+    ):
+        ok = outbox_mod.dispatch_via_rest(omsg)
+    assert ok is True
+    return calls
+
+
+def test_outbox_dispatch_via_rest_crab_cavern_snowflakes_and_home_preservation():
+    # Crab Cavern WITH snowflakes -> single POST retaining raw snowflakes, zero PATCH calls
+    for ch_name, ch_id in (
+        ("r-residentagents", 1562544598423965856),
+        ("lounge", 1534452820995080192),
+        ("debug-huddle", 1549555629222404096),
+    ):
+        sf_content = (
+            "## **Standup**\n"
+            "Ping <@900000000000000011> <@!900000000000000012> "
+            "<@&900000000000000033> in <#900000000000000001>"
+        )
+        calls = _run_outbox_rest_capture(
+            {
+                "id": f"outbox-sf-{ch_id}",
+                "channel": ch_name,
+                "channel_id": ch_id,
+                "content": sf_content,
+            }
+        )
+        assert [m for m, _ in calls] == ["POST"]
+        post_content = calls[0][1]["content"]
+        assert post_content == sf_content
+        assert "<@900000000000000011>" in post_content
+        assert "<@!900000000000000012>" in post_content
+        assert "<@&900000000000000033>" in post_content
+        assert "<#900000000000000001>" in post_content
+
+    # Crab Cavern WITHOUT snowflakes -> keeps two-step push preview (POST stripped + PATCH rich)
+    for ch_name, ch_id in (
+        ("r-residentagents", 1562544598423965856),
+        ("lounge", 1534452820995080192),
+    ):
+        md_content = "## **Standup**\nAll services nominal."
+        calls = _run_outbox_rest_capture(
+            {
+                "id": f"outbox-md-{ch_id}",
+                "channel": ch_name,
+                "channel_id": ch_id,
+                "content": md_content,
+            }
+        )
+        assert [m for m, _ in calls] == ["POST", "PATCH"]
+        assert calls[0][1]["content"] == "Standup\nAll services nominal."
+        assert calls[1][1]["content"] == md_content
+
+    # Home channel WITH snowflakes -> keeps existing two-step snowflake resolution + PATCH restore
+    home_content = "## **Alert**\nPing <@900000000000000011> in <#900000000000000001>"
+    home_calls = _run_outbox_rest_capture(
+        {
+            "id": "outbox-home-sf",
+            "channel": "zero-ops",
+            "channel_id": 1544953279664889888,
+            "content": home_content,
+        }
+    )
+    assert [m for m, _ in home_calls] == ["POST", "PATCH"]
+    assert "<@" not in home_calls[0][1]["content"]
+    assert "<#" not in home_calls[0][1]["content"]
+    assert home_calls[1][1]["content"] == home_content
