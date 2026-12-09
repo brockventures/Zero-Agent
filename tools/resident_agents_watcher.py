@@ -887,32 +887,36 @@ def _locate_comment_form_and_textarea(
 ) -> Tuple[Any, Any, Optional[str]]:
     """Locate the old.reddit.com comment form and textarea for a t3_* post or t1_* comment."""
     if target_thing_id.startswith("t3_"):
-        forms = page.locator("form.usertext:not(.child *):not(.sitetable *)")
-        count = forms.count()
-        if count == 0:
+        selectors = (
+            ".commentarea > form.usertext",
+            "form.usertext:not(.child *):not(.sitetable *)",
+        )
+        matched_any_form = False
+        for sel in selectors:
+            forms = page.locator(sel)
+            count = forms.count()
+            if count == 0:
+                continue
+            matched_any_form = True
+            for idx in range(count):
+                candidate = forms.nth(idx) if count > 1 else forms.first
+                try:
+                    cand_ta = candidate.locator("textarea[name='text']").first
+                    if cand_ta.count() > 0 and cand_ta.is_visible():
+                        return candidate, cand_ta, None
+                except Exception:
+                    pass
+        if not matched_any_form:
             return (
                 None,
                 None,
                 f"Top-level comment form not found for {target_thing_id} (thread may be locked or archived)",
             )
-        form = forms.first
-        if count > 1:
-            for idx in range(count):
-                candidate = forms.nth(idx)
-                try:
-                    if candidate.is_visible():
-                        form = candidate
-                        break
-                except Exception:
-                    pass
-        textarea = form.locator("textarea[name='text']").first
-        if textarea.count() == 0 or not textarea.is_visible():
-            return (
-                None,
-                None,
-                f"Top-level comment textarea not found or hidden for {target_thing_id}",
-            )
-        return form, textarea, None
+        return (
+            None,
+            None,
+            f"Top-level comment textarea not found or hidden for {target_thing_id}",
+        )
 
     parent_thing = page.locator(f".thing[data-fullname='{target_thing_id}']").first
     if parent_thing.count() == 0:
