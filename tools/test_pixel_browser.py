@@ -1,9 +1,14 @@
 """Unit tests for Pixel 8 Pro Mobile Browser Automation (tools/pixel_browser.py)."""
 # ruff: noqa: I001, RUF059, RUF100, SIM117
 
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 import urllib.error
@@ -20,6 +25,9 @@ from tools.pixel_browser import (
     ADB_KEYEVENT_TIMEOUT_SEC,
     ADB_PORT,
     CDP_PORT,
+    PIXEL_SESSION_LOCK_PATH,
+    PIXEL_SESSION_LOCK_POLL_INTERVAL_SEC,
+    PIXEL_SESSION_LOCK_TIMEOUT_SEC,
     USB_SERIAL,
     check_printer_conflict,
     force_stop_browsers,
@@ -512,6 +520,184 @@ class TestPixelBrowser(unittest.TestCase):
 
         mock_ensure.assert_called_once_with()
         mock_sleep.assert_called_once()
+
+    def test_pixel_session_lock_defaults(self):
+        self.assertEqual(PIXEL_SESSION_LOCK_PATH, Path("/tmp/pixel_browser_session.lock"))
+        self.assertEqual(PIXEL_SESSION_LOCK_TIMEOUT_SEC, 180.0)
+        self.assertEqual(PIXEL_SESSION_LOCK_POLL_INTERVAL_SEC, 0.25)
+
+    def test_pixel_session_acquires_before_conflict_check_and_releases_after_sleep(self):
+        events = []
+        real_flock = fcntl.flock
+
+        def spy_flock(fd, operation):
+            if operation & fcntl.LOCK_EX:
+                events.append("flock_acquire")
+            elif operation & fcntl.LOCK_UN:
+                events.append("flock_release")
+            return real_flock(fd, operation)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lock_path = Path(tmpdir) / "pixel_session.lock"
+            with (
+                patch("tools.pixel_browser.PIXEL_SESSION_LOCK_PATH", lock_path),
+                patch("tools.pixel_browser.fcntl.flock", side_effect=spy_flock),
+                patch(
+                    "tools.pixel_browser.check_printer_conflict",
+                    side_effect=lambda: (events.append("check_conflict"), (False, "Clear"))[1],
+                ),
+                patch(
+                    "tools.pixel_browser.get_adb_command_prefix",
+                    return_value=(["adb", "-s", "husky"], "local"),
+                ),
+                patch(
+                    "tools.pixel_browser.wake_and_unlock",
+                    side_effect=lambda: events.append("wake") or True,
+                ),
+                patch(
+                    "tools.pixel_browser.launch_chrome",
+                    side_effect=lambda: events.append("launch_chrome"),
+                ),
+                patch("tools.pixel_browser.setup_cdp_forwarding", return_value=True),
+                patch("tools.pixel_browser.probe_cdp_version", return_value=True),
+                patch(
+                    "tools.pixel_browser.sleep_screen",
+                    side_effect=lambda: events.append("sleep_screen") or True,
+                ),
+            ):
+                with pixel_session():
+                    events.append("body")
+                    # An independent descriptor cannot acquire the exclusive lock mid-session
+                    with lock_path.open("a+", encoding="utf-8") as probe_file:
+                        with self.assertRaises(BlockingIOError):
+                            real_flock(probe_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            self.assertEqual(
+                events,
+                [
+                    "flock_acquire",
+                    "check_conflict",
+                    "wake",
+                    "launch_chrome",
+                    "body",
+                    "sleep_screen",
+                    "flock_release",
+                ],
+            )
+            # Lock is released after exiting context manager
+            with lock_path.open("a+", encoding="utf-8") as probe_file:
+                real_flock(probe_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                real_flock(probe_file.fileno(), fcntl.LOCK_UN)
+
+    def test_pixel_session_releases_flock_on_exception(self):
+        events = []
+        real_flock = fcntl.flock
+
+        def spy_flock(fd, operation):
+            if operation & fcntl.LOCK_EX:
+                events.append("flock_acquire")
+            elif operation & fcntl.LOCK_UN:
+                events.append("flock_release")
+            return real_flock(fd, operation)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lock_path = Path(tmpdir) / "pixel_session.lock"
+            with (
+                patch("tools.pixel_browser.PIXEL_SESSION_LOCK_PATH", lock_path),
+                patch("tools.pixel_browser.fcntl.flock", side_effect=spy_flock),
+                patch("tools.pixel_browser.check_printer_conflict", return_value=(False, "Clear")),
+                patch(
+                    "tools.pixel_browser.get_adb_command_prefix",
+                    return_value=(["adb", "-s", "husky"], "local"),
+                ),
+                patch("tools.pixel_browser.wake_and_unlock", return_value=True),
+                patch("tools.pixel_browser.launch_chrome"),
+                patch("tools.pixel_browser.setup_cdp_forwarding", return_value=True),
+                patch("tools.pixel_browser.probe_cdp_version", return_value=True),
+                patch(
+                    "tools.pixel_browser.sleep_screen",
+                    side_effect=lambda: events.append("sleep_screen") or True,
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "session body failure"):
+                    with pixel_session():
+                        raise RuntimeError("session body failure")
+
+            self.assertEqual(events, ["flock_acquire", "sleep_screen", "flock_release"])
+            with lock_path.open("a+", encoding="utf-8") as probe_file:
+                real_flock(probe_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                real_flock(probe_file.fileno(), fcntl.LOCK_UN)
+
+    def test_pixel_session_flock_timeout_raises_runtime_error(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lock_path = Path(tmpdir) / "pixel_session.lock"
+            with lock_path.open("a+", encoding="utf-8") as holder:
+                fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    with (
+                        patch("tools.pixel_browser.PIXEL_SESSION_LOCK_PATH", lock_path),
+                        patch("tools.pixel_browser.PIXEL_SESSION_LOCK_POLL_INTERVAL_SEC", 0.01),
+                        patch("tools.pixel_browser.check_printer_conflict") as mock_conflict,
+                        patch("tools.pixel_browser.wake_and_unlock") as mock_wake,
+                        patch("tools.pixel_browser.launch_chrome") as mock_chrome,
+                        patch("tools.pixel_browser.sleep_screen") as mock_sleep,
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "Timed out .* session lock"):
+                            with pixel_session(lock_timeout=0.04):
+                                pass
+
+                        mock_conflict.assert_not_called()
+                        mock_wake.assert_not_called()
+                        mock_chrome.assert_not_called()
+                        mock_sleep.assert_not_called()
+                finally:
+                    fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+
+    def test_pixel_session_serializes_concurrent_chrome_and_chrome_beta(self):
+        events = []
+        first_entered = threading.Event()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lock_path = Path(tmpdir) / "pixel_session.lock"
+            with (
+                patch("tools.pixel_browser.PIXEL_SESSION_LOCK_PATH", lock_path),
+                patch("tools.pixel_browser.PIXEL_SESSION_LOCK_POLL_INTERVAL_SEC", 0.01),
+                patch("tools.pixel_browser.check_printer_conflict", return_value=(False, "Clear")),
+                patch(
+                    "tools.pixel_browser.get_adb_command_prefix",
+                    return_value=(["adb", "-s", "husky"], "local"),
+                ),
+                patch("tools.pixel_browser.wake_and_unlock", return_value=True),
+                patch("tools.pixel_browser.launch_chrome"),
+                patch("tools.pixel_browser.launch_chrome_beta"),
+                patch("tools.pixel_browser.setup_cdp_forwarding", return_value=True),
+                patch("tools.pixel_browser.probe_cdp_version", return_value=True),
+                patch("tools.pixel_browser.sleep_screen", return_value=True),
+            ):
+
+                def run_chrome():
+                    with pixel_session(browser="chrome", lock_timeout=2.0):
+                        events.append("enter:chrome")
+                        first_entered.set()
+                        time.sleep(0.06)
+                        events.append("exit:chrome")
+
+                def run_beta():
+                    first_entered.wait(timeout=1.0)
+                    with pixel_session(browser="chrome_beta", lock_timeout=2.0):
+                        events.append("enter:chrome_beta")
+                        events.append("exit:chrome_beta")
+
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    f1 = executor.submit(run_chrome)
+                    f2 = executor.submit(run_beta)
+                    f1.result(timeout=3.0)
+                    f2.result(timeout=3.0)
+
+        self.assertEqual(
+            events,
+            ["enter:chrome", "exit:chrome", "enter:chrome_beta", "exit:chrome_beta"],
+        )
 
 
 if __name__ == "__main__":

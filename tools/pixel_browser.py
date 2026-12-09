@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import contextvars
+import errno
+import fcntl
 import json
 import logging
 import os
@@ -51,6 +53,9 @@ ADB_PORT = "5037"
 USB_SERIAL = "36261FDJG0003L"
 CHROME_PACKAGES = ("com.android.chrome", "com.chrome.beta")
 CDP_PROBE_TIMEOUT_SEC = 3.0
+PIXEL_SESSION_LOCK_PATH = Path("/tmp/pixel_browser_session.lock")
+PIXEL_SESSION_LOCK_TIMEOUT_SEC = 180.0
+PIXEL_SESSION_LOCK_POLL_INTERVAL_SEC = 0.25
 
 _HOST2_HEAL_ATTEMPTED: contextvars.ContextVar[Optional[List[bool]]] = contextvars.ContextVar(
     "_HOST2_HEAL_ATTEMPTED", default=None
@@ -361,58 +366,114 @@ def _launch_requested_browser(browser: str) -> None:
 
 
 @contextmanager
-def pixel_session(force: bool = False, browser: str = "chrome"):
-    """Context manager guaranteeing screen sleep and CDP recovery/cleanup on exit."""
+def _acquire_pixel_session_lock(
+    lock_path: Optional[Path] = None,
+    timeout: Optional[float] = None,
+    poll_interval: Optional[float] = None,
+):
+    """Acquire an exclusive cross-process flock mutex with a bounded wait timeout."""
+    target_path = PIXEL_SESSION_LOCK_PATH if lock_path is None else Path(lock_path)
+    wait_timeout = PIXEL_SESSION_LOCK_TIMEOUT_SEC if timeout is None else float(timeout)
+    interval = (
+        PIXEL_SESSION_LOCK_POLL_INTERVAL_SEC if poll_interval is None else float(poll_interval)
+    )
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = target_path.open("a+", encoding="utf-8")
+    acquired = False
+    try:
+        deadline = time.monotonic() + max(0.0, wait_timeout)
+        waited = False
+        while True:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError as exc:
+                if not isinstance(exc, BlockingIOError) and exc.errno not in (
+                    errno.EAGAIN,
+                    errno.EWOULDBLOCK,
+                ):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(
+                        f"Timed out after {wait_timeout:.1f}s waiting for Pixel 8 Pro session lock ({target_path})."
+                    ) from exc
+                if not waited:
+                    log.info(
+                        "Waiting for active Pixel 8 Pro session lock (%s, timeout=%.1fs)...",
+                        target_path,
+                        wait_timeout,
+                    )
+                    waited = True
+                time.sleep(min(interval, remaining))
+        yield target_path
+    finally:
+        try:
+            if acquired:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
+
+
+@contextmanager
+def pixel_session(
+    force: bool = False,
+    browser: str = "chrome",
+    lock_timeout: Optional[float] = None,
+):
+    """Context manager guaranteeing screen sleep, exclusive flock serialization, and CDP recovery/cleanup on exit."""
     if browser not in ("chrome", "chrome_beta"):
         raise ValueError(f"Unsupported browser {browser!r}; expected 'chrome' or 'chrome_beta'.")
 
-    conflict, msg = check_printer_conflict()
-    if conflict and not force:
-        raise RuntimeError(f"Printer conflict guard active: {msg}. Pass --force to override.")
+    with _acquire_pixel_session_lock(timeout=lock_timeout):
+        conflict, msg = check_printer_conflict()
+        if conflict and not force:
+            raise RuntimeError(f"Printer conflict guard active: {msg}. Pass --force to override.")
 
-    heal_state = [False]
-    token = _HOST2_HEAL_ATTEMPTED.set(heal_state)
-    try:
-        prefix, transport = get_adb_command_prefix()
-        wake_and_unlock()
-        _launch_requested_browser(browser)
-        setup_cdp_forwarding()
-
-        cdp_host = "127.0.0.1" if transport == "local" else HOST2_IP
-        if not probe_cdp_version(cdp_host):
-            log.warning(
-                "CDP health probe failed on http://%s:%s/json/version; forcing browser restart and ADB forward rebind",
-                cdp_host,
-                CDP_PORT,
-            )
-            force_stop_browsers(prefix=prefix)
+        heal_state = [False]
+        token = _HOST2_HEAL_ATTEMPTED.set(heal_state)
+        try:
+            prefix, transport = get_adb_command_prefix()
+            wake_and_unlock()
             _launch_requested_browser(browser)
-            setup_cdp_forwarding(remove_existing=True)
+            setup_cdp_forwarding()
 
+            cdp_host = "127.0.0.1" if transport == "local" else HOST2_IP
             if not probe_cdp_version(cdp_host):
-                if not heal_state[0]:
-                    log.warning(
-                        "CDP still unreachable on http://%s:%s/json/version; falling back to ensure_host2_adb()",
-                        cdp_host,
-                        CDP_PORT,
-                    )
-                    heal_state[0] = True
-                    _recover_host2_adb()
-                    prefix, transport = get_adb_command_prefix()
-                    cdp_host = "127.0.0.1" if transport == "local" else HOST2_IP
-                    setup_cdp_forwarding(remove_existing=True)
+                log.warning(
+                    "CDP health probe failed on http://%s:%s/json/version; forcing browser restart and ADB forward rebind",
+                    cdp_host,
+                    CDP_PORT,
+                )
+                force_stop_browsers(prefix=prefix)
+                _launch_requested_browser(browser)
+                setup_cdp_forwarding(remove_existing=True)
 
                 if not probe_cdp_version(cdp_host):
-                    raise RuntimeError(
-                        f"Chrome CDP unreachable at http://{cdp_host}:{CDP_PORT}/json/version after recovery."
-                    )
+                    if not heal_state[0]:
+                        log.warning(
+                            "CDP still unreachable on http://%s:%s/json/version; falling back to ensure_host2_adb()",
+                            cdp_host,
+                            CDP_PORT,
+                        )
+                        heal_state[0] = True
+                        _recover_host2_adb()
+                        prefix, transport = get_adb_command_prefix()
+                        cdp_host = "127.0.0.1" if transport == "local" else HOST2_IP
+                        setup_cdp_forwarding(remove_existing=True)
 
-        yield f"http://{cdp_host}:{CDP_PORT}"
-    finally:
-        try:
-            sleep_screen()
+                    if not probe_cdp_version(cdp_host):
+                        raise RuntimeError(
+                            f"Chrome CDP unreachable at http://{cdp_host}:{CDP_PORT}/json/version after recovery."
+                        )
+
+            yield f"http://{cdp_host}:{CDP_PORT}"
         finally:
-            _HOST2_HEAL_ATTEMPTED.reset(token)
+            try:
+                sleep_screen()
+            finally:
+                _HOST2_HEAL_ATTEMPTED.reset(token)
 
 
 def close_extra_tabs(context, keep_page=None) -> int:
