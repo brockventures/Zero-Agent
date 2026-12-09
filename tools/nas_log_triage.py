@@ -190,13 +190,14 @@ noise_re = re.compile(
 err_re = re.compile(r'\b(?:panic|fatal|segfault|oom\b|killed|error|exception|failed|failure|traceback|critical)', re.I)
 iso_re = re.compile(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+(.*)$')
 
-SERVARR_TRANSIENT_THRESHOLD = 20
+SERVARR_TRANSIENT_BURST_THRESHOLD = 6
+SERVARR_TRANSIENT_LINE_THRESHOLD = 80
 SERVARR_CONTAINERS = {'radarr', 'prowlarr', 'sonarr', 'lidarr', 'readarr'}
 servarr_52x_re = re.compile(
     r'(?:'
-    r'https?://[a-z0-9-]+\.servarr\.com/v1/.*\b(?:520|521|522)\b'
-    r'|HTTP request failed:\s*\[52[012]:[^\]]+\].*servarr\.com'
-    r'|error code:\s*52[012]\b'
+    r'https?://[a-z0-9-]+\.servarr\.com/v1/.*\b(?:520|521|522|525|526|404)\b'
+    r'|HTTP request failed:\s*\[(?:52[01256]|404):[^\]]+\].*servarr\.com/v1/'
+    r'|error code:\s*52[01256]\b'
     r')',
     re.IGNORECASE,
 )
@@ -282,6 +283,8 @@ def inspect_container(target):
     servarr_52x_active = 0
     servarr_52x_recent = 0
     servarr_52x_hist = 0
+    servarr_52x_bursts = set()
+    servarr_52x_active_bursts = set()
     servarr_52x_samples = deque(maxlen=5)
     first_ts = None
     last_ts = None
@@ -296,22 +299,25 @@ def inspect_container(target):
             return
         m = iso_re.match(clean)
         age = 0.0
+        epoch = None
         msg = clean
         if m:
             ts_str, msg = m.group(1), m.group(2)
             try:
                 dt_str = ts_str[:19]
-                epoch = float(calendar.timegm(time.strptime(dt_str, '%Y-%m-%dT%H:%M:%S')))
+                parsed_epoch = float(calendar.timegm(time.strptime(dt_str, '%Y-%m-%dT%H:%M:%S')))
                 if len(ts_str) > 20 and ts_str[19] == '.':
                     frac = ts_str[20:].rstrip('Z')[:6]
                     if frac.isdigit():
-                        epoch += float('0.' + frac)
+                        parsed_epoch += float('0.' + frac)
+                epoch = parsed_epoch
                 age = max(0.0, now_utc - epoch)
                 if first_ts is None or epoch < first_ts:
                     first_ts = epoch
                 if last_ts is None or epoch > last_ts:
                     last_ts = epoch
             except Exception:
+                epoch = None
                 age = 0.0
         last_sample = msg[:200]
         if not err_re.search(clean):
@@ -326,8 +332,11 @@ def inspect_container(target):
             'servarr.com' in clean.lower() or cname.lower() in SERVARR_CONTAINERS
         ):
             servarr_52x_count += 1
+            burst_key = int(epoch // 600) if epoch is not None else ('untimestamped', servarr_52x_count)
+            servarr_52x_bursts.add(burst_key)
             if age < 3600:
                 servarr_52x_active += 1
+                servarr_52x_active_bursts.add(burst_key)
             elif age < 21600:
                 servarr_52x_recent += 1
             else:
@@ -465,9 +474,12 @@ def inspect_container(target):
     last_log_age_sec = round(max(0.0, now_utc - last_ts), 1) if last_ts is not None else None
 
     if servarr_52x_count > 0:
-        if servarr_52x_count <= SERVARR_TRANSIENT_THRESHOLD:
-            suppressed_errors += servarr_52x_count
-            suppressed_active += servarr_52x_active
+        if (
+            len(servarr_52x_bursts) <= SERVARR_TRANSIENT_BURST_THRESHOLD
+            and servarr_52x_count <= SERVARR_TRANSIENT_LINE_THRESHOLD
+        ):
+            suppressed_errors += len(servarr_52x_bursts)
+            suppressed_active += len(servarr_52x_active_bursts)
             suppressed_samples.extend(servarr_52x_samples)
         else:
             valid_count += servarr_52x_count
@@ -571,16 +583,25 @@ for nm, tstat in tail_stats.items():
         'sample_line': s_line,
     }
 
-velocity_alerts = [
-    {
-        'container': m['container'],
-        'est_mb_per_day': m['est_mb_per_day'],
-        'log_size_mb': m['log_size_mb'],
-        'sample_line': m['sample_line'],
-    }
-    for m in log_metrics.values()
-    if m.get('est_mb_per_day', 0.0) > 5.0 or m.get('stream_capped')
-]
+DEFAULT_LOG_VELOCITY_MB_PER_DAY = 5.0
+CONTAINER_LOG_VELOCITY_MB_PER_DAY = {'kometa': 25.0}
+velocity_alerts = []
+for m in log_metrics.values():
+    c_threshold = CONTAINER_LOG_VELOCITY_MB_PER_DAY.get(
+        str(m.get('container') or '').strip().lower(),
+        DEFAULT_LOG_VELOCITY_MB_PER_DAY,
+    )
+    if m.get('est_mb_per_day', 0.0) > c_threshold or m.get('stream_capped'):
+        v_alert = {
+            'container': m['container'],
+            'est_mb_per_day': m['est_mb_per_day'],
+            'threshold_mb_per_day': c_threshold,
+            'log_size_mb': m['log_size_mb'],
+            'sample_line': m['sample_line'],
+        }
+        if m.get('stream_capped'):
+            v_alert['stream_capped'] = True
+        velocity_alerts.append(v_alert)
 
 print(json.dumps({
     'scanned': len(targets),
@@ -594,7 +615,15 @@ print(json.dumps({
 '''
 
 DEFAULT_LOG_VELOCITY_MB_PER_DAY = 5.0
+CONTAINER_LOG_VELOCITY_MB_PER_DAY = {"kometa": 25.0}
 VELOCITY_STATE_FILE = DATA_DIR / "nas_log_velocity_state.json"
+
+
+def _get_velocity_threshold(cname: str, threshold_mb_per_day: float = DEFAULT_LOG_VELOCITY_MB_PER_DAY) -> float:
+    """Return effective MB/day threshold, honoring explicit non-default overrides."""
+    if threshold_mb_per_day != DEFAULT_LOG_VELOCITY_MB_PER_DAY:
+        return float(threshold_mb_per_day)
+    return float(CONTAINER_LOG_VELOCITY_MB_PER_DAY.get(str(cname or "").strip().lower(), threshold_mb_per_day))
 
 CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 KEV_CACHE_FILE = DATA_DIR / "cisa_kev_cache.json"
@@ -880,12 +909,14 @@ def evaluate_log_velocity(
                 "ts": curr_ts,
             }
 
+        effective_threshold = _get_velocity_threshold(cname, threshold_mb_per_day)
+
         if scan_mode == "stream_24h":
             est_mb_per_day = round(stream_bytes / (1024.0 * 1024.0), 2)
-            should_alert = est_mb_per_day > threshold_mb_per_day or stream_capped
+            should_alert = est_mb_per_day > effective_threshold or stream_capped
         elif has_delta_baseline:
             est_mb_per_day = round(delta_rate_mb_day, 2)
-            should_alert = est_mb_per_day > threshold_mb_per_day
+            should_alert = est_mb_per_day > effective_threshold
         else:
             raw_last_age = item.get("last_log_age_sec")
             is_stale_tail = False
@@ -902,13 +933,14 @@ def evaluate_log_velocity(
                 elif item.get("est_mb_per_day") is not None and tail_lines == 0 and tail_bytes == 0:
                     tail_rate_mb_day = float(item.get("est_mb_per_day") or 0.0)
             est_mb_per_day = round(tail_rate_mb_day, 2)
-            should_alert = est_mb_per_day > threshold_mb_per_day
+            should_alert = est_mb_per_day > effective_threshold
 
         if should_alert:
             alert = {
                 "container": cname,
                 "host": host,
                 "est_mb_per_day": est_mb_per_day,
+                "threshold_mb_per_day": effective_threshold,
                 "log_size_mb": log_size_mb,
                 "sample_line": sample_line,
             }
@@ -1012,10 +1044,18 @@ def scan_all_nas_containers(since: str = "24h") -> dict:
         v_host = v_item.get("host")
         if v_host in log_metrics_by_host:
             continue
+        v_cname = str(v_item.get("container") or "")
         v_key = (v_host, v_item.get("container"))
-        if v_key not in seen_vel and float(v_item.get("est_mb_per_day", 0.0) or 0.0) > DEFAULT_LOG_VELOCITY_MB_PER_DAY:
+        raw_thresh = v_item.get("threshold_mb_per_day")
+        effective_threshold = float(raw_thresh) if raw_thresh is not None else _get_velocity_threshold(v_cname)
+        is_capped = bool(v_item.get("stream_capped", False))
+        if v_key not in seen_vel and (
+            float(v_item.get("est_mb_per_day", 0.0) or 0.0) > effective_threshold or is_capped
+        ):
             seen_vel.add(v_key)
-            velocity_alerts.append(v_item)
+            entry = dict(v_item)
+            entry.setdefault("threshold_mb_per_day", effective_threshold)
+            velocity_alerts.append(entry)
 
     duration = time.time() - t0
     return {
@@ -1052,12 +1092,14 @@ def _format_velocity_report_block(velocity_alerts: list[dict]) -> str:
         host = v.get("host")
         host_part = f" ({host})" if host else ""
         rate = float(v.get("est_mb_per_day", 0.0) or 0.0)
+        raw_thresh = v.get("threshold_mb_per_day")
+        threshold = float(raw_thresh) if raw_thresh is not None else _get_velocity_threshold(cname)
         size_mb = v.get("log_size_mb")
         size_part = f", current log `{float(size_mb):.2f} MB`" if isinstance(size_mb, (int, float)) and size_mb > 0 else ""
         sample = str(v.get("sample_line") or "").strip()
         sample_part = f" — sample: `{sample[:140]}`" if sample else ""
         lines.append(
-            f"- **{cname}**{host_part}: `{rate:.2f} MB/day` (> `{DEFAULT_LOG_VELOCITY_MB_PER_DAY:.1f} MB/day` threshold{size_part}){sample_part}"
+            f"- **{cname}**{host_part}: `{rate:.2f} MB/day` (> `{threshold:.1f} MB/day` threshold{size_part}){sample_part}"
         )
     return "\n".join(lines)
 

@@ -18,6 +18,7 @@ if _REPO_ROOT not in sys.path:
 
 from tools.nas_log_triage import (
     REMOTE_BATCH_SCANNER,
+    _format_velocity_report_block,
     evaluate_log_velocity,
     fetch_unifi_ids_alerts,
     format_autonomous_triage_prompt,
@@ -958,32 +959,211 @@ class TestNasLogTriage(unittest.TestCase):
             exec(script, {})  # noqa: S102
         return json.loads(stdout_buf.getvalue().strip())
 
+    def test_evaluate_log_velocity_kometa_per_container_cap_and_custom_override(self):
+        kometa_14mb = int(14.06 * 1024 * 1024)
+        kometa_26mb = 26 * 1024 * 1024
+        normal_6mb = 6 * 1024 * 1024
+
+        metrics = {
+            "198.51.100.10": {
+                "kometa": {
+                    "container": "kometa",
+                    "scan_mode": "stream_24h",
+                    "stream_capped": False,
+                    "stream_bytes": kometa_14mb,
+                    "log_size_bytes": kometa_14mb,
+                    "sample_line": "Finished nightly Plex collection run",
+                },
+                "plex": {
+                    "container": "plex",
+                    "scan_mode": "stream_24h",
+                    "stream_capped": False,
+                    "stream_bytes": normal_6mb,
+                    "log_size_bytes": normal_6mb,
+                    "sample_line": "Verbose media scanner debug line",
+                },
+            }
+        }
+        alerts = evaluate_log_velocity(metrics)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["container"], "plex")
+        self.assertEqual(alerts[0]["threshold_mb_per_day"], 5.0)
+        report = _format_velocity_report_block(alerts)
+        self.assertIn("> `5.0 MB/day` threshold", report)
+
+        # Kometa > 25.0 MB/day triggers alert with 25.0 threshold
+        metrics["198.51.100.10"]["kometa"]["stream_bytes"] = kometa_26mb
+        metrics["198.51.100.10"]["kometa"]["log_size_bytes"] = kometa_26mb
+        alerts_over = evaluate_log_velocity(metrics)
+        by_name = {a["container"]: a for a in alerts_over}
+        self.assertEqual(set(by_name), {"kometa", "plex"})
+        self.assertEqual(by_name["kometa"]["est_mb_per_day"], 26.0)
+        self.assertEqual(by_name["kometa"]["threshold_mb_per_day"], 25.0)
+        report_over = _format_velocity_report_block([by_name["kometa"]])
+        self.assertIn("> `25.0 MB/day` threshold", report_over)
+
+        # Kometa stream_capped=True still alerts even below 25.0 MB/day
+        metrics["198.51.100.10"]["kometa"]["stream_bytes"] = kometa_14mb
+        metrics["198.51.100.10"]["kometa"]["stream_capped"] = True
+        alerts_capped = evaluate_log_velocity(metrics)
+        by_name_capped = {a["container"]: a for a in alerts_capped}
+        self.assertIn("kometa", by_name_capped)
+        self.assertTrue(by_name_capped["kometa"]["stream_capped"])
+        self.assertEqual(by_name_capped["kometa"]["threshold_mb_per_day"], 25.0)
+
+        # Explicit custom threshold overrides per-container cap
+        metrics["198.51.100.10"]["kometa"]["stream_capped"] = False
+        alerts_custom = evaluate_log_velocity(metrics, threshold_mb_per_day=10.0)
+        self.assertEqual(len(alerts_custom), 1)
+        self.assertEqual(alerts_custom[0]["container"], "kometa")
+        self.assertEqual(alerts_custom[0]["threshold_mb_per_day"], 10.0)
+
+    def test_remote_batch_scanner_kometa_velocity_cap(self):
+        # Kometa streaming ~14.06 MB should not raise a remote velocity_alert,
+        # while a normal container streaming > 5.0 MB still raises one.
+        kometa_line = "2026-12-05T08:00:00Z INFO Kometa collection processing " + ("x" * 200) + "\n"
+        line_bytes = len(kometa_line.encode("utf-8"))
+        kometa_count = (14 * 1024 * 1024) // line_bytes
+        normal_count = (6 * 1024 * 1024) // line_bytes
+
+        class FakeStreamPopen:
+            def __init__(self, cmd, stdout=None, stderr=None):
+                cname = cmd[-1]
+                cnt = kometa_count if cname == "kometa" else normal_count
+                self.stdout = io.BytesIO((kometa_line * cnt).encode("utf-8"))
+                self._rc = None
+
+            def poll(self):
+                return self._rc
+
+            def wait(self, timeout=None):
+                self._rc = 0
+                return 0
+
+            def terminate(self):
+                self._rc = -15
+
+            def kill(self):
+                self._rc = -9
+
+        def fake_run(cmd, **kwargs):
+            res = MagicMock()
+            res.returncode = 0
+            if cmd[:2] == ["docker", "ps"]:
+                res.stdout = "kometa\tUp 2 days\nnoisy-app\tUp 2 days\n"
+            elif cmd[:2] == ["docker", "inspect"]:
+                res.stdout = json.dumps([
+                    {
+                        "Name": "/kometa",
+                        "Config": {"Labels": {}},
+                        "HostConfig": {"LogConfig": {"Type": "json-file"}},
+                        "LogPath": "",
+                    },
+                    {
+                        "Name": "/noisy-app",
+                        "Config": {"Labels": {}},
+                        "HostConfig": {"LogConfig": {"Type": "json-file"}},
+                        "LogPath": "",
+                    },
+                ])
+            else:
+                res.stdout = ""
+            return res
+
+        script = REMOTE_BATCH_SCANNER.replace("__SINCE__", "24h")
+        stdout_buf = io.StringIO()
+        with (
+            patch("subprocess.run", side_effect=fake_run),
+            patch("subprocess.Popen", side_effect=FakeStreamPopen),
+            contextlib.redirect_stdout(stdout_buf),
+        ):
+            exec(script, {})  # noqa: S102
+
+        output = json.loads(stdout_buf.getvalue().strip())
+        self.assertEqual([v["container"] for v in output["velocity_alerts"]], ["noisy-app"])
+        self.assertEqual(output["velocity_alerts"][0]["threshold_mb_per_day"], 5.0)
+
+    @patch("tools.nas_log_triage._resolve_nas_config", return_value=("198.51.100.10", "198.51.100.20", "2222"))
+    @patch("tools.nas_log_triage._ssh_python_batch")
+    def test_scan_all_nas_containers_fallback_honors_kometa_cap(self, mock_batch, _mock_cfg):
+        def fake_batch(host, since="24h"):
+            if host == "198.51.100.10":
+                return {
+                    "scanned": 2,
+                    "flagged": [],
+                    "versions": {},
+                    "muted_storms": [],
+                    "db_log_containers": [],
+                    "log_metrics": {},
+                    "velocity_alerts": [
+                        {
+                            "container": "kometa",
+                            "est_mb_per_day": 14.06,
+                            "log_size_mb": 14.06,
+                            "sample_line": "Normal nightly run",
+                        },
+                        {
+                            "container": "other-app",
+                            "est_mb_per_day": 6.5,
+                            "log_size_mb": 6.5,
+                            "sample_line": "Noisy app",
+                        },
+                    ],
+                }
+            return {
+                "scanned": 1,
+                "flagged": [],
+                "versions": {},
+                "muted_storms": [],
+                "db_log_containers": [],
+                "log_metrics": {},
+                "velocity_alerts": [
+                    {
+                        "container": "kometa",
+                        "est_mb_per_day": 26.2,
+                        "log_size_mb": 26.2,
+                        "sample_line": "Excessive Kometa run",
+                    }
+                ],
+            }
+
+        mock_batch.side_effect = fake_batch
+        res = scan_all_nas_containers()
+        by_host_container = {(v["host"], v["container"]): v for v in res["velocity_alerts"]}
+        self.assertNotIn(("198.51.100.10", "kometa"), by_host_container)
+        self.assertIn(("198.51.100.10", "other-app"), by_host_container)
+        self.assertEqual(by_host_container[("198.51.100.10", "other-app")]["threshold_mb_per_day"], 5.0)
+        self.assertIn(("198.51.100.20", "kometa"), by_host_container)
+        self.assertEqual(by_host_container[("198.51.100.20", "kometa")]["threshold_mb_per_day"], 25.0)
+
     def test_servarr_52x_transient_muted_at_or_below_threshold(self):
         now = time.time()
-        ts_recent = datetime.fromtimestamp(now - 600, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        radarr_lines = [
-            f"{ts_recent} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/update/master: 521.521 (16 bytes)",
-            f"{ts_recent} NzbDrone.Common.Http.HttpException: HTTP request failed: [521:521] [GET] at [https://radarr.servarr.com/v1/update/master]",
-            f"{ts_recent} error code: 521",
-            f"{ts_recent} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/time: 522.522 (16 bytes)",
-            f"{ts_recent} NzbDrone.Common.Http.HttpException: HTTP request failed: [522:522] [GET] at [https://radarr.servarr.com/v1/time]",
-            f"{ts_recent} error code: 522",
-            f"{ts_recent} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/notification/1: 520.520 (16 bytes)",
-            f"{ts_recent} NzbDrone.Common.Http.HttpException: HTTP request failed: [520:520] [GET] at [https://radarr.servarr.com/v1/notification/1]",
-            f"{ts_recent} error code: 520",
-        ]
-        # Pad to exact threshold (20 matching lines)
-        while len(radarr_lines) < 20:
-            radarr_lines.append(
-                f"{ts_recent} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/update/master: 521.521 (16 bytes)"
-            )
+        # 5 distinct 10-minute bursts (~55 lines > 50 muted_storm raw threshold, <= 6 bursts and <= 80 lines)
+        burst_epochs = [now - (i * 3600 + 300) for i in range(5)]
+        radarr_lines = []
+        for idx, ep in enumerate(burst_epochs):
+            ts = datetime.fromtimestamp(ep, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            radarr_lines.extend([
+                f"{ts} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/update/master: 521.521 (16 bytes)",
+                f"{ts} NzbDrone.Common.Http.HttpException: HTTP request failed: [521:521] [GET] at [https://radarr.servarr.com/v1/update/master]",
+                f"{ts} error code: 521",
+                f"{ts} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/time: 522.522 (16 bytes)",
+                f"{ts} NzbDrone.Common.Http.HttpException: HTTP request failed: [522:522] [GET] at [https://radarr.servarr.com/v1/time]",
+                f"{ts} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/notification/1: 520.520 (16 bytes)",
+                f"{ts} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/update/master: 525.525 (16 bytes)",
+                f"{ts} NzbDrone.Common.Http.HttpException: HTTP request failed: [525:525] [GET] at [https://radarr.servarr.com/v1/update/master]",
+                f"{ts} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/time: 526.526 (16 bytes)",
+                f"{ts} NzbDrone.Common.Http.HttpException: HTTP request failed: [404:NotFound] [GET] at [https://radarr.servarr.com/v1/notification/{idx}]",
+                f"{ts} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/notification/{idx}: 404.NotFound",
+            ])
 
+        ts_recent = datetime.fromtimestamp(now - 600, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         prowlarr_lines = [
-            f"{ts_recent} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://prowlarr.servarr.com/v1/update/master: 521.521 (16 bytes)",
-            f"{ts_recent} NzbDrone.Common.Http.HttpException: HTTP request failed: [521:521] [GET] at [https://prowlarr.servarr.com/v1/update/master]",
-            f"{ts_recent} error code: 521",
+            f"{ts_recent} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://prowlarr.servarr.com/v1/update/master: 525.525 (16 bytes)",
+            f"{ts_recent} NzbDrone.Common.Http.HttpException: HTTP request failed: [526:526] [GET] at [https://prowlarr.servarr.com/v1/update/master]",
+            f"{ts_recent} error code: 526",
             f"{ts_recent} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://prowlarr.servarr.com/v1/time: 520.520 (16 bytes)",
-            f"{ts_recent} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://prowlarr.servarr.com/v1/notification: 522.522 (16 bytes)",
+            f"{ts_recent} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://prowlarr.servarr.com/v1/notification: 404.NotFound",
             f"{ts_recent} error code: 522",
         ]
 
@@ -995,29 +1175,46 @@ class TestNasLogTriage(unittest.TestCase):
         self.assertEqual(output["flagged"], [])
         self.assertEqual(output["muted_storms"], [])
 
-    def test_servarr_52x_escalates_above_threshold(self):
+    def test_servarr_52x_escalates_above_burst_or_line_threshold(self):
         now = time.time()
+        # Case A: 7 distinct 10-min bursts (> SERVARR_TRANSIENT_BURST_THRESHOLD=6) even with only 14 lines
+        burst_offsets = [300, 1200, 2100, 7200, 10800, 30000, 36000]  # 3 active, 2 recent, 2 hist
+        radarr_burst_lines = []
+        for idx, offset in enumerate(burst_offsets):
+            ts = datetime.fromtimestamp(now - offset, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            radarr_burst_lines.append(
+                f"{ts} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/update/master: 525.525 (16 bytes)"
+            )
+            radarr_burst_lines.append(f"{ts} error code: 521 #{idx}")
+
+        # Case B: > 80 lines within 2 bursts (> SERVARR_TRANSIENT_LINE_THRESHOLD=80)
         ts_active = datetime.fromtimestamp(now - 300, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        ts_recent = datetime.fromtimestamp(now - 7200, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         ts_hist = datetime.fromtimestamp(now - 36000, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        prowlarr_line_storm = (
+            [f"{ts_active} NzbDrone.Common.Http.HttpException: HTTP request failed: [526:526] [GET] at [https://prowlarr.servarr.com/v1/time]"] * 45
+            + [f"{ts_hist} error code: 522"] * 36
+        )  # 81 total lines in 2 bursts
 
-        radarr_lines = (
-            [f"{ts_hist} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/update/master: 521.521 (16 bytes)"] * 7
-            + [f"{ts_recent} NzbDrone.Common.Http.HttpException: HTTP request failed: [521:521] [GET] at [https://radarr.servarr.com/v1/time]"] * 6
-            + [f"{ts_active} error code: 521"] * 8
-        )  # 21 total > SERVARR_TRANSIENT_THRESHOLD (20)
+        output = self._run_remote_scanner_with_logs({
+            "radarr": radarr_burst_lines,
+            "prowlarr": prowlarr_line_storm,
+        })
+        by_name = {f["container"]: f for f in output["flagged"]}
+        self.assertEqual(set(by_name), {"radarr", "prowlarr"})
 
-        output = self._run_remote_scanner_with_logs({"radarr": radarr_lines})
-        self.assertEqual(len(output["flagged"]), 1)
-        item = output["flagged"][0]
-        self.assertEqual(item["container"], "radarr")
-        self.assertEqual(item["total_errors"], 21)
-        self.assertEqual(item["active_errors"], 8)
-        self.assertEqual(item["recent_errors"], 6)
-        self.assertEqual(item["historical_errors"], 7)
-        self.assertFalse(item["is_transient"])
-        self.assertEqual(len(item["sample_errors"]), 5)
-        self.assertTrue(any("521" in s for s in item["sample_errors"]))
+        radarr = by_name["radarr"]
+        self.assertEqual(radarr["total_errors"], 14)
+        self.assertEqual(radarr["active_errors"], 6)
+        self.assertEqual(radarr["recent_errors"], 4)
+        self.assertEqual(radarr["historical_errors"], 4)
+        self.assertFalse(radarr["is_transient"])
+        self.assertEqual(len(radarr["sample_errors"]), 5)
+
+        prowlarr = by_name["prowlarr"]
+        self.assertEqual(prowlarr["total_errors"], 81)
+        self.assertEqual(prowlarr["active_errors"], 45)
+        self.assertEqual(prowlarr["historical_errors"], 36)
+        self.assertFalse(prowlarr["is_transient"])
 
     def test_servarr_non_servarr_errors_still_flag_normally(self):
         now = time.time()
@@ -1025,13 +1222,15 @@ class TestNasLogTriage(unittest.TestCase):
         radarr_lines = [
             f"{ts_active} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://radarr.servarr.com/v1/update/master: 521.521 (16 bytes)",
             f"{ts_active} [Error] Database: SQLiteException: database disk image is malformed",
+            f"{ts_active} [Error] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://api.themoviedb.org/3/movie/999: 404.NotFound",
         ]
         prowlarr_lines = [
-            f"{ts_active} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://prowlarr.servarr.com/v1/time: 522.522 (16 bytes)",
-            f"{ts_active} [Error] IndexerSearchService: HTTP request failed: [500:InternalServerError] [GET] at [https://indexer.example.com/api]",
+            f"{ts_active} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://prowlarr.servarr.com/v1/time: 404.NotFound",
+            f"{ts_active} [Error] IndexerSearchService: HTTP request failed: [404:NotFound] [GET] at [https://indexer.example.com/api]",
         ]
         nginx_lines = [
             f"{ts_active} [error] upstream returned error code: 521",
+            f"{ts_active} [error] upstream returned error code: 525",
         ]
 
         output = self._run_remote_scanner_with_logs({
@@ -1041,12 +1240,14 @@ class TestNasLogTriage(unittest.TestCase):
         })
         by_name = {f["container"]: f for f in output["flagged"]}
         self.assertEqual(set(by_name), {"radarr", "prowlarr", "nginx"})
-        self.assertEqual(by_name["radarr"]["total_errors"], 1)
-        self.assertIn("database disk image is malformed", by_name["radarr"]["sample_errors"][0])
+        self.assertEqual(by_name["radarr"]["total_errors"], 2)
+        self.assertTrue(any("database disk image is malformed" in s for s in by_name["radarr"]["sample_errors"]))
+        self.assertTrue(any("api.themoviedb.org" in s for s in by_name["radarr"]["sample_errors"]))
         self.assertEqual(by_name["prowlarr"]["total_errors"], 1)
         self.assertIn("indexer.example.com", by_name["prowlarr"]["sample_errors"][0])
-        self.assertEqual(by_name["nginx"]["total_errors"], 1)
-        self.assertIn("error code: 521", by_name["nginx"]["sample_errors"][0])
+        self.assertEqual(by_name["nginx"]["total_errors"], 2)
+        self.assertTrue(any("error code: 521" in s for s in by_name["nginx"]["sample_errors"]))
+        self.assertTrue(any("error code: 525" in s for s in by_name["nginx"]["sample_errors"]))
 
 
 if __name__ == "__main__":
