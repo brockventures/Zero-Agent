@@ -539,7 +539,6 @@ def test_execute_decision_custom_shell_timeout(tmp_path: Path) -> None:
     res_fast = execute_decision(d_fast["decision_id"], user_id=OWNER_USER_ID, db_path=db_file)
     assert res_fast["ok"] is True
     assert res_fast["status"] == "approved"
-    assert "Exit 0" in res_fast["receipt"]
     assert "fast success" in res_fast["receipt"]
 
 

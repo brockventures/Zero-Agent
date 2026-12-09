@@ -1885,6 +1885,7 @@ def init_forge_db(db_path: Path | str = FORGE_DB_PATH) -> None:
                 diff_stat TEXT NOT NULL DEFAULT '',
                 live_status TEXT NOT NULL DEFAULT '',
                 last_error TEXT NOT NULL DEFAULT '',
+                attempt_ledger_json TEXT NOT NULL DEFAULT '[]',
                 tokens_json TEXT NOT NULL DEFAULT '{}',
                 total_tokens INTEGER NOT NULL DEFAULT 0,
                 started_at REAL,
@@ -1950,6 +1951,7 @@ def init_forge_db(db_path: Path | str = FORGE_DB_PATH) -> None:
         _ensure_column(conn, "forge_chunks", "target_symbols_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "forge_chunks", "shared_context_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "forge_chunks", "live_status", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "forge_chunks", "attempt_ledger_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "forge_chunks", "depends_on_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "forge_chunks", "target_branch", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "forge_chunks", "tokens_json", "TEXT NOT NULL DEFAULT '{}'")
@@ -8454,6 +8456,13 @@ def format_chunk_prompt(
     lines.append("\n### Implementation Instructions:")
     lines.append(target_chunk["instructions"])
 
+    attempt_ledger = _parse_json_value(_row_get(target_chunk, "attempt_ledger_json"), [])
+    if isinstance(attempt_ledger, list) and attempt_ledger:
+        ledger_lines = format_attempt_ledger_lines(attempt_ledger)
+        if ledger_lines:
+            lines.append("\n### Prior Attempt Ledger (What Changed -> What Failed):")
+            lines.extend(ledger_lines)
+
     if target_chunk["last_error"]:
         lines.append("\n### ⚠️ Previous Attempt Failure Traceback (Fix This Root Cause):")
         lines.append(f"```text\n{target_chunk['last_error'][-1500:]}\n```")
@@ -8770,6 +8779,243 @@ def is_non_retryable_chunk_failure(
     if "Verification command failed (exit 127):" in msg:
         return True, "verification command binary or script not found (exit 127)"
     return False, ""
+
+
+def extract_failure_signatures(err_out: str) -> list[str]:
+    """Extract deduplicated, sorted failure signatures from verification or worker error output."""
+    text = str(err_out or "").strip()
+    if not text:
+        return []
+
+    sigs: set[str] = set()
+    current_eslint_file: Optional[str] = None
+    pending_ruff_rule: Optional[str] = None
+
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            pending_ruff_rule = None
+            continue
+
+        # pytest short summary: "FAILED tests/test_x.py::test_y - AssertionError: ..."
+        m = re.match(r"^FAILED\s+([^\s]+)", stripped)
+        if m:
+            nodeid = m.group(1).rstrip(":")
+            sigs.add(f"pytest:{nodeid}")
+            pending_ruff_rule = None
+            continue
+
+        # pytest verbose line: "tests/test_x.py::test_y FAILED [ 50%]"
+        m = re.match(r"^([^\s]+::[^\s]+)\s+FAILED\b", stripped)
+        if m:
+            sigs.add(f"pytest:{m.group(1)}")
+            pending_ruff_rule = None
+            continue
+
+        # unittest: "FAIL: test_foo (pkg.mod.TestCls)" or "ERROR: test_bar (pkg.mod.TestCls)"
+        m = re.match(r"^(?:FAIL|ERROR):\s+([A-Za-z_][\w.]*\s+\([^)]+\)|test_[\w.]+)\s*$", stripped)
+        if m:
+            norm_ut = re.sub(r"\s+", " ", m.group(1)).strip()
+            sigs.add(f"unittest:{norm_ut}")
+            pending_ruff_rule = None
+            continue
+
+        # Go test: "--- FAIL: TestSomething (0.01s)"
+        m = re.match(r"^---\s*FAIL:\s+([^\s]+)", stripped)
+        if m:
+            sigs.add(f"go:{m.group(1)}")
+            pending_ruff_rule = None
+            continue
+
+        # mypy: "path/to/file.py:12: error: ...  [assignment]"
+        m = re.match(r"^([^\s:]+\.py):\d+(?::\d+)?:\s*error:.*\[([a-z0-9-]+)\]\s*$", stripped)
+        if m:
+            sigs.add(f"mypy:{m.group(1)}:{m.group(2)}")
+            pending_ruff_rule = None
+            continue
+
+        # ruff / flake8 single-line: "path/to/file.py:12:5: F401 ..."
+        m = re.match(r"^([^\s:]+\.py):\d+(?::\d+)?:\s*([A-Z]{1,4}\d{3,4})\b", stripped)
+        if m:
+            sigs.add(f"lint:{m.group(1)}:{m.group(2)}")
+            pending_ruff_rule = None
+            continue
+
+        # ruff modern multi-line format: "F401 [*] ..." followed by "--> path/to/file.py:12:5"
+        m = re.match(r"^([A-Z]{1,4}\d{3,4})\s+(?:\[\*\]\s+)?\S", stripped)
+        if m:
+            pending_ruff_rule = m.group(1)
+            continue
+        if pending_ruff_rule:
+            m = re.match(r"^-->\s+([^\s:]+\.py):\d+(?::\d+)?", stripped)
+            if m:
+                sigs.add(f"lint:{m.group(1)}:{pending_ruff_rule}")
+                pending_ruff_rule = None
+                continue
+            pending_ruff_rule = None
+
+        # eslint single-line compact: "src/app.ts: line 12, col 5, Error - ... (no-unused-vars)"
+        m = re.match(
+            r"^([^\s:]+\.(?:[jt]sx?|mjs|cjs)):\s*line\s+\d+,\s*col\s+\d+,\s*Error\b.*\(([@a-z0-9_/-]+)\)\s*$",
+            stripped,
+        )
+        if m:
+            sigs.add(f"eslint:{m.group(1)}:{m.group(2)}")
+            continue
+
+        # eslint single-line unix: "src/app.ts:12:5: error ... @typescript-eslint/no-unused-vars"
+        m = re.match(
+            r"^([^\s:]+\.(?:[jt]sx?|mjs|cjs)):\d+(?::\d+)?:\s*error\b.*?\s([@a-z0-9_/-]+)\s*$",
+            stripped,
+        )
+        if m:
+            sigs.add(f"eslint:{m.group(1)}:{m.group(2)}")
+            continue
+
+        # eslint stylish file header + indented rule line
+        if re.fullmatch(r"[^\s]+\.(?:[jt]sx?|mjs|cjs)", stripped):
+            current_eslint_file = stripped
+            continue
+        if current_eslint_file:
+            m = re.match(r"^\d+:\d+\s+error\s+.+?\s+([@a-z0-9_/-]+)\s*$", stripped)
+            if m:
+                sigs.add(f"eslint:{current_eslint_file}:{m.group(1)}")
+                continue
+
+    if not sigs:
+        concise = _extract_concise_error_line(text)
+        if concise:
+            norm = re.sub(r"0x[0-9a-fA-F]+", "0xADDR", concise)
+            norm = re.sub(r"(?<=[\w./-])(?::\d+){1,2}\b", ":<line>", norm)
+            norm = re.sub(r"\bline\s+\d+\b", "line <line>", norm, flags=re.IGNORECASE)
+            norm = re.sub(r"\s+", " ", norm).strip()[:160]
+            if norm:
+                sigs.add(f"err:{norm}")
+
+    return sorted(sigs)
+
+
+def build_attempt_ledger_entry(
+    attempt: int,
+    model: str,
+    diff_stat: str,
+    err_out: str,
+    signatures: Optional[list[str]] = None,
+    outcome: str = "failed",
+) -> dict:
+    """Build a compact per-pass attempt ledger record for storage and prompt/envelope rendering."""
+    sigs = list(signatures) if signatures is not None else extract_failure_signatures(err_out)
+    changed = _compact_diff_stat(diff_stat) or "no file diff"
+    concise = _extract_concise_error_line(err_out)
+    if not concise and err_out:
+        concise = " ".join(str(err_out).split())
+    if len(concise) > 200:
+        concise = concise[:197] + "..."
+    return {
+        "attempt": int(attempt),
+        "model": str(model or ""),
+        "changed": changed,
+        "failed": concise,
+        "signatures": sigs,
+        "outcome": str(outcome or "failed"),
+    }
+
+
+def format_attempt_ledger_lines(ledger: list[dict]) -> list[str]:
+    """Render one compact markdown bullet line per attempt ledger entry."""
+    lines: list[str] = []
+    for entry in ledger or []:
+        if not isinstance(entry, dict):
+            continue
+        attempt_num = entry.get("attempt", "?")
+        model = str(entry.get("model") or "unknown").strip()
+        changed = str(entry.get("changed") or "no file diff").strip()
+        failed = str(entry.get("failed") or "").strip()
+        sigs = entry.get("signatures") or []
+        if not failed and sigs:
+            failed = ", ".join(str(s) for s in sigs[:3])
+        if not failed:
+            failed = str(entry.get("outcome") or "failed").strip()
+        lines.append(f"- Pass {attempt_num} (`{model}`): changed `{changed}` -> failed: {failed}")
+    return lines
+
+
+def detect_attempt_regression_or_stall(ledger: list[dict]) -> tuple[bool, str]:
+    """Detect A->B->A regressions, failure-set expansions, or zero-progress/non-shrinking stalls."""
+    failed_entries = [
+        e for e in (ledger or []) if isinstance(e, dict) and str(e.get("outcome") or "failed").lower() != "passed"
+    ]
+    if len(failed_entries) < 2:
+        return False, ""
+
+    sig_sets = [
+        {str(s).strip() for s in (e.get("signatures") or []) if str(s).strip()}
+        for e in failed_entries
+    ]
+    curr_set = sig_sets[-1]
+    prev_set = sig_sets[-2]
+
+    # (a) A->B->A regression: a signature seen earlier disappeared in a middle attempt and reappeared now
+    if len(sig_sets) >= 3 and curr_set:
+        reappeared: list[str] = []
+        for sig in sorted(curr_set):
+            if sig in prev_set:
+                continue
+            seen_before = False
+            disappeared_after = False
+            for hist_set in sig_sets[:-1]:
+                if sig in hist_set:
+                    seen_before = True
+                elif seen_before:
+                    disappeared_after = True
+                    break
+            if disappeared_after:
+                reappeared.append(sig)
+        if reappeared:
+            return True, f"A->B->A regression: previously resolved failure(s) reappeared ({', '.join(reappeared[:3])})"
+
+    # (b) Strict superset expansion: latest attempt kept all prior failures and introduced new ones
+    if prev_set and prev_set < curr_set:
+        added = sorted(curr_set - prev_set)
+        return (
+            True,
+            f"regression expansion: failure set grew from {len(prev_set)} to {len(curr_set)} (new: {', '.join(added[:3])})",
+        )
+
+    # (c) Zero-progress stall: identical non-empty signatures AND identical changed diff summary
+    if curr_set and curr_set == prev_set:
+        curr_changed = str(failed_entries[-1].get("changed") or "").strip()
+        prev_changed = str(failed_entries[-2].get("changed") or "").strip()
+        if curr_changed == prev_changed:
+            return (
+                True,
+                f"zero-progress stall: identical failure signature(s) ({', '.join(sorted(curr_set)[:3])}) "
+                f"with unchanged diff ({curr_changed or 'no file diff'}) across consecutive attempts",
+            )
+
+    # (d) 3+ consecutive attempts failed without open signature count shrinking
+    if len(sig_sets) >= 3:
+        c1, c2, c3 = len(sig_sets[-3]), len(sig_sets[-2]), len(sig_sets[-1])
+        if c3 >= c2 >= c1 > 0:
+            return (
+                True,
+                f"stall across 3 consecutive attempts: open failure count did not shrink ({c1} -> {c2} -> {c3})",
+            )
+
+    return False, ""
+
+
+def _append_chunk_attempt_ledger(conn: sqlite3.Connection, chunk_id: str, entry: dict) -> list[dict]:
+    """Append an attempt ledger entry to forge_chunks.attempt_ledger_json and return the updated list."""
+    row = conn.execute("SELECT attempt_ledger_json FROM forge_chunks WHERE id = ?", (chunk_id,)).fetchone()
+    existing = _parse_json_value(_row_get(row, "attempt_ledger_json") if row else "[]", [])
+    ledger = list(existing) if isinstance(existing, list) else []
+    ledger.append(entry)
+    conn.execute(
+        "UPDATE forge_chunks SET attempt_ledger_json = ? WHERE id = ?",
+        (json.dumps(ledger, default=str), chunk_id),
+    )
+    return ledger
 
 
 def _try_autofix_python_lint_format(
@@ -9873,6 +10119,12 @@ def format_origin_failure_envelope(build_id: str, db_path: Path | str = FORGE_DB
             f"**Failed Chunk:** Chunk {failed_chunk['chunk_index'] + 1} of {len(chunks)} — **{failed_chunk['title']}**",
             f"**Verification Gate:** `{failed_chunk['verification_cmd'] or 'auto-baseline'}`",
         ])
+        attempt_ledger = _parse_json_value(_row_get(failed_chunk, "attempt_ledger_json"), [])
+        if isinstance(attempt_ledger, list) and attempt_ledger:
+            ledger_lines = format_attempt_ledger_lines(attempt_ledger)
+            if ledger_lines:
+                lines.append("\n### Per-Pass Attempt Ledger:")
+                lines.extend(ledger_lines)
         if failed_chunk["last_error"]:
             lines.append(f"\n### Final Verification Error Traceback:\n```text\n{failed_chunk['last_error'][-1200:]}\n```")
 
@@ -13396,8 +13648,16 @@ class ForgeSupervisor:
                 except Exception:
                     has_dirty_edits = False
                 if not has_dirty_edits:
+                    err_text = str(worker_exc)
+                    entry = build_attempt_ledger_entry(
+                        attempt=attempt,
+                        model=model,
+                        diff_stat="",
+                        err_out=err_text,
+                    )
                     with self._state_lock, get_db_connection(self.db_path) as conn:
-                        conn.execute("UPDATE forge_chunks SET last_error = ? WHERE id = ?", (str(worker_exc), chunk_id))
+                        conn.execute("UPDATE forge_chunks SET last_error = ? WHERE id = ?", (err_text, chunk_id))
+                        _append_chunk_attempt_ledger(conn, chunk_id, entry)
                     continue
 
             with self._state_lock, get_db_connection(self.db_path) as conn:
@@ -13467,20 +13727,36 @@ class ForgeSupervisor:
                         )
                         if commit_proc.returncode != 0:
                             c_err = f"{commit_proc.stdout}\n{commit_proc.stderr}".strip()
+                            c_err_msg = f"git commit / pre-commit hook failed (exit {commit_proc.returncode}):\n{c_err[-1400:]}"
                             _log_build(f"[Attempt {attempt}/{max_attempts}] Git commit failed (code {commit_proc.returncode}): {c_err}")
+                            entry = build_attempt_ledger_entry(
+                                attempt=attempt,
+                                model=model,
+                                diff_stat=diff_stat,
+                                err_out=c_err_msg,
+                            )
                             with self._state_lock, get_db_connection(self.db_path) as conn:
                                 conn.execute(
                                     "UPDATE forge_chunks SET last_error = ? WHERE id = ?",
-                                    (f"git commit / pre-commit hook failed (exit {commit_proc.returncode}):\n{c_err[-1400:]}", chunk_id),
+                                    (c_err_msg, chunk_id),
                                 )
+                                _append_chunk_attempt_ledger(conn, chunk_id, entry)
                             conflict_retry = True
                     except Exception as ce:
+                        c_exc_msg = f"git commit failed/timed out: {ce}"
                         _log_build(f"[Attempt {attempt}/{max_attempts}] Git commit exception: {ce}")
+                        entry = build_attempt_ledger_entry(
+                            attempt=attempt,
+                            model=model,
+                            diff_stat=diff_stat,
+                            err_out=c_exc_msg,
+                        )
                         with self._state_lock, get_db_connection(self.db_path) as conn:
                             conn.execute(
                                 "UPDATE forge_chunks SET last_error = ? WHERE id = ?",
-                                (f"git commit failed/timed out: {ce}", chunk_id),
+                                (c_exc_msg, chunk_id),
                             )
+                            _append_chunk_attempt_ledger(conn, chunk_id, entry)
                         conflict_retry = True
 
                     if not conflict_retry:
@@ -13522,11 +13798,18 @@ class ForgeSupervisor:
                                     f"{rb_err[-1400:]}"
                                 )
                                 _log_build(f"[Attempt {attempt}/{max_attempts}] {err_msg}")
+                                entry = build_attempt_ledger_entry(
+                                    attempt=attempt,
+                                    model=model,
+                                    diff_stat=diff_stat,
+                                    err_out=err_msg,
+                                )
                                 with self._state_lock, get_db_connection(self.db_path) as conn:
                                     conn.execute(
                                         "UPDATE forge_chunks SET last_error = ? WHERE id = ?",
                                         (err_msg, chunk_id),
                                     )
+                                    _append_chunk_attempt_ledger(conn, chunk_id, entry)
                                 _unlock_and_remove_chunk_worktree(repo_dir, wt_dir)
                                 conflict_retry = True
                             else:
@@ -13650,11 +13933,18 @@ class ForgeSupervisor:
                                             )
                             elif sync_err:
                                 _log_build(f"[Attempt {attempt}/{max_attempts}] {sync_err}")
+                                entry = build_attempt_ledger_entry(
+                                    attempt=attempt,
+                                    model=model,
+                                    diff_stat=diff_stat,
+                                    err_out=sync_err,
+                                )
                                 with self._state_lock, get_db_connection(self.db_path) as conn:
                                     conn.execute(
                                         "UPDATE forge_chunks SET last_error = ? WHERE id = ?",
                                         (sync_err, chunk_id),
                                     )
+                                    _append_chunk_attempt_ledger(conn, chunk_id, entry)
                                 _unlock_and_remove_chunk_worktree(repo_dir, wt_dir)
                                 conflict_retry = True
 
@@ -13806,8 +14096,40 @@ class ForgeSupervisor:
                         dispatch_build_completion_to_origin(build_id, db_path=self.db_path)
                 return True
             else:
+                attempt_diff_stat = diff_stat
+                if not attempt_diff_stat and wt_dir.exists():
+                    try:
+                        ds_proc = subprocess.run(
+                            ["git", "diff", "--shortstat", "HEAD"],
+                            cwd=str(wt_dir),
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                        if ds_proc.returncode == 0 and ds_proc.stdout.strip():
+                            attempt_diff_stat = ds_proc.stdout.strip()
+                        else:
+                            st_proc = subprocess.run(
+                                ["git", "status", "--porcelain"],
+                                cwd=str(wt_dir),
+                                capture_output=True,
+                                text=True,
+                                timeout=10,
+                            )
+                            if st_proc.returncode == 0 and st_proc.stdout.strip():
+                                changed_cnt = len(st_proc.stdout.strip().splitlines())
+                                attempt_diff_stat = f"{changed_cnt} file(s) modified"
+                    except Exception:
+                        pass
+                entry = build_attempt_ledger_entry(
+                    attempt=attempt,
+                    model=model,
+                    diff_stat=attempt_diff_stat,
+                    err_out=err_out,
+                )
                 with self._state_lock, get_db_connection(self.db_path) as conn:
                     conn.execute("UPDATE forge_chunks SET last_error = ? WHERE id = ?", (err_out, chunk_id))
+                    ledger = _append_chunk_attempt_ledger(conn, chunk_id, entry)
                 non_retryable, nr_reason = is_non_retryable_chunk_failure(err_out, worker_exc=worker_exc)
                 if (
                     not non_retryable
@@ -13833,6 +14155,17 @@ class ForgeSupervisor:
                         f"{nr_reason}. Stopping retries."
                     )
                     break
+                if attempt < max_attempts:
+                    reg_tripped, reg_reason = detect_attempt_regression_or_stall(ledger)
+                    if reg_tripped:
+                        breaker_msg = f"[REGRESSION_LOOP_BREAKER] {reg_reason}"
+                        _log_build(
+                            f"[Attempt {attempt}/{max_attempts}] {breaker_msg} for chunk {chunk_id}. Stopping retries."
+                        )
+                        updated_err = f"{err_out}\n\n{breaker_msg}".strip() if err_out else breaker_msg
+                        with self._state_lock, get_db_connection(self.db_path) as conn:
+                            conn.execute("UPDATE forge_chunks SET last_error = ? WHERE id = ?", (updated_err, chunk_id))
+                        break
 
         # Exhausted all attempts
         _log_build(f"Chunk {chunk_id} failed after exhausting all {max_attempts} attempts.")
