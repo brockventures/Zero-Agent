@@ -647,11 +647,19 @@ def _decode_b64url_utf8(raw_data: str) -> str:
         return ""
 
 
+_DEFAULT_NEWSLETTER_BODY_MAX_CHARS = 10000
+_DEFAULT_NEWSLETTER_BULLET_MAX_CHARS = 300
+_DEFAULT_NEWSLETTER_MAX_BULLETS = 4
+_LONG_NEWSLETTER_MAX_BULLETS = 8
+_LONG_NEWSLETTER_BODY_THRESHOLD = 1500
+_MAX_NEWSLETTER_DESCRIPTION_CHARS = 1800
+
+
 def _extract_newsletter_body_text(
     payload: Mapping[str, Any] | None,
     *,
     snippet: str = "",
-    max_chars: int = 6000,
+    max_chars: int = _DEFAULT_NEWSLETTER_BODY_MAX_CHARS,
 ) -> str:
     """Extract readable newsletter text while preserving paragraph/list line breaks."""
     plain_chunks: list[str] = []
@@ -779,7 +787,7 @@ def classify_morning_sweep_candidate(
     return ("skip", "human_or_unknown")
 
 
-def _truncate_bullet_text(text: str, max_chars: int = 140) -> str:
+def _truncate_bullet_text(text: str, max_chars: int = _DEFAULT_NEWSLETTER_BULLET_MAX_CHARS) -> str:
     cleaned = " ".join(text.split()).strip(" -|•▪·")
     if len(cleaned) <= max_chars:
         return cleaned
@@ -791,17 +799,66 @@ def _truncate_bullet_text(text: str, max_chars: int = 140) -> str:
     return sliced + "..."
 
 
+def resolve_newsletter_max_bullets(body_text: str) -> int:
+    """Return 8 max bullets for longer multi-section newsletters (>=1500 chars), else 4."""
+    return (
+        _LONG_NEWSLETTER_MAX_BULLETS
+        if len(str(body_text or "").strip()) >= _LONG_NEWSLETTER_BODY_THRESHOLD
+        else _DEFAULT_NEWSLETTER_MAX_BULLETS
+    )
+
+
+def format_newsletter_card_description(
+    bullets: Sequence[str],
+    *,
+    subject: str = "",
+    max_chars: int = _MAX_NEWSLETTER_DESCRIPTION_CHARS,
+) -> tuple[list[str], str]:
+    """Join newsletter bullets into a description capped at `max_chars` without mid-bullet splits."""
+    kept: list[str] = []
+    current_len = 0
+    for bullet in bullets:
+        clean_bullet = str(bullet or "").strip()
+        if not clean_bullet:
+            continue
+        line = f"- {clean_bullet}"
+        added_len = len(line) if not kept else len(line) + 1
+        if kept and current_len + added_len > max_chars:
+            break
+        if not kept and len(line) > max_chars:
+            capped = _truncate_bullet_text(clean_bullet, max_chars=max(1, max_chars - 2))
+            kept.append(capped)
+            break
+        kept.append(clean_bullet)
+        current_len += added_len
+
+    if kept:
+        return kept, "\n".join(f"- {b}" for b in kept)
+
+    fallback = _truncate_bullet_text(subject or "(no subject)", max_chars=max(1, max_chars - 2))
+    return [], f"- {fallback}"
+
+
 def extract_newsletter_summary_bullets(
     body_text: str,
     *,
     snippet: str = "",
     subject: str = "",
-    max_bullets: int = 4,
+    max_bullets: int | None = None,
+    max_bullet_chars: int = _DEFAULT_NEWSLETTER_BULLET_MAX_CHARS,
 ) -> list[str]:
-    """Extract 2-4 concise, mobile-friendly bullet points from newsletter content."""
+    """Extract concise, complete-sentence bullet points from newsletter content."""
     raw = str(body_text or "").strip() or str(snippet or "").strip()
+    effective_max_bullets = (
+        resolve_newsletter_max_bullets(raw)
+        if max_bullets is None
+        else max(1, int(max_bullets))
+    )
     if not raw:
-        fallback = _truncate_bullet_text(str(subject or "Newsletter summary"), max_chars=140)
+        fallback = _truncate_bullet_text(
+            str(subject or "Newsletter summary"),
+            max_chars=max_bullet_chars,
+        )
         return [fallback] if fallback else []
 
     if "<" in raw and ">" in raw:
@@ -837,31 +894,31 @@ def extract_newsletter_summary_bullets(
             continue
         if subject_norm and cleaned.casefold() == subject_norm:
             continue
-        capped = _truncate_bullet_text(cleaned, max_chars=140)
+        capped = _truncate_bullet_text(cleaned, max_chars=max_bullet_chars)
         key = capped.casefold()
         if key in seen:
             continue
         seen.add(key)
         bullets.append(capped)
-        if len(bullets) >= max(1, int(max_bullets)):
+        if len(bullets) >= effective_max_bullets:
             break
 
     if len(bullets) == 1 and ("; " in raw or " — " in raw):
         split_parts = re.split(r";\s+|\s+—\s+", bullets[0])
         if len(split_parts) >= 2:
             refined = [
-                _truncate_bullet_text(p, max_chars=140)
+                _truncate_bullet_text(p, max_chars=max_bullet_chars)
                 for p in split_parts
                 if len(p.strip()) >= 14 and not _NEWSLETTER_BOILERPLATE_RE.search(p)
             ]
             if len(refined) >= 2:
-                bullets = refined[: max(1, int(max_bullets))]
+                bullets = refined[:effective_max_bullets]
 
     if not bullets:
         fallback_src = str(snippet or "").strip() or raw or str(subject or "")
         fallback = _truncate_bullet_text(
             _NEWSLETTER_URL_RE.sub("", fallback_src),
-            max_chars=140,
+            max_chars=max_bullet_chars,
         )
         if fallback:
             bullets.append(fallback)
@@ -913,16 +970,21 @@ def build_morning_inbox_sweep_cards(
             raw_body,
             snippet=snippet,
             subject=subject,
-            max_bullets=4,
+            max_bullets=resolve_newsletter_max_bullets(raw_body),
+            max_bullet_chars=_DEFAULT_NEWSLETTER_BULLET_MAX_CHARS,
         )
         if not bullets and snippet:
-            bullets = [_truncate_bullet_text(snippet, max_chars=140)]
+            bullets = [_truncate_bullet_text(snippet, max_chars=_DEFAULT_NEWSLETTER_BULLET_MAX_CHARS)]
         title = (
             subject
             if sender.casefold() in subject.casefold()
             else f"{sender} — {subject}"
         )
-        description = "\n".join(f"- {b}" for b in bullets) if bullets else f"- {subject}"
+        bullets, description = format_newsletter_card_description(
+            bullets,
+            subject=subject,
+            max_chars=_MAX_NEWSLETTER_DESCRIPTION_CHARS,
+        )
         cards.append(
             {
                 "kind": "newsletter",
@@ -1275,7 +1337,7 @@ def enqueue_morning_inbox_sweep(
                 extracted = _extract_newsletter_body_text(
                     full_payload,
                     snippet=str(full_msg.get("snippet") or cand.get("snippet") or ""),
-                    max_chars=6000,
+                    max_chars=_DEFAULT_NEWSLETTER_BODY_MAX_CHARS,
                 )
                 if extracted:
                     newsletter_contents[tid] = extracted

@@ -4630,6 +4630,175 @@ def test_morning_inbox_sweep_llm_validation_split_mode_and_quiet_hours_flush(
         clear_webhook_cache()
 
 
+def test_morning_inbox_sweep_longer_newsletter_bullets_and_1800_char_cap() -> None:
+    import base64
+
+    from tools.brief.daemon import _MORNING_SWEEP_SYSTEM_PROMPT
+    from tools.brief.timer_runner import (
+        _extract_newsletter_body_text,
+        build_morning_inbox_sweep_cards,
+        extract_newsletter_summary_bullets,
+    )
+
+    assert "6 to 8" in _MORNING_SWEEP_SYSTEM_PROMPT
+
+    # 1. Bullets around 220-260 chars are preserved completely without "..." truncation.
+    long_sentence_1 = (
+        "Spring science fair judging moves to the multipurpose room on Friday afternoon, "
+        "and families may drop off poster boards starting at 7:45 AM with volunteer check-in "
+        "tables staffed near the library entrance throughout the morning."
+    )
+    long_sentence_2 = (
+        "Fifth-grade outdoor education orientation forms, emergency contact cards, and medical "
+        "release packets are due by Wednesday at 4:00 PM so teachers can finalize cabin "
+        "assignments, chaperone groups, and bus rosters before next week's departure."
+    )
+    assert 220 <= len(long_sentence_1) <= 260
+    assert 220 <= len(long_sentence_2) <= 260
+
+    short_newsletter_body = f"{long_sentence_1}\n{long_sentence_2}\n"
+    short_bullets = extract_newsletter_summary_bullets(
+        short_newsletter_body,
+        subject="Cloud Chronicle Weekly",
+    )
+    assert short_bullets == [long_sentence_1, long_sentence_2]
+    assert all(not b.endswith("...") for b in short_bullets)
+
+    # Short newsletters (< 1500 chars) remain capped at 4 bullets without regression.
+    six_short_lines = "\n".join(
+        f"Section {idx} school reminder covers classroom schedule updates for next week."
+        for idx in range(1, 7)
+    )
+    assert len(six_short_lines) < 1500
+    assert len(extract_newsletter_summary_bullets(six_short_lines, subject="Weekly Note")) == 4
+
+    # 2. Long multi-section newsletters (>= 1500 chars) render up to 8 bullets and stay <= 1800 chars.
+    eight_sections = [
+        (
+            f"Section {idx} details upcoming campus activities, parent volunteer shifts, "
+            f"book fair hours, and grade-level project checkpoints scheduled across the next "
+            f"two weeks for families in District {idx}00."
+        )
+        for idx in range(1, 10)
+    ]
+    long_body = "\n".join(eight_sections)
+    assert len(long_body) >= 1500
+
+    long_cards = build_morning_inbox_sweep_cards(
+        {
+            "candidates": [
+                {
+                    "thread_id": "18f0000000000401",
+                    "sender": "Cloud Chronicle",
+                    "sender_email": "news@rcsdk8.net",
+                    "subject": "Cloud Chronicle School Digest",
+                    "labels": ["INBOX", "CATEGORY_UPDATES"],
+                    "snippet": "Campus activities and volunteer shifts",
+                }
+            ]
+        },
+        newsletter_contents={"18f0000000000401": long_body},
+    )
+    assert len(long_cards) == 1
+    assert len(long_cards[0]["bullets"]) == 8
+    assert len(long_cards[0]["description"]) <= 1800
+    assert all(not b.endswith("...") for b in long_cards[0]["bullets"])
+
+    # 3. Overflowing 8 very long (~270-char) bullets stays <= 1800 chars without mid-sentence truncation.
+    dense_bullets = [
+        (
+            f"Update {idx}: "
+            + ("detailed parent digest item with dates and room numbers " * 4)
+            + f"ending cleanly at section {idx}."
+        )
+        for idx in range(1, 9)
+    ]
+    assert all(220 <= len(b) <= 280 for b in dense_bullets)
+    dense_body = "\n".join(dense_bullets)
+    dense_cards = build_morning_inbox_sweep_cards(
+        {
+            "candidates": [
+                {
+                    "thread_id": "18f0000000000402",
+                    "sender": "Cloud Chronicle",
+                    "sender_email": "news@rcsdk8.net",
+                    "subject": "Long Digest",
+                    "labels": ["INBOX", "CATEGORY_UPDATES"],
+                    "snippet": "Long digest",
+                }
+            ]
+        },
+        newsletter_contents={"18f0000000000402": dense_body},
+    )
+    assert len(dense_cards) == 1
+    assert 5 <= len(dense_cards[0]["bullets"]) < 8
+    assert len(dense_cards[0]["description"]) <= 1800
+    assert all(not b.endswith("...") for b in dense_cards[0]["bullets"])
+
+    # 4. LLM validator preserves 220-260 char bullets, allows up to 8 bullets, and caps description at 1800 chars.
+    llm_payload = {
+        "candidates": [
+            {
+                "thread_id": "18f0000000000403",
+                "sender": "Cloud Chronicle",
+                "subject": "Cloud Chronicle Weekly",
+                "snippet": "School digest",
+                "is_vip": False,
+                "is_allowlisted": False,
+            },
+            {
+                "thread_id": "18f0000000000404",
+                "sender": "Community Digest",
+                "subject": "Community Digest Spring Issue",
+                "snippet": "Community digest",
+                "is_vip": False,
+                "is_allowlisted": False,
+            },
+        ]
+    }
+    llm_reply = json.dumps(
+        {
+            "verdict": "INFORM",
+            "type": "morning_inbox_sweep_cards",
+            "cards": [
+                {
+                    "kind": "newsletter",
+                    "thread_id": "18f0000000000403",
+                    "title": "Cloud Chronicle — Weekly",
+                    "bullets": [long_sentence_1, long_sentence_2, *eight_sections[:6]],
+                },
+                {
+                    "kind": "newsletter",
+                    "thread_id": "18f0000000000404",
+                    "title": "Community Digest — Spring Issue",
+                    "bullets": dense_bullets,
+                },
+            ],
+        }
+    )
+    validated = BriefDaemonRunner._validate_llm_morning_sweep_cards(llm_reply, llm_payload)
+    assert validated is not None and len(validated) == 2
+    assert validated[0]["bullets"][0] == long_sentence_1
+    assert validated[0]["bullets"][1] == long_sentence_2
+    assert len(validated[0]["bullets"]) == 8
+    assert len(validated[0]["description"]) <= 1800
+    assert all(not b.endswith("...") for b in validated[0]["bullets"])
+    assert len(validated[1]["description"]) <= 1800
+    assert 5 <= len(validated[1]["bullets"]) < 8
+    assert len(validated[1]["bullets"]) == len(validated[1]["description"].splitlines())
+
+    # 5. _extract_newsletter_body_text preserves >6000 chars up to 10000 chars.
+    prefix_text = "Header section. " + ("A" * 6200)
+    tail_marker = "Late-section PTA budget vote happens Thursday at 6pm."
+    raw_long_email = f"{prefix_text}\n{tail_marker}"
+    encoded = base64.urlsafe_b64encode(raw_long_email.encode("utf-8")).decode("ascii").rstrip("=")
+    extracted = _extract_newsletter_body_text(
+        {"mimeType": "text/plain", "body": {"data": encoded}}
+    )
+    assert len(extracted) > 6000
+    assert tail_marker in extracted
+
+
 def test_brief_zero_escalation_parsing_formatting_and_delivery_gate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

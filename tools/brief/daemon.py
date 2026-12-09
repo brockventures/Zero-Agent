@@ -69,6 +69,8 @@ from tools.brief.timer_runner import (
     enqueue_social_last_seen_review,
     enqueue_weekly_proactive_digest,
     extract_newsletter_summary_bullets,
+    format_newsletter_card_description,
+    resolve_newsletter_max_bullets,
 )
 from tools.brief.watchdog import (
     _atomic_write_json,
@@ -2197,8 +2199,8 @@ Return ONLY a single JSON object (no surrounding prose) with this exact schema:
       "thread_id": "<thread_id>",
       "title": "<Sender> — <Subject>",
       "bullets": [
-        "<short bullet summarizing actual newsletter content>",
-        "<short bullet summarizing actual newsletter content>"
+        "<concise complete-sentence bullet summarizing actual newsletter content>",
+        "<concise complete-sentence bullet summarizing actual newsletter content>"
       ]
     },
     {
@@ -2217,7 +2219,7 @@ Return ONLY a single JSON object (no surrounding prose) with this exact schema:
 }
 
 Rules:
-- Break EACH newsletter into its own separate `"kind": "newsletter"` card with 2 to 4 short, plain-English bullet points summarizing the newsletter's actual content (use `body_text` when provided; never invent content, never include raw thread IDs, tables, or backtick timestamps).
+- Break EACH newsletter into its own separate `"kind": "newsletter"` card with concise, complete-sentence plain-English bullet points summarizing the newsletter's actual content: use 2 to 4 bullets for short newsletters, and up to 6 to 8 bullets for longer multi-section newsletters (e.g., school or community digests) so all key sections, events, and dates are covered without cutting sentences off (use `body_text` when provided; never invent content, never include raw thread IDs, tables, or backtick timestamps).
 - Preserve original scope, tense, and uncertainty or tentative qualifiers (`may`, `tentative`, `pending`, `under review`) verbatim in newsletter bullets without hardening hedged items into flat facts or treating syndicated or forwarded rewrites as independent confirmation.
 - Group ALL remaining non-newsletter low-signal threads into ONE `"kind": "low_signal_group"` card (omit `"low_signal_group"` if there are none).
 - If no threads are safe to archive, return `{"verdict": "IGNORE", "type": "morning_inbox_sweep_cards", "cards": []}`."""
@@ -2770,8 +2772,8 @@ class BriefDaemonRunner:
                     for item in raw_bullets:
                         cleaned = " ".join(str(item or "").lstrip("-*• ").split()).strip()
                         if cleaned:
-                            bullets.append(_truncate_embed_text(cleaned, 160))
-                        if len(bullets) >= 4:
+                            bullets.append(_truncate_embed_text(cleaned, 300))
+                        if len(bullets) >= 8:
                             break
                 if not bullets:
                     body_src = str(nl_contents.get(tid) or cand.get("snippet") or "").strip()
@@ -2779,7 +2781,7 @@ class BriefDaemonRunner:
                         body_src,
                         snippet=str(cand.get("snippet") or ""),
                         subject=subject,
-                        max_bullets=4,
+                        max_bullets=resolve_newsletter_max_bullets(body_src),
                     )
                 title = " ".join(str(raw_card.get("title") or "").split()).strip()
                 if not title:
@@ -2788,7 +2790,10 @@ class BriefDaemonRunner:
                         if sender.casefold() in subject.casefold()
                         else f"{sender} — {subject}"
                     )
-                description = "\n".join(f"- {b}" for b in bullets) if bullets else f"- {subject}"
+                bullets, description = format_newsletter_card_description(
+                    bullets,
+                    subject=subject,
+                )
                 cards.append(
                     {
                         "kind": "newsletter",
@@ -2919,7 +2924,7 @@ class BriefDaemonRunner:
                     tid = str(cand.get("thread_id") or "").strip()
                     entry = dict(cand)
                     if tid and nl_contents.get(tid):
-                        entry["body_text"] = str(nl_contents[tid])[:4000]
+                        entry["body_text"] = str(nl_contents[tid])[:10000]
                     compact_candidates.append(entry)
                 user_prompt = json.dumps(
                     {
