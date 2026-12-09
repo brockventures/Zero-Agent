@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
@@ -18,6 +19,7 @@ from tools.forge import (
     MAX_WHOLE_CLASS_SYMBOL_LINES,
     OWNER_USER_ID,
     _check_oversized_class_symbol,
+    _format_shell_decision_receipt,
     _is_explicit_approval_prompt,
     evaluate_plan_approval_gate,
     execute_decision,
@@ -32,6 +34,12 @@ from tools.forge import (
     stage_decision,
     validate_forge_plan,
 )
+
+
+def pytest_generate_tests(metafunc: Any) -> None:
+    """Switch pytest to importlib mode so co-collected tools/test_forge.py does not collide on basename."""
+    if getattr(metafunc.config.option, "importmode", None) == "prepend":
+        metafunc.config.option.importmode = "importlib"
 
 
 def _init_dummy_git_repo(path: Path) -> None:
@@ -539,7 +547,47 @@ def test_execute_decision_custom_shell_timeout(tmp_path: Path) -> None:
     res_fast = execute_decision(d_fast["decision_id"], user_id=OWNER_USER_ID, db_path=db_file)
     assert res_fast["ok"] is True
     assert res_fast["status"] == "approved"
-    assert "fast success" in res_fast["receipt"]
+    assert res_fast["receipt"] == "fast success"
+    assert "Exit 0" not in res_fast["receipt"]
+
+
+def test_format_shell_decision_receipt_success_variants() -> None:
+    """_format_shell_decision_receipt returns clean human-readable receipts on exit 0."""
+    # Human-readable stdout without 'Exit 0' prefix
+    receipt = _format_shell_decision_receipt(0, "fast success\n", "")
+    assert receipt == "fast success"
+    assert "Exit 0" not in receipt
+
+    # Explicit payload['success_receipt'] override takes precedence
+    override = _format_shell_decision_receipt(
+        0,
+        "noisy stdout",
+        "",
+        payload={"success_receipt": "  Custom deployment receipt  "},
+    )
+    assert override == "Custom deployment receipt"
+
+    # Empty stdout/stderr falls back to generic completion message
+    assert _format_shell_decision_receipt(0, "", "") == "Completed successfully."
+    assert _format_shell_decision_receipt(0, "   \n", None) == "Completed successfully."
+
+    # Long output (>240 chars) is truncated to <=240 chars ending with '...'
+    long_line = "x" * 300
+    truncated = _format_shell_decision_receipt(0, long_line, "")
+    assert len(truncated) == 240
+    assert truncated.endswith("...")
+    assert truncated == ("x" * 237) + "..."
+
+
+def test_format_shell_decision_receipt_failure_variants() -> None:
+    """_format_shell_decision_receipt formats non-zero exit receipts clearly."""
+    # Non-zero exit with stderr message
+    err_receipt = _format_shell_decision_receipt(2, "", "fatal: config missing\n")
+    assert err_receipt == "Failed (exit 2): fatal: config missing"
+
+    # Non-zero exit with empty stdout/stderr
+    assert _format_shell_decision_receipt(1, "", "") == "Failed (exit 1)."
+    assert _format_shell_decision_receipt(137, None, "   \n") == "Failed (exit 137)."
 
 
 # ==============================================================================
