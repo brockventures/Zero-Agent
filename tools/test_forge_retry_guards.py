@@ -8,6 +8,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
@@ -354,3 +356,352 @@ def test_append_chunk_attempt_ledger_persists_entries(tmp_path: Path) -> None:
     assert len(l2) == 2
     persisted = json.loads(raw)
     assert [item["attempt"] for item in persisted] == [1, 2]
+
+
+
+def _make_sample_plan(
+    *,
+    title: str = "Fix parser edge case",
+    repo: str = "/workspace",
+    origin_channel_id: int = 123456,
+    **extra: object,
+) -> dict:
+    plan: dict = {
+        "title": title,
+        "objective": "Fix edge case in parser",
+        "repo": repo,
+        "origin_channel_id": origin_channel_id,
+        "chunks": [
+            {
+                "title": "Fix parser",
+                "target_files": ["tools/forge.py", "tools/test_forge_retry_guards.py"],
+                "instructions": "Apply targeted fix and run unit tests.",
+                "verification_cmd": "pytest tools/test_forge_retry_guards.py",
+            }
+        ],
+    }
+    plan.update(extra)
+    return plan
+
+
+def _seed_failed_build_row(
+    db_path: Path,
+    *,
+    build_id: str,
+    repo: str = "/workspace",
+    origin_channel_id: int = 123456,
+    retry_of_build_id: str = "",
+    retry_root_build_id: str = "",
+    retry_reason: str = "",
+    requeue_depth: int = 0,
+    updated_at: float | None = None,
+    attempt_ledger: list[dict] | None = None,
+) -> None:
+    forge.init_forge_db(db_path)
+    ts = time.time() if updated_at is None else updated_at
+    with forge.get_db_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO forge_builds (
+                id, title, objective, repo, tier, origin_channel_id,
+                retry_of_build_id, retry_root_build_id, retry_reason, requeue_depth,
+                status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 2, ?, ?, ?, ?, ?, 'failed', ?, ?)
+            """,
+            (
+                build_id,
+                f"Build {build_id}",
+                "Test lineage",
+                repo,
+                origin_channel_id,
+                retry_of_build_id,
+                retry_root_build_id,
+                retry_reason,
+                requeue_depth,
+                ts,
+                ts,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO forge_chunks (
+                id, build_id, chunk_index, title, target_files_json, instructions,
+                verification_cmd, status, attempt_count, last_error, attempt_ledger_json
+            ) VALUES (?, ?, 0, 'Chunk 1', ?, 'Fix it', 'pytest tools/test_forge_retry_guards.py',
+                      'failed', ?, 'FAILED tests/test_x.py::test_a', ?)
+            """,
+            (
+                f"{build_id}-c0",
+                build_id,
+                json.dumps(["tools/forge.py"]),
+                len(attempt_ledger or []),
+                json.dumps(attempt_ledger or []),
+            ),
+        )
+
+
+def test_init_forge_db_creates_and_migrates_retry_lineage_columns(tmp_path: Path) -> None:
+    expected = {"retry_of_build_id", "retry_root_build_id", "retry_reason", "requeue_depth"}
+    fresh_db = tmp_path / "fresh.db"
+    forge.init_forge_db(fresh_db)
+    with sqlite3.connect(fresh_db) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(forge_builds)").fetchall()}
+    assert expected.issubset(cols)
+
+    legacy_db = tmp_path / "legacy_builds.db"
+    with sqlite3.connect(legacy_db) as conn:
+        conn.execute(
+            """
+            CREATE TABLE forge_builds (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                repo TEXT NOT NULL DEFAULT '/workspace',
+                origin_channel_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+    forge.init_forge_db(legacy_db)
+    with sqlite3.connect(legacy_db) as conn:
+        legacy_cols = {row[1] for row in conn.execute("PRAGMA table_info(forge_builds)").fetchall()}
+    assert expected.issubset(legacy_cols)
+
+
+def test_get_max_silent_requeue_depth_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FORGE_MAX_SILENT_REQUEUE_DEPTH", raising=False)
+    assert forge._get_max_silent_requeue_depth() == forge.MAX_SILENT_REQUEUE_DEPTH == 2
+
+    monkeypatch.setenv("FORGE_MAX_SILENT_REQUEUE_DEPTH", "4")
+    assert forge._get_max_silent_requeue_depth() == 4
+
+    monkeypatch.setenv("FORGE_MAX_SILENT_REQUEUE_DEPTH", "not-an-int")
+    assert forge._get_max_silent_requeue_depth() == 2
+
+
+def test_resolve_retry_lineage_depth_chain_implicit_and_cycle_guard(tmp_path: Path) -> None:
+    db_path = tmp_path / "forge.db"
+    ledger_b1 = [
+        forge.build_attempt_ledger_entry(
+            1, "gemini-4-neon-medium", "1 file changed, 4 insertions(+)", "FAILED tests/test_x.py::test_a"
+        )
+    ]
+    _seed_failed_build_row(db_path, build_id="fg-root", requeue_depth=0)
+    _seed_failed_build_row(
+        db_path,
+        build_id="fg-retry-1",
+        retry_of_build_id="fg-root",
+        retry_root_build_id="fg-root",
+        requeue_depth=1,
+        attempt_ledger=ledger_b1,
+    )
+    _seed_failed_build_row(
+        db_path,
+        build_id="fg-retry-2",
+        retry_of_build_id="fg-retry-1",
+        retry_root_build_id="fg-root",
+        requeue_depth=2,
+        attempt_ledger=ledger_b1,
+    )
+
+    # Non-retry plan
+    non_retry = forge.resolve_retry_lineage(_make_sample_plan(), db_path=db_path)
+    assert non_retry == {
+        "is_retry": False,
+        "parent_build_id": "",
+        "root_build_id": "",
+        "requeue_depth": 0,
+        "prior_ledger_lines": [],
+    }
+
+    # Explicit parent chain -> depth 1, 2, 3
+    lin1 = forge.resolve_retry_lineage(_make_sample_plan(is_retry=True, retry_of_build_id="fg-root"), db_path=db_path)
+    assert lin1["is_retry"] is True
+    assert lin1["parent_build_id"] == "fg-root"
+    assert lin1["root_build_id"] == "fg-root"
+    assert lin1["requeue_depth"] == 1
+
+    lin2 = forge.resolve_retry_lineage(
+        _make_sample_plan(is_retry=True, retry_of_build_id="fg-retry-1"), db_path=db_path
+    )
+    assert lin2["requeue_depth"] == 2
+    assert lin2["root_build_id"] == "fg-root"
+    assert len(lin2["prior_ledger_lines"]) == 1
+    assert "Pass 1 (`gemini-4-neon-medium`)" in lin2["prior_ledger_lines"][0]
+
+    lin3 = forge.resolve_retry_lineage(
+        _make_sample_plan(is_retry=True, retry_of_build_id="fg-retry-2"), db_path=db_path
+    )
+    assert lin3["requeue_depth"] == 3
+    assert lin3["root_build_id"] == "fg-root"
+
+    # Implicit is_retry=True without retry_of_build_id resolves most recent failed build in same channel & repo
+    lin_implicit = forge.resolve_retry_lineage(_make_sample_plan(is_retry=True), db_path=db_path)
+    assert lin_implicit["parent_build_id"] == "fg-retry-2"
+    assert lin_implicit["root_build_id"] == "fg-root"
+    assert lin_implicit["requeue_depth"] == 3
+
+    # Cycle guard: A -> B -> A must terminate cleanly
+    with forge.get_db_connection(db_path) as conn:
+        conn.execute("UPDATE forge_builds SET retry_of_build_id = 'fg-cyc-b' WHERE id = 'fg-root'")
+        conn.execute(
+            """
+            INSERT INTO forge_builds (
+                id, title, objective, repo, tier, origin_channel_id,
+                retry_of_build_id, status, created_at, updated_at
+            ) VALUES ('fg-cyc-b', 'Cycle B', 'Cycle', '/workspace', 2, 123456, 'fg-root', 'failed', ?, ?)
+            """,
+            (time.time(), time.time()),
+        )
+    lin_cyc = forge.resolve_retry_lineage(
+        _make_sample_plan(is_retry=True, retry_of_build_id="fg-cyc-b"), db_path=db_path
+    )
+    assert lin_cyc["is_retry"] is True
+    assert lin_cyc["requeue_depth"] >= 2
+
+
+def test_enqueue_build_rejects_missing_or_short_retry_reason_and_accepts_what_changed(tmp_path: Path) -> None:
+    db_path = tmp_path / "forge.db"
+    _seed_failed_build_row(db_path, build_id="fg-root", requeue_depth=0)
+
+    # Missing retry_reason rejected
+    with pytest.raises(ValueError, match="retry_reason"):
+        forge._enqueue_build_impl(
+            _make_sample_plan(is_retry=True, retry_of_build_id="fg-root"),
+            db_path=db_path,
+            post_widget=False,
+        )
+
+    # Short (<10 chars) retry_reason rejected
+    with pytest.raises(ValueError, match="retry_reason"):
+        forge._enqueue_build_impl(
+            _make_sample_plan(is_retry=True, retry_of_build_id="fg-root", retry_reason="too short"),
+            db_path=db_path,
+            post_widget=False,
+        )
+
+    # what_changed alias accepted and persisted
+    res = forge._enqueue_build_impl(
+        _make_sample_plan(
+            is_retry=True,
+            retry_of_build_id="fg-root",
+            what_changed="Switched parser to handle empty header values cleanly",
+        ),
+        db_path=db_path,
+        post_widget=False,
+    )
+    assert res["ok"] is True
+    with forge.get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT * FROM forge_builds WHERE id = ?", (res["build_id"],)).fetchone()
+    assert row["retry_of_build_id"] == "fg-root"
+    assert row["retry_root_build_id"] == "fg-root"
+    assert row["retry_reason"] == "Switched parser to handle empty header values cleanly"
+    assert row["requeue_depth"] == 1
+
+
+def test_enqueue_build_and_approval_gate_enforce_requeue_cap_and_override(tmp_path: Path) -> None:
+    db_path = tmp_path / "forge.db"
+    ledger = [
+        forge.build_attempt_ledger_entry(
+            1, "gemini-4-neon-high", "1 file changed, 8 insertions(+)", "FAILED tests/test_x.py::test_cap"
+        )
+    ]
+    _seed_failed_build_row(db_path, build_id="fg-root", requeue_depth=0)
+    _seed_failed_build_row(
+        db_path, build_id="fg-r1", retry_of_build_id="fg-root", retry_root_build_id="fg-root", requeue_depth=1
+    )
+    _seed_failed_build_row(
+        db_path,
+        build_id="fg-r2",
+        retry_of_build_id="fg-r1",
+        retry_root_build_id="fg-root",
+        requeue_depth=2,
+        attempt_ledger=ledger,
+    )
+
+    plan_depth_3 = _make_sample_plan(
+        is_retry=True,
+        retry_of_build_id="fg-r2",
+        retry_reason="Attempting third retry with adjusted timeout and fixtures",
+    )
+
+    # Approval gate must NOT grant silent retry bypass when depth > 2
+    needs_approval, reasons = forge.evaluate_plan_approval_gate(plan_depth_3, db_path=db_path)
+    assert needs_approval is True
+    assert any("retry cap" in r.lower() for r in reasons)
+
+    # _enqueue_build_impl must reject depth 3 with human escalation guidance + attempt ledger
+    with pytest.raises(ValueError, match="Silent auto-requeue cap reached") as exc_info:
+        forge._enqueue_build_impl(plan_depth_3, db_path=db_path, post_widget=False)
+    assert "Human escalation required" in str(exc_info.value)
+    assert "Pass 1 (`gemini-4-neon-high`)" in str(exc_info.value)
+
+    # Escape hatch override_retry_cap=True allows both approval bypass and enqueue
+    plan_override = _make_sample_plan(
+        is_retry=True,
+        retry_of_build_id="fg-r2",
+        retry_reason="Human approved third retry after root-cause fix",
+        override_retry_cap=True,
+    )
+    needs_approval_override, _ = forge.evaluate_plan_approval_gate(plan_override, db_path=db_path)
+    assert needs_approval_override is False
+    res = forge._enqueue_build_impl(plan_override, db_path=db_path, post_widget=False)
+    assert res["ok"] is True
+    with forge.get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT requeue_depth, retry_root_build_id FROM forge_builds WHERE id = ?", (res["build_id"],)).fetchone()
+    assert row["requeue_depth"] == 3
+    assert row["retry_root_build_id"] == "fg-root"
+
+
+def test_format_chunk_prompt_includes_retry_rationale_and_inherited_parent_ledger(tmp_path: Path) -> None:
+    db_path = tmp_path / "forge.db"
+    parent_ledger = [
+        forge.build_attempt_ledger_entry(
+            1, "gemini-4-neon-medium", "1 file changed, 7 insertions(+), 2 deletions(-)", "FAILED tests/test_x.py::test_parent"
+        )
+    ]
+    _seed_failed_build_row(db_path, build_id="fg-parent", requeue_depth=0, attempt_ledger=parent_ledger)
+
+    res = forge._enqueue_build_impl(
+        _make_sample_plan(
+            is_retry=True,
+            retry_of_build_id="fg-parent",
+            retry_reason="Pinned fixture timezone to UTC to avoid DST flake",
+        ),
+        db_path=db_path,
+        post_widget=False,
+    )
+    prompt = forge.format_chunk_prompt(res["build_id"], 0, db_path=db_path)
+    assert "**Retry Rationale (What Changed):** Pinned fixture timezone to UTC to avoid DST flake" in prompt
+    assert "### Prior Build Attempt Ledger (Inherited From Parent Retry):" in prompt
+    assert "Pass 1 (`gemini-4-neon-medium`)" in prompt
+    assert "`+7/-2`" in prompt
+
+
+def test_format_origin_failure_envelope_shows_lineage_and_human_escalation_at_cap(tmp_path: Path) -> None:
+    db_path = tmp_path / "forge.db"
+    ledger = [
+        forge.build_attempt_ledger_entry(
+            1, "gemini-4-neon-medium", "1 file changed, 5 insertions(+)", "FAILED tests/test_x.py::test_env"
+        )
+    ]
+
+    # Below cap (depth 1/2): keep silent retry instructions + require retry_reason
+    _seed_failed_build_row(db_path, build_id="fg-depth-1", requeue_depth=1, attempt_ledger=ledger)
+    env_below = forge.format_origin_failure_envelope("fg-depth-1", db_path=db_path)
+    assert "**Retry Lineage:** Requeue 1/2" in env_below
+    assert '"is_retry": true' in env_below
+    assert '"retry_of_build_id": "fg-depth-1"' in env_below
+    assert '"retry_reason": "<what changed>"' in env_below
+    assert "HUMAN ESCALATION REQUIRED" not in env_below
+
+    # At cap (depth 2/2): require human escalation and prohibit silent auto-requeue
+    _seed_failed_build_row(db_path, build_id="fg-depth-2", requeue_depth=2, attempt_ledger=ledger)
+    env_at_cap = forge.format_origin_failure_envelope("fg-depth-2", db_path=db_path)
+    assert "**Retry Lineage:** Requeue 2/2" in env_at_cap
+    assert "HUMAN ESCALATION REQUIRED" in env_at_cap
+    assert "DO NOT silently auto-requeue" in env_at_cap
+    assert "Ryan" in env_at_cap
+    assert "Pass 1 (`gemini-4-neon-medium`)" in env_at_cap
+    assert '"is_retry": true' not in env_at_cap

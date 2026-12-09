@@ -1857,6 +1857,10 @@ def init_forge_db(db_path: Path | str = FORGE_DB_PATH) -> None:
                 shared_context_json TEXT NOT NULL DEFAULT '[]',
                 propagate_branches_json TEXT NOT NULL DEFAULT '[]',
                 plan_json TEXT NOT NULL DEFAULT '{}',
+                retry_of_build_id TEXT NOT NULL DEFAULT '',
+                retry_root_build_id TEXT NOT NULL DEFAULT '',
+                retry_reason TEXT NOT NULL DEFAULT '',
+                requeue_depth INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'queued',
                 tokens_json TEXT NOT NULL DEFAULT '{}',
                 total_tokens INTEGER NOT NULL DEFAULT 0,
@@ -1945,6 +1949,10 @@ def init_forge_db(db_path: Path | str = FORGE_DB_PATH) -> None:
         _ensure_column(conn, "forge_builds", "shared_context_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "forge_builds", "propagate_branches_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "forge_builds", "plan_json", "TEXT NOT NULL DEFAULT '{}'")
+        _ensure_column(conn, "forge_builds", "retry_of_build_id", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "forge_builds", "retry_root_build_id", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "forge_builds", "retry_reason", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "forge_builds", "requeue_depth", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "forge_builds", "tokens_json", "TEXT NOT NULL DEFAULT '{}'")
         _ensure_column(conn, "forge_builds", "total_tokens", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "forge_chunks", "repo", "TEXT NOT NULL DEFAULT ''")
@@ -7589,6 +7597,146 @@ def _is_non_question_human_home_prompt(prompt_text: str) -> bool:
     return True
 
 
+MAX_SILENT_REQUEUE_DEPTH = 2
+
+
+def _get_max_silent_requeue_depth() -> int:
+    """Return configured max silent auto-requeue depth (env FORGE_MAX_SILENT_REQUEUE_DEPTH, default 2)."""
+    raw = os.environ.get("FORGE_MAX_SILENT_REQUEUE_DEPTH", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return MAX_SILENT_REQUEUE_DEPTH
+
+
+def _get_parent_failed_chunk_ledger_lines(conn: sqlite3.Connection, parent_build_id: str) -> list[str]:
+    """Return formatted attempt ledger lines from the immediate parent build's failed chunk."""
+    pid = str(parent_build_id or "").strip()
+    if not pid:
+        return []
+    try:
+        rows = conn.execute(
+            """
+            SELECT status, attempt_ledger_json FROM forge_chunks
+            WHERE build_id = ?
+            ORDER BY CASE WHEN status = 'failed' THEN 0 ELSE 1 END, chunk_index ASC
+            """,
+            (pid,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    for row in rows:
+        ledger = _parse_json_value(_row_get(row, "attempt_ledger_json"), [])
+        if isinstance(ledger, list) and ledger:
+            lines = format_attempt_ledger_lines(ledger)
+            if lines:
+                return lines
+    return []
+
+
+def resolve_retry_lineage(plan: dict, db_path: Path | str = FORGE_DB_PATH) -> dict:
+    """Resolve cross-build retry lineage, requeue depth, and parent failed-chunk ledger lines."""
+    if not isinstance(plan, dict):
+        return {
+            "is_retry": False,
+            "parent_build_id": "",
+            "root_build_id": "",
+            "requeue_depth": 0,
+            "prior_ledger_lines": [],
+        }
+
+    explicit_parent = str(plan.get("retry_of_build_id") or "").strip()
+    is_retry = (plan.get("is_retry") is True) or bool(explicit_parent)
+    if not is_retry:
+        return {
+            "is_retry": False,
+            "parent_build_id": "",
+            "root_build_id": "",
+            "requeue_depth": 0,
+            "prior_ledger_lines": [],
+        }
+
+    parent_build_id = explicit_parent
+    root_build_id = explicit_parent
+    requeue_depth = 1
+    prior_ledger_lines: list[str] = []
+
+    if db_path and Path(db_path).exists():
+        try:
+            with get_db_connection(db_path) as conn:
+                if not parent_build_id:
+                    origin_cid = plan.get("origin_channel_id")
+                    repo_key = _normalize_repo_basename(plan.get("repo") or "/workspace")
+                    if origin_cid is not None and str(origin_cid).strip():
+                        cutoff_ts = time.time() - 7200.0
+                        cid_val = int(origin_cid) if str(origin_cid).isdigit() else origin_cid
+                        rows = conn.execute(
+                            """
+                            SELECT id, repo, updated_at FROM forge_builds
+                            WHERE origin_channel_id = ?
+                              AND status = 'failed'
+                              AND updated_at >= ?
+                            ORDER BY updated_at DESC
+                            LIMIT 25
+                            """,
+                            (cid_val, cutoff_ts),
+                        ).fetchall()
+                        for r in rows:
+                            if _normalize_repo_basename(r["repo"]) == repo_key:
+                                parent_build_id = str(r["id"] or "").strip()
+                                break
+
+                if parent_build_id:
+                    prior_ledger_lines = _get_parent_failed_chunk_ledger_lines(conn, parent_build_id)
+                    visited: set[str] = set()
+                    cur_id = parent_build_id
+                    hops = 0
+                    max_depth_seen = 1
+                    last_valid_root = parent_build_id
+
+                    while cur_id and cur_id not in visited:
+                        visited.add(cur_id)
+                        row = conn.execute(
+                            "SELECT * FROM forge_builds WHERE id = ?",
+                            (cur_id,),
+                        ).fetchone()
+                        if not row:
+                            break
+                        hops += 1
+                        last_valid_root = cur_id
+                        stored_depth_raw = _row_get(row, "requeue_depth", 0)
+                        try:
+                            stored_depth = max(0, int(stored_depth_raw or 0))
+                        except (TypeError, ValueError):
+                            stored_depth = 0
+                        max_depth_seen = max(max_depth_seen, hops + stored_depth)
+
+                        next_parent = str(_row_get(row, "retry_of_build_id", "") or "").strip()
+                        if not next_parent:
+                            stored_root = str(_row_get(row, "retry_root_build_id", "") or "").strip()
+                            if stored_root:
+                                last_valid_root = stored_root
+                            break
+                        cur_id = next_parent
+
+                    requeue_depth = max_depth_seen
+                    root_build_id = last_valid_root
+        except Exception:
+            pass
+
+    return {
+        "is_retry": True,
+        "parent_build_id": parent_build_id,
+        "root_build_id": root_build_id,
+        "requeue_depth": requeue_depth,
+        "prior_ledger_lines": prior_ledger_lines,
+    }
+
+
 def evaluate_plan_approval_gate(
     plan: dict,
     batch_state_path: Path | str = "/tmp/batch_guard_state.json",
@@ -7617,8 +7765,16 @@ def evaluate_plan_approval_gate(
     ):
         return False, []
 
-    # Check for retry auto-start and explicit approval bypasses (unless plan explicitly requires approval)
-    if not plan.get("requires_approval"):
+    lineage = resolve_retry_lineage(plan, db_path=db_path)
+    max_requeue_depth = _get_max_silent_requeue_depth()
+    retry_cap_exceeded = bool(
+        lineage["is_retry"]
+        and not plan.get("override_retry_cap")
+        and lineage["requeue_depth"] > max_requeue_depth
+    )
+
+    # Check for retry auto-start and explicit approval bypasses (unless plan explicitly requires approval or hits retry cap)
+    if not plan.get("requires_approval") and not retry_cap_exceeded:
         # 1. Direct retry flags in plan
         if plan.get("is_retry") is True or bool(str(plan.get("retry_of_build_id") or "").strip()):
             return False, []
@@ -7727,6 +7883,10 @@ def evaluate_plan_approval_gate(
                 pass
 
     reasons: list[str] = []
+    if retry_cap_exceeded:
+        reasons.append(
+            f"Silent auto-requeue retry cap reached (depth {lineage['requeue_depth']} > max {max_requeue_depth})"
+        )
     if plan.get("requires_approval") is True:
         reasons.append("Explicit requires_approval flag set on plan")
 
@@ -8086,6 +8246,27 @@ def _enqueue_build_impl(
     if isinstance(plan, dict):
         plan["created_by"] = _resolve_enqueue_spec_author(plan)
 
+    lineage = resolve_retry_lineage(plan, db_path=db_path)
+    retry_reason = str(plan.get("retry_reason") or plan.get("what_changed") or "").strip()
+    max_requeue_depth = _get_max_silent_requeue_depth()
+    if lineage["is_retry"]:
+        if not plan.get("override_retry_reason") and len(retry_reason) < 10:
+            raise ValueError(
+                "Retry plans must state what changed via 'retry_reason' (or 'what_changed') "
+                "with at least 10 characters (or set 'override_retry_reason': true)."
+            )
+        if not plan.get("override_retry_cap") and lineage["requeue_depth"] > max_requeue_depth:
+            ledger_block = ""
+            if lineage.get("prior_ledger_lines"):
+                ledger_block = " Prior attempt ledger:\n" + "\n".join(lineage["prior_ledger_lines"])
+            raise ValueError(
+                f"Silent auto-requeue cap reached (requeue depth {lineage['requeue_depth']}/{max_requeue_depth} "
+                f"for root build '{lineage['root_build_id'] or lineage['parent_build_id']}'). "
+                "Human escalation required — present the attempt ledger before retrying "
+                "(or set 'override_retry_cap': true after explicit approval)."
+                f"{ledger_block}"
+            )
+
     if check_approval_gate:
         needs_approval, gate_reasons = evaluate_plan_approval_gate(
             plan,
@@ -8140,8 +8321,10 @@ def _enqueue_build_impl(
             INSERT INTO forge_builds (
                 id, title, objective, repo, tier, touches_core_bridge,
                 origin_channel_id, origin_thread_id, origin_conv_id,
-                fact_sheet_json, shared_context_json, propagate_branches_json, plan_json, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                fact_sheet_json, shared_context_json, propagate_branches_json, plan_json,
+                retry_of_build_id, retry_root_build_id, retry_reason, requeue_depth,
+                status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
             """,
             (
                 build_id,
@@ -8157,6 +8340,10 @@ def _enqueue_build_impl(
                 json.dumps(build_shared_ctx),
                 json.dumps(norm_pb),
                 json.dumps(plan, default=str),
+                lineage["parent_build_id"],
+                lineage["root_build_id"],
+                retry_reason if lineage["is_retry"] else "",
+                int(lineage["requeue_depth"]),
                 now,
                 now,
             ),
@@ -8302,6 +8489,8 @@ def format_chunk_prompt(
             "SELECT * FROM forge_chunks WHERE build_id = ? ORDER BY chunk_index ASC",
             (build_id,),
         ).fetchall()
+        parent_build_id = str(_row_get(build, "retry_of_build_id", "") or "").strip()
+        parent_ledger_lines = _get_parent_failed_chunk_ledger_lines(conn, parent_build_id) if parent_build_id else []
 
     target_chunk = next((c for c in chunks if c["chunk_index"] == chunk_index), None)
     if not target_chunk:
@@ -8343,9 +8532,14 @@ def format_chunk_prompt(
         f"**Overall Build Objective (Why):** {objective_text}",
         f"**Target Repository:** `{effective_repo}`",
         f"**Isolated Working Directory:** `{wt_str}`",
+    ]
+    retry_reason_text = str(_row_get(build, "retry_reason", "") or "").strip()
+    if retry_reason_text:
+        lines.append(f"**Retry Rationale (What Changed):** {retry_reason_text}")
+    lines.extend([
         "",
         "## 1. Architectural Context Fact Sheet (From Lead Orchestrator)",
-    ]
+    ])
     for fact in fact_sheet:
         lines.append(f"- {fact}")
 
@@ -8455,6 +8649,10 @@ def format_chunk_prompt(
 
     lines.append("\n### Implementation Instructions:")
     lines.append(target_chunk["instructions"])
+
+    if parent_ledger_lines:
+        lines.append("\n### Prior Build Attempt Ledger (Inherited From Parent Retry):")
+        lines.extend(parent_ledger_lines)
 
     attempt_ledger = _parse_json_value(_row_get(target_chunk, "attempt_ledger_json"), [])
     if isinstance(attempt_ledger, list) and attempt_ledger:
@@ -10108,10 +10306,13 @@ def format_origin_failure_envelope(build_id: str, db_path: Path | str = FORGE_DB
         )
 
     failed_chunk = next((c for c in chunks if c["status"] == "failed"), None)
+    requeue_depth = int(_row_get(build, "requeue_depth", 0) or 0)
+    max_depth = _get_max_silent_requeue_depth()
     lines = [
         f"[FORGE BUILD FAILURE ENVELOPE — `{build['id']}`]",
         f"**Build Title:** {build['title']}",
         f"**Repository:** `{build['repo']}`",
+        f"**Retry Lineage:** Requeue {requeue_depth}/{max_depth}",
         "**Status:** ❌ Build halted after exhausting 3 Maker-Checker attempts (including Neon Medium / Neon High escalation).",
     ]
     if failed_chunk:
@@ -10128,14 +10329,25 @@ def format_origin_failure_envelope(build_id: str, db_path: Path | str = FORGE_DB
         if failed_chunk["last_error"]:
             lines.append(f"\n### Final Verification Error Traceback:\n```text\n{failed_chunk['last_error'][-1200:]}\n```")
 
-    lines.append(
-        "\n### Orchestrator Self-Healing & Silent Retry Protocol:\n"
-        "1. Inspect the failure traceback above and diagnose why the chunk failed Maker-Checker verification.\n"
-        f"2. When re-queueing a corrected `ForgePlan`, set `\"is_retry\": true` and `\"retry_of_build_id\": \"{build['id']}\"` in the plan dictionary so it auto-starts without requiring an interactive approval card.\n"
-        "3. **SILENT RETRY INVARIANT:** You MUST emit strictly `[NO_REPLY]` when re-queueing a self-healing retry. "
-        "Do NOT post intermediate failure chatter, worker timeout commentary, or retry announcements to this channel. "
-        "Emit conversational messages ONLY if an unresolvable external blocker requires human input."
-    )
+    if requeue_depth < max_depth:
+        lines.append(
+            "\n### Orchestrator Self-Healing & Silent Retry Protocol:\n"
+            "1. Inspect the failure traceback above and diagnose why the chunk failed Maker-Checker verification.\n"
+            f"2. When re-queueing a corrected `ForgePlan`, set `\"is_retry\": true`, `\"retry_of_build_id\": \"{build['id']}\"`, "
+            "and `\"retry_reason\": \"<what changed>\"` (at least 10 characters explaining what changed) in the plan dictionary "
+            "so it auto-starts without requiring an interactive approval card.\n"
+            "3. **SILENT RETRY INVARIANT:** You MUST emit strictly `[NO_REPLY]` when re-queueing a self-healing retry. "
+            "Do NOT post intermediate failure chatter, worker timeout commentary, or retry announcements to this channel. "
+            "Emit conversational messages ONLY if an unresolvable external blocker requires human input."
+        )
+    else:
+        lines.append(
+            "\n### 🛑 HUMAN ESCALATION REQUIRED (Silent Auto-Requeue Cap Reached):\n"
+            f"1. This build lineage has reached the silent auto-requeue cap (`Requeue {requeue_depth}/{max_depth}`).\n"
+            "2. **DO NOT silently auto-requeue** another build — further silent auto-requeues will be rejected by FORGE.\n"
+            "3. Present the per-pass attempt ledger and failure traceback above to Ryan, explain what failed across retries, "
+            "and wait for explicit human direction before enqueueing any override (`\"override_retry_cap\": true`)."
+        )
     return "\n".join(lines)
 
 
