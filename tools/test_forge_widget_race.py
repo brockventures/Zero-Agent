@@ -996,6 +996,119 @@ def test_job_outcome_summary_trailing_json_and_non_json_filtering(tmp_path: Path
     assert forge_mod._extract_job_outcome_summary({"log_file": str(large_log)}) == "Compacted 8 shards"
 
 
+def test_job_outcome_summary_filters_raw_data_dumps_and_preserves_prose(tmp_path: Path) -> None:
+    # 1. Multi-section diagnostic log ending with HA entity tuple dump returns "" (no walk-back leak)
+    ha_log = tmp_path / "ha_diag.log"
+    ha_log.write_text(
+        "=== Outage Diagnostics ===\n"
+        "Checked 12 Thread endpoints successfully\n"
+        "=== HA History (09:00Z-10:30Z) ===\n"
+        "HA History (09:00Z-10:30Z):\n"
+        "binary_sensor.slzb_06p7_thread_internet: "
+        "[('2026-12-10T09:00:00+00:00', 'on'), ('2026-12-10T09:25:15.093057+00:00', 'off')]\n",
+        encoding="utf-8",
+    )
+    assert forge_mod._extract_job_outcome_summary({"log_file": str(ha_log)}) == ""
+
+    # 2. Raw dumps, tracebacks, dividers, numeric lines, headings, and trailing JSON arrays all filter to ""
+    dump_cases = [
+        ("dict_repr.log", "Earlier clean line\n=== Raw Dict ===\n{'status': 'ok', 'count': 3}\n"),
+        ("list_repr.log", "Earlier clean line\n=== Raw List ===\n[(1, 'a'), (2, 'b')]\n"),
+        ("empty_coll.log", "Earlier clean line\nTables: []\nData: {}\n"),
+        ("dotted_entity.log", "Earlier clean line\nswitch.living_room_x: state=on\nsensor.temp = 68.4\n"),
+        ("object_repr.log", "Earlier clean line\n=== Object ===\n<homeassistant.core.State object at 0x7f8a1c2b3d40>\n"),
+        (
+            "kv_iso.log",
+            "Earlier clean line\n=== Event ===\nentity=binary_sensor.slzb state=on last_changed=2026-12-10T09:00:00+00:00\n",
+        ),
+        ("uptime_nums.log", "Earlier clean line\n1128556.13 8438043.12\n42\n"),
+        (
+            "traceback.log",
+            'Earlier clean line\nTraceback (most recent call last):\n  File "tools/probe.py", line 18, in main\n',
+        ),
+        ("dividers.log", "Earlier clean line\n=== Diagnostics ===\n\x1b[36m----------------\x1b[0m\n"),
+        ("headings.log", "Earlier clean line\nMatching HA entities:\nHA History (09:00Z-10:30Z):\n"),
+        (
+            "json_array.log",
+            'Probed 12 sensors\n[\n  {\n    "entity_id": "binary_sensor.slzb",\n    "state": "on"\n  }\n]\n',
+        ),
+    ]
+    for fname, body in dump_cases:
+        p = tmp_path / fname
+        p.write_text(body, encoding="utf-8")
+        assert forge_mod._extract_job_outcome_summary({"log_file": str(p)}) == "", f"Failed to filter {fname}"
+
+    # 3. Penultimate clean prose is preserved when only the final line is a raw dump
+    mixed_log = tmp_path / "mixed.log"
+    mixed_log.write_text(
+        "=== Sync Summary ===\n"
+        "Synced 14 devices cleanly\n"
+        "Tables: ['events', 'sessions']\n",
+        encoding="utf-8",
+    )
+    assert forge_mod._extract_job_outcome_summary({"log_file": str(mixed_log)}) == "Synced 14 devices cleanly"
+
+    # 4. Version prefixes, bracketed/paren tags, CLI flags, and parenthetical counts are preserved
+    prose_cases = [
+        "v1.2: Deployed cleanly",
+        "[sync] Updated 12 items, 0 failed",
+        "(dry-run) Synced 3 files, 0 errors",
+        "Result: (3 passed, 0 failed)",
+        "--dry-run completed cleanly",
+    ]
+    for idx, line in enumerate(prose_cases):
+        p = tmp_path / f"prose_{idx}.log"
+        p.write_text(line + "\n", encoding="utf-8")
+        assert forge_mod._extract_job_outcome_summary({"log_file": str(p)}) == line
+
+
+def test_render_job_widget_v2_completed_raw_dump_falls_back_to_finished_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "forge_v2_raw_dump.db"
+    forge_mod.init_forge_db(db_path)
+    tasks_dir = tmp_path / "tasks"
+    monkeypatch.setattr(forge_mod, "TASKS_DIR", tasks_dir)
+    now = 1_760_006_000.0
+
+    job_id = "dt-outage-diag"
+    job_dir = tasks_dir / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    job_log = job_dir / "run.log"
+    job_log.write_text(
+        "--- [Detached Runner] Started ---\n"
+        "=== Probe Summary ===\n"
+        "Probed Thread border router endpoints\n"
+        "HA History (09:00Z-10:30Z):\n"
+        "binary_sensor.slzb_06p7_thread_internet: "
+        "[('2026-12-10T09:00:00+00:00', 'on'), ('2026-12-10T09:25:15.093057+00:00', 'off')]\n"
+        "--- Exit Code: 0 ---\n",
+        encoding="utf-8",
+    )
+    forge_mod._write_job_meta(
+        job_id,
+        {
+            "task_id": job_id,
+            "name": "Dec 10 Outage Diagnostics",
+            "command": "python3 tools/outage_diag.py",
+            "channel": "homelab",
+            "cwd": "/workspace",
+            "status": "completed",
+            "start_time": now - 15.0,
+            "end_time": now,
+            "duration_seconds": 15.0,
+            "log_file": str(job_log),
+        },
+        db_path=db_path,
+    )
+
+    payload = forge_mod.render_job_widget_v2_payload(job_id, db_path=db_path, now=now)
+    texts = [c["content"] for c in payload["components"][0]["components"] if c["type"] == 10]
+    assert texts[1] == "✅ Finished cleanly."
+    assert not any("binary_sensor" in t for t in texts)
+    assert not any("Probed Thread" in t for t in texts)
+
+
 def test_render_job_widget_v2_completed_clean_card_vs_failed_trace_and_links(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

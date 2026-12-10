@@ -6266,6 +6266,24 @@ _LOG_LEVEL_PREFIX_RE = re.compile(r"^(?:\[INFO\]|INFO\s*[:\-])\s*", re.IGNORECAS
 _BARE_BRACE_RE = re.compile(r'^[\[\]{},;:"\'\s]+$')
 _JSON_NULL_FRAG_RE = re.compile(r'^"[^"]+"\s*:\s*(?:null|false|\[\]|\{\}|""),?$', re.IGNORECASE)
 _KEY_NULL_FRAG_RE = re.compile(r"^[A-Za-z0-9_.\-]+\s*:\s*(?:null|None)\s*,?$", re.IGNORECASE)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_BOX_DRAWING_PREFIX_RE = re.compile(r"^[\s\u2500-\u257f]+")
+
+_RAW_COLLECTION_LITERALS = ("[(", "[{", "('", '("', "{'", '{"', "['", '["')
+_RAW_LEADING_COLLECTION_OPENERS = (*_RAW_COLLECTION_LITERALS, "[[", "((")
+_RAW_COLON_BRACKET_RE = re.compile(r":\s*[\[\{](?:['\"{\[\(]|[^\]\}]*,)")
+_RAW_COLON_PAREN_RE = re.compile(
+    r":\s*\((?:['\"{\[\(]|(?:\s*(?:[-+]?\d+(?:\.\d+)?|True|False|None|null)\s*,)+\s*(?:[-+]?\d+(?:\.\d+)?|True|False|None|null)?\s*\))"
+)
+_RAW_EMPTY_COLLECTION_RE = re.compile(r":\s*(?:\[\]|\{\}|\(\))\s*$")
+_RAW_QUOTED_KEY_FRAG_RE = re.compile(r"""^["'][^"']+["']\s*:""")
+_RAW_DOTTED_KEY_DUMP_RE = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z_][a-z0-9_]+)+\s*[:=]")
+_RAW_OBJECT_REPR_RE = re.compile(r"<[^<>]+\s+object\s+at\s+0x[0-9a-fA-F]+>")
+_RAW_TRACEBACK_FILE_RE = re.compile(r'^File\s+"[^"]+",\s+line\s+\d+')
+_RAW_KV_TOKEN_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*=\S+")
+_RAW_ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
+_RAW_SECTION_DIVIDER_RE = re.compile(r"(?:[=\-_*~]{3,}|(={3,}|-{3,})\s*.*\1)")
+_RAW_NUMERIC_LINE_RE = re.compile(r"[-+]?\d+(?:\.\d+)?(?:\s+[-+]?\d+(?:\.\d+)?)*")
 
 
 def _is_runner_banner_line(line: str) -> bool:
@@ -6281,8 +6299,50 @@ def _is_runner_banner_line(line: str) -> bool:
     )
 
 
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-_BOX_DRAWING_PREFIX_RE = re.compile(r"^[\s\u2500-\u257f]+")
+def _is_raw_data_dump_line(line: str) -> bool:
+    """Return True if `line` looks like raw serialized data, debug dumps, tracebacks, or dividers."""
+    s = _ANSI_ESCAPE_RE.sub("", line).strip()
+    if not s:
+        return False
+
+    if s.endswith(":"):
+        return True
+
+    if _RAW_SECTION_DIVIDER_RE.fullmatch(s) or _RAW_NUMERIC_LINE_RE.fullmatch(s):
+        return True
+
+    if s.startswith("Traceback (most recent call last):") or _RAW_TRACEBACK_FILE_RE.match(s):
+        return True
+
+    if _RAW_OBJECT_REPR_RE.search(s):
+        return True
+
+    if _RAW_DOTTED_KEY_DUMP_RE.match(s) or _RAW_QUOTED_KEY_FRAG_RE.match(s):
+        return True
+
+    if any(tok in s for tok in _RAW_COLLECTION_LITERALS):
+        return True
+
+    if _RAW_COLON_BRACKET_RE.search(s) or _RAW_COLON_PAREN_RE.search(s) or _RAW_EMPTY_COLLECTION_RE.search(s):
+        return True
+
+    if s.startswith(_RAW_LEADING_COLLECTION_OPENERS) or re.fullmatch(r"\(\s*\),?", s):
+        return True
+
+    if s.startswith("[") and re.search(r"\](?:,|\.\.\.)?\s*$", s) and not re.match(r"^\[[^\[\]]+\]\s+\S", s):
+        if any(ch in s for ch in ("'", '"', ",", ":")):
+            return True
+    elif s.startswith("{") and re.search(r"\}(?:,|\.\.\.)?\s*$", s):
+        if any(ch in s for ch in ("'", '"', ",", ":")):
+            return True
+    elif s.startswith("(") and re.search(r"\)(?:,|\.\.\.)?\s*$", s) and not re.match(r"^\([^()]+\)\s+\S", s):
+        if any(ch in s for ch in ("'", '"', ",", ":")):
+            return True
+
+    if len(_RAW_KV_TOKEN_RE.findall(s)) >= 2 and _RAW_ISO_TS_RE.search(s):
+        return True
+
+    return False
 
 
 def _extract_job_log_tail(log_file: Optional[str], max_lines: int = 5) -> list[str]:
@@ -6483,7 +6543,7 @@ def _extract_job_outcome_summary(meta: dict) -> str:
     except Exception:
         return ""
 
-    text = raw_bytes.decode("utf-8", errors="replace")
+    text = _ANSI_ESCAPE_RE.sub("", raw_bytes.decode("utf-8", errors="replace"))
     content_lines = [ln.rstrip() for ln in text.splitlines() if not _is_runner_banner_line(ln)]
     if not content_lines:
         return ""
@@ -6522,7 +6582,10 @@ def _extract_job_outcome_summary(meta: dict) -> str:
 
     if not meaningful:
         return ""
-    out = "\n".join(meaningful[-2:])
+    trailing = [ln for ln in meaningful[-2:] if not _is_raw_data_dump_line(ln)]
+    if not trailing:
+        return ""
+    out = "\n".join(trailing)
     return out[:257].rstrip() + "..." if len(out) > 260 else out
 
 
