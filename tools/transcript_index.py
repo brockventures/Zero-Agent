@@ -49,6 +49,9 @@ _FALLBACK_CRAB_CAVERN_CHANNEL_IDS = frozenset({
 })
 
 
+_FALLBACK_VAULT_CHANNEL_ID = "1550577910757458015"
+
+
 def _get_crab_cavern_channel_id_strs() -> set[str]:
     """Return normalized string IDs for Crab Cavern channels from bridge_state (with fallback)."""
     try:
@@ -65,6 +68,24 @@ def _get_crab_cavern_channel_id_strs() -> set[str]:
             return {str(cid) for cid in _FALLBACK_CRAB_CAVERN_CHANNEL_IDS}
 
 
+def _get_vault_channel_id_str() -> str:
+    """Return normalized string ID for #vault from bridge_state (with fallback)."""
+    try:
+        from tools.bridge_state import VAULT_CHANNEL_ID
+        cid = str(VAULT_CHANNEL_ID or "").strip()
+        return cid or _FALLBACK_VAULT_CHANNEL_ID
+    except Exception:
+        try:
+            repo_root = str(Path(__file__).resolve().parent.parent)
+            if repo_root not in sys.path:
+                sys.path.insert(0, repo_root)
+            from tools.bridge_state import VAULT_CHANNEL_ID
+            cid = str(VAULT_CHANNEL_ID or "").strip()
+            return cid or _FALLBACK_VAULT_CHANNEL_ID
+        except Exception:
+            return _FALLBACK_VAULT_CHANNEL_ID
+
+
 def _is_crab_cavern_env() -> bool:
     """Return True when DISCORD_CHANNEL_ID in env belongs to CRAB_CAVERN_CHANNEL_IDS."""
     ch_id = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
@@ -73,10 +94,43 @@ def _is_crab_cavern_env() -> bool:
     return ch_id in _get_crab_cavern_channel_id_strs()
 
 
+def _should_exclude_vault_env() -> bool:
+    """Return True when DISCORD_CHANNEL_ID in env is non-empty and not #vault."""
+    ch_id = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
+    if not ch_id:
+        return False
+    return ch_id != _get_vault_channel_id_str()
+
+
+def _is_vault_memory_entry(file_path: Optional[str], category: Optional[str]) -> bool:
+    """Return True if a memory entry belongs to the isolated #vault tier."""
+    cat = (category or "").strip().replace("\\", "/").strip("/").lower()
+    if cat == "vault" or cat.startswith("vault/"):
+        return True
+
+    raw_fp = (file_path or "").strip().replace("\\", "/")
+    if not raw_fp:
+        return False
+    norm_fp = os.path.normpath(raw_fp).replace("\\", "/").lower()
+    parts = [p for p in norm_fp.split("/") if p]
+    if "memory" in parts:
+        mem_idx = len(parts) - 1 - parts[::-1].index("memory")
+        if mem_idx + 1 < len(parts) - 1 and parts[mem_idx + 1] == "vault":
+            return True
+    return (
+        "/memory/vault/" in norm_fp
+        or norm_fp.startswith("memory/vault/")
+        or norm_fp.startswith("vault/")
+        or "vault" in parts[:-1]
+    )
+
+
 def _is_public_memory_entry(file_path: Optional[str], category: Optional[str]) -> bool:
     """Allowlist only public and crab_cavern memory entries; exclude private, vault, and unknown tiers."""
+    if _is_vault_memory_entry(file_path, category):
+        return False
     cat = (category or "").strip().replace("\\", "/").strip("/").lower()
-    if cat == "private" or cat.startswith("private/") or cat == "vault" or cat.startswith("vault/"):
+    if cat == "private" or cat.startswith("private/"):
         return False
 
     raw_fp = (file_path or "").strip().replace("\\", "/")
@@ -906,15 +960,20 @@ class TranscriptIndexer:
         allow_cold_model_load: bool = True,
         public_only: bool = False,
         exclude_brief_intake: bool = False,
+        exclude_vault: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Execute BM25, dense vector, or Reciprocal Rank Fusion hybrid search."""
         t_start = time.perf_counter()
         effective_public_only = bool(public_only) or _is_crab_cavern_env()
+        effective_exclude_vault = effective_public_only or (
+            bool(exclude_vault) if exclude_vault is not None else _should_exclude_vault_env()
+        )
         results = {
             "query": query,
             "target": target,
             "mode": mode,
             "public_only": effective_public_only,
+            "exclude_vault": effective_exclude_vault,
             "transcripts": [],
             "memory": [],
             "channel": [],
@@ -980,6 +1039,7 @@ class TranscriptIndexer:
                 candidate_k,
                 public_only=effective_public_only,
                 exclude_brief_intake=bool(exclude_brief_intake),
+                exclude_vault=effective_exclude_vault,
             )
 
         # 2. Search Transcripts
@@ -994,7 +1054,14 @@ class TranscriptIndexer:
         # 3. Search Channel History
         if target in ("all", "channel"):
             results["channel"] = self._search_channel_target(
-                fts_query, query_bytes, limit, mode, rrf_k, candidate_k, public_only=effective_public_only
+                fts_query,
+                query_bytes,
+                limit,
+                mode,
+                rrf_k,
+                candidate_k,
+                public_only=effective_public_only,
+                exclude_vault=effective_exclude_vault,
             )
 
         results["latency_ms"] = round((time.perf_counter() - t_start) * 1000, 2)
@@ -1010,11 +1077,19 @@ class TranscriptIndexer:
         candidate_k: int,
         public_only: bool = False,
         exclude_brief_intake: bool = False,
+        exclude_vault: Optional[bool] = None,
     ) -> List[dict]:
         cursor = self.con.cursor()
         bm25_matches: List[dict] = []
         vec_matches: List[dict] = []
-        fetch_k = max(candidate_k * 10, 250) if (public_only or exclude_brief_intake) else candidate_k
+        effective_exclude_vault = bool(public_only) or (
+            bool(exclude_vault) if exclude_vault is not None else _should_exclude_vault_env()
+        )
+        fetch_k = (
+            max(candidate_k * 10, 250)
+            if (public_only or exclude_brief_intake or effective_exclude_vault)
+            else candidate_k
+        )
 
         # A. FTS5 BM25
         if mode in ("hybrid", "fts") and fts_query:
@@ -1028,6 +1103,16 @@ class TranscriptIndexer:
                             OR LOWER(category) IN ('public', 'crab_cavern')
                             OR LOWER(category) LIKE 'public/%'
                             OR LOWER(category) LIKE 'crab_cavern/%'
+                        )"""
+                    )
+                if effective_exclude_vault:
+                    where_clauses.append(
+                        """(
+                            LOWER(COALESCE(file_path, '')) NOT LIKE '%/memory/vault/%'
+                            AND LOWER(COALESCE(file_path, '')) NOT LIKE 'memory/vault/%'
+                            AND LOWER(COALESCE(file_path, '')) NOT LIKE 'vault/%'
+                            AND LOWER(COALESCE(category, '')) != 'vault'
+                            AND LOWER(COALESCE(category, '')) NOT LIKE 'vault/%'
                         )"""
                     )
                 if exclude_brief_intake:
@@ -1051,6 +1136,8 @@ class TranscriptIndexer:
                 """
                 for row in cursor.execute(q, (fts_query, fetch_k)):
                     if public_only and not _is_public_memory_entry(row[0], row[2]):
+                        continue
+                    if effective_exclude_vault and _is_vault_memory_entry(row[0], row[2]):
                         continue
                     if exclude_brief_intake and _is_brief_intake_memory_entry(row[0], row[2]):
                         continue
@@ -1096,6 +1183,8 @@ class TranscriptIndexer:
                         c_row = chunk_map.get(cid)
                         if c_row:
                             if public_only and not _is_public_memory_entry(c_row[0], c_row[2]):
+                                continue
+                            if effective_exclude_vault and _is_vault_memory_entry(c_row[0], c_row[2]):
                                 continue
                             if exclude_brief_intake and _is_brief_intake_memory_entry(c_row[0], c_row[2]):
                                 continue
@@ -1460,43 +1549,51 @@ class TranscriptIndexer:
         rrf_k: int,
         candidate_k: int,
         public_only: bool = False,
+        exclude_vault: Optional[bool] = None,
     ) -> List[dict]:
         cursor = self.con.cursor()
         bm25_matches: List[dict] = []
         vec_matches: List[dict] = []
+        effective_exclude_vault = bool(public_only) or (
+            bool(exclude_vault) if exclude_vault is not None else _should_exclude_vault_env()
+        )
+        vault_cid = _get_vault_channel_id_str() if effective_exclude_vault else ""
         allowed_channels = _get_crab_cavern_channel_id_strs() if public_only else set()
         if public_only and not allowed_channels:
             return []
-        fetch_k = max(candidate_k * 10, 250) if public_only else candidate_k
+        fetch_k = (
+            max(candidate_k * 10, 250)
+            if (public_only or effective_exclude_vault)
+            else candidate_k
+        )
 
         if mode in ("hybrid", "fts") and fts_query:
             try:
+                where_clauses = ["channel_fts MATCH ?"]
+                params_list: list[Any] = [fts_query]
                 if public_only:
                     ch_placeholders = ",".join("?" * len(allowed_channels))
-                    q = f"""
-                        SELECT message_id, channel_id, channel_name, author, timestamp,
-                               snippet(channel_fts, 5, '«b»', '«/b»', '...', 32) as match_content,
-                               bm25(channel_fts) as rank
-                        FROM channel_fts
-                        WHERE channel_fts MATCH ?
-                          AND CAST(channel_id AS TEXT) IN ({ch_placeholders})
-                        ORDER BY rank ASC
-                        LIMIT ?
-                    """
-                    params: tuple[Any, ...] = (fts_query, *sorted(allowed_channels), fetch_k)
-                else:
-                    q = """
-                        SELECT message_id, channel_id, channel_name, author, timestamp,
-                               snippet(channel_fts, 5, '«b»', '«/b»', '...', 32) as match_content,
-                               bm25(channel_fts) as rank
-                        FROM channel_fts
-                        WHERE channel_fts MATCH ?
-                        ORDER BY rank ASC
-                        LIMIT ?
-                    """
-                    params = (fts_query, fetch_k)
-                for row in cursor.execute(q, params):
-                    if public_only and str(row[1] or "").strip() not in allowed_channels:
+                    where_clauses.append(f"CAST(channel_id AS TEXT) IN ({ch_placeholders})")
+                    params_list.extend(sorted(allowed_channels))
+                if effective_exclude_vault and vault_cid:
+                    where_clauses.append("COALESCE(TRIM(CAST(channel_id AS TEXT)), '') != ?")
+                    params_list.append(vault_cid)
+                where_sql = " AND ".join(where_clauses)
+                q = f"""
+                    SELECT message_id, channel_id, channel_name, author, timestamp,
+                           snippet(channel_fts, 5, '«b»', '«/b»', '...', 32) as match_content,
+                           bm25(channel_fts) as rank
+                    FROM channel_fts
+                    WHERE {where_sql}
+                    ORDER BY rank ASC
+                    LIMIT ?
+                """
+                params_list.append(fetch_k)
+                for row in cursor.execute(q, tuple(params_list)):
+                    row_cid = str(row[1] or "").strip()
+                    if public_only and row_cid not in allowed_channels:
+                        continue
+                    if effective_exclude_vault and vault_cid and row_cid == vault_cid:
                         continue
                     bm25_matches.append({
                         "message_id": row[0],
@@ -1538,7 +1635,10 @@ class TranscriptIndexer:
                     for cid, dist in v_rows:
                         c_row = chunk_map.get(cid)
                         if c_row:
-                            if public_only and str(c_row[1] or "").strip() not in allowed_channels:
+                            row_cid = str(c_row[1] or "").strip()
+                            if public_only and row_cid not in allowed_channels:
+                                continue
+                            if effective_exclude_vault and vault_cid and row_cid == vault_cid:
                                 continue
                             vec_matches.append({
                                 "chunk_id": cid,

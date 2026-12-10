@@ -838,6 +838,124 @@ class TestBridgeAmbient(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(offloaded), 2)
             self.assertIn("Private Topology", home_ctx)
             self.assertIn("Shared Patterns", home_ctx)
+            self.assertNotIn("Vault Enclave", home_ctx)
+
+    async def test_get_ambient_memory_context_vault_enclave_isolation(self):
+        """Verify get_ambient_memory_context excludes vault memory in non-vault Home/external channels and allows it in #vault."""
+        import tools.bridge_pipeline as bp
+        from tools.bridge_state import VAULT_CHANNEL_ID
+
+        fake_matches = {
+            "memory": [
+                {
+                    "file_path": "/workspace/memory/vault/secret_keys.md",
+                    "file_name": "secret_keys.md",
+                    "title": "Vault Enclave",
+                    "category": "vault",
+                    "snippet": "Strictly isolated vault record.",
+                },
+                {
+                    "file_path": "/workspace/memory/public/../vault/sneaky_doc.md",
+                    "file_name": "sneaky_doc.md",
+                    "title": "Traversal Vault",
+                    "category": "public",
+                    "snippet": "Path-traversed vault record.",
+                },
+                {
+                    "file_path": "/workspace/memory/other/spoofed.md",
+                    "file_name": "spoofed.md",
+                    "title": "Spoofed Category Vault",
+                    "category": "vault/sub",
+                    "snippet": "Category-tagged vault record.",
+                },
+                {
+                    "file_path": "/workspace/memory/private/network_secrets.md",
+                    "file_name": "network_secrets.md",
+                    "title": "Private Topology",
+                    "category": "private",
+                    "snippet": "Strictly private internal architecture note.",
+                },
+                {
+                    "file_path": "/workspace/memory/public/shared_patterns.md",
+                    "file_name": "shared_patterns.md",
+                    "title": "Shared Patterns",
+                    "category": "public",
+                    "snippet": "Public engineering pattern safe for external channels.",
+                },
+            ]
+        }
+
+        mock_indexer = MagicMock()
+        mock_indexer.search.return_value = fake_matches
+
+        with patch("tools.transcript_index.TranscriptIndexer", return_value=mock_indexer):
+            # 1. Non-vault Home channel (#zero-chat) passes exclude_vault=True on both primary and coref queries and filters vault hits
+            home_ctx = bp.get_ambient_memory_context(
+                "How does that pattern work?",
+                mode="home",
+                channel_id=1542081375287640084,
+                limit=5,
+                previous_user_prompt="Earlier we discussed shared patterns",
+            )
+            self.assertEqual(mock_indexer.search.call_count, 2)
+            for call in mock_indexer.search.call_args_list:
+                self.assertTrue(call.kwargs.get("exclude_vault"))
+            self.assertIn("Private Topology", home_ctx)
+            self.assertIn("Shared Patterns", home_ctx)
+            self.assertNotIn("Vault Enclave", home_ctx)
+            self.assertNotIn("Traversal Vault", home_ctx)
+            self.assertNotIn("Spoofed Category Vault", home_ctx)
+
+            # 2. #vault channel passes exclude_vault=False and receives vault memory
+            mock_indexer.search.reset_mock()
+            vault_ctx = bp.get_ambient_memory_context(
+                "How does that pattern work?",
+                mode="home",
+                channel_id=VAULT_CHANNEL_ID,
+                limit=5,
+                previous_user_prompt="Earlier we discussed vault enclave keys",
+            )
+            self.assertEqual(mock_indexer.search.call_count, 2)
+            for call in mock_indexer.search.call_args_list:
+                self.assertFalse(call.kwargs.get("exclude_vault"))
+            self.assertIn("Vault Enclave", vault_ctx)
+            self.assertIn("Private Topology", vault_ctx)
+            self.assertIn("Shared Patterns", vault_ctx)
+
+            # 3. External channel (#lounge) passes exclude_vault=True and stays public-only
+            mock_indexer.search.reset_mock()
+            ext_ctx = bp.get_ambient_memory_context(
+                "How do we structure shared engineering patterns?",
+                mode="external",
+                channel_id=1534452820995080192,
+                limit=5,
+            )
+            self.assertEqual(mock_indexer.search.call_count, 1)
+            self.assertTrue(mock_indexer.search.call_args.kwargs.get("exclude_vault"))
+            self.assertIn("Shared Patterns", ext_ctx)
+            self.assertNotIn("Private Topology", ext_ctx)
+            self.assertNotIn("Vault Enclave", ext_ctx)
+
+        # 4. Legacy mock indexer without exclude_vault kwarg still falls back cleanly and post-filters vault hits
+        class LegacyIndexer:
+            def search(self, query, target="all", mode="hybrid", limit=10):
+                return fake_matches
+
+            def close(self):
+                pass
+
+        with patch("tools.transcript_index.TranscriptIndexer", LegacyIndexer):
+            legacy_home_ctx = bp.get_ambient_memory_context(
+                "How do we structure shared engineering patterns?",
+                mode="home",
+                channel_id=1542081375287640084,
+                limit=5,
+            )
+            self.assertIn("Private Topology", legacy_home_ctx)
+            self.assertIn("Shared Patterns", legacy_home_ctx)
+            self.assertNotIn("Vault Enclave", legacy_home_ctx)
+            self.assertNotIn("Traversal Vault", legacy_home_ctx)
+            self.assertNotIn("Spoofed Category Vault", legacy_home_ctx)
 
     async def test_sticky_thread_threshold_lowering_and_guardrails(self):
         """Verify zero_spoke_recently lowers ambient wake threshold to 0.45 without bypassing classifier."""

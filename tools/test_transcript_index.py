@@ -782,4 +782,235 @@ def test_exclude_brief_intake_filtering_across_modes_and_null_category(tmp_path,
         indexer.close()
 
 
+def test_is_vault_memory_entry_and_env_helpers(monkeypatch):
+    from tools.transcript_index import (
+        _get_vault_channel_id_str,
+        _is_vault_memory_entry,
+        _should_exclude_vault_env,
+    )
+
+    assert _get_vault_channel_id_str() == "1550577910757458015"
+
+    assert _is_vault_memory_entry("/workspace/memory/vault/secret.md", "vault") is True
+    assert _is_vault_memory_entry("/workspace/memory/vault/sub/item.md", "vault/sub") is True
+    assert _is_vault_memory_entry("/workspace/memory/public/../vault/sneaky.md", "public") is True
+    assert _is_vault_memory_entry("/workspace/memory/private/doc.md", "vault") is True
+    assert _is_vault_memory_entry("memory/vault/note.md", None) is True
+    assert _is_vault_memory_entry("vault/note.md", "") is True
+    assert _is_vault_memory_entry(r"memory\vault\win.md", "") is True
+
+    assert _is_vault_memory_entry("/workspace/memory/private/vault_notes.md", "private") is False
+    assert _is_vault_memory_entry("/workspace/memory/public/arch.md", "public") is False
+    assert _is_vault_memory_entry(None, None) is False
+
+    monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
+    assert _should_exclude_vault_env() is False
+    monkeypatch.setenv("DISCORD_CHANNEL_ID", "")
+    assert _should_exclude_vault_env() is False
+    monkeypatch.setenv("DISCORD_CHANNEL_ID", "1550577910757458015")
+    assert _should_exclude_vault_env() is False
+    monkeypatch.setenv("DISCORD_CHANNEL_ID", "1542081375287640084")
+    assert _should_exclude_vault_env() is True
+    monkeypatch.setenv("DISCORD_CHANNEL_ID", "1534452820995080192")
+    assert _should_exclude_vault_env() is True
+
+
+def test_vault_enclave_isolation_across_modes_and_channels(tmp_path, monkeypatch):
+    """Verify #vault memory and #vault channel history are isolated to #vault (1550577910757458015) across FTS/vector/hybrid."""
+    import tools.transcript_index as ti
+
+    monkeypatch.setenv("TRANSCRIPT_DISABLE_PROXY", "1")
+    monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
+
+    db_file = str(tmp_path / "vault_isolation_test.db")
+    mem_dir = tmp_path / "memory"
+    (mem_dir / "public").mkdir(parents=True)
+    (mem_dir / "private").mkdir(parents=True)
+    (mem_dir / "vault" / "sub").mkdir(parents=True)
+
+    (mem_dir / "public" / "pub_note.md").write_text(
+        "---\ntitle: Public Guide\n---\nobsidian_vault_marker public engineering guide.\n"
+    )
+    (mem_dir / "private" / "priv_note.md").write_text(
+        "---\ntitle: Private Home Note\n---\nobsidian_vault_marker private home architecture note.\n"
+    )
+    (mem_dir / "vault" / "enclave_doc.md").write_text(
+        "---\ntitle: Vault Enclave Secret\n---\nobsidian_vault_marker vault enclave secret credential.\n"
+    )
+    (mem_dir / "vault" / "sub" / "nested_doc.md").write_text(
+        "---\ntitle: Nested Vault Doc\n---\nobsidian_vault_marker nested vault enclave strategy.\n"
+    )
+
+    ch_file = tmp_path / "channel_history.json"
+    ch_file.write_text(json.dumps({
+        "1550577910757458015": [
+            {
+                "id": "9001",
+                "channel_name": "vault",
+                "author": "Ryan",
+                "timestamp": "2026-10-02 10:00:00",
+                "content": "obsidian_vault_marker confidential discussion inside vault channel",
+            }
+        ],
+        "1542081375287640084": [
+            {
+                "id": "9002",
+                "channel_name": "zero-chat",
+                "author": "Ryan",
+                "timestamp": "2026-10-02 10:01:00",
+                "content": "obsidian_vault_marker regular home discussion in zero-chat",
+            }
+        ],
+        "1534452820995080192": [
+            {
+                "id": "9003",
+                "channel_name": "lounge",
+                "author": "Ryan",
+                "timestamp": "2026-10-02 10:02:00",
+                "content": "obsidian_vault_marker shared discussion in lounge",
+            }
+        ],
+    }))
+
+    brain_dir = tmp_path / "brain"
+    brain_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(ti, "MEMORY_DIR", str(mem_dir))
+    monkeypatch.setattr(ti, "CHANNEL_HISTORY_PATH", str(ch_file))
+    monkeypatch.setattr(ti, "BRAIN_DIR", str(brain_dir))
+    monkeypatch.setattr(ti, "DB_PATH", db_file)
+
+    indexer = TranscriptIndexer(db_file, use_proxy=False)
+    try:
+        stats = indexer.sync_all(force=True, embed=True, scope="all")
+        assert stats["memory_files_indexed"] == 4
+        assert stats["channel_messages_indexed"] == 3
+
+        # Insert a NULL-category private FTS row to verify SQL COALESCE NULL-safety
+        null_priv_fp = str(mem_dir / "private" / "null_cat_priv.md")
+        with indexer.con:
+            indexer.con.execute(
+                "INSERT INTO memory_fts (file_path, file_name, category, title, description, content) VALUES (?, ?, ?, ?, ?, ?)",
+                (null_priv_fp, "null_cat_priv.md", None, "Null Cat Private", "", "obsidian_vault_marker null category private note."),
+            )
+
+        modes = ["fts", "hybrid"]
+        if indexer.has_vec:
+            modes.append("vector")
+
+        # 1. Non-vault Home channel (#zero-chat) must exclude vault memory and #vault channel history
+        monkeypatch.setenv("DISCORD_CHANNEL_ID", "1542081375287640084")
+        for mode in modes:
+            res_home = indexer.search("obsidian_vault_marker", target="all", mode=mode, limit=10)
+            assert res_home["exclude_vault"] is True
+            assert res_home["public_only"] is False
+            mem_fps = [m["file_path"] for m in res_home["memory"]]
+            assert str(mem_dir / "private" / "priv_note.md") in mem_fps
+            assert str(mem_dir / "public" / "pub_note.md") in mem_fps
+            assert not any("/vault/" in p for p in mem_fps)
+            assert all(not (m.get("category") or "").startswith("vault") for m in res_home["memory"])
+            if mode in ("fts", "hybrid"):
+                assert null_priv_fp in mem_fps
+
+            ch_ids = {str(c["channel_id"]) for c in res_home["channel"]}
+            assert "1542081375287640084" in ch_ids
+            assert "1550577910757458015" not in ch_ids
+
+        # 2. #vault (1550577910757458015) continues to receive vault memory and #vault channel history
+        monkeypatch.setenv("DISCORD_CHANNEL_ID", "1550577910757458015")
+        for mode in modes:
+            res_vault = indexer.search("obsidian_vault_marker", target="all", mode=mode, limit=10)
+            assert res_vault["exclude_vault"] is False
+            assert res_vault["public_only"] is False
+            mem_fps = [m["file_path"] for m in res_vault["memory"]]
+            assert str(mem_dir / "vault" / "enclave_doc.md") in mem_fps
+            assert str(mem_dir / "vault" / "sub" / "nested_doc.md") in mem_fps
+            ch_ids = {str(c["channel_id"]) for c in res_vault["channel"]}
+            assert "1550577910757458015" in ch_ids
+
+        # 3. External Crab Cavern channel (#lounge) remains strictly public-only
+        monkeypatch.setenv("DISCORD_CHANNEL_ID", "1534452820995080192")
+        for mode in modes:
+            res_ext = indexer.search("obsidian_vault_marker", target="all", mode=mode, limit=10)
+            assert res_ext["public_only"] is True
+            assert res_ext["exclude_vault"] is True
+            assert [m["file_path"] for m in res_ext["memory"]] == [str(mem_dir / "public" / "pub_note.md")]
+            assert {str(c["channel_id"]) for c in res_ext["channel"]} == {"1534452820995080192"}
+            assert res_ext["transcripts"] == []
+
+        # 4. public_only=True overrides exclude_vault=False even when DISCORD_CHANNEL_ID is #vault
+        monkeypatch.setenv("DISCORD_CHANNEL_ID", "1550577910757458015")
+        res_override = indexer.search(
+            "obsidian_vault_marker", target="all", mode="fts", limit=10, public_only=True, exclude_vault=False
+        )
+        assert res_override["public_only"] is True
+        assert res_override["exclude_vault"] is True
+        assert [m["file_path"] for m in res_override["memory"]] == [str(mem_dir / "public" / "pub_note.md")]
+        assert "1550577910757458015" not in {str(c["channel_id"]) for c in res_override["channel"]}
+    finally:
+        indexer.close()
+
+
+def test_vault_exclusion_prevents_crowding_fts(tmp_path, monkeypatch):
+    """Verify many vault docs and #vault messages do not crowd out non-vault hits when exclude_vault=True."""
+    import tools.transcript_index as ti
+
+    monkeypatch.setenv("TRANSCRIPT_DISABLE_PROXY", "1")
+    monkeypatch.setenv("DISCORD_CHANNEL_ID", "1542081375287640084")
+
+    db_file = str(tmp_path / "vault_crowding_test.db")
+    mem_dir = tmp_path / "memory"
+    (mem_dir / "vault").mkdir(parents=True)
+    (mem_dir / "private").mkdir(parents=True)
+
+    for i in range(30):
+        (mem_dir / "vault" / f"vault_{i}.md").write_text(
+            f"---\ntitle: Vault Entry {i}\n---\ncrowd_vault_marker repeated enclave token {i}.\n"
+        )
+    (mem_dir / "private" / "allowed_home.md").write_text(
+        "---\ntitle: Allowed Home Note\n---\ncrowd_vault_marker home note.\n"
+    )
+
+    ch_file = tmp_path / "channel_history.json"
+    ch_file.write_text(json.dumps({
+        "1550577910757458015": [
+            {
+                "id": f"v{i}",
+                "channel_name": "vault",
+                "author": "Ryan",
+                "timestamp": "2026-10-02 10:00:00",
+                "content": f"crowd_vault_marker vault msg {i}",
+            }
+            for i in range(30)
+        ],
+        "1542081375287640084": [
+            {
+                "id": "h1",
+                "channel_name": "zero-chat",
+                "author": "Ryan",
+                "timestamp": "2026-10-02 10:05:00",
+                "content": "crowd_vault_marker zero-chat message",
+            }
+        ],
+    }))
+
+    brain_dir = tmp_path / "brain"
+    brain_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(ti, "MEMORY_DIR", str(mem_dir))
+    monkeypatch.setattr(ti, "CHANNEL_HISTORY_PATH", str(ch_file))
+    monkeypatch.setattr(ti, "BRAIN_DIR", str(brain_dir))
+    monkeypatch.setattr(ti, "DB_PATH", db_file)
+
+    indexer = TranscriptIndexer(db_file, use_proxy=False)
+    try:
+        indexer.sync_all(force=True, embed=False, scope="all")
+        res = indexer.search("crowd_vault_marker", target="all", mode="fts", limit=2)
+        assert [m["file_path"] for m in res["memory"]] == [str(mem_dir / "private" / "allowed_home.md")]
+        assert [str(c["channel_id"]) for c in res["channel"]] == ["1542081375287640084"]
+    finally:
+        indexer.close()
+
+
+
 

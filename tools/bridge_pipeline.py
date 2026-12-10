@@ -324,6 +324,24 @@ def _is_brief_intake_memory(file_path: str | None, category: str | None = None) 
     )
 
 
+def _is_vault_memory(file_path: str | None, category: str | None = None) -> bool:
+    """Return True if a memory entry belongs to the isolated #vault tier."""
+    cat = (category or "").strip().replace("\\", "/").strip("/").lower()
+    if cat == "vault" or cat.startswith("vault/"):
+        return True
+
+    raw_fp = (file_path or "").strip().replace("\\", "/")
+    if not raw_fp:
+        return False
+    norm_fp = os.path.normpath(raw_fp).replace("\\", "/").lower()
+    parts = [p for p in norm_fp.split("/") if p]
+    return (
+        "/vault/" in norm_fp
+        or norm_fp.startswith("vault/")
+        or "vault" in parts[:-1]
+    )
+
+
 def get_ambient_memory_context(
     prompt: str,
     mode: str = "home",
@@ -370,6 +388,7 @@ def get_ambient_memory_context(
                 _AMBIENT_INDEXER_CLS = TranscriptIndexer
             indexer = _AMBIENT_INDEXER
         try:
+            is_vault_channel = str(channel_id or "").strip() == str(VAULT_CHANNEL_ID)
             # Query A: Primary turn search
             try:
                 res_a = indexer.search(
@@ -380,6 +399,7 @@ def get_ambient_memory_context(
                     proxy_timeout=5.0,
                     allow_cold_model_load=False,
                     exclude_brief_intake=True,
+                    exclude_vault=not is_vault_channel,
                 )
             except TypeError:
                 res_a = indexer.search(clean_p[:200], target="memory", mode="hybrid", limit=limit + 3)
@@ -417,6 +437,7 @@ def get_ambient_memory_context(
                         proxy_timeout=5.0,
                         allow_cold_model_load=False,
                         exclude_brief_intake=True,
+                        exclude_vault=not is_vault_channel,
                     )
                 except TypeError:
                     res_b = indexer.search(combo_query, target="memory", mode="hybrid", limit=limit + 3)
@@ -463,6 +484,10 @@ def get_ambient_memory_context(
 
                 # Exclude untrusted/noisy Brief intake logs from ambient recall
                 if _is_brief_intake_memory(fp, m.get("category", "")):
+                    continue
+
+                # Strict #vault enclave isolation: non-vault channels (even mode="home") never receive vault memory
+                if not is_vault_channel and _is_vault_memory(fp, m.get("category", "")):
                     continue
 
                 # Air-gap security enforcement
