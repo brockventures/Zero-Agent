@@ -13,6 +13,7 @@ CONSECUTIVE anti-pattern counters and 120-second FORGE Tier 1/2/3 gates:
 7. Self-preservation AST syntax validation on hook edits and Decision Card file deletion gate.
 """
 import ast
+import base64
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from enum import Enum
@@ -51,6 +52,7 @@ CANONICAL_TURN_TYPES: frozenset[str] = frozenset(t.value for t in TurnType)
 
 SECURITY_NON_BYPASS_GATES: frozenset[str] = frozenset({
     "check_forge_prohibited_file_gate",
+    "check_vault_enclave_gate",
     "check_crab_cavern_airgap_guard",
     "check_secrets_mutation_gate",
     "check_destructive_system_and_exposure_gate",
@@ -65,6 +67,7 @@ SECURITY_NON_BYPASS_GATES: frozenset[str] = frozenset({
 GATE_TURN_TYPE_ALLOWLISTS: dict[str, frozenset[str]] = {
     # Hard Safety / Security / Boundary Gates — MUST allow all canonical turn types
     "check_forge_prohibited_file_gate": CANONICAL_TURN_TYPES,
+    "check_vault_enclave_gate": CANONICAL_TURN_TYPES,
     "check_crab_cavern_airgap_guard": CANONICAL_TURN_TYPES,
     "check_secrets_mutation_gate": CANONICAL_TURN_TYPES,
     "check_destructive_system_and_exposure_gate": CANONICAL_TURN_TYPES,
@@ -168,6 +171,8 @@ QUARANTINED_PROMPT_SENTINEL = "[QUARANTINED_SCRAPER_SUBAGENT]"
 QUARANTINE_PENDING_TTL_SECONDS = 120.0
 FORGE_CHANNEL_ID_STR = "1562899941595160657"
 ZERO_CHAT_CHANNEL_ID_STR = "1542081375287640084"
+VAULT_CHANNEL_ID_STR = "1550577910757458015"
+DEFAULT_VAULT_POLICY_PATH = "/workspace/memory/vault/enclave_policy.json"
 _IS_VULCAN_ENV = (
     os.environ.get("AGENT_ROLE", "").strip().lower() == "vulcan"
     or os.environ.get("DISCORD_CHANNEL_ID", "").strip() == FORGE_CHANNEL_ID_STR
@@ -1643,6 +1648,464 @@ def check_crab_cavern_airgap_guard(
                 "(or append `--help` to inspect CLI options)."
             )
             return False, readonly_hint_msg
+
+    return True, ""
+
+
+_VAULT_FILE_TOOLS = frozenset(
+    {
+        "view_file",
+        "read_file",
+        "edit_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_file",
+        "write_to_file",
+    }
+)
+_VAULT_SCRIPT_MAX_BYTES = 65536
+_VAULT_B64_TOKEN_RE = re.compile(r"[A-Za-z0-9+/_-]{22,}={0,2}")
+
+
+def _load_vault_enclave_policy(policy_path: str | None = None) -> dict:
+    """Load vault enclave policy JSON from policy_path, ZERO_VAULT_POLICY_PATH, or DEFAULT_VAULT_POLICY_PATH.
+
+    Fails safe to {} when the policy file is missing, unreadable, corrupt, or non-dict.
+    """
+    eff_path = str(
+        policy_path or os.environ.get("ZERO_VAULT_POLICY_PATH") or DEFAULT_VAULT_POLICY_PATH
+    ).strip()
+    if not eff_path:
+        return {}
+    try:
+        if not os.path.isfile(eff_path):
+            return {}
+        with open(eff_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _try_decode_base64_utf8(tok: str) -> str | None:
+    """Best-effort strict UTF-8 decode for >=24-char base64/urlsafe-base64 tokens."""
+    if not tok or len(tok) < 24 or len(tok) % 4 == 1:
+        return None
+    has_std = "+" in tok or "/" in tok
+    has_url = "-" in tok or "_" in tok
+    if has_std and has_url:
+        return None
+    padded = tok + ("=" * ((-len(tok)) % 4))
+    raw_bytes: bytes | None = None
+    try:
+        if has_url:
+            raw_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+        else:
+            raw_bytes = base64.b64decode(padded.encode("ascii"), validate=True)
+    except Exception:
+        return None
+    if not raw_bytes:
+        return None
+    try:
+        decoded = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if len(decoded) < 4:
+        return None
+    if not all(ch.isprintable() or ch in "\t\r\n" for ch in decoded):
+        return None
+    return decoded
+
+
+def _extract_vault_inspection_blobs(cmd: str, cwd: str = "/workspace") -> list[str]:
+    """Return [cmd] plus decoded UTF-8 base64 payloads and <=64KB text of referenced scratch/tmp .py/.sh scripts."""
+    if not cmd:
+        return []
+    blobs: list[str] = [cmd]
+    seen: set[str] = {cmd}
+
+    def _add_blob(val: str) -> None:
+        if val and val not in seen:
+            seen.add(val)
+            blobs.append(val)
+
+    for wrapped in _extract_wrapped_shell_commands(cmd):
+        _add_blob(wrapped)
+
+    eff_cwd = cwd or "/workspace"
+    lex_cwd = posixpath.normpath(eff_cwd.replace("\\", "/"))
+    tmp_real = os.path.realpath("/tmp").replace("\\", "/") if os.name != "nt" else "/tmp"
+
+    script_candidates: list[str] = []
+    for text in list(blobs):
+        for raw_tok in re.findall(r"(?:'[^']*'|\"(?:\\.|[^\"\\])*\"|[^\s;|&<>()]+)", text):
+            tok = _strip_outer_quotes(raw_tok).strip()
+            if not tok:
+                continue
+            parts = [tok]
+            if "=" in tok:
+                rhs = tok.split("=", 1)[1].strip()
+                if rhs:
+                    parts.append(_strip_outer_quotes(rhs))
+            for part in parts:
+                if not part.lower().endswith((".py", ".sh")):
+                    continue
+                p_slash = part.replace("\\", "/")
+                if p_slash.startswith("/"):
+                    lex_p = posixpath.normpath(p_slash)
+                else:
+                    lex_p = posixpath.normpath(lex_cwd.rstrip("/") + "/" + p_slash)
+                norm_p = _norm_posix(part, eff_cwd)
+                is_scoped = any(
+                    p_chk.startswith("/tmp/")
+                    or p_chk.startswith(f"{tmp_real}/")
+                    or "/scratch/" in p_chk
+                    or p_chk.startswith("scratch/")
+                    for p_chk in (lex_p, norm_p, p_slash)
+                )
+                if is_scoped:
+                    for fs_cand in (norm_p, lex_p):
+                        if fs_cand not in script_candidates:
+                            script_candidates.append(fs_cand)
+
+    for fs_path in script_candidates:
+        try:
+            if os.path.isfile(fs_path):
+                with open(fs_path, "rb") as f:
+                    raw = f.read(_VAULT_SCRIPT_MAX_BYTES)
+                text_content = raw.decode("utf-8", errors="ignore")
+                _add_blob(text_content)
+        except Exception:
+            pass
+
+    for text in list(blobs):
+        for m in _VAULT_B64_TOKEN_RE.finditer(text):
+            tok = m.group(0)
+            decoded = _try_decode_base64_utf8(tok)
+            if decoded:
+                _add_blob(decoded)
+            elif "/" in tok:
+                for seg in tok.split("/"):
+                    seg_decoded = _try_decode_base64_utf8(seg)
+                    if seg_decoded:
+                        _add_blob(seg_decoded)
+
+    return blobs
+
+
+def _is_vault_enclave_path(
+    raw_path: str,
+    cwd: str = "/workspace",
+    blocked_path_substrings: list[str] | tuple[str, ...] = (),
+) -> bool:
+    """Return True if raw_path (normalized + realpath) targets memory/vault or any policy blocked_path_substrings."""
+    clean = _strip_outer_quotes(str(raw_path or "").strip())
+    if not clean:
+        return False
+    s = clean.replace("\\", "/")
+    if s.startswith("/"):
+        norm_lex = posixpath.normpath(s)
+    else:
+        c = (cwd or "/workspace").replace("\\", "/")
+        if c.startswith("/"):
+            norm_lex = posixpath.normpath(c.rstrip("/") + "/" + s)
+        else:
+            norm_lex = os.path.abspath(os.path.join(cwd or ".", clean)).replace("\\", "/")
+    candidates = [s, norm_lex]
+    if os.name != "nt" and norm_lex.startswith("/"):
+        try:
+            real_p = os.path.realpath(norm_lex).replace("\\", "/")
+            if real_p not in candidates:
+                candidates.append(real_p)
+        except Exception:
+            pass
+
+    low_subs = [sub.lower() for sub in blocked_path_substrings if sub]
+    for cand in candidates:
+        c_low = cand.lower()
+        if (
+            c_low == "memory/vault"
+            or c_low.startswith("memory/vault/")
+            or c_low.endswith("/memory/vault")
+            or "/memory/vault/" in c_low
+        ):
+            return True
+        if any(sub in c_low for sub in low_subs):
+            return True
+    return False
+
+
+def _is_vault_channel_target(raw_target: str, vault_cid: str) -> bool:
+    """Return True iff raw_target resolves to 'vault' or vault_cid."""
+    norm = _strip_outer_quotes(str(raw_target or "").strip()).lstrip("#").strip().lower()
+    return norm in ("vault", vault_cid.lower())
+
+
+def _check_vault_outbound_delivery_blob(blob: str, vault_cid: str) -> str | None:
+    """Return block reason if blob attempts outbound email, non-#vault Discord REST URL, or non-#vault outbox/deliver_image."""
+    if re.search(r"\bsend_mail\.py\b|\btools\.send_mail\b|\b(?:import|from)\s+send_mail\b", blob, re.IGNORECASE):
+        return (
+            "Vault Enclave Outbound Lock Triggered: Outbound email dispatch via send_mail.py "
+            "is prohibited from #vault."
+        )
+
+    for m_url in re.finditer(
+        r"https?://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api(?:/v\d+)?/channels/([^/\s'\"?&#]+)",
+        blob,
+        re.IGNORECASE,
+    ):
+        target_cid = m_url.group(1).strip()
+        if target_cid != vault_cid:
+            return (
+                f"Vault Enclave Outbound Lock Triggered: Direct Discord REST channel delivery to "
+                f"'{target_cid}' is prohibited from #vault (only #{vault_cid} is allowed)."
+            )
+
+    if re.search(r"\b(?:deliver_image|outbox)\.py\b|\btools\.(?:deliver_image|outbox)\b", blob):
+        has_unparsed_ref = False
+        for seg in _split_unquoted_shell_segments(blob):
+            m_tool = re.search(r"\b(deliver_image|outbox)\.py\b|\btools\.(deliver_image|outbox)\b", seg)
+            if not m_tool:
+                continue
+            is_outbox = (m_tool.group(1) == "outbox" or m_tool.group(2) == "outbox")
+            try:
+                tokens = shlex.split(seg)
+            except ValueError:
+                tokens = []
+            tool_idx = next(
+                (
+                    idx
+                    for idx, t in enumerate(tokens)
+                    if re.search(r"(?:^|/)(?:deliver_image|outbox)\.py$", t.replace("\\", "/"))
+                ),
+                None,
+            )
+            if tokens and tool_idx is not None:
+                cli_args = tokens[tool_idx + 1 :]
+                value_flags = (
+                    ("--message", "-m", "--dedupe-window")
+                    if is_outbox
+                    else ("--check", "-c", "--upload", "-u", "--caption", "-m", "--reply-to", "-r")
+                )
+                ch_flags = ("--channel", "-c") if is_outbox else ("--channel",)
+                i = 0
+                while i < len(cli_args):
+                    matched_ch, ch_val, nxt = _consume_flag_value(cli_args, i, ch_flags)
+                    if matched_ch:
+                        if not ch_val or not _is_vault_channel_target(ch_val, vault_cid):
+                            return (
+                                f"Vault Enclave Outbound Lock Triggered: {m_tool.group(0)} targeting "
+                                f"non-#vault channel '{ch_val or ''}' is prohibited from #vault."
+                            )
+                        i = nxt
+                        continue
+                    matched_other, _, nxt_other = _consume_flag_value(cli_args, i, value_flags)
+                    if matched_other:
+                        i = nxt_other
+                        continue
+                    i += 1
+            else:
+                has_unparsed_ref = True
+
+        if has_unparsed_ref:
+            has_outbox = bool(re.search(r"\boutbox\.py\b|\btools\.outbox\b", blob))
+            has_deliver = bool(re.search(r"\bdeliver_image\.py\b|\btools\.deliver_image\b", blob))
+            flag_pat = (
+                r"(?:--channel|-c)"
+                if (has_outbox and not has_deliver)
+                else r"--channel"
+            )
+            for m_ch in re.finditer(
+                rf"{flag_pat}(?:\s*=\s*|\s+|['\"]\s*,\s*['\"])(?:(['\"])([^'\"]*)\1|([^\s'\",)\]]+))",
+                blob,
+            ):
+                ch_val = m_ch.group(2) if m_ch.group(2) is not None else (m_ch.group(3) or "")
+                if not _is_vault_channel_target(ch_val, vault_cid):
+                    return (
+                        f"Vault Enclave Outbound Lock Triggered: Delivery targeting non-#vault channel "
+                        f"'{ch_val}' is prohibited from #vault."
+                    )
+            if has_outbox:
+                for m_oc in re.finditer(
+                    r"(?:^|[\s\[(,'\"])outbox\.py[^\n;]*?(?:\s+-c(?:\s+|=)|['\"]-c['\"]\s*,\s*)(?:(['\"])([^'\"]*)\1|([^\s'\",)\]]+))",
+                    blob,
+                ):
+                    ch_val = m_oc.group(2) if m_oc.group(2) is not None else (m_oc.group(3) or "")
+                    if not _is_vault_channel_target(ch_val, vault_cid):
+                        return (
+                            f"Vault Enclave Outbound Lock Triggered: outbox.py targeting non-#vault channel "
+                            f"'{ch_val}' is prohibited from #vault."
+                        )
+
+    return None
+
+
+def check_vault_enclave_gate(
+    name: str,
+    args: dict,
+    cwd: str = "/workspace",
+    in_flight_file: str | None = None,
+    agy_pid: int | None = None,
+    policy_path: str | None = None,
+) -> tuple[bool, str]:
+    """Enforce deterministic #vault enclave isolation for non-vault turns and outbound lock inside #vault."""
+    if in_flight_file is None:
+        in_flight_file = IN_FLIGHT_TURN_FILE
+
+    policy = _load_vault_enclave_policy(policy_path=policy_path)
+    vault_cid = str(policy.get("vault_channel_id") or VAULT_CHANNEL_ID_STR).strip() or VAULT_CHANNEL_ID_STR
+
+    channel_id = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
+    if not channel_id and in_flight_file and os.path.exists(in_flight_file):
+        in_flight_ch = _get_in_flight_channel_id(in_flight_file, agy_pid=agy_pid)
+        if in_flight_ch is not None:
+            channel_id = str(in_flight_ch).strip()
+
+    is_forge_worker = os.environ.get("FORGE_WORKER_ACTIVE") == "1"
+    non_vault_active = (bool(channel_id) and channel_id != vault_cid) or (is_forge_worker and channel_id != vault_cid)
+
+    args = args or {}
+
+    # Case A: Non-vault enforcement
+    if non_vault_active:
+        blocked_path_substrings = [
+            str(s).strip()
+            for s in (policy.get("blocked_path_substrings") or [])
+            if isinstance(s, str) and str(s).strip()
+        ]
+        blocked_command_regexes = [
+            str(s)
+            for s in (policy.get("blocked_command_regexes") or [])
+            if isinstance(s, str) and str(s).strip()
+        ]
+        blocked_query_regexes = [
+            str(s)
+            for s in (policy.get("blocked_query_regexes") or [])
+            if isinstance(s, str) and str(s).strip()
+        ]
+        non_vault_msg = (
+            "Vault Enclave Guard Triggered: Direct access to `#vault` memory, `#vault` channel history, "
+            "or configured enclave resources is strictly prohibited outside `#vault`."
+        )
+
+        if name in _VAULT_FILE_TOOLS:
+            raw_target = str(
+                args.get("AbsolutePath") or args.get("TargetFile") or args.get("Path") or args.get("path") or ""
+            ).strip()
+            if _is_vault_enclave_path(raw_target, cwd=cwd, blocked_path_substrings=blocked_path_substrings):
+                return False, non_vault_msg
+            return True, ""
+
+        if name in ("grep_search", "find_by_name"):
+            search_target = str(
+                args.get("SearchDirectory")
+                or args.get("SearchPath")
+                or args.get("Path")
+                or args.get("path")
+                or args.get("Directory")
+                or ""
+            ).strip()
+            if search_target and _is_vault_enclave_path(
+                search_target, cwd=cwd, blocked_path_substrings=blocked_path_substrings
+            ):
+                return False, non_vault_msg
+            pattern_blob = " ".join(
+                str(args.get(k) or "")
+                for k in ("FilePattern", "Includes", "Pattern", "Query", "query")
+            )
+            if pattern_blob:
+                if re.search(r"(?:^|[\s\"'/=,\[\]])memory[/\\]vault(?:/|\\|\b)", pattern_blob, re.IGNORECASE):
+                    return False, non_vault_msg
+                low_pat_blob = pattern_blob.lower()
+                if any(sub.lower() in low_pat_blob for sub in blocked_path_substrings):
+                    return False, non_vault_msg
+                for pat in blocked_query_regexes:
+                    try:
+                        if re.search(pat, pattern_blob, re.IGNORECASE):
+                            return False, non_vault_msg
+                    except re.error:
+                        continue
+            return True, ""
+
+        if name == "run_command":
+            cmd = str(args.get("CommandLine") or "").strip()
+            if not cmd:
+                return True, ""
+            blobs = _extract_vault_inspection_blobs(cmd, cwd=cwd)
+            for blob in blobs:
+                for raw_tok in re.findall(r"(?:'[^']*'|\"(?:\\.|[^\"\\])*\"|[^\s;|&<>()]+)", blob):
+                    tok = _strip_outer_quotes(raw_tok).strip()
+                    if not tok:
+                        continue
+                    parts_to_check = [tok]
+                    if tok.startswith("@") and len(tok) > 1:
+                        parts_to_check.append(tok[1:])
+                    if "=" in tok:
+                        rhs = tok.split("=", 1)[1].strip()
+                        if rhs:
+                            parts_to_check.append(_strip_outer_quotes(rhs))
+                    for m_lit in re.finditer(r"(['\"])([^'\"]{2,})\1", tok):
+                        parts_to_check.append(m_lit.group(2))
+                    for cand_path in parts_to_check:
+                        if _is_vault_enclave_path(
+                            cand_path, cwd=cwd, blocked_path_substrings=blocked_path_substrings
+                        ):
+                            return False, non_vault_msg
+
+                if re.search(r"(?:^|[\s\"'/=,(])memory[/\\]vault(?:/|\\|$|[\s\"';|&),])", blob, re.IGNORECASE):
+                    return False, non_vault_msg
+
+                if re.search(
+                    r"\bchannel_history(?:\.py|\.json)?\b|\bget_(?:recent|unseen)_history\b",
+                    blob,
+                    re.IGNORECASE,
+                ) and (
+                    re.search(rf"(?<!\d){re.escape(vault_cid)}(?!\d)", blob)
+                    or re.search(r"(?:--channel|-c)(?:=|\s+)['\"]?#?vault\b", blob, re.IGNORECASE)
+                ):
+                    return False, non_vault_msg
+
+                if re.search(
+                    rf"https?://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api(?:/v\d+)?/channels/{re.escape(vault_cid)}\b",
+                    blob,
+                    re.IGNORECASE,
+                ):
+                    return False, non_vault_msg
+
+                if re.search(
+                    rf"\btranscript_index\.py\b[^\n;|&]*?(?<!\d){re.escape(vault_cid)}(?!\d)",
+                    blob,
+                    re.IGNORECASE,
+                ):
+                    return False, non_vault_msg
+
+                low_blob = blob.lower()
+                if any(sub.lower() in low_blob for sub in blocked_path_substrings):
+                    return False, non_vault_msg
+
+                for pat in blocked_command_regexes:
+                    try:
+                        if re.search(pat, blob, re.IGNORECASE):
+                            return False, non_vault_msg
+                    except re.error:
+                        continue
+            return True, ""
+
+        return True, ""
+
+    # Case B: Inside #vault outbound delivery lock
+    if (
+        channel_id == vault_cid
+        and policy.get("restrict_outbound_delivery_to_vault", True) is True
+        and name == "run_command"
+    ):
+        cmd = str(args.get("CommandLine") or "").strip()
+        if not cmd:
+            return True, ""
+        for blob in _extract_vault_inspection_blobs(cmd, cwd=cwd):
+            outbound_reason = _check_vault_outbound_delivery_blob(blob, vault_cid)
+            if outbound_reason:
+                return False, outbound_reason
 
     return True, ""
 
@@ -5555,6 +6018,19 @@ def check_tool_use(
         if not ok_boundary:
             save_state(state, state_file)
             return False, boundary_reason
+
+    # 0-enclave. Strict #vault Enclave Isolation Gate (runs across non-vault turns, FORGE workers, and #vault outbound lock)
+    if is_gate_allowed_for_turn_type("check_vault_enclave_gate", resolved_turn_type):
+        ok_vault, vault_reason = check_vault_enclave_gate(
+            name=name,
+            args=args,
+            cwd=cwd,
+            in_flight_file=in_flight_file,
+            agy_pid=agy_pid,
+        )
+        if not ok_vault:
+            save_state(state, state_file)
+            return False, vault_reason
 
     # 0a. Crab Cavern Air-Gap / SSH Sandbox Guard -> Auto-redirect to 1-click #zero-chat Decision Card
     if is_gate_allowed_for_turn_type("check_crab_cavern_airgap_guard", resolved_turn_type):
