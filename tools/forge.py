@@ -9477,6 +9477,8 @@ def verify_chunk_worktree(
 
     env = get_clamped_verify_env(os.environ.copy(), verify_cmd=effective_cmd)
     env["PYTHONPATH"] = f"{wt}:{env.get('PYTHONPATH', '')}".strip(":")
+    if not env.get("FORGE_CHUNK_WORKTREE"):
+        env["FORGE_CHUNK_WORKTREE"] = os.path.normpath(os.path.abspath(str(wt)))
 
     modal_offload_enabled = os.environ.get("ZERO_MODAL_VERIFY_OFFLOAD", "").strip().lower() in ("1", "true", "yes")
 
@@ -9518,6 +9520,11 @@ def verify_chunk_worktree(
             except Exception:
                 out, err = "", ""
             return 124, out, err, True
+        finally:
+            try:
+                _reap_worktree_orphan_processes(wt)
+            except Exception:
+                pass
 
     v_ret, v_stdout, v_stderr, v_timed_out = _run_verify_once()
     if v_timed_out:
@@ -10843,6 +10850,10 @@ def reconcile_forge_on_boot(db_path: Path | str = FORGE_DB_PATH) -> dict:
         if any(wt_base.startswith(f"forge-wt-{bid}-") for bid in active_build_ids):
             continue
         try:
+            _reap_worktree_orphan_processes(wt_p)
+        except Exception:
+            pass
+        try:
             shutil.rmtree(wt_path, ignore_errors=True)
             cleaned_wts.append(wt_path)
         except Exception:
@@ -11080,11 +11091,273 @@ def _get_current_1m_load() -> float:
         return 0.0
 
 
+def _get_protected_pids_and_pgids() -> tuple[set[int], set[int]]:
+    """Return (protected_pids, protected_pgids) covering PID <= 1, self, ancestors, and their process groups."""
+    ancestor_pids = _get_ancestor_pids()
+    protected_pids = {0, 1, os.getpid()} | ancestor_pids
+    protected_pgids: set[int] = {0, 1}
+    try:
+        protected_pgids.add(os.getpgrp())
+    except OSError:
+        pass
+    if hasattr(os, "getpgid"):
+        for apid in protected_pids:
+            if apid <= 1:
+                continue
+            try:
+                protected_pgids.add(os.getpgid(apid))
+            except OSError:
+                pass
+    return protected_pids, protected_pgids
+
+
+def _normalize_worktree_roots(wt_dir: Path | str) -> set[str]:
+    """Return normalized absolute and realpath strings for `wt_dir`, never including `/`."""
+    raw = str(wt_dir or "").strip()
+    if not raw:
+        return set()
+    norm = os.path.normpath(os.path.abspath(raw))
+    real = os.path.realpath(norm)
+    roots: set[str] = set()
+    for candidate in (norm, real):
+        if candidate and candidate != "/":
+            roots.add(candidate)
+    return roots
+
+
+def _path_is_within_roots(path_str: str, roots: set[str], *, exact_only: bool = False) -> bool:
+    """Return True if `path_str` (stripping trailing ' (deleted)') matches or lies within `roots`."""
+    cleaned = str(path_str or "").strip()
+    if cleaned.endswith(" (deleted)"):
+        cleaned = cleaned[: -len(" (deleted)")]
+    if not cleaned:
+        return False
+    candidates = {os.path.normpath(os.path.abspath(cleaned))}
+    try:
+        candidates.add(os.path.realpath(cleaned))
+    except OSError:
+        pass
+    for cand in candidates:
+        if not cand or cand == "/":
+            continue
+        for root in roots:
+            if cand == root:
+                return True
+            if not exact_only and cand.startswith(root.rstrip("/") + "/"):
+                return True
+    return False
+
+
+def _find_worktree_orphan_pids(
+    wt_dir: Path | str,
+    *,
+    chunk_id: Optional[str] = None,
+    proc_root: Path | str = "/proc",
+) -> list[int]:
+    """Scan `proc_root` for non-zombie processes tied to `wt_dir` or `chunk_id` across setsid() boundaries.
+
+    Matches a PID when either:
+    - `<proc_root>/<pid>/environ` defines `FORGE_CHUNK_WORKTREE` matching `wt_dir` (normalized or realpath)
+      or `FORGE_CHUNK_ID` matching `chunk_id` (when provided); or
+    - `<proc_root>/<pid>/cwd` symlink target (stripping trailing ' (deleted)') equals or lies inside `wt_dir`.
+
+    Never returns PID <= 1, `os.getpid()`, or any PID in `_get_ancestor_pids()`.
+    Returns an empty list cleanly if `proc_root` does not exist (non-Linux fallback).
+    """
+    proc_path = Path(proc_root)
+    if not proc_path.is_dir():
+        return []
+    roots = _normalize_worktree_roots(wt_dir)
+    chunk_id_norm = str(chunk_id or "").strip()
+    if not roots and not chunk_id_norm:
+        return []
+
+    excluded_pids = {0, 1, os.getpid()} | _get_ancestor_pids()
+    try:
+        entries = list(os.scandir(proc_path))
+    except OSError:
+        return []
+
+    matched_pids: list[int] = []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 1 or pid in excluded_pids:
+            continue
+        pid_dir = proc_path / entry.name
+
+        try:
+            stat_txt = (pid_dir / "stat").read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_txt.rfind(")")
+            if rparen != -1:
+                fields = stat_txt[rparen + 2 :].split()
+                if fields and fields[0] == "Z":
+                    continue
+        except OSError:
+            pass
+
+        matched = False
+        try:
+            raw_env = (pid_dir / "environ").read_bytes()
+            for item in raw_env.split(b"\x00"):
+                if not item:
+                    continue
+                key, sep, val = item.decode("utf-8", errors="ignore").partition("=")
+                if not sep:
+                    continue
+                if key == "FORGE_CHUNK_WORKTREE" and val and roots and _path_is_within_roots(val, roots, exact_only=True):
+                    matched = True
+                    break
+                if chunk_id_norm and key == "FORGE_CHUNK_ID" and val == chunk_id_norm:
+                    matched = True
+                    break
+        except OSError:
+            pass
+
+        if not matched and roots:
+            try:
+                cwd_target = os.readlink(str(pid_dir / "cwd"))
+                if _path_is_within_roots(cwd_target, roots, exact_only=False):
+                    matched = True
+            except OSError:
+                pass
+
+        if matched:
+            matched_pids.append(pid)
+
+    return sorted(matched_pids)
+
+
+def _reap_worktree_orphan_processes(
+    wt_dir: Path | str,
+    *,
+    chunk_id: Optional[str] = None,
+    grace_seconds: float = 2.0,
+    proc_root: Path | str = "/proc",
+) -> list[int]:
+    """Terminate escaped/orphaned subprocesses tied to `wt_dir` or `chunk_id` with SIGTERM -> SIGKILL escalation."""
+    matched_pids = _find_worktree_orphan_pids(wt_dir, chunk_id=chunk_id, proc_root=proc_root)
+    if not matched_pids:
+        return []
+
+    protected_pids, protected_pgids = _get_protected_pids_and_pgids()
+    target_pids = [pid for pid in matched_pids if pid > 1 and pid not in protected_pids]
+    if not target_pids:
+        return []
+
+    proc_path = Path(proc_root)
+
+    def _is_pid_alive_non_zombie(pid: int) -> bool:
+        if pid <= 1:
+            return False
+        try:
+            stat_txt = (proc_path / str(pid) / "stat").read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_txt.rfind(")")
+            if rparen != -1:
+                fields = stat_txt[rparen + 2 :].split()
+                if fields and fields[0] == "Z":
+                    return False
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    target_pgids: set[int] = set()
+    pid_to_pgid: dict[int, int] = {}
+    if hasattr(os, "getpgid") and hasattr(os, "killpg"):
+        for pid in target_pids:
+            try:
+                pgid = os.getpgid(pid)
+                if pgid > 1 and pgid not in protected_pgids:
+                    target_pgids.add(pgid)
+                    pid_to_pgid[pid] = pgid
+            except OSError:
+                pass
+
+    reaped_pids: set[int] = set()
+    for pgid in sorted(target_pgids):
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+            for pid, p_pgid in pid_to_pgid.items():
+                if p_pgid == pgid:
+                    reaped_pids.add(pid)
+        except OSError:
+            pass
+    for pid in target_pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            reaped_pids.add(pid)
+        except OSError:
+            pass
+
+    deadline = time.monotonic() + max(0.0, float(grace_seconds))
+    survivors = [pid for pid in target_pids if _is_pid_alive_non_zombie(pid)]
+    while survivors and time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.1, remaining))
+        survivors = [pid for pid in target_pids if _is_pid_alive_non_zombie(pid)]
+
+    if survivors:
+        survivor_pgids: set[int] = set()
+        if hasattr(os, "getpgid") and hasattr(os, "killpg"):
+            for pid in survivors:
+                try:
+                    pgid = os.getpgid(pid)
+                    if pgid > 1 and pgid not in protected_pgids:
+                        survivor_pgids.add(pgid)
+                        pid_to_pgid[pid] = pgid
+                except OSError:
+                    pass
+        for pid in survivors:
+            orig_pgid = pid_to_pgid.get(pid)
+            if orig_pgid and orig_pgid > 1 and orig_pgid not in protected_pgids:
+                survivor_pgids.add(orig_pgid)
+
+        for pgid in sorted(survivor_pgids):
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+                for pid in survivors:
+                    if pid_to_pgid.get(pid) == pgid:
+                        reaped_pids.add(pid)
+            except OSError:
+                pass
+        for pid in survivors:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                reaped_pids.add(pid)
+            except OSError:
+                pass
+
+        kill_deadline = time.monotonic() + 0.5
+        while time.monotonic() < kill_deadline:
+            if not any(_is_pid_alive_non_zombie(pid) for pid in survivors):
+                break
+            time.sleep(0.05)
+
+    return sorted(reaped_pids)
+
+
 def _kill_process_group(proc: subprocess.Popen) -> None:
     """Force-terminate a subprocess and its entire process group so orphaned grandchildren cannot hold pipes open."""
     try:
         if hasattr(os, "killpg") and proc.pid and proc.pid > 1:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            protected_pids, protected_pgids = _get_protected_pids_and_pgids()
+            pgid = os.getpgid(proc.pid)
+            if proc.pid not in protected_pids and pgid > 1 and pgid not in protected_pgids:
+                os.killpg(pgid, signal.SIGKILL)
     except Exception:
         pass
     try:
@@ -11931,6 +12204,10 @@ def _unlock_and_remove_chunk_worktree(repo_dir: Path | str, wt_dir: Path | str) 
     """Unlock and remove ONLY this specific chunk's worktree without running global `git worktree prune`."""
     rp = Path(repo_dir)
     wp = Path(wt_dir)
+    try:
+        _reap_worktree_orphan_processes(wp)
+    except Exception:
+        pass
     try:
         subprocess.run(["git", "worktree", "unlock", str(wp)], cwd=str(rp), capture_output=True, timeout=10)
     except Exception:
@@ -13737,6 +14014,9 @@ class ForgeSupervisor:
                     vulcan_env = os.environ.copy()
                     vulcan_env["FORGE_WORKER_ACTIVE"] = "1"
                     vulcan_env["FORGE_PROHIBITED_FILES"] = json.dumps(prohibited)
+                    vulcan_env["FORGE_BUILD_ID"] = str(build_id)
+                    vulcan_env["FORGE_CHUNK_ID"] = str(chunk_id)
+                    vulcan_env["FORGE_CHUNK_WORKTREE"] = os.path.normpath(os.path.abspath(str(wt_dir)))
                     proc = subprocess.Popen(
                         agy_cmd,
                         cwd=str(wt_dir),
@@ -13836,6 +14116,17 @@ class ForgeSupervisor:
                             f"Tail lines (last 15):\n{tail_last_15}"
                         )
                 finally:
+                    try:
+                        reaped_pids = _reap_worktree_orphan_processes(wt_dir, chunk_id=chunk_id)
+                        if reaped_pids:
+                            _log_build(
+                                f"[Attempt {attempt}/{max_attempts}] Reaped {len(reaped_pids)} orphan process(es) "
+                                f"for worktree {wt_dir}: {reaped_pids}"
+                            )
+                    except Exception as reap_exc:
+                        _log_build(
+                            f"[Attempt {attempt}/{max_attempts}] Warning: orphan process reap failed for {wt_dir}: {reap_exc}"
+                        )
                     restore_vulcan_worktree_profile(wt_dir, profile_snapshot)
 
                 combined_out = "".join(tail_lines).strip()
