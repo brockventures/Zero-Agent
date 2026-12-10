@@ -23,9 +23,13 @@ from __future__ import annotations
 import ast
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from typing import Any
 
 SHAPER_SCRIPT_PATH = (
     "/workspace/tools/output_shaper.py"
@@ -136,7 +140,7 @@ def find_top_uncovered_functions(
         with open(resolved, "r", encoding="utf-8", errors="replace") as f:
             source = f.read()
         tree = ast.parse(source, filename=resolved)
-    except Exception:
+    except (OSError, SyntaxError, ValueError):
         return []
 
     func_spans: list[tuple[str, int, int]] = []
@@ -359,9 +363,8 @@ def shape_pytest_output(
             if re.match(r"^_{5,}\s+.*\s+_{5,}$", stripped):
                 _flush_block()
             current_block.append(line.rstrip())
-        elif in_short_summary:
-            if stripped.startswith(("FAILED ", "ERROR ")):
-                out.append(line.rstrip())
+        elif in_short_summary and stripped.startswith(("FAILED ", "ERROR ")):
+            out.append(line.rstrip())
 
     _flush_block()
 
@@ -388,7 +391,7 @@ def shape_go_test_output(text: str, returncode: int = 0, max_fail_lines: int = 6
     clean = strip_ansi(text)
     lines = [ln.rstrip() for ln in clean.splitlines() if ln.strip()]
     if returncode == 0:
-        ok_pkgs = [ln for ln in lines if ln.startswith("ok ") or ln.startswith("ok\t")]
+        ok_pkgs = [ln for ln in lines if ln.startswith(("ok ", "ok\t"))]
         count = len(ok_pkgs) if ok_pkgs else 1
         return f"✅ go test: {count} package(s) passed"
 
@@ -443,7 +446,7 @@ def shape_log_tail(text_or_path: str, max_lines: int = 35) -> str:
         try:
             with open(raw, "r", encoding="utf-8", errors="replace") as f:
                 raw = f.read()
-        except Exception as e:
+        except OSError as e:
             return f"[output_shaper: unable to read log {raw}: {e}]"
 
     clean = strip_ansi(raw)
@@ -520,6 +523,77 @@ def shape_output_by_kind(kind: str, raw_output: str, returncode: int, cwd: str =
     return raw_output.strip()
 
 
+def _terminate_process_group(proc: subprocess.Popen, grace_seconds: float = 1.5) -> None:
+    """Terminate `proc`'s process group with SIGTERM, escalating to SIGKILL after `grace_seconds`."""
+    pgid = proc.pid
+    if pgid is None or pgid <= 1 or pgid == os.getpid():
+        return
+    try:
+        if pgid == os.getpgrp():
+            return
+    except OSError:
+        pass
+
+    deadline = time.monotonic() + max(0.0, grace_seconds)
+    has_killpg = hasattr(os, "killpg")
+
+    if has_killpg:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    remaining = max(0.0, deadline - time.monotonic())
+    try:
+        proc.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        if has_killpg:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+
+    # Leader exited within grace window; ensure no straggling descendants remain in PGID.
+    if has_killpg:
+        while True:
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError, OSError):
+                break
+            if time.monotonic() >= deadline:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    pass
+                break
+            time.sleep(0.05)
+
+
 def run_with_temp_log(
     argv: list[str],
     cwd: str | None = None,
@@ -536,16 +610,38 @@ def run_with_temp_log(
 
     fd, log_path = tempfile.mkstemp(prefix=f"shaper_{kind}_{os.getpid()}_", suffix=".log", dir="/tmp")
     status_path = f"{log_path}.status"
+    proc: subprocess.Popen[str] | None = None
+    prev_handlers: dict[int, Any] = {}
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    teardown_active = False
+
+    def _handle_termination_signal(signum: int, _frame: object) -> None:
+        nonlocal teardown_active
+        if teardown_active:
+            return
+        teardown_active = True
+        if proc is not None and proc.poll() is None:
+            _terminate_process_group(proc, grace_seconds=1.5)
+        raise SystemExit(128 + signum)
+
     try:
+        if is_main_thread:
+            for sig in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGHUP", None)):
+                if sig is not None:
+                    prev_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, _handle_termination_signal)
+
         with os.fdopen(fd, "w+", encoding="utf-8", errors="replace") as lf:
-            proc = subprocess.run(
+            fd = -1
+            proc = subprocess.Popen(
                 argv,
                 cwd=work_dir,
                 stdout=lf,
                 stderr=subprocess.STDOUT,
                 text=True,
+                start_new_session=True,
             )
-            rc = proc.returncode
+            rc = proc.wait()
             lf.flush()
             lf.seek(0)
             raw_output = lf.read()
@@ -556,6 +652,19 @@ def run_with_temp_log(
         shaped = shape_output_by_kind(kind, raw_output, returncode=rc, cwd=work_dir)
         return rc, shaped, log_path
     finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if proc is not None and proc.poll() is None:
+            _terminate_process_group(proc, grace_seconds=1.5)
+        if is_main_thread and prev_handlers:
+            for sig, prev in prev_handlers.items():
+                try:
+                    signal.signal(sig, prev)
+                except (OSError, ValueError):
+                    pass
         if not keep_log:
             for p in (log_path, status_path):
                 try:

@@ -5,9 +5,12 @@ Unit tests for deterministic Tool Output Shaper (output_shaper.py) and batch_gua
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, "/workspace/.agents/hooks")
@@ -105,7 +108,7 @@ TOTAL              62      6    90%
 
 
 def test_run_with_temp_log_preserves_exit_code():
-    rc_ok, out_ok, log_ok = output_shaper.run_with_temp_log(
+    rc_ok, _out_ok, log_ok = output_shaper.run_with_temp_log(
         [sys.executable, "-c", "print('=== 5 passed in 0.05s ===')"]
     )
     assert rc_ok == 0
@@ -291,6 +294,174 @@ AttributeError: Can't get attribute 'BIGModelSuite'
     assert "AttributeError: Can't get attribute 'BIGModelSuite'" in shaped
 
 
+def _wait_for_pid_file(pid_file: str, timeout: float = 5.0) -> int:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(pid_file):
+            try:
+                with open(pid_file, "r", encoding="utf-8") as f:
+                    raw = f.read().strip()
+                if raw.isdigit():
+                    return int(raw)
+            except OSError:
+                pass
+        time.sleep(0.05)
+    raise AssertionError(f"Timed out waiting for PID file {pid_file}")
+
+
+def _is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def test_run_with_temp_log_sigterm_terminates_child_group():
+    shaper_path = os.path.join(ROOT_DIR, "tools", "output_shaper.py")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pid_file = os.path.join(tmpdir, "inner.pid")
+        inner_code = (
+            "import os, sys, time; "
+            f"p = {pid_file!r}; "
+            "open(p + '.tmp', 'w').write(str(os.getpid())); "
+            "os.replace(p + '.tmp', p); "
+            "time.sleep(60)"
+        )
+        outer = subprocess.Popen(
+            [sys.executable, shaper_path, "--run", "--", sys.executable, "-c", inner_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        inner_pid = None
+        try:
+            inner_pid = _wait_for_pid_file(pid_file, timeout=5.0)
+            assert _is_pid_alive(inner_pid), f"Inner PID {inner_pid} was not alive before SIGTERM"
+
+            outer.send_signal(signal.SIGTERM)
+            rc = outer.wait(timeout=5.0)
+            assert rc == 128 + signal.SIGTERM, f"Expected exit code {128 + signal.SIGTERM}, got {rc}"
+
+            deadline = time.monotonic() + 2.0
+            while _is_pid_alive(inner_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not _is_pid_alive(inner_pid), f"Inner child PID {inner_pid} lingered after outer SIGTERM"
+        finally:
+            if outer.poll() is None:
+                outer.kill()
+                outer.wait(timeout=2.0)
+            if inner_pid is not None and _is_pid_alive(inner_pid):
+                try:
+                    os.kill(inner_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+
+def test_run_with_temp_log_sigterm_escalates_sigkill_for_stubborn_child():
+    shaper_path = os.path.join(ROOT_DIR, "tools", "output_shaper.py")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pid_file = os.path.join(tmpdir, "stubborn.pid")
+        inner_code = (
+            "import os, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"p = {pid_file!r}; "
+            "open(p + '.tmp', 'w').write(str(os.getpid())); "
+            "os.replace(p + '.tmp', p); "
+            "time.sleep(60)"
+        )
+        outer = subprocess.Popen(
+            [sys.executable, shaper_path, "--run", "--", sys.executable, "-c", inner_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        inner_pid = None
+        try:
+            inner_pid = _wait_for_pid_file(pid_file, timeout=5.0)
+            assert _is_pid_alive(inner_pid), f"Stubborn inner PID {inner_pid} was not alive"
+
+            outer.send_signal(signal.SIGTERM)
+            rc = outer.wait(timeout=6.0)
+            assert rc == 128 + signal.SIGTERM, f"Expected exit code {128 + signal.SIGTERM}, got {rc}"
+
+            deadline = time.monotonic() + 2.0
+            while _is_pid_alive(inner_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not _is_pid_alive(inner_pid), f"Stubborn child PID {inner_pid} survived SIGKILL escalation"
+        finally:
+            if outer.poll() is None:
+                outer.kill()
+                outer.wait(timeout=2.0)
+            if inner_pid is not None and _is_pid_alive(inner_pid):
+                try:
+                    os.kill(inner_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+
+def test_run_with_temp_log_sighup_terminates_child_group():
+    shaper_path = os.path.join(ROOT_DIR, "tools", "output_shaper.py")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pid_file = os.path.join(tmpdir, "sighup_inner.pid")
+        inner_code = (
+            "import os, time; "
+            f"p = {pid_file!r}; "
+            "open(p + '.tmp', 'w').write(str(os.getpid())); "
+            "os.replace(p + '.tmp', p); "
+            "time.sleep(60)"
+        )
+        outer = subprocess.Popen(
+            [sys.executable, shaper_path, "--run", "--", sys.executable, "-c", inner_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        inner_pid = None
+        try:
+            inner_pid = _wait_for_pid_file(pid_file, timeout=5.0)
+            assert _is_pid_alive(inner_pid), f"Inner PID {inner_pid} was not alive before SIGHUP"
+
+            outer.send_signal(signal.SIGHUP)
+            rc = outer.wait(timeout=5.0)
+            assert rc == 128 + signal.SIGHUP, f"Expected exit code {128 + signal.SIGHUP}, got {rc}"
+
+            deadline = time.monotonic() + 2.0
+            while _is_pid_alive(inner_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not _is_pid_alive(inner_pid), f"Inner child PID {inner_pid} lingered after outer SIGHUP"
+        finally:
+            if outer.poll() is None:
+                outer.kill()
+                outer.wait(timeout=2.0)
+            if inner_pid is not None and _is_pid_alive(inner_pid):
+                try:
+                    os.kill(inner_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+
+def test_run_with_temp_log_restores_handlers_and_runs_in_worker_thread():
+    orig_term = signal.getsignal(signal.SIGTERM)
+    orig_hup = signal.getsignal(signal.SIGHUP)
+    rc, _, _ = output_shaper.run_with_temp_log([sys.executable, "-c", "print('ok')"])
+    assert rc == 0
+    assert signal.getsignal(signal.SIGTERM) == orig_term
+    assert signal.getsignal(signal.SIGHUP) == orig_hup
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            output_shaper.run_with_temp_log,
+            [sys.executable, "-c", "print('threaded')"],
+        )
+        t_rc, t_out, t_log = future.result(timeout=5.0)
+    assert t_rc == 0
+    assert "threaded" in t_out
+    assert not os.path.exists(t_log)
+
+
 if __name__ == "__main__":
     test_merge_line_ranges()
     test_shape_pytest_pass_collapses_noise()
@@ -303,4 +474,8 @@ if __name__ == "__main__":
     test_rewrite_command_compound_db_chains()
     test_batch_guard_unscoped_test_and_overwrite()
     test_shape_log_tail_extracts_traceback()
+    test_run_with_temp_log_sigterm_terminates_child_group()
+    test_run_with_temp_log_sigterm_escalates_sigkill_for_stubborn_child()
+    test_run_with_temp_log_sighup_terminates_child_group()
+    test_run_with_temp_log_restores_handlers_and_runs_in_worker_thread()
     print("All output_shaper tests passed.")
