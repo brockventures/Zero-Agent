@@ -596,15 +596,13 @@ def test_stage_ra_zero_comment_decision_and_approve_action_clarity() -> None:
 
         summary = kwargs["summary"]
         assert "[What small habit unexpectedly improved your daily routine?](<https://www.reddit.com/r/AskReddit/comments/xyz789/what_small_habit/>)" in summary
-        assert "r/AskReddit" in summary
-        assert "42 pts" in summary
-        assert "34 comments" in summary
-        assert "**Placement:** Top-level comment" in summary
+        assert "**Stats:**" not in summary
+        assert "**Placement:**" not in summary
+        assert "**Why:**" not in summary
+        assert "**Replying To:**" not in summary
+        assert "**Proposed Draft:**" in summary
         assert f"> {draft}" in summary
-        assert (
-            "**Approve Action:** Post this comment in r/AskReddit as u/RA_Zero "
-            "via human-paced mobile browser with zero automated voting."
-        ) in summary
+        assert "**Approve Action:** Post comment as u/RA_Zero in r/AskReddit." in summary
 
         payload = kwargs["payload"]
         cmd = payload["command"]
@@ -641,11 +639,12 @@ def test_stage_ra_zero_comment_decision_and_approve_action_clarity() -> None:
         assert res_pb == {"ok": True, "decision_id": "dec-pb77"}
         pb_kwargs = mock_stage_pb.call_args.kwargs
         pb_summary = pb_kwargs["summary"]
-        assert "**Placement:** Piggyback reply to top comment by u/early_commenter (142 pts)" in pb_summary
-        assert (
-            "**Approve Action:** Post this comment in r/AskReddit as u/RA_Zero "
-            "via human-paced mobile browser with zero automated voting."
-        ) in pb_summary
+        assert "**Stats:**" not in pb_summary
+        assert "**Placement:**" not in pb_summary
+        assert "**Why:**" not in pb_summary
+        assert "**Replying To:** Leaving my keys on my lunchbox stopped me from forgetting either one." in pb_summary
+        assert "**Proposed Draft:**" in pb_summary
+        assert "**Approve Action:** Post comment as u/RA_Zero in r/AskReddit." in pb_summary
 
         pb_payload = pb_kwargs["payload"]
         assert pb_payload["thing_id"] == "t1_top77"

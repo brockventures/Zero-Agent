@@ -944,28 +944,12 @@ def stage_ra_zero_comment_decision(
                     target_comment = tc
                     break
 
-        post_score = _extract_post_score(candidate)
-        num_comments = int(candidate.get("num_comments") or 0)
-        created_utc = float(candidate.get("created_utc") or 0.0)
-        age_str = ""
-        if created_utc > 0:
-            age_mins = max(1, int((time.time() - created_utc) / 60.0))
-            age_str = f" · {age_mins}m ago" if age_mins < 60 else f" · {age_mins / 60.0:.1f}h ago"
-
-        stats_parts = [f"r/{sub}", f"{post_score} pts", f"{num_comments} comments{age_str}"]
-        if score is not None:
-            stats_parts.append(f"LLM {float(score):.0f}/100")
-
+        replying_to_line = ""
         if is_piggyback:
-            target_author = str((target_comment or {}).get("author") or "commenter").strip().removeprefix("u/")
-            target_score = _extract_post_score(target_comment or {})
-            placement_line = f"**Placement:** Piggyback reply to top comment by u/{target_author} ({target_score} pts)\n"
             target_body = re.sub(r"\s+", " ", str((target_comment or {}).get("body") or "").strip())
             if target_body:
                 target_snippet = target_body[:200].rstrip() + ("..." if len(target_body) > 200 else "")
-                placement_line += f"**Replying To:** {target_snippet}\n"
-        else:
-            placement_line = "**Placement:** Top-level comment\n"
+                replying_to_line = f"**Replying To:** {target_snippet}\n"
 
         selftext_clean = re.sub(r"\s+", " ", str(candidate.get("selftext") or "").strip())
         op_snippet = ""
@@ -973,18 +957,15 @@ def stage_ra_zero_comment_decision(
             snippet = selftext_clean[:220].rstrip() + ("..." if len(selftext_clean) > 220 else "")
             op_snippet = f"**OP Snippet:** {snippet}\n"
 
-        rationale_line = f"**Why:** {rationale.strip()}\n" if rationale and rationale.strip() else ""
         draft_clean = (draft or "").strip()
 
         summary = (
             f"**Thread:** [{title}](<{thread_url}>)\n"
-            f"**Stats:** {' · '.join(stats_parts)}\n"
-            f"{placement_line}"
-            f"{op_snippet}"
-            f"{rationale_line}\n"
-            f"**Proposed Draft (`u/RA_Zero`):**\n"
+            f"{replying_to_line}"
+            f"{op_snippet}\n"
+            f"**Proposed Draft:**\n"
             f"{_format_blockquote(draft_clean)}\n\n"
-            f"**Approve Action:** Post this comment in r/{sub} as u/RA_Zero via human-paced mobile browser with zero automated voting."
+            f"**Approve Action:** Post comment as u/RA_Zero in r/{sub}."
         )
 
         cmd_parts = [
