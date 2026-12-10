@@ -52,10 +52,25 @@ GATE_STATUSES = (
 _SAFE_PROPOSAL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _DEFAULT_RECEIPT_TAG = "intake/discord/brief"
 _DEFAULT_OWNER_CONFIRM_TTL_SECONDS = 900.0
+_RESCHEDULE_SCOPE_ACTIONS = frozenset({"tasks.reschedule", "tasks.reschedule_batch"})
 
 
 def _hash_owner_confirm_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
+
+
+def _action_allows_owner_confirm(action: str, action_scope: str) -> bool:
+    """Return True when `action` is permitted under a token's persisted `action_scope`."""
+    clean_action = str(action or "").strip()
+    if not clean_action or clean_action not in ALLOWED_GATE_ACTIONS:
+        return False
+    scope_raw = str(action_scope or "").strip()
+    if not scope_raw:
+        return True
+    allowed = {part.strip() for part in scope_raw.split(",") if part.strip()}
+    if allowed & _RESCHEDULE_SCOPE_ACTIONS:
+        allowed |= _RESCHEDULE_SCOPE_ACTIONS
+    return clean_action in allowed
 
 __all__ = [
     "GATE_STATUSES",
@@ -139,6 +154,7 @@ _NON_DOMAIN_SUFFIXES = (
     ".delete",
     ".send",
     ".reschedule",
+    ".reschedule_batch",
     ".json",
     ".tmp",
     ".md",
@@ -961,11 +977,8 @@ class BriefGateStore:
                 return False
             if float(row["expires_at"]) <= now_ts:
                 return False
-            scope_raw = str(row["action_scope"] or "").strip()
-            if scope_raw:
-                allowed = {part.strip() for part in scope_raw.split(",") if part.strip()}
-                if not clean_action or clean_action not in allowed:
-                    return False
+            if not _action_allows_owner_confirm(clean_action, str(row["action_scope"] or "")):
+                return False
             cur = conn.execute(
                 """
                 UPDATE owner_confirm_tokens
@@ -1144,6 +1157,32 @@ def _format_address_list(raw_val: Any) -> str:
     return ""
 
 
+def _format_task_due_pt(due_raw: Any, tz_name: str) -> str:
+    due_dt, due_date_only = _parse_readable_pt(due_raw, tz_name)
+    if due_dt is not None:
+        tz_label = "PT" if tz_name == "America/Los_Angeles" else (due_dt.tzname() or "PT")
+        return (
+            _fmt_readable_date(due_dt)
+            if due_date_only
+            else f"{_fmt_readable_date(due_dt)}, {_fmt_readable_time(due_dt)} {tz_label}"
+        )
+    return str(due_raw or "").strip()
+
+
+def _format_batch_task_label(item: Any) -> str:
+    if not isinstance(item, Mapping):
+        return ""
+    title_arg = str(item.get("title") or "").strip()
+    task_id = item.get("task_id")
+    if title_arg and task_id is not None:
+        return f"{title_arg} (#{task_id})"
+    if title_arg:
+        return title_arg
+    if task_id is not None:
+        return f"Task #{task_id}"
+    return ""
+
+
 def _build_decision_card_copy(
     *,
     proposal_id: str,
@@ -1228,17 +1267,7 @@ def _build_decision_card_copy(
     if action == "tasks.reschedule":
         task_id = normalized_args.get("task_id")
         title_arg = str(normalized_args.get("title") or "").strip()
-        due_raw = normalized_args.get("due")
-        due_dt, due_date_only = _parse_readable_pt(due_raw, tz_name)
-        if due_dt is not None:
-            tz_label = "PT" if tz_name == "America/Los_Angeles" else (due_dt.tzname() or "PT")
-            due_str = (
-                _fmt_readable_date(due_dt)
-                if due_date_only
-                else f"{_fmt_readable_date(due_dt)}, {_fmt_readable_time(due_dt)} {tz_label}"
-            )
-        else:
-            due_str = str(due_raw or "").strip()
+        due_str = _format_task_due_pt(normalized_args.get("due"), tz_name)
 
         if title_arg and task_id is not None:
             task_label = f"{title_arg} (#{task_id})"
@@ -1263,6 +1292,56 @@ def _build_decision_card_copy(
         lines.append("")
         due_suffix = f" to {due_str}" if due_str else ""
         lines.append(f"**Approve Action:** Reschedule {approve_target}{due_suffix}")
+        return card_title, "\n".join(lines)
+
+    if action == "tasks.reschedule_batch":
+        raw_items = normalized_args.get("tasks")
+        items_list = (
+            list(raw_items)
+            if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes, bytearray))
+            else []
+        )
+        count = len(items_list)
+        noun_title = "Task" if count == 1 else "Tasks"
+        noun_body = "task" if count == 1 else "tasks"
+        card_title = f"Reschedule {count} {noun_title}"
+
+        labels = [lbl for lbl in (_format_batch_task_label(item) for item in items_list) if lbl]
+        preview_limit = 5
+        if labels:
+            shown = ", ".join(labels[:preview_limit])
+            if len(labels) > preview_limit:
+                shown = f"{shown} (+{len(labels) - preview_limit} more)"
+        else:
+            shown = ""
+
+        formatted_dues = [
+            _format_task_due_pt(
+                item.get("due") if isinstance(item, Mapping) else None,
+                tz_name,
+            )
+            for item in items_list
+        ]
+        distinct_dues = [d for d in dict.fromkeys(formatted_dues) if d]
+        uniform_due = (
+            distinct_dues[0]
+            if len(distinct_dues) == 1
+            else _format_task_due_pt(normalized_args.get("due"), tz_name)
+            if not distinct_dues and normalized_args.get("due")
+            else ""
+        )
+
+        lines = []
+        if urgent:
+            lines.append("**[URGENT]**")
+        if shown:
+            lines.append(f"**Tasks:** {shown}")
+        if uniform_due:
+            lines.append(f"**New Due:** {uniform_due}")
+        lines.append(f"**Why:** {reason}")
+        lines.append("")
+        due_suffix = f" to {uniform_due}" if uniform_due else ""
+        lines.append(f"**Approve Action:** Reschedule {count} {noun_body}{due_suffix}")
         return card_title, "\n".join(lines)
 
     summary_text = str(normalized_args.get("summary") or "").strip()

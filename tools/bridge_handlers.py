@@ -20,6 +20,7 @@ import signal
 import sqlite3
 import time
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 import discord
@@ -2324,6 +2325,15 @@ _BRIEF_SINGLE_ARCHIVE_LABEL_RE = re.compile(
     r"^archive(?:\s+this)?(?:\s+(?:email|thread|message))?$",
     re.IGNORECASE,
 )
+_BRIEF_RESCHEDULE_LABEL_RE = re.compile(
+    r"\b(?:reschedule|defer|postpone|snooze)\b"
+    r"|\b(?:move|push)\b.*\b(?:task|tasks|overdue|due)\b",
+    re.IGNORECASE,
+)
+_BRIEF_CALENDAR_HINT_RE = re.compile(
+    r"\b(?:calendar|event|events|meeting|meetings|appointment|appointments|invite|call)\b",
+    re.IGNORECASE,
+)
 
 
 def _extract_gmail_thread_id_from_message(message: Any) -> str | None:
@@ -2359,11 +2369,24 @@ def _is_single_email_archive_label(label: str) -> bool:
     return _BRIEF_SINGLE_ARCHIVE_LABEL_RE.fullmatch(cleaned) is not None
 
 
+def _derive_brief_next_step_allowed_actions(label: str) -> tuple[str, ...] | None:
+    """Derive optional `owner_confirm_token` action scope from a clicked Next-Step button label."""
+    cleaned = " ".join(str(label or "").split()).strip()
+    if not cleaned:
+        return None
+    if _BRIEF_RESCHEDULE_LABEL_RE.search(cleaned):
+        if _BRIEF_CALENDAR_HINT_RE.search(cleaned):
+            return ("calendar.update", "tasks.reschedule", "tasks.reschedule_batch")
+        return ("tasks.reschedule", "tasks.reschedule_batch")
+    return None
+
+
 def _mint_brief_owner_confirm_token(
     cfg: Any,
     *,
     source_cid: str,
     ttl_seconds: float = 900.0,
+    allowed_actions: Sequence[str] | str | None = None,
 ) -> str:
     """Mint a short-TTL single-use owner confirmation token in gate.db."""
     from tools.brief.gate import BriefGateStore
@@ -2372,6 +2395,7 @@ def _mint_brief_owner_confirm_token(
     store.init_db()
     return store.mint_owner_confirm_token(
         ttl_seconds=ttl_seconds,
+        allowed_actions=allowed_actions,
         source_cid=source_cid,
     )
 
@@ -2532,11 +2556,13 @@ async def handle_brief_next_step_button_interaction(
             "result": outcome,
         }
 
+    allowed_actions = _derive_brief_next_step_allowed_actions(clicked_label)
     try:
         owner_confirm_token = await asyncio.to_thread(
             _mint_brief_owner_confirm_token,
             cfg,
             source_cid=raw_cid,
+            allowed_actions=allowed_actions,
         )
     except Exception as exc:
         await _send_brief_followup(
@@ -2609,10 +2635,14 @@ async def handle_brief_next_step_button_interaction(
                 "The owner confirmed this next step by clicking the #brief button. "
                 "To execute an allowlisted action (`calendar.create`, `calendar.update`, "
                 "`gmail.create_draft`, `gmail.archive_thread`, `gmail.archive_threads`, "
-                "`tasks.reschedule`) immediately without staging a second Approve/Edit/Dismiss card, "
-                "write the proposal JSON atomically to `[proposals_pending_dir: ...]` with "
-                '`"from_session": "intake/discord/brief"` and include '
-                '`"owner_confirm_token": "<token above>"`. '
+                "`tasks.reschedule`, `tasks.reschedule_batch`) immediately without staging a second "
+                "Approve/Edit/Dismiss card, write ONE proposal JSON atomically to "
+                "`[proposals_pending_dir: ...]` with `\"from_session\": \"intake/discord/brief\"` "
+                "and include `\"owner_confirm_token\": \"<token above>\"`. "
+                "Because `owner_confirm_token` is single-use, when rescheduling 2 or more tasks "
+                "(e.g., overdue tasks to the weekend), ALWAYS use a single `tasks.reschedule_batch` "
+                "proposal (`args: {\"tasks\": [{\"task_id\": ...}, ...], \"due\": \"YYYY-MM-DD\"}`) "
+                "instead of looping `tasks.reschedule` one by one. "
                 "When execution succeeds cleanly with no errors, partial failures, or follow-up "
                 "questions needed, reply with ONLY `[REACT: ✅]` so BRIEF reacts with ✅ on this card "
                 "instead of posting a redundant Done message."

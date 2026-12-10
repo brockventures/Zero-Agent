@@ -135,9 +135,10 @@ _DISCORD_MESSAGE_ID_LINE_RE = re.compile(
     re.MULTILINE,
 )
 _DISCORD_MSG_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_BRIEF_DISCORD_INTERACTIVE_GUIDANCE = """## Interactive `#brief` Completion Reactions (`[REACT: ✅]`)
-- When handling a straightforward routine `#brief` action (archiving email(s), creating a calendar event or reminder, rescheduling a task, or completing a forwarded Next-Step button) that succeeds cleanly with no errors, partial failures, or clarifying follow-up questions needed, reply with ONLY `[REACT: ✅]` (nothing else) so BRIEF adds a `✅` reaction directly to the originating message or card instead of posting a redundant `'Done'` embed.
-- Whenever there is an error, partial failure, ambiguity, or clarifying question needed (or when the owner asks a question expecting information or details), post a normal concise text reply."""
+_BRIEF_DISCORD_INTERACTIVE_GUIDANCE = """## Interactive `#brief` Completion Reactions (`[REACT: ✅]`) & Batch Task Rescheduling
+- When handling a straightforward routine `#brief` action (archiving email(s), creating a calendar event or reminder, rescheduling task(s), or completing a forwarded Next-Step button) that succeeds cleanly with no errors, partial failures, or clarifying follow-up questions needed, reply with ONLY `[REACT: ✅]` (nothing else) so BRIEF adds a `✅` reaction directly to the originating message or card instead of posting a redundant `'Done'` embed.
+- Whenever there is an error, partial failure, ambiguity, or clarifying question needed (or when the owner asks a question expecting information or details), post a normal concise text reply.
+- For Next-Step button clicks carrying `[OWNER_CONFIRM_TOKEN]`, the token is single-use: when rescheduling 2+ tasks (e.g., `"Reschedule overdue to weekend"`), emit ONE `tasks.reschedule_batch` proposal (`args: {"tasks": [{"task_id": ...}, ...], "due": "YYYY-MM-DD"}`) carrying the `owner_confirm_token` instead of looping `tasks.reschedule` one by one."""
 
 BRIEF_EMBED_COLORS: dict[str, int] = {
     "Urgent": 0xEF4444,

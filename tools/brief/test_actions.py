@@ -149,6 +149,7 @@ def test_allowlist_and_canonical_proposal_hash_stability() -> None:
             "gmail.archive_thread",
             "gmail.archive_threads",
             "tasks.reschedule",
+            "tasks.reschedule_batch",
         }
     )
 
@@ -1584,3 +1585,245 @@ def test_execute_action_tasks_reschedule_dry_run_and_live_isolation(
     assert synced_receipt["synced"] is True
     assert sync_calls == [True]
     assert json.loads(tasks_file.read_text(encoding="utf-8"))[2]["due"] == "2026-12-14"
+
+
+def test_validate_action_args_tasks_reschedule_batch() -> None:
+    # Top-level default due applied when item omits due; per-item due overrides default
+    batch_norm = validate_action_args(
+        "tasks.reschedule_batch",
+        {
+            "tasks": [
+                {"task_id": 7},
+                {"title": "  Pay water bill  ", "due": "2026-12-13"},
+                {"task_id": 9, "title": "Submit forms", "due": None},
+            ],
+            "due": "2026-12-12",
+        },
+    )
+    assert batch_norm == {
+        "tasks": [
+            {"task_id": 7, "due": "2026-12-12"},
+            {"title": "Pay water bill", "due": "2026-12-13"},
+            {"task_id": 9, "title": "Submit forms", "due": "2026-12-12"},
+        ],
+        "due": "2026-12-12",
+    }
+    # Idempotent on normalized output
+    assert validate_action_args("tasks.reschedule_batch", batch_norm) == batch_norm
+
+    # Per-item due dates without top-level default due
+    per_item_only = validate_action_args(
+        "tasks.reschedule_batch",
+        {
+            "tasks": [
+                {"task_id": 1, "due": "2026-12-12"},
+                {"title": "Call vet", "due": "2026-12-14T09:30:00"},
+            ]
+        },
+    )
+    assert per_item_only == {
+        "tasks": [
+            {"task_id": 1, "due": "2026-12-12"},
+            {"title": "Call vet", "due": "2026-12-14T09:30:00-08:00"},
+        ]
+    }
+
+    # Exactly 25 tasks allowed; 0 or 26 rejected
+    twenty_five = [{"task_id": i + 1} for i in range(25)]
+    validated_25 = validate_action_args(
+        "tasks.reschedule_batch",
+        {"tasks": twenty_five, "due": "2026-12-12"},
+    )
+    assert len(validated_25["tasks"]) == 25
+
+    with pytest.raises(ValueError, match="Missing required argument"):
+        validate_action_args("tasks.reschedule_batch", {"due": "2026-12-12"})
+    with pytest.raises(ValueError, match="Unsupported argument"):
+        validate_action_args(
+            "tasks.reschedule_batch",
+            {"tasks": [{"task_id": 1}], "due": "2026-12-12", "extra": True},
+        )
+    with pytest.raises(ValueError, match="1 to 25"):
+        validate_action_args("tasks.reschedule_batch", {"tasks": [], "due": "2026-12-12"})
+    with pytest.raises(ValueError, match="at most 25"):
+        validate_action_args(
+            "tasks.reschedule_batch",
+            {"tasks": [{"task_id": i + 1} for i in range(26)], "due": "2026-12-12"},
+        )
+
+    for bad_seq in (None, 123, "task-1", b"task-1", {"task_id": 1}):
+        with pytest.raises(TypeError, match="tasks must be a list"):
+            validate_action_args("tasks.reschedule_batch", {"tasks": bad_seq, "due": "2026-12-12"})
+    with pytest.raises(TypeError, match=r"tasks\[0\] must be a mapping"):
+        validate_action_args("tasks.reschedule_batch", {"tasks": ["Pay bill"], "due": "2026-12-12"})
+
+    # Item missing due when no top-level due is provided
+    with pytest.raises(ValueError, match="requires 'due'"):
+        validate_action_args("tasks.reschedule_batch", {"tasks": [{"task_id": 1}]})
+    with pytest.raises(ValueError, match="requires 'due'"):
+        validate_action_args(
+            "tasks.reschedule_batch",
+            {"tasks": [{"task_id": 1}], "due": None},
+        )
+    with pytest.raises(ValueError, match="due cannot be null"):
+        validate_action_args(
+            "tasks.reschedule_batch",
+            {"tasks": [{"task_id": 1, "due": None}]},
+        )
+
+    # Item missing both task_id and title, or invalid due/task_id/title
+    with pytest.raises(ValueError, match="requires either 'task_id' or 'title'"):
+        validate_action_args(
+            "tasks.reschedule_batch",
+            {"tasks": [{"due": "2026-12-12"}]},
+        )
+    with pytest.raises(ValueError, match="Unsupported argument"):
+        validate_action_args(
+            "tasks.reschedule_batch",
+            {"tasks": [{"task_id": 1, "priority": "p1"}], "due": "2026-12-12"},
+        )
+    for bad_due in ("weekend", "2026-02-30", "", "2026-12-12\r\n"):
+        with pytest.raises(ValueError):
+            validate_action_args(
+                "tasks.reschedule_batch",
+                {"tasks": [{"task_id": 1}], "due": bad_due},
+            )
+    with pytest.raises(TypeError, match="task_id"):
+        validate_action_args(
+            "tasks.reschedule_batch",
+            {"tasks": [{"task_id": True}], "due": "2026-12-12"},
+        )
+    with pytest.raises(ValueError, match="task_id"):
+        validate_action_args(
+            "tasks.reschedule_batch",
+            {"tasks": [{"task_id": 0}], "due": "2026-12-12"},
+        )
+
+
+def test_execute_action_tasks_reschedule_batch_dry_run_atomic_write_and_partial_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tools.brief.actions as actions_mod
+    import tools.google_tasks_sync as gsync
+
+    tasks_file = tmp_path / "tasks.json"
+    initial_tasks = [
+        {"id": 10, "title": "Pay water bill", "status": "pending", "due": "2026-12-01"},
+        {"id": 11, "title": "Submit school form", "status": "pending", "due": "2026-12-02"},
+        {"id": 12, "title": "Renew registration", "status": "pending", "due": "2026-12-03"},
+    ]
+    tasks_file.write_text(json.dumps(initial_tasks, indent=2), encoding="utf-8")
+    before_bytes = tasks_file.read_bytes()
+
+    def _forbid_sync(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("sync_tasks must not be called in dry-run or isolated tests")
+
+    monkeypatch.setattr(gsync, "sync_tasks", _forbid_sync)
+
+    # 1. Dry-run returns preview receipt without touching disk
+    cfg_dry = BriefConfig(
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        personal_tasks_path=tasks_file,
+        dry_run=True,
+    )
+    dry_res = execute_action(
+        "tasks.reschedule_batch",
+        {
+            "tasks": [{"task_id": 10}, {"title": "Submit school form", "due": "2026-12-13"}],
+            "due": "2026-12-12",
+        },
+        cfg_dry,
+    )
+    assert dry_res["dry_run"] is True
+    assert dry_res["action"] == "tasks.reschedule_batch"
+    assert dry_res["rescheduled_count"] == 2
+    assert dry_res["error_count"] == 0
+    assert dry_res["errors"] == []
+    assert dry_res["synced"] is False
+    assert dry_res["rescheduled"][0]["due"] == "2026-12-12"
+    assert dry_res["rescheduled"][1]["due"] == "2026-12-13"
+    assert tasks_file.read_bytes() == before_bytes
+
+    # 2. Unconfigured personal_tasks_path fails closed
+    cfg_unconfigured = BriefConfig(
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        personal_tasks_path=None,
+        dry_run=False,
+    )
+    with pytest.raises(RuntimeError, match="personal_tasks_path is not configured"):
+        execute_action(
+            "tasks.reschedule_batch",
+            {"tasks": [{"task_id": 10}], "due": "2026-12-12"},
+            cfg_unconfigured,
+        )
+
+    # 3. Live batch updates multiple tasks in ONE atomic write and ONE sync call
+    write_calls = 0
+    orig_write = actions_mod._write_json_atomic
+
+    def _counting_write(target_path: Path, payload: Any, **kwargs: Any) -> None:
+        nonlocal write_calls
+        write_calls += 1
+        orig_write(target_path, payload, **kwargs)
+
+    monkeypatch.setattr(actions_mod, "_write_json_atomic", _counting_write)
+
+    sync_calls: list[bool] = []
+    cfg_live = BriefConfig(
+        state_dir=tmp_path / "state",
+        memory_dir=tmp_path / "memory",
+        personal_tasks_path=tasks_file,
+        dry_run=False,
+    )
+    client = LocalTasksWriteClient(
+        cfg_live,
+        sync_fn=lambda quiet=True: sync_calls.append(quiet) or {"ok": True},
+        now_fn=lambda: 1796800000.0,
+    )
+
+    live_res = execute_action(
+        "tasks.reschedule_batch",
+        {
+            "tasks": [
+                {"task_id": 10},
+                {"title": "submit school form"},
+                {"task_id": 999},
+                {"task_id": 12, "due": "2026-12-14"},
+            ],
+            "due": "2026-12-12",
+        },
+        cfg_live,
+        api_client=client,
+    )
+    assert write_calls == 1
+    assert sync_calls == [True]
+    assert live_res["dry_run"] is False
+    assert live_res["action"] == "tasks.reschedule_batch"
+    assert live_res["rescheduled_count"] == 3
+    assert live_res["error_count"] == 1
+    assert live_res["synced"] is True
+    assert live_res["errors"][0]["task_id"] == 999
+    assert "999" in live_res["errors"][0]["error"]
+    assert [r["task_id"] for r in live_res["rescheduled"]] == [10, 11, 12]
+    assert [r["due"] for r in live_res["rescheduled"]] == ["2026-12-12", "2026-12-12", "2026-12-14"]
+
+    disk_tasks = json.loads(tasks_file.read_text(encoding="utf-8"))
+    assert [t["due"] for t in disk_tasks] == ["2026-12-12", "2026-12-12", "2026-12-14"]
+
+    # 4. Batch where all items fail performs 0 writes and 0 syncs
+    write_calls = 0
+    sync_calls.clear()
+    err_only = execute_action(
+        "tasks.reschedule_batch",
+        {"tasks": [{"task_id": 999}], "due": "2026-12-15"},
+        cfg_live,
+        api_client=client,
+    )
+    assert write_calls == 0
+    assert sync_calls == []
+    assert err_only["rescheduled_count"] == 0
+    assert err_only["error_count"] == 1
+    assert err_only["synced"] is False

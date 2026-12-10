@@ -1946,3 +1946,267 @@ def test_tasks_reschedule_staging_approve_edit_and_tamper_lifecycle(tmp_path: Pa
     assert miss_row is not None and miss_row["status"] == "failed"
 
 
+def test_tasks_reschedule_batch_decision_card_copy_variants() -> None:
+    title_uniform, body_uniform = _build_decision_card_copy(
+        proposal_id="prop-batch-secret-1",
+        action="tasks.reschedule_batch",
+        normalized_args={
+            "tasks": [
+                {"task_id": 10, "title": "Pay water bill", "due": "2026-12-12"},
+                {"task_id": 11, "title": "Submit form", "due": "2026-12-12"},
+                {"task_id": 12, "due": "2026-12-12"},
+            ],
+            "due": "2026-12-12",
+        },
+        reason="Move 3 overdue tasks to the weekend.",
+        expires_ts=_ts_pt(2026, 12, 14, 9, 0),
+        urgent=False,
+        tz_name="America/Los_Angeles",
+    )
+    assert title_uniform == "Reschedule 3 Tasks"
+    assert body_uniform.splitlines() == [
+        "**Tasks:** Pay water bill (#10), Submit form (#11), Task #12",
+        "**New Due:** Sat Dec 12",
+        "**Why:** Move 3 overdue tasks to the weekend.",
+        "",
+        "**Approve Action:** Reschedule 3 tasks to Sat Dec 12",
+    ]
+    assert "prop-batch-secret-1" not in body_uniform
+    assert "tasks.reschedule_batch" not in body_uniform
+
+    title_many, body_many = _build_decision_card_copy(
+        proposal_id="prop-batch-secret-2",
+        action="tasks.reschedule_batch",
+        normalized_args={
+            "tasks": [
+                {"task_id": 1, "due": "2026-12-12"},
+                {"task_id": 2, "due": "2026-12-13"},
+                {"task_id": 3, "due": "2026-12-13"},
+                {"task_id": 4, "due": "2026-12-13"},
+                {"task_id": 5, "due": "2026-12-13"},
+                {"task_id": 6, "due": "2026-12-13"},
+            ],
+        },
+        reason="Mixed weekend dates.",
+        expires_ts=_ts_pt(2026, 12, 14, 9, 0),
+        urgent=True,
+        tz_name="America/Los_Angeles",
+    )
+    assert title_many == "Reschedule 6 Tasks"
+    assert body_many.splitlines() == [
+        "**[URGENT]**",
+        "**Tasks:** Task #1, Task #2, Task #3, Task #4, Task #5 (+1 more)",
+        "**Why:** Mixed weekend dates.",
+        "",
+        "**Approve Action:** Reschedule 6 tasks",
+    ]
+
+
+def test_tasks_reschedule_batch_single_click_owner_confirm_and_tamper_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import tools.bridge_handlers as bh
+    from tools.brief.daemon import append_brief_discord_interactive_guidance
+    from tools.brief.gate import _action_allows_owner_confirm
+
+    # 1. Token scope helper accepts both tasks.reschedule and tasks.reschedule_batch
+    assert _action_allows_owner_confirm("tasks.reschedule", "tasks.reschedule") is True
+    assert _action_allows_owner_confirm("tasks.reschedule_batch", "tasks.reschedule") is True
+    assert _action_allows_owner_confirm("tasks.reschedule", "tasks.reschedule_batch") is True
+    assert (
+        _action_allows_owner_confirm(
+            "tasks.reschedule_batch", "tasks.reschedule,tasks.reschedule_batch"
+        )
+        is True
+    )
+    assert _action_allows_owner_confirm("gmail.archive_thread", "tasks.reschedule") is False
+
+    # 2. Interactive #brief prompt guidance directs BRIEF to use tasks.reschedule_batch for 2+ tasks
+    guided_prompt = append_brief_discord_interactive_guidance(
+        "Base prompt.",
+        tag="intake/discord/brief",
+    )
+    assert "tasks.reschedule_batch" in guided_prompt
+    assert "owner_confirm_token" in guided_prompt
+    assert "tasks.reschedule_batch" not in append_brief_discord_interactive_guidance(
+        "Base prompt.",
+        tag="intake/gmail/thread-1",
+    )
+
+    # 3. End-to-end Next-Step button click -> single-use token -> atomic batch execution without 2nd card
+    tasks_file = tmp_path / "tasks.json"
+    tasks_file.write_text(
+        json.dumps(
+            [
+                {"id": 101, "title": "Overdue task A", "status": "pending", "due": "2026-12-01"},
+                {"id": 102, "title": "Overdue task B", "status": "pending", "due": "2026-12-02"},
+                {"id": 103, "title": "Overdue task C", "status": "pending", "due": "2026-12-03"},
+            ],
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    cfg_path = tmp_path / "brief.toml"
+    state_dir = tmp_path / "state"
+    memory_dir = tmp_path / "memory"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        "[limits]\n"
+        'timezone = "America/Los_Angeles"\n'
+        "[safety]\n"
+        "dry_run = false\n"
+        "[owner]\n"
+        'allowlisted_emails = ["owner@example.com"]\n'
+        "[tasks]\n"
+        f'personal_tasks_path = "{tasks_file}"\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(bh, "OWNER_USER_ID", 999999)
+    btn_child = SimpleNamespace(
+        custom_id="brief_next:0:wknd1234",
+        label="Reschedule overdue to weekend",
+        disabled=False,
+        style=2,
+    )
+    msg_obj = SimpleNamespace(
+        id=888001,
+        channel=SimpleNamespace(id=1574655816236269569),
+        embeds=[],
+        content="Evening Task Review: 3 overdue tasks",
+        components=[SimpleNamespace(children=[btn_child])],
+    )
+    interaction = SimpleNamespace(
+        id=777001,
+        user=SimpleNamespace(id=999999),
+        channel_id=1574655816236269569,
+        data={"custom_id": "brief_next:0:wknd1234"},
+        message=msg_obj,
+        response=SimpleNamespace(is_done=lambda: False, defer=AsyncMock(), send_message=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+
+    btn_res = asyncio.run(
+        bh.handle_brief_next_step_button_interaction(
+            interaction,
+            None,
+            brief_config_path=cfg_path,
+            brief_state_dir=state_dir,
+            brief_memory_dir=memory_dir,
+            brief_secrets_path=None,
+        )
+    )
+    assert btn_res["ok"] is True
+
+    cfg = BriefConfig.load(
+        config_path=cfg_path,
+        state_dir=state_dir,
+        memory_dir=memory_dir,
+        secrets_path=None,
+    )
+    queue = BriefQueue(cfg.db_path, allowlisted_senders=cfg.allowlisted_emails)
+    claimed = queue.claim_next_event()
+    assert claimed is not None
+    assert "tasks.reschedule_batch" in claimed["body"]
+
+    import re
+
+    tok_match = re.search(r"^\[OWNER_CONFIRM_TOKEN\]:\s*(\S+)\s*$", claimed["body"], re.MULTILINE)
+    assert tok_match is not None
+    raw_token = tok_match.group(1)
+
+    with sqlite3.connect(cfg.gate_db_path) as conn:
+        scope_row = conn.execute("SELECT action_scope FROM owner_confirm_tokens").fetchone()
+    assert scope_row is not None
+    assert set(scope_row[0].split(",")) == {"tasks.reschedule", "tasks.reschedule_batch"}
+
+    now_ts = _ts_pt(2026, 12, 9, 18, 0)
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        {
+            "id": "prop-batch-weekend-1",
+            "action": "tasks.reschedule_batch",
+            "args": {
+                "tasks": [{"task_id": 101}, {"task_id": 102}, {"task_id": 103}],
+                "due": "2026-12-12",
+            },
+            "reason": "Owner clicked Reschedule overdue to weekend.",
+            "expires_at": "2026-12-14T18:00:00-08:00",
+            "from_session": "intake/discord/brief",
+            "urgent": False,
+            "owner_confirm_token": raw_token,
+        },
+    )
+
+    # Reusing the single-use token on a follow-up proposal must stage instead of auto-executing
+    write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        {
+            "id": "prop-batch-weekend-reuse",
+            "action": "tasks.reschedule_batch",
+            "args": {"tasks": [{"task_id": 101}], "due": "2026-12-13"},
+            "reason": "Should stage because token is single-use.",
+            "expires_at": "2026-12-14T18:00:00-08:00",
+            "from_session": "intake/discord/brief",
+            "urgent": False,
+            "owner_confirm_token": raw_token,
+        },
+    )
+
+    staged_cards: list[dict[str, Any]] = []
+    alerts: list[str] = []
+    gate = BriefApprovalGate(
+        cfg,
+        stage_card_fn=lambda **kw: staged_cards.append(kw)
+        or {"decision_id": f"dec-{kw['payload']['proposal_id']}"},
+        now_fn=lambda: now_ts,
+        alert_fn=lambda msg: alerts.append(msg) or True,
+    )
+    scan_res = gate.scan_pending_proposals(now=now_ts)
+    assert scan_res["auto_executed"] == 1
+    assert scan_res["auto_executed_ids"] == ["prop-batch-weekend-1"]
+    assert scan_res["staged"] == 1
+    assert scan_res["staged_ids"] == ["prop-batch-weekend-reuse"]
+    assert len(staged_cards) == 1
+    assert staged_cards[0]["title"] == "Reschedule 1 Task"
+
+    disk_tasks = json.loads(tasks_file.read_text(encoding="utf-8"))
+    assert [t["due"] for t in disk_tasks] == ["2026-12-12", "2026-12-12", "2026-12-12"]
+    assert (cfg.proposals_archive_dir / "prop-batch-weekend-1.executed.json").is_file()
+
+    # 4. Tamper detection on staged tasks.reschedule_batch proposal refuses execution
+    tamper_path = write_proposal_atomic(
+        cfg.proposals_pending_dir,
+        {
+            "id": "prop-batch-tamper",
+            "action": "tasks.reschedule_batch",
+            "args": {"tasks": [{"task_id": 101}, {"task_id": 102}], "due": "2026-12-13"},
+            "reason": "Tamper test.",
+            "expires_at": "2026-12-14T18:00:00-08:00",
+            "from_session": "intake/discord/brief",
+            "urgent": False,
+        },
+    )
+    gate.scan_pending_proposals(now=now_ts + 5)
+    tampered = json.loads(tamper_path.read_text(encoding="utf-8"))
+    tampered["args"]["tasks"][0]["due"] = "2099-01-01"
+    tamper_path.write_text(json.dumps(tampered), encoding="utf-8")
+
+    tamper_res = gate.approve_proposal("prop-batch-tamper", now=now_ts + 10)
+    assert tamper_res["ok"] is False
+    assert tamper_res["status"] == "tampered"
+    assert len(alerts) == 1
+    assert [t["due"] for t in json.loads(tasks_file.read_text(encoding="utf-8"))] == [
+        "2026-12-12",
+        "2026-12-12",
+        "2026-12-12",
+    ]
+
+
