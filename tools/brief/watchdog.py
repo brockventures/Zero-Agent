@@ -351,6 +351,58 @@ def _prepare_push_preview_content(
     return content, False
 
 
+def _extract_embed_push_preview(
+    embeds: Sequence[Mapping[str, Any]] | None,
+    max_chars: int = 140,
+) -> str:
+    """Build a concise plain-text push notification preview from the first embed."""
+    if not embeds or max_chars <= 0:
+        return ""
+    first = embeds[0]
+    if not isinstance(first, Mapping):
+        return ""
+    raw_title = str(first.get("title") or "").strip()
+    title = " ".join(strip_markdown_for_push_preview(raw_title).split()) if raw_title else ""
+
+    raw_desc = str(first.get("description") or "").strip()
+    desc_line = ""
+    if raw_desc:
+        stripped_desc = strip_markdown_for_push_preview(raw_desc)
+        for line in stripped_desc.splitlines():
+            candidate = " ".join(line.split())
+            if candidate:
+                desc_line = candidate
+                break
+
+    if title and desc_line:
+        preview = f"{title} \u2014 {desc_line}"
+    else:
+        preview = title or desc_line
+
+    if not preview:
+        return ""
+    if len(preview) <= max_chars:
+        return preview
+    if max_chars <= 3:
+        return preview[:max_chars]
+    return preview[: max_chars - 3].rstrip() + "..."
+
+
+def _build_push_preview_patch_payload(
+    content: str,
+    *,
+    embeds: Sequence[Mapping[str, Any]] | None = None,
+    components: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build the in-place PATCH payload restoring content, embeds, and components."""
+    patch_payload: dict[str, Any] = {"content": content}
+    if embeds is not None:
+        patch_payload["embeds"] = list(embeds)
+    if components is not None:
+        patch_payload["components"] = list(components)
+    return patch_payload
+
+
 def _patch_discord_markdown_restore(
     patch_url: str,
     patch_payload: Mapping[str, Any],
@@ -388,6 +440,7 @@ def _post_discord_webhook_message(
     post_payload = dict(payload)
     rich_content = post_payload.get("content")
     needs_restore = False
+    needs_embed_restore = False
     if isinstance(rich_content, str) and rich_content:
         initial_content, needs_restore = _prepare_push_preview_content(
             rich_content,
@@ -395,10 +448,19 @@ def _post_discord_webhook_message(
         )
         if needs_restore:
             post_payload["content"] = initial_content
+    elif strip_push_preview and not rich_content and post_payload.get("embeds"):
+        embed_preview = _extract_embed_push_preview(post_payload.get("embeds"))
+        if embed_preview:
+            post_payload["content"] = embed_preview
+            post_payload["allowed_mentions"] = {"parse": []}
+            post_payload.pop("embeds", None)
+            post_payload.pop("components", None)
+            needs_embed_restore = True
 
-    has_components = bool(post_payload.get("components"))
+    post_has_components = bool(post_payload.get("components"))
+    has_components = bool(payload.get("components"))
     req = urllib.request.Request(
-        _append_wait_true(webhook_url, with_components=has_components),
+        _append_wait_true(webhook_url, with_components=post_has_components),
         data=json.dumps(post_payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
@@ -416,14 +478,15 @@ def _post_discord_webhook_message(
         logger.warning("Failed to post BRIEF webhook message: %s", exc)
         return False, None
 
-    if needs_restore and isinstance(rich_content, str):
+    if needs_embed_restore or (needs_restore and isinstance(rich_content, str)):
         msg_id = _extract_message_id(raw_resp)
         if msg_id:
-            patch_payload: dict[str, Any] = {"content": rich_content}
-            if "embeds" in payload:
-                patch_payload["embeds"] = payload["embeds"]
-            if "components" in payload:
-                patch_payload["components"] = payload["components"]
+            restored_content = "" if needs_embed_restore else str(rich_content or "")
+            patch_payload = _build_push_preview_patch_payload(
+                restored_content,
+                embeds=payload.get("embeds"),
+                components=payload.get("components"),
+            )
             _patch_discord_markdown_restore(
                 _build_webhook_edit_url(webhook_url, msg_id, with_components=has_components),
                 patch_payload,
@@ -618,13 +681,21 @@ def _post_discord_bot_message(
         content,
         strip_push_preview=strip_push_preview,
     )
+    needs_embed_restore = False
     payload: dict[str, Any] = {}
-    if initial_content or not embed_list:
-        payload["content"] = initial_content
-    if embed_list:
-        payload["embeds"] = embed_list
-    if component_list:
-        payload["components"] = component_list
+    if strip_push_preview and not content and embed_list:
+        embed_preview = _extract_embed_push_preview(embed_list)
+        if embed_preview:
+            payload["content"] = embed_preview
+            payload["allowed_mentions"] = {"parse": []}
+            needs_embed_restore = True
+    if not needs_embed_restore:
+        if initial_content or not embed_list:
+            payload["content"] = initial_content
+        if embed_list:
+            payload["embeds"] = embed_list
+        if component_list:
+            payload["components"] = component_list
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -643,14 +714,14 @@ def _post_discord_bot_message(
         logger.warning("Failed to deliver BRIEF message to channel %s: %s", channel_id, exc)
         return False
 
-    if needs_restore:
+    if needs_restore or needs_embed_restore:
         msg_id = _extract_message_id(raw_resp)
         if msg_id:
-            patch_payload: dict[str, Any] = {"content": content}
-            if embed_list:
-                patch_payload["embeds"] = embed_list
-            if component_list:
-                patch_payload["components"] = component_list
+            patch_payload = _build_push_preview_patch_payload(
+                "" if needs_embed_restore else content,
+                embeds=embed_list if embed_list else None,
+                components=component_list if component_list else None,
+            )
             _patch_discord_markdown_restore(
                 f"{url}/{urllib.parse.quote(msg_id, safe='')}",
                 patch_payload,

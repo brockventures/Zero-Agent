@@ -1896,6 +1896,7 @@ def test_dispatch_brief_discord_message_embeds_webhook_and_bot_fallback(
             "",
             secrets_path=None,
             embeds=[sample_embed],
+            strip_push_preview=False,
         ) is True
         assert wh_requests[-1][0] == "POST"
         assert wh_requests[-1][2] == {
@@ -1937,6 +1938,7 @@ def test_dispatch_brief_discord_message_embeds_webhook_and_bot_fallback(
             "",
             secrets_path=None,
             embeds=[sample_embed],
+            strip_push_preview=False,
         ) is True
         assert fb_requests[-1][1] == "https://discord.com/api/v10/channels/54321/messages"
         assert fb_requests[-1][2]["authorization"] == "Bot embed-bot-token"
@@ -2753,6 +2755,7 @@ def test_dispatch_brief_discord_message_components_and_400_fallback(
                 secrets_path=None,
                 embeds=sample_embeds,
                 components=sample_components,
+                strip_push_preview=False,
             )
             is True
         )
@@ -2763,6 +2766,7 @@ def test_dispatch_brief_discord_message_components_and_400_fallback(
                 secrets_path=None,
                 embeds=sample_embeds,
                 components=[],
+                strip_push_preview=False,
             )
             is True
         )
@@ -2801,6 +2805,7 @@ def test_dispatch_brief_discord_message_components_and_400_fallback(
                 secrets_path=None,
                 embeds=sample_embeds,
                 components=sample_components,
+                strip_push_preview=False,
             )
             is True
         )
@@ -2829,6 +2834,7 @@ def test_dispatch_brief_discord_message_components_and_400_fallback(
                 use_webhook=False,
                 embeds=sample_embeds,
                 components=sample_components,
+                strip_push_preview=False,
             )
             is True
         )
@@ -2994,6 +3000,219 @@ def test_dispatch_brief_discord_message_push_preview_strip_and_patch_restore(
         bot_patch_fail_calls.clear()
         assert dispatch_brief_discord_message(12345, "---", secrets_path=None, use_webhook=False) is True
         assert bot_patch_fail_calls == [("POST", {"content": "---"})]
+    finally:
+        clear_webhook_cache()
+
+
+def test_extract_embed_push_preview_and_embed_only_post_patch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import urllib.error
+
+    clear_webhook_cache()
+    monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-bot-token")
+
+    # 1. Helper unit coverage: title + desc, title-only, desc-only, empty, truncation.
+    assert watchdog._extract_embed_push_preview(None) == ""
+    assert watchdog._extract_embed_push_preview([]) == ""
+    assert watchdog._extract_embed_push_preview([{"color": 0xD4A017}]) == ""
+    assert (
+        watchdog._extract_embed_push_preview(
+            [
+                {
+                    "title": "**Morning Brief**",
+                    "description": "---\n\n• **8:05am** [Dentist](https://example.com)\nSecond line",
+                }
+            ]
+        )
+        == "Morning Brief \u2014 \u2022 8:05am Dentist"
+    )
+    assert watchdog._extract_embed_push_preview([{"title": "**Title Only**"}]) == "Title Only"
+    assert (
+        watchdog._extract_embed_push_preview([{"description": "\n`Code` update"}])
+        == "Code update"
+    )
+    truncated = watchdog._extract_embed_push_preview(
+        [{"title": "Header", "description": "word " * 50}],
+        max_chars=40,
+    )
+    assert len(truncated) <= 40
+    assert truncated.endswith("...")
+
+    sample_embed = {
+        "title": "**Morning Brief**",
+        "description": "Today starts at **8:05am** with [Alice](https://example.com).",
+        "color": 0xD4A017,
+    }
+    sample_components = [
+        {
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "Archive",
+                    "custom_id": "brief_fyi:archive:1",
+                }
+            ],
+        }
+    ]
+    expected_preview = "Morning Brief \u2014 Today starts at 8:05am with Alice."
+
+    class _FakeResp:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(self._payload).encode("utf-8")
+
+    try:
+        # 2. Webhook embed-only with components: POST plain text (?wait=true, no embeds/components),
+        #    then PATCH content="" + embeds + components (?with_components=true).
+        wh_calls: list[dict[str, Any]] = []
+
+        def _urlopen_wh(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            wh_calls.append({"method": req.get_method(), "url": req.full_url, "body": body})
+            if req.get_method() == "POST":
+                return _FakeResp({"id": "wh-emb-preview-1"})
+            return _FakeResp({"id": "wh-emb-preview-1", "content": ""})
+
+        monkeypatch.setenv(
+            "BRIEF_DISCORD_WEBHOOK_URL",
+            "https://discord.com/api/webhooks/902/tok-902?thread_id=88",
+        )
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_wh)
+        assert (
+            dispatch_brief_discord_message(
+                12345,
+                "",
+                secrets_path=None,
+                webhook_avatar_url="https://example.com/brief.png",
+                embeds=[sample_embed],
+                components=sample_components,
+            )
+            is True
+        )
+        assert len(wh_calls) == 2
+        assert wh_calls[0]["method"] == "POST"
+        assert (
+            wh_calls[0]["url"]
+            == "https://discord.com/api/webhooks/902/tok-902?thread_id=88&wait=true"
+        )
+        assert wh_calls[0]["body"] == {
+            "username": "BRIEF",
+            "avatar_url": "https://example.com/brief.png",
+            "content": expected_preview,
+            "allowed_mentions": {"parse": []},
+        }
+        assert wh_calls[1]["method"] == "PATCH"
+        assert (
+            wh_calls[1]["url"]
+            == "https://discord.com/api/webhooks/902/tok-902/messages/wh-emb-preview-1?thread_id=88&with_components=true"
+        )
+        assert wh_calls[1]["body"] == {
+            "content": "",
+            "embeds": [sample_embed],
+            "components": sample_components,
+        }
+
+        # 3. Webhook embed-only without components omits with_components on PATCH too.
+        wh_calls.clear()
+        assert (
+            dispatch_brief_discord_message(
+                12345,
+                "",
+                secrets_path=None,
+                embeds=[sample_embed],
+            )
+            is True
+        )
+        assert len(wh_calls) == 2
+        assert (
+            wh_calls[1]["url"]
+            == "https://discord.com/api/webhooks/902/tok-902/messages/wh-emb-preview-1?thread_id=88"
+        )
+        assert wh_calls[1]["body"] == {
+            "content": "",
+            "embeds": [sample_embed],
+        }
+
+        # 4. Embed without title/description skips preview trick and does single POST.
+        wh_calls.clear()
+        assert (
+            dispatch_brief_discord_message(
+                12345,
+                "",
+                secrets_path=None,
+                embeds=[{"color": 0x123456}],
+            )
+            is True
+        )
+        assert len(wh_calls) == 1
+        assert wh_calls[0]["method"] == "POST"
+        assert wh_calls[0]["body"] == {"username": "BRIEF", "embeds": [{"color": 0x123456}]}
+
+        # 5. Bot-fallback (403 on webhook lookup) POSTs plain-text preview then PATCHes embeds + components.
+        monkeypatch.delenv("BRIEF_DISCORD_WEBHOOK_URL", raising=False)
+        bot_calls: list[dict[str, Any]] = []
+
+        def _urlopen_bot(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            headers = {k.lower(): v for k, v in req.header_items()}
+            bot_calls.append(
+                {
+                    "method": req.get_method(),
+                    "url": req.full_url,
+                    "headers": headers,
+                    "body": body,
+                }
+            )
+            if req.get_method() == "GET" and req.full_url.endswith("/webhooks"):
+                raise urllib.error.HTTPError(
+                    req.full_url, 403, "Forbidden", {}, io.BytesIO(b"{}")
+                )
+            if req.get_method() == "POST":
+                return _FakeResp({"id": "bot-emb-preview-1"})
+            return _FakeResp({"id": "bot-emb-preview-1", "content": ""})
+
+        monkeypatch.setattr(urllib.request, "urlopen", _urlopen_bot)
+        assert (
+            dispatch_brief_discord_message(
+                54321,
+                "",
+                secrets_path=None,
+                embeds=[sample_embed],
+                components=sample_components,
+            )
+            is True
+        )
+        assert [c["method"] for c in bot_calls] == ["GET", "POST", "PATCH"]
+        assert bot_calls[1]["url"] == "https://discord.com/api/v10/channels/54321/messages"
+        assert bot_calls[1]["body"] == {
+            "content": expected_preview,
+            "allowed_mentions": {"parse": []},
+        }
+        assert (
+            bot_calls[2]["url"]
+            == "https://discord.com/api/v10/channels/54321/messages/bot-emb-preview-1"
+        )
+        assert bot_calls[2]["headers"]["authorization"] == "Bot test-bot-token"
+        assert bot_calls[2]["body"] == {
+            "content": "",
+            "embeds": [sample_embed],
+            "components": sample_components,
+        }
     finally:
         clear_webhook_cache()
 
