@@ -1985,17 +1985,31 @@ def test_decision_card_omits_edit_for_non_editable_handlers(isolated_env, monkey
     )
 
     assert len(posted) == 3
-    reload_labels = [c["label"] for c in posted[0]["components"][0]["components"]]
-    enqueue_labels = [c["label"] for c in posted[1]["components"][0]["components"]]
-    shell_labels = [c["label"] for c in posted[2]["components"][0]["components"]]
+    for preview_payload in posted:
+        assert isinstance(preview_payload.get("content"), str) and preview_payload["content"].strip()
+        assert preview_payload.get("allowed_mentions") == {"parse": []}
+        assert "components" not in preview_payload
+        assert "embeds" not in preview_payload
+
+    assert len(patched) == 3
+    upgrade_patches = patched[:3]
+
+    reload_labels = [c["label"] for c in upgrade_patches[0]["components"][0]["components"]]
+    enqueue_labels = [c["label"] for c in upgrade_patches[1]["components"][0]["components"]]
+    shell_labels = [c["label"] for c in upgrade_patches[2]["components"][0]["components"]]
     assert reload_labels == ["Approve", "Dismiss"]
     assert enqueue_labels == ["Approve", "Dismiss"]
     assert shell_labels == ["Approve", "Edit", "Dismiss"]
+    for up_payload in upgrade_patches:
+        assert up_payload["content"] == ""
+        assert len(up_payload["embeds"]) == 1
+        assert all(c.get("disabled") is not True for c in up_payload["components"][0]["components"])
 
     expired = forge_mod.expire_stale_decisions(db_path=db_path)
     assert set(expired) >= {reload_res["decision_id"], enqueue_res["decision_id"], shell_res["decision_id"]}
-    assert len(patched) >= 3
-    for payload_json in patched:
+    assert len(patched) == 6
+    expire_patches = patched[3:]
+    for payload_json in expire_patches:
         row_comps = payload_json["components"][0]["components"]
         assert all(c["disabled"] is True for c in row_comps)
         labels = [c["label"] for c in row_comps]
@@ -2115,7 +2129,6 @@ def test_init_forge_db_adds_post_claimed_at_to_legacy_db(tmp_path, monkeypatch):
         assert "post_claimed_at" in cols
 
     monkeypatch.setattr(forge_mod.time, "time", lambda: 9999990010.0)
-    monkeypatch.setattr(forge_mod, "_is_live_discord_blocked", lambda *a, **kw: False)
     resp = MagicMock(status_code=200)
     resp.json.return_value = {"id": "777888999"}
     monkeypatch.setattr(forge_mod.requests, "post", lambda *a, **kw: resp)
@@ -2128,7 +2141,6 @@ def test_concurrent_decision_card_posting_prevents_double_post(isolated_env, mon
     """Concurrent stage_decision(post_to_discord=True) and post_pending_decision_cards() must only POST once."""
     db_path = isolated_env["db_path"]
     monkeypatch.setattr(forge_mod, "_get_discord_token", lambda **kw: "fake-tok")
-    monkeypatch.setattr(forge_mod, "_is_live_discord_blocked", lambda *a, **kw: False)
 
     # Phase 1: In-flight HTTP POST from stage_decision while post_pending_decision_cards & _post_decision_card_rest run
     in_flight = threading.Event()
@@ -2253,7 +2265,6 @@ def test_decision_post_claim_lease_active_and_expired_recovery(isolated_env, mon
     base_now = 1800000000.0
     now_ref = {"t": base_now}
     monkeypatch.setattr(forge_mod.time, "time", lambda: now_ref["t"])
-    monkeypatch.setattr(forge_mod, "_is_live_discord_blocked", lambda *a, **kw: False)
 
     staged = forge_mod.stage_decision(
         category="ops",
@@ -2304,7 +2315,6 @@ def test_decision_post_claim_released_on_http_error_exception_and_cas_protected(
     db_path = isolated_env["db_path"]
     now_ref = {"t": 1800000100.0}
     monkeypatch.setattr(forge_mod.time, "time", lambda: now_ref["t"])
-    monkeypatch.setattr(forge_mod, "_is_live_discord_blocked", lambda *a, **kw: False)
 
     staged = forge_mod.stage_decision(
         category="ops",
@@ -2375,3 +2385,200 @@ def test_decision_post_claim_released_on_http_error_exception_and_cas_protected(
     with forge_mod.get_db_connection(db_path) as conn:
         row2 = conn.execute("SELECT post_claimed_at FROM forge_decisions WHERE id = ?", (did2,)).fetchone()
     assert row2["post_claimed_at"] == newer_claim_ts
+
+
+# ---------------------------------------------------------------------------
+# 12. Decision Card Plain-Text Push Preview POST->PATCH tests
+# ---------------------------------------------------------------------------
+
+
+def test_build_decision_card_push_preview_strips_markdown_and_truncates():
+    """_build_decision_card_push_preview strips markdown/links, skips blank/duplicate lines, and caps length."""
+    preview = forge_mod._build_decision_card_push_preview(
+        title="**Reddit Draft:** [r/LocalLLaMA](https://reddit.com/r/LocalLLaMA)",
+        summary="\n**  **\n**Reddit Draft:** [r/LocalLLaMA](https://reddit.com/r/LocalLLaMA)\n# Reply to `thread` in <#1542081375287640084>\nSecond line",
+    )
+    assert "**" not in preview
+    assert "`" not in preview
+    assert "https://" not in preview
+    assert "<#1542081375287640084>" not in preview
+    assert preview == "Reddit Draft: r/LocalLLaMA — Reply to thread in #zero-chat"
+    assert len(preview) <= 140
+
+    long_title = "Deploy critical production hotfix " * 6
+    capped = forge_mod._build_decision_card_push_preview(long_title, "Extra summary details", max_chars=80)
+    assert len(capped) == 80
+    assert capped.endswith("...")
+    assert " — " not in capped
+
+
+def test_post_decision_card_rest_two_step_push_preview_post_patch(isolated_env, monkeypatch):
+    """_post_decision_card_rest sends plain-text preview via POST then upgrades in-place via PATCH and logs history."""
+    db_path = isolated_env["db_path"]
+    channel_id = forge_mod.ZERO_CHAT_CHANNEL_ID
+    staged = forge_mod.stage_decision(
+        category="reddit",
+        title="**u/RA_Zero Draft** [r/MachineLearning](https://reddit.com/r/ml)",
+        summary="Drafting comment on `agents` architecture.",
+        handler_type="bridge_reload",
+        payload={"target_agent": "zero"},
+        channel_id=channel_id,
+        db_path=db_path,
+        post_to_discord=False,
+    )
+    did = staged["decision_id"]
+
+    post_calls: list[tuple[str, dict]] = []
+    patch_calls: list[tuple[str, dict]] = []
+    delete_calls: list[str] = []
+
+    def fake_post(url, **kwargs):
+        post_calls.append((url, kwargs["json"]))
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"id": "555666777"}
+        return resp
+
+    def fake_patch(url, **kwargs):
+        patch_calls.append((url, kwargs["json"]))
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"id": "555666777"}
+        return resp
+
+    def fake_delete(url, **kwargs):
+        delete_calls.append(url)
+        return MagicMock(status_code=204)
+
+    monkeypatch.setattr(forge_mod.requests, "post", fake_post)
+    monkeypatch.setattr(forge_mod.requests, "patch", fake_patch)
+    monkeypatch.setattr(forge_mod.requests, "delete", fake_delete)
+
+    msg_id = forge_mod._post_decision_card_rest(did, db_path=db_path, token="fake-tok")
+    assert msg_id == 555666777
+    assert delete_calls == []
+
+    expected_url = f"https://discord.com/api/v10/channels/{channel_id}/messages"
+    assert len(post_calls) == 1
+    assert post_calls[0][0] == expected_url
+    step1_json = post_calls[0][1]
+    assert step1_json["allowed_mentions"] == {"parse": []}
+    assert "**" not in step1_json["content"]
+    assert "`" not in step1_json["content"]
+    assert "https://" not in step1_json["content"]
+    assert "u/RA_Zero Draft r/MachineLearning — Drafting comment on agents architecture." == step1_json["content"]
+    assert "embeds" not in step1_json
+    assert "components" not in step1_json
+
+    assert len(patch_calls) == 1
+    assert patch_calls[0][0] == f"{expected_url}/555666777"
+    step2_json = patch_calls[0][1]
+    assert step2_json["content"] == ""
+    assert len(step2_json["embeds"]) == 1
+    assert len(step2_json["components"]) == 1
+
+    with forge_mod.get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT message_id, post_claimed_at FROM forge_decisions WHERE id = ?", (did,)).fetchone()
+    assert row["message_id"] == 555666777
+    assert row["post_claimed_at"] is None
+
+    recent = ch.get_recent_messages(channel_id, limit=5)
+    entry = next(m for m in recent if m.get("id") == 555666777)
+    assert "u/RA_Zero Draft" in entry["content"]
+    assert "Drafting comment on" in entry["content"]
+
+
+@pytest.mark.parametrize("patch_mode", ["http_error", "exception"])
+def test_post_decision_card_rest_patch_failure_cleans_up_and_falls_back_to_single_post(
+    isolated_env, monkeypatch, patch_mode
+):
+    """When step-2 PATCH fails, _post_decision_card_rest deletes the preview and falls back to single-POST."""
+    db_path = isolated_env["db_path"]
+    channel_id = forge_mod.ZERO_CHAT_CHANNEL_ID
+    staged = forge_mod.stage_decision(
+        category="ops",
+        title="Fallback Card",
+        summary="Verify preview cleanup and fallback POST.",
+        handler_type="bridge_reload",
+        payload={"target_agent": "zero"},
+        channel_id=channel_id,
+        db_path=db_path,
+        post_to_discord=False,
+    )
+    did = staged["decision_id"]
+
+    post_calls: list[tuple[str, dict]] = []
+    patch_calls: list[tuple[str, dict]] = []
+    delete_calls: list[str] = []
+
+    def fake_post(url, **kwargs):
+        post_calls.append((url, kwargs["json"]))
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"id": str(2000 + len(post_calls))}
+        return resp
+
+    def fake_patch(url, **kwargs):
+        patch_calls.append((url, kwargs["json"]))
+        if patch_mode == "exception":
+            raise RuntimeError("patch timeout")
+        return MagicMock(status_code=500)
+
+    def fake_delete(url, **kwargs):
+        delete_calls.append(url)
+        return MagicMock(status_code=204)
+
+    monkeypatch.setattr(forge_mod.requests, "post", fake_post)
+    monkeypatch.setattr(forge_mod.requests, "patch", fake_patch)
+    monkeypatch.setattr(forge_mod.requests, "delete", fake_delete)
+
+    msg_id = forge_mod._post_decision_card_rest(did, db_path=db_path, token="fake-tok")
+    assert msg_id == 2002
+
+    expected_url = f"https://discord.com/api/v10/channels/{channel_id}/messages"
+    assert len(post_calls) == 2
+    assert post_calls[0][1]["allowed_mentions"] == {"parse": []}
+    assert post_calls[1][1]["content"] == ""
+    assert len(post_calls[1][1]["embeds"]) == 1
+    assert len(post_calls[1][1]["components"]) == 1
+
+    assert len(patch_calls) == 1
+    assert patch_calls[0][0] == f"{expected_url}/2001"
+    assert delete_calls == [f"{expected_url}/2001"]
+
+    with forge_mod.get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT message_id, post_claimed_at FROM forge_decisions WHERE id = ?", (did,)).fetchone()
+    assert row["message_id"] == 2002
+    assert row["post_claimed_at"] is None
+
+    recent = ch.get_recent_messages(channel_id, limit=5)
+    assert any(m.get("id") == 2002 for m in recent)
+
+
+def test_post_decision_card_rest_preserves_single_post_when_patch_blocked(isolated_env, monkeypatch):
+    """When requests.patch is unmocked/blocked under pytest, _post_decision_card_rest uses single-POST."""
+    db_path = isolated_env["db_path"]
+    staged = forge_mod.stage_decision(
+        category="ops",
+        title="Legacy Post Only",
+        summary="Only requests.post is mocked.",
+        handler_type="bridge_reload",
+        payload={"target_agent": "zero"},
+        db_path=db_path,
+        post_to_discord=False,
+    )
+    did = staged["decision_id"]
+
+    post_calls: list[dict] = []
+
+    def fake_post(url, **kwargs):
+        post_calls.append(kwargs["json"])
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"id": "3001"}
+        return resp
+
+    monkeypatch.setattr(forge_mod.requests, "post", fake_post)
+
+    msg_id = forge_mod._post_decision_card_rest(did, db_path=db_path, token="fake-tok")
+    assert msg_id == 3001
+    assert len(post_calls) == 1
+    assert post_calls[0]["content"] == ""
+    assert len(post_calls[0]["embeds"]) == 1
+    assert len(post_calls[0]["components"]) == 1

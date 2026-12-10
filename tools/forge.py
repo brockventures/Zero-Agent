@@ -1331,6 +1331,47 @@ def _build_forge_card_push_preview(
     return _truncate_push_preview(combined, max_chars=max_chars)
 
 
+def _build_decision_card_push_preview(
+    title: str,
+    summary: str = "",
+    max_chars: int = 140,
+    *,
+    forge_channel_id: int | None = None,
+    guild: Any = None,
+    bot: Any = None,
+    channel_names: dict[int, str] | None = None,
+    user_names: dict[int, str] | None = None,
+    role_names: dict[int, str] | None = None,
+) -> str:
+    """Build a concise single-line plain-text push preview from a Decision Card title and summary."""
+    strip_kw: dict[str, Any] = {
+        "forge_channel_id": forge_channel_id,
+        "guild": guild,
+        "bot": bot,
+        "channel_names": channel_names,
+        "user_names": user_names,
+        "role_names": role_names,
+    }
+    clean_title = _strip_push_preview_markdown(title, **strip_kw)
+    clean_summary_line = ""
+    for raw_line in str(summary or "").splitlines():
+        if not raw_line.strip():
+            continue
+        stripped = _strip_push_preview_markdown(raw_line, **strip_kw)
+        if not stripped:
+            continue
+        if clean_title and stripped.casefold() == clean_title.casefold():
+            continue
+        clean_summary_line = stripped
+        break
+
+    if clean_title and clean_summary_line and len(clean_title) + 6 < max_chars:
+        combined = f"{clean_title} — {clean_summary_line}"
+    else:
+        combined = clean_title or clean_summary_line
+    return _truncate_push_preview(combined, max_chars=max_chars)
+
+
 def _sanitize_forge_payload(payload: dict) -> tuple[dict, bool]:
     """Return `(send_payload, is_v2)` stripping empty `content`/`embeds` keys on Components V2 payloads."""
     is_v2 = bool(int(payload.get("flags") or 0) & DISCORD_IS_COMPONENTS_V2_FLAG)
@@ -16587,22 +16628,80 @@ def _post_decision_card_rest(
         if cur.rowcount != 1:
             return None
 
+    preview = _build_decision_card_push_preview(
+        raw_title,
+        raw_summary,
+        forge_channel_id=int(row["channel_id"]),
+    )
+    final_payload = {"content": "", "embeds": [embed_data], "components": components}
+
     posted_msg_id: Optional[int] = None
     try:
-        resp = requests.post(
-            url,
-            headers=headers,
-            json={"content": "", "embeds": [embed_data], "components": components},
-            timeout=10,
-        )
-        if resp.status_code < 300:
-            msg_id = int(resp.json()["id"])
-            with get_db_connection(db_path) as conn:
-                conn.execute(
-                    "UPDATE forge_decisions SET message_id = ?, post_claimed_at = NULL WHERE id = ?",
-                    (msg_id, decision_id),
+        if preview and not _is_live_discord_blocked(requests.patch):
+            preview_msg_id: Optional[int] = None
+            try:
+                resp1 = requests.post(
+                    url,
+                    headers=headers,
+                    json={"content": preview, "allowed_mentions": {"parse": []}},
+                    timeout=10,
                 )
-            posted_msg_id = msg_id
+                if resp1.status_code < 300:
+                    data1 = resp1.json()
+                    raw_id = data1.get("id") if isinstance(data1, dict) else None
+                    if raw_id is not None:
+                        preview_msg_id = int(raw_id)
+            except Exception as step1_err:
+                print(f"[FORGE] Warning posting decision card preview {decision_id}: {step1_err}")
+                preview_msg_id = None
+
+            if preview_msg_id is not None:
+                upgrade_ok = False
+                try:
+                    resp2 = requests.patch(
+                        f"{url}/{preview_msg_id}",
+                        headers=headers,
+                        json=final_payload,
+                        timeout=10,
+                    )
+                    if resp2.status_code < 300:
+                        with get_db_connection(db_path) as conn:
+                            conn.execute(
+                                "UPDATE forge_decisions SET message_id = ?, post_claimed_at = NULL WHERE id = ?",
+                                (preview_msg_id, decision_id),
+                            )
+                        posted_msg_id = preview_msg_id
+                        upgrade_ok = True
+                except Exception as step2_err:
+                    print(f"[FORGE] Warning upgrading decision card preview {decision_id}: {step2_err}")
+                if not upgrade_ok and not _is_live_discord_blocked(requests.delete):
+                    try:
+                        requests.delete(
+                            f"{url}/{preview_msg_id}",
+                            headers=headers,
+                            timeout=10,
+                        )
+                    except Exception:
+                        pass
+
+        if posted_msg_id is None:
+            resp = requests.post(
+                url,
+                headers=headers,
+                json=final_payload,
+                timeout=10,
+            )
+            if resp.status_code < 300:
+                data = resp.json()
+                raw_id = data.get("id") if isinstance(data, dict) else None
+                if raw_id is not None:
+                    msg_id = int(raw_id)
+                    with get_db_connection(db_path) as conn:
+                        conn.execute(
+                            "UPDATE forge_decisions SET message_id = ?, post_claimed_at = NULL WHERE id = ?",
+                            (msg_id, decision_id),
+                        )
+                    posted_msg_id = msg_id
     except Exception as e:
         print(f"[FORGE] Warning posting decision card {decision_id}: {e}")
     finally:
