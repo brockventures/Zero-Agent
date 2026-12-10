@@ -36,7 +36,6 @@ description: Discord formatting invariants, link preview collapse, and mobile vi
       - *Option B:* Details
 - **Code Block Width Limit:** Keep total monospace code block width strictly under 35 characters.
 - **Header Cap:** Cap section headers at `###` (never use `####`).
-- **Charts First for 3+ Item Data, Time Series & Spreads:** For 3+ item comparisons, multi-point time series, distributions/spreads, or regime shifts, follow `.agents/rules/charts_first_data_visualization.md` and the `charts-first` skill to render a light-themed 2x PNG chart paired with a 1–2 sentence takeaway (never wrap plotted numbers in backticks or repeat them as a bullet wall).
 
 ## 3. Human Conversational Cadence, Executive Brevity & "What/Why Over How"
 Lead with the answer on sentence one (zero preamble or closing recap). Keep every response inside a **single Discord message** (target **60–180 words** on updates/fixes; treat 2,000 characters as an emergency hard ceiling, never a target to fill, and never spill across 3–5 multi-message walls of text):
