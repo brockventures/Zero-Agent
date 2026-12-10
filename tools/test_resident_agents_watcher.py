@@ -1009,3 +1009,289 @@ def test_locate_comment_form_skips_hidden_sidebar_textarea() -> None:
     assert found_ta is comment_form._ta
 
 
+def test_locate_inline_reply_retries_via_evaluate_and_click() -> None:
+    from tools.resident_agents_watcher import _locate_comment_form_and_textarea
+
+    class _EmptyLoc:
+        def count(self) -> int:
+            return 0
+
+        @property
+        def first(self):
+            raise IndexError("empty locator")
+
+    class _InlineTextarea:
+        def __init__(self) -> None:
+            self.visible = False
+            self.wait_timeouts: list[int] = []
+
+        @property
+        def first(self):
+            return self
+
+        def count(self) -> int:
+            return 1 if self.visible else 0
+
+        def is_visible(self) -> bool:
+            return self.visible
+
+        def wait_for(self, *, state: str, timeout: int) -> None:
+            assert state == "visible"
+            self.wait_timeouts.append(timeout)
+            if not self.visible:
+                raise TimeoutError("not visible yet")
+
+    class _InlineForm:
+        def __init__(self, ta: _InlineTextarea) -> None:
+            self._ta = ta
+
+        @property
+        def first(self):
+            return self
+
+        def count(self) -> int:
+            return 1 if self._ta.visible else 0
+
+        def locator(self, _sel: str):
+            return self._ta
+
+    class _ReplyBtnBase:
+        def __init__(self, form: _InlineForm, open_on_click_num: int | None = None) -> None:
+            self._form = form
+            self._open_on_click_num = open_on_click_num
+            self.clicks = 0
+            self.scrolled = False
+
+        @property
+        def first(self):
+            return self
+
+        def count(self) -> int:
+            return 1
+
+        def scroll_into_view_if_needed(self) -> None:
+            self.scrolled = True
+
+        def click(self) -> None:
+            self.clicks += 1
+            if self._open_on_click_num is not None and self.clicks >= self._open_on_click_num:
+                self._form._ta.visible = True
+
+    class _ReplyBtnWithEvaluate(_ReplyBtnBase):
+        def __init__(self, form: _InlineForm) -> None:
+            super().__init__(form, open_on_click_num=None)
+            self.eval_scripts: list[str] = []
+
+        def evaluate(self, script: str) -> None:
+            self.eval_scripts.append(script)
+            self._form._ta.visible = True
+
+    class _ParentThing:
+        def __init__(self, reply_btn, inline_form) -> None:
+            self._reply_btn = reply_btn
+            self._inline_form = inline_form
+
+        @property
+        def first(self):
+            return self
+
+        def count(self) -> int:
+            return 1
+
+        def locator(self, selector: str):
+            if "reply" in selector:
+                return self._reply_btn
+            return self._inline_form
+
+    class _Page:
+        def __init__(self, parent_thing) -> None:
+            self._parent_thing = parent_thing
+            self.load_waits: list[tuple[str, int]] = []
+
+        def wait_for_load_state(self, state: str, *, timeout: int) -> None:
+            self.load_waits.append((state, timeout))
+
+        def locator(self, selector: str):
+            if selector == ".thing[data-fullname='t1_retry1']":
+                return self._parent_thing
+            return _EmptyLoc()
+
+    # (a1) Retry succeeds via reply_btn.evaluate(window.reply)
+    ta1 = _InlineTextarea()
+    form1 = _InlineForm(ta1)
+    btn1 = _ReplyBtnWithEvaluate(form1)
+    page1 = _Page(_ParentThing(btn1, form1))
+    found_form1, found_ta1, err1 = _locate_comment_form_and_textarea(page1, "t1_retry1")
+    assert err1 is None
+    assert found_form1 is form1
+    assert found_ta1 is ta1
+    assert btn1.scrolled is True
+    assert btn1.clicks == 1
+    assert len(btn1.eval_scripts) == 1
+    assert "window.reply" in btn1.eval_scripts[0]
+    assert page1.load_waits == [("load", 2000)]
+    assert ta1.wait_timeouts == [5000, 6000]
+
+    # (a2) Retry succeeds via second reply_btn.click() when evaluate is absent
+    ta2 = _InlineTextarea()
+    form2 = _InlineForm(ta2)
+    btn2 = _ReplyBtnBase(form2, open_on_click_num=2)
+    page2 = _Page(_ParentThing(btn2, form2))
+    found_form2, found_ta2, err2 = _locate_comment_form_and_textarea(page2, "t1_retry1")
+    assert err2 is None
+    assert found_form2 is form2
+    assert found_ta2 is ta2
+    assert btn2.clicks == 2
+    assert ta2.wait_timeouts == [5000, 6000]
+
+
+def test_locate_inline_reply_uses_parent_input_fallback() -> None:
+    from tools.resident_agents_watcher import _locate_comment_form_and_textarea
+
+    class _EmptyLoc:
+        def count(self) -> int:
+            return 0
+
+        @property
+        def first(self):
+            raise IndexError("empty locator")
+
+    class _VisibleTextarea:
+        @property
+        def first(self):
+            return self
+
+        def count(self) -> int:
+            return 1
+
+        def is_visible(self) -> bool:
+            return True
+
+    class _FallbackForm:
+        def __init__(self) -> None:
+            self.ta = _VisibleTextarea()
+
+        @property
+        def first(self):
+            return self
+
+        def count(self) -> int:
+            return 1
+
+        def locator(self, _sel: str):
+            return self.ta
+
+    class _ReplyBtn:
+        def __init__(self) -> None:
+            self.clicked = False
+
+        @property
+        def first(self):
+            return self
+
+        def count(self) -> int:
+            return 1
+
+        def click(self) -> None:
+            self.clicked = True
+
+    fallback_form = _FallbackForm()
+    reply_btn = _ReplyBtn()
+
+    class _ParentThing:
+        @property
+        def first(self):
+            return self
+
+        def count(self) -> int:
+            return 1
+
+        def locator(self, selector: str):
+            if "reply" in selector:
+                return reply_btn
+            return _EmptyLoc()
+
+    class _Page:
+        def locator(self, selector: str):
+            if selector == ".thing[data-fullname='t1_fallback']":
+                return _ParentThing()
+            if selector == "form.usertext:has(input[name='parent'][value='t1_fallback'])":
+                return fallback_form if reply_btn.clicked else _EmptyLoc()
+            return _EmptyLoc()
+
+    found_form, found_ta, err = _locate_comment_form_and_textarea(_Page(), "t1_fallback")
+    assert err is None
+    assert reply_btn.clicked is True
+    assert found_form is fallback_form
+    assert found_ta is fallback_form.ta
+
+
+def test_locate_inline_reply_persistent_failure_returns_diagnostics() -> None:
+    from tools.resident_agents_watcher import _locate_comment_form_and_textarea
+
+    class _EmptyLoc:
+        def count(self) -> int:
+            return 0
+
+        @property
+        def first(self):
+            raise IndexError("empty locator")
+
+    class _ReplyBtn:
+        @property
+        def first(self):
+            return self
+
+        def count(self) -> int:
+            return 1
+
+        def click(self) -> None:
+            pass
+
+    class _ParentThing:
+        @property
+        def first(self):
+            return self
+
+        def count(self) -> int:
+            return 1
+
+        def locator(self, selector: str):
+            if "reply" in selector:
+                return _ReplyBtn()
+            return _EmptyLoc()
+
+    class _Page:
+        def __init__(self, diag_result=None, raise_eval: bool = False) -> None:
+            self._diag_result = diag_result
+            self._raise_eval = raise_eval
+
+        def locator(self, selector: str):
+            if selector == ".thing[data-fullname='t1_fail99']":
+                return _ParentThing()
+            return _EmptyLoc()
+
+        def evaluate(self, _script: str, _arg=None):
+            if self._raise_eval:
+                raise RuntimeError("eval failed")
+            return self._diag_result
+
+    form1, ta1, err1 = _locate_comment_form_and_textarea(
+        _Page({"has_reply_fn": False, "login_visible": True, "form_exists": False}),
+        "t1_fail99",
+    )
+    assert form1 is None
+    assert ta1 is None
+    assert err1 is not None
+    assert err1.startswith("Inline reply textarea did not appear for t1_fail99")
+    assert "window.reply=False" in err1
+    assert "login_popup=True" in err1
+    assert "cloned_form=False" in err1
+
+    form2, ta2, err2 = _locate_comment_form_and_textarea(_Page(raise_eval=True), "t1_fail99")
+    assert form2 is None
+    assert ta2 is None
+    assert err2 == "Inline reply textarea did not appear for t1_fail99"
+
+
+

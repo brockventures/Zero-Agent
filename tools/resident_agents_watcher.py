@@ -928,16 +928,130 @@ def _locate_comment_form_and_textarea(
     if reply_btn.count() == 0:
         return None, None, f"Reply button not found for {target_thing_id}"
 
+    if hasattr(reply_btn, "scroll_into_view_if_needed"):
+        try:
+            reply_btn.scroll_into_view_if_needed()
+        except Exception:
+            pass
+
+    def _find_visible_inline_form() -> Tuple[Any, Any]:
+        candidates: List[Any] = []
+        try:
+            child_forms = parent_thing.locator(":scope > .child form.usertext")
+            if child_forms is not None and (
+                not hasattr(child_forms, "count") or child_forms.count() > 0
+            ):
+                candidates.append(child_forms.first)
+        except Exception:
+            pass
+        try:
+            fallback_forms = page.locator(
+                f"form.usertext:has(input[name='parent'][value='{target_thing_id}'])"
+            )
+            if fallback_forms is not None and (
+                not hasattr(fallback_forms, "count") or fallback_forms.count() > 0
+            ):
+                candidates.append(fallback_forms.first)
+        except Exception:
+            pass
+        for cand_form in candidates:
+            try:
+                if cand_form is None:
+                    continue
+                cand_ta = cand_form.locator("textarea[name='text']").first
+                if (
+                    cand_ta is not None
+                    and (not hasattr(cand_ta, "count") or cand_ta.count() > 0)
+                    and cand_ta.is_visible()
+                ):
+                    return cand_form, cand_ta
+            except Exception:
+                pass
+        return None, None
+
+    def _wait_primary_textarea(timeout_ms: int) -> None:
+        try:
+            primary_form = parent_thing.locator(":scope > .child form.usertext").first
+            primary_ta = primary_form.locator("textarea[name='text']").first
+            if hasattr(primary_ta, "wait_for"):
+                primary_ta.wait_for(state="visible", timeout=timeout_ms)
+        except Exception:
+            pass
+
     reply_btn.click()
-    form = parent_thing.locator(":scope > .child form.usertext").first
-    textarea = form.locator("textarea[name='text']").first
-    try:
-        textarea.wait_for(state="visible", timeout=5000)
-    except Exception:
-        return None, None, f"Inline reply textarea did not appear for {target_thing_id}"
-    if textarea.count() == 0 or not textarea.is_visible():
-        return None, None, f"Inline reply textarea missing or hidden for {target_thing_id}"
-    return form, textarea, None
+    _wait_primary_textarea(5000)
+    form, textarea = _find_visible_inline_form()
+    if form is not None and textarea is not None:
+        return form, textarea, None
+
+    if hasattr(page, "wait_for_load_state"):
+        try:
+            page.wait_for_load_state("load", timeout=2000)
+        except Exception:
+            pass
+
+    if hasattr(reply_btn, "evaluate"):
+        try:
+            reply_btn.evaluate(
+                "el => { if (typeof window.reply === 'function') { window.reply(el); } else { el.click(); } }"
+            )
+        except Exception:
+            try:
+                reply_btn.click()
+            except Exception:
+                pass
+    else:
+        try:
+            reply_btn.click()
+        except Exception:
+            pass
+
+    _wait_primary_textarea(6000)
+    form, textarea = _find_visible_inline_form()
+    if form is not None and textarea is not None:
+        return form, textarea, None
+
+    diag_parts: List[str] = []
+    if hasattr(page, "evaluate"):
+        try:
+            diag = page.evaluate(
+                """(thingId) => {
+                    const isShown = (el) => {
+                        if (!el) return false;
+                        const st = window.getComputedStyle(el);
+                        return st.display !== 'none' && st.visibility !== 'hidden' && el.getClientRects().length > 0;
+                    };
+                    const esc = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(thingId) : thingId;
+                    const hasReplyFn = typeof window.reply === 'function';
+                    const loginEl = document.querySelector(
+                        '.login-popup, .popup form[action*="login"], form.login-form, #login-form, .login-form-side'
+                    );
+                    const loginVisible = isShown(loginEl);
+                    const parentInput = document.querySelector(
+                        `form.usertext input[name="parent"][value="${esc}"]`
+                    );
+                    const childForm = document.querySelector(
+                        `.thing[data-fullname="${esc}"] > .child form.usertext`
+                    );
+                    return {
+                        has_reply_fn: hasReplyFn,
+                        login_visible: loginVisible,
+                        form_exists: !!(parentInput || childForm),
+                    };
+                }""",
+                target_thing_id,
+            )
+            if isinstance(diag, dict):
+                diag_parts.append(f"window.reply={bool(diag.get('has_reply_fn'))}")
+                diag_parts.append(f"login_popup={bool(diag.get('login_visible'))}")
+                diag_parts.append(f"cloned_form={bool(diag.get('form_exists'))}")
+        except Exception:
+            pass
+
+    err_msg = f"Inline reply textarea did not appear for {target_thing_id}"
+    if diag_parts:
+        err_msg = f"{err_msg} ({', '.join(diag_parts)})"
+    return None, None, err_msg
 
 
 def _wait_for_comment_submit_result(
