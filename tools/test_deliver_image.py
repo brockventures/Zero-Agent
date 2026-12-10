@@ -3,11 +3,13 @@ import sys
 import json
 import time
 
-if "/workspace" not in sys.path:
-    sys.path.insert(0, "/workspace")
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import pytest
-from pathlib import Path
 from unittest.mock import patch, MagicMock
 from PIL import Image
 
@@ -16,6 +18,9 @@ from tools.deliver_image import (
     check_image,
     record_delivered_artifact,
     deliver_image,
+    deliver_file,
+    _check_vault_outbound_lock,
+    KNOWN_CHANNELS,
     DELIVERED_FILE,
 )
 from tools.bridge_runner import find_new_artifacts
@@ -144,3 +149,73 @@ def test_find_new_artifacts_dedup(tmp_path):
     # With file in delivered_set, find_new_artifacts should omit it
     with patch("tools.bridge_runner.Path", side_effect=lambda p: Path(p) if "/workspace/data" not in str(p) else test_deliv):
         pass
+
+
+def test_vault_outbound_lock_blocks_non_vault_targets(tmp_path, monkeypatch):
+    vault_cid = str(KNOWN_CHANNELS["vault"])
+    img_file = tmp_path / "vault_img.png"
+    Image.new("RGB", (32, 32), color="green").save(img_file, format="PNG")
+    doc_file = tmp_path / "vault_note.md"
+    doc_file.write_text("# confidential note\n", encoding="utf-8")
+
+    monkeypatch.setenv("DISCORD_CHANNEL_ID", vault_cid)
+    assert _check_vault_outbound_lock(KNOWN_CHANNELS["zero-chat"]) is not None
+    assert _check_vault_outbound_lock(KNOWN_CHANNELS["vault"]) is None
+
+    with patch("tools.deliver_image.get_discord_token", return_value="fake-test-token"), \
+         patch("requests.post") as mock_post:
+        for target in ("zero-chat", "#lounge", str(KNOWN_CHANNELS["zero-chat"])):
+            res_img = deliver_image(img_file, channel_input=target, caption="should block")
+            assert res_img["success"] is False
+            assert "vault" in res_img["error"].lower()
+
+            res_doc = deliver_file(doc_file, channel_input=target, caption="should block")
+            assert res_doc["success"] is False
+            assert "vault" in res_doc["error"].lower()
+
+            res_img_via_file = deliver_file(img_file, channel_input=target, caption="should block")
+            assert res_img_via_file["success"] is False
+            assert "vault" in res_img_via_file["error"].lower()
+
+        mock_post.assert_not_called()
+
+
+def test_vault_outbound_lock_allows_vault_and_non_vault_source_unaffected(tmp_path, monkeypatch):
+    vault_cid = str(KNOWN_CHANNELS["vault"])
+    img_file = tmp_path / "allowed_img.jpg"
+    Image.new("RGB", (48, 48), color="purple").save(img_file, format="JPEG")
+    doc_file = tmp_path / "allowed_doc.txt"
+    doc_file.write_text("allowed artifact\n", encoding="utf-8")
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "id": "111222333",
+        "attachments": [{"url": "https://cdn.discordapp.com/attachments/ok.bin"}],
+    }
+    test_deliv = tmp_path / "delivered_vault.json"
+
+    with patch("tools.deliver_image.DELIVERED_FILE", test_deliv), \
+         patch("tools.deliver_image.get_discord_token", return_value="fake-test-token"), \
+         patch("requests.post", return_value=mock_resp) as mock_post:
+        # From #vault -> #vault succeeds for both deliver_image and deliver_file
+        monkeypatch.setenv("DISCORD_CHANNEL_ID", vault_cid)
+        res_img_vault = deliver_image(img_file, channel_input="vault", caption="vault ok")
+        assert res_img_vault["success"] is True
+        assert res_img_vault["channel_id"] == KNOWN_CHANNELS["vault"]
+
+        res_doc_vault = deliver_file(doc_file, channel_input=vault_cid, caption="vault doc ok")
+        assert res_doc_vault["success"] is True
+        assert res_doc_vault["channel_id"] == KNOWN_CHANNELS["vault"]
+
+        # From non-vault source (#zero-chat) -> #lounge and #zero-chat remain unaffected
+        monkeypatch.setenv("DISCORD_CHANNEL_ID", str(KNOWN_CHANNELS["zero-chat"]))
+        res_img_lounge = deliver_image(img_file, channel_input="lounge", caption="lounge ok")
+        assert res_img_lounge["success"] is True
+        assert res_img_lounge["channel_id"] == KNOWN_CHANNELS["lounge"]
+
+        res_doc_zero = deliver_file(doc_file, channel_input="zero-chat", caption="zero ok")
+        assert res_doc_zero["success"] is True
+        assert res_doc_zero["channel_id"] == KNOWN_CHANNELS["zero-chat"]
+
+        assert mock_post.call_count == 4

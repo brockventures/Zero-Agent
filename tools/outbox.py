@@ -77,6 +77,32 @@ def resolve_channel(channel_input: str | int) -> tuple[str, int | None]:
     ch_id = KNOWN_CHANNELS.get(clean_name)
     return clean_name, ch_id
 
+
+def _check_vault_outbound_lock(target_channel_id: int | None) -> str | None:
+    """Block outbound outbox queuing to non-#vault channels when running inside #vault."""
+    vault_cid = KNOWN_CHANNELS["vault"]
+    source_cid = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
+    if source_cid != str(vault_cid):
+        return None
+    if target_channel_id is None or isinstance(target_channel_id, bool):
+        return (
+            f"Vault Enclave Outbound Lock: queuing outbox message from #vault ({vault_cid}) "
+            f"to non-#vault channel ({target_channel_id}) is prohibited."
+        )
+    try:
+        target_int = int(target_channel_id)
+    except (TypeError, ValueError):
+        return (
+            f"Vault Enclave Outbound Lock: queuing outbox message from #vault ({vault_cid}) "
+            f"to non-#vault channel ({target_channel_id}) is prohibited."
+        )
+    if target_int != vault_cid:
+        return (
+            f"Vault Enclave Outbound Lock: queuing outbox message from #vault ({vault_cid}) "
+            f"to non-#vault channel ({target_int}) is prohibited."
+        )
+    return None
+
 def extract_summary_topic(content: str) -> str | None:
     """Extract topic title if content is an executive summary."""
     import re
@@ -274,6 +300,21 @@ def queue_outbox_message(
     if is_agent_turn and msg_type == "text":
         msg_type = "agent_turn"
     clean_name, ch_id = resolve_channel(channel)
+    vault_err = _check_vault_outbound_lock(ch_id)
+    if vault_err:
+        print(f"[Outbox] {vault_err}", file=sys.stderr)
+        return {
+            "id": f"suppressed-vault-{int(time.time()*1000)}-{os.getpid()}",
+            "channel": clean_name,
+            "channel_id": ch_id,
+            "content": content.strip() if isinstance(content, str) else "",
+            "source": source_turn,
+            "created_at": time.time(),
+            "created_at_iso": datetime.now(timezone.utc).isoformat(),
+            "status": "blocked_vault",
+            "suppressed": True,
+            "reason": vault_err,
+        }
     content = content.strip()
     if not content:
         raise ValueError("Message content cannot be empty.")

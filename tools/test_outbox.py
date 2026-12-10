@@ -829,5 +829,76 @@ class TestOutboxCLI(unittest.TestCase):
             mock_dispatch.assert_not_called()
 
 
+class TestOutboxVaultOutboundLock(unittest.TestCase):
+    def setUp(self):
+        self.silence_patcher = patch("tools.bridge_state.is_crab_cavern_silenced", return_value=(False, ""))
+        self.silence_patcher.start()
+        self.temp_dir = tempfile.mkdtemp()
+        self.orig_data_dir = outbox.DATA_DIR
+        self.orig_outbox_dir = outbox.OUTBOX_DIR
+        self.orig_pending_file = outbox.PENDING_FILE
+        self.orig_history_file = outbox.HISTORY_FILE
+        outbox.DATA_DIR = Path(self.temp_dir)
+        outbox.OUTBOX_DIR = outbox.DATA_DIR / "outbox"
+        outbox.PENDING_FILE = outbox.OUTBOX_DIR / "pending.jsonl"
+        outbox.HISTORY_FILE = outbox.OUTBOX_DIR / "history.jsonl"
+
+    def tearDown(self):
+        self.silence_patcher.stop()
+        outbox.DATA_DIR = self.orig_data_dir
+        outbox.OUTBOX_DIR = self.orig_outbox_dir
+        outbox.PENDING_FILE = self.orig_pending_file
+        outbox.HISTORY_FILE = self.orig_history_file
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_vault_source_blocks_non_vault_outbox_targets(self):
+        vault_cid = outbox.KNOWN_CHANNELS["vault"]
+        with patch.dict(os.environ, {"DISCORD_CHANNEL_ID": str(vault_cid)}):
+            self.assertIsNotNone(outbox._check_vault_outbound_lock(outbox.KNOWN_CHANNELS["zero-chat"]))
+            self.assertIsNotNone(outbox._check_vault_outbound_lock(None))
+            self.assertIsNone(outbox._check_vault_outbound_lock(vault_cid))
+
+            for target in ("zero-chat", "#lounge", str(outbox.KNOWN_CHANNELS["zero-chat"]), "unknown-channel"):
+                res = outbox.queue_outbox_message(target, "Vault test payload", force=True)
+                self.assertTrue(res.get("suppressed"), f"Expected {target!r} to be blocked from #vault")
+                self.assertEqual(res.get("status"), "blocked_vault")
+                self.assertIn("Vault Enclave Outbound Lock", res.get("reason", ""))
+
+                res_agent = outbox.queue_outbox_message(target, "Vault agent turn", is_agent_turn=True)
+                self.assertTrue(res_agent.get("suppressed"))
+                self.assertEqual(res_agent.get("status"), "blocked_vault")
+
+            self.assertFalse(outbox.PENDING_FILE.exists())
+
+    def test_vault_source_allows_vault_and_non_vault_source_unaffected(self):
+        vault_cid = outbox.KNOWN_CHANNELS["vault"]
+        zero_cid = outbox.KNOWN_CHANNELS["zero-chat"]
+
+        with patch.dict(os.environ, {"DISCORD_CHANNEL_ID": str(vault_cid)}):
+            res_vault = outbox.queue_outbox_message("vault", "Stay inside vault")
+            self.assertFalse(res_vault.get("suppressed"))
+            self.assertEqual(res_vault.get("status"), "queued")
+            self.assertEqual(res_vault.get("channel_id"), vault_cid)
+
+            res_vault_id = outbox.queue_outbox_message(str(vault_cid), "Stay inside vault by ID")
+            self.assertFalse(res_vault_id.get("suppressed"))
+            self.assertEqual(res_vault_id.get("status"), "queued")
+
+        with patch.dict(os.environ, {"DISCORD_CHANNEL_ID": str(zero_cid)}):
+            res_lounge = outbox.queue_outbox_message("lounge", "Normal non-vault outbound")
+            self.assertFalse(res_lounge.get("suppressed"))
+            self.assertEqual(res_lounge.get("status"), "queued")
+
+            res_zero = outbox.queue_outbox_message("zero-chat", "Normal zero-chat outbound")
+            self.assertFalse(res_zero.get("suppressed"))
+            self.assertEqual(res_zero.get("status"), "queued")
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DISCORD_CHANNEL_ID", None)
+            res_unset = outbox.queue_outbox_message("lounge", "Unset env outbound")
+            self.assertFalse(res_unset.get("suppressed"))
+            self.assertEqual(res_unset.get("status"), "queued")
+
+
 if __name__ == "__main__":
     unittest.main()

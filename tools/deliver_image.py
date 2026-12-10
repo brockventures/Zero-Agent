@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: BLE001, EXE001, I001, S110, SIM102
 """
 deliver_image.py - Zero Discord Image Verification & Direct Delivery Tool
 Part of the image-generation skill.
@@ -70,6 +71,27 @@ def resolve_channel(channel_input: str | int) -> tuple[str, int | None]:
     clean_name = ch_str.lower()
     ch_id = KNOWN_CHANNELS.get(clean_name)
     return clean_name, ch_id
+
+
+def _check_vault_outbound_lock(target_channel_id: int) -> str | None:
+    """Block outbound Discord delivery to non-#vault channels when running inside #vault."""
+    vault_cid = KNOWN_CHANNELS["vault"]
+    source_cid = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
+    if source_cid != str(vault_cid):
+        return None
+    try:
+        target_int = int(target_channel_id)
+    except (TypeError, ValueError):
+        return (
+            f"Vault Enclave Outbound Lock: delivery from #vault ({vault_cid}) "
+            f"to non-#vault channel ({target_channel_id}) is prohibited."
+        )
+    if target_int != vault_cid:
+        return (
+            f"Vault Enclave Outbound Lock: delivery from #vault ({vault_cid}) "
+            f"to non-#vault channel ({target_int}) is prohibited."
+        )
+    return None
 
 
 def get_discord_token() -> str:
@@ -211,6 +233,10 @@ def deliver_image(
             "error": f"Could not resolve channel '{channel_input}'. Provide a valid name or snowflake ID.",
         }
 
+    vault_err = _check_vault_outbound_lock(channel_id)
+    if vault_err:
+        return {"success": False, "error": vault_err}
+
     verify_info = check_image(image_path)
     if not verify_info.get("valid"):
         return {
@@ -296,6 +322,10 @@ def deliver_file(
             "success": False,
             "error": f"Could not resolve channel '{channel_input}'.",
         }
+
+    vault_err = _check_vault_outbound_lock(channel_id)
+    if vault_err:
+        return {"success": False, "error": vault_err}
 
     token = get_discord_token()
     url = f"https://discord.com/api/v10/channels/{channel_id}/messages"
