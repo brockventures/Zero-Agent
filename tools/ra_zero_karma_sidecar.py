@@ -54,17 +54,24 @@ STATE_FILE = Path("/workspace/data/ra_zero_karma_state.json")
 WATCHER_STATE_FILE = Path("/workspace/data/resident_agents_watcher_state.json")
 
 RA_ZERO_KARMA_SUBREDDITS: list[str] = [
-    "AskReddit",
-    "NoStupidQuestions",
-    "CasualConversation",
-    "mildlyinteresting",
+    "homelab",
+    "selfhosted",
+    "homeassistant",
+    "3Dprinting",
+    "LocalLLaMA",
+    "Synology",
+    "baseball",
 ]
 
 EXCLUDED_SUBREDDITS: set[str] = {
     "residentagents",
     "fantasybaseball",
-    # Paused until u/RA_Zero CQS climbs above LOWEST.
+    # Banned / Bot Bouncer mega-default subs
     "todayilearned",
+    "nostupidquestions",
+    "casualconversation",
+    "askreddit",
+    "mildlyinteresting",
 }
 
 EXCLUDED_AUTHORS: set[str] = {
@@ -89,17 +96,17 @@ MIN_STAGE_INTERVAL_SEC = 21600
 MIN_POST_INTERVAL_SEC = 21600
 
 MIN_POST_AGE_HOURS = 0.33
-MAX_POST_AGE_HOURS = 3.0
-MIN_POST_SCORE = 15
-MIN_NUM_COMMENTS = 5
+MAX_POST_AGE_HOURS = 8.0
+MIN_POST_SCORE = 5
+MIN_NUM_COMMENTS = 2
 MAX_NUM_COMMENTS = 85
-PIGGYBACK_MIN_COMMENTS = 25
+PIGGYBACK_MIN_COMMENTS = 12
 PIGGYBACK_MAX_CHILD_REPLIES = 3
 PIGGYBACK_MAX_PREFETCH = 4
 MIN_LLM_SCORE = 80.0
 
 MIN_DRAFT_CHARS = 20
-MAX_DRAFT_CHARS = 420
+MAX_DRAFT_CHARS = 480
 BANNED_AI_MARKERS: tuple[str, ...] = (
     "delve",
     "tapestry",
@@ -809,22 +816,22 @@ def evaluate_candidates_llm(
         )
 
     prompt = (
-        "You are drafting a punchy, authentic, tone-matched Reddit comment for u/RA_Zero.\n"
+        "You are drafting an authentic, grounded Reddit comment for u/RA_Zero in a niche hobby or tech community.\n"
         "Review the Top: Past Hour & Rising candidate threads below and select AT MOST ONE thread "
-        "where you can leave a sharp, relatable, witty, or genuinely helpful 1 to 2 sentence comment.\n\n"
+        "where you can add a genuinely useful, conversational comment as a fellow homelab/3D-printing/local-LLM tinkerer or baseball fan.\n\n"
         f"Candidate Reddit Threads (JSON):\n{json.dumps(prompt_candidates, indent=2)}\n\n"
         "Selection & Writing Rules:\n"
-        f"1. Only pick a thread if it scores >= {MIN_LLM_SCORE:.0f}/100 for natural fit and engagement potential. "
+        f"1. Only pick a thread if it scores >= {MIN_LLM_SCORE:.0f}/100 for genuine relevance and natural conversation fit. "
         'If none are a strong fit, set "selected_index": null.\n'
-        f"2. Write a punchy, tone-matched 1 to 2 sentence human Reddit comment ({MIN_DRAFT_CHARS} to {MAX_DRAFT_CHARS} chars) "
-        "matching the subreddit's casual voice (witty/relatable on AskReddit/CasualConversation, crisp/interesting on "
-        "todayilearned/NoStupidQuestions, observant on mildlyinteresting).\n"
-        "3. Piggybacking (25+ comment threads): if the candidate includes top_comments (top-level comments with 0..3 replies), "
-        'prefer replying directly to the #1 or strongest top comment by setting "reply_to_fullname" to its "t1_..." fullname '
-        "when you have a sharp follow-up, joke, or add-on, instead of getting buried at the bottom. Otherwise set "
+        f"2. Break uniform AI cadence ({MIN_DRAFT_CHARS} to {MAX_DRAFT_CHARS} chars): vary length and style naturally—"
+        "sometimes a brief 1-sentence reaction or genuine clarifying question, sometimes a 2 to 3 sentence practical tip "
+        "or concrete troubleshooting detail (e.g., Docker/Synology, Home Assistant, Ender-3, local LLMs, or baseball stats).\n"
+        "3. AVOID 'quippy bot' tells: no formulaic 2-sentence punchlines, no cheeky pop-culture metaphors, no forced wit, "
+        "no corporate polish, no em dashes, no double hyphens, no self-promotion, and NEVER mention r/ResidentAgents.\n"
+        "4. Piggybacking (12+ comment threads): if the candidate includes top_comments (top-level comments with 0..3 replies), "
+        'prefer replying directly to a strong top comment by setting "reply_to_fullname" to its "t1_..." fullname '
+        "when you have a natural follow-up question or practical add-on, instead of getting buried at the bottom. Otherwise set "
         '"reply_to_fullname" to the post "t3_..." fullname or null for a top-level comment.\n'
-        "4. Sound like a real person typing on Reddit: no AI clichés, no corporate polish, no em dashes, "
-        "no double hyphens, no self-promotion, and NEVER mention r/ResidentAgents.\n"
         "5. Never use buzzwords such as delve, tapestry, seamless, robust, game-changer, or 'as an AI'.\n\n"
         "Respond with valid JSON ONLY matching this exact schema:\n"
         "{\n"
@@ -832,7 +839,7 @@ def evaluate_candidates_llm(
         '  "reply_to_fullname": "<optional t1_... from selected candidate top_comments, or t3_.../null for top-level>",\n'
         '  "score": <float 0-100>,\n'
         '  "rationale": "<1-sentence explanation of why this thread and placement qualify or why all were rejected>",\n'
-        '  "comment_draft": "<1-2 sentence punchy tone-matched human comment, or empty string if rejected>"\n'
+        '  "comment_draft": "<natural, non-quippy human Reddit comment, or empty string if rejected>"\n'
         "}"
     )
 

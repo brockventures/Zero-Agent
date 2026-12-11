@@ -29,7 +29,7 @@ def _make_post(**overrides: Any) -> dict[str, Any]:
         "name": "t3_abc123",
         "fullname": "t3_abc123",
         "id": "abc123",
-        "subreddit": "AskReddit",
+        "subreddit": "homelab",
         "author": "helpful_dev_99",
         "title": "What small habit unexpectedly improved your daily routine?",
         "selftext": "",
@@ -44,7 +44,7 @@ def _make_post(**overrides: Any) -> dict[str, Any]:
         "stickied": False,
         "over_18": False,
         "archived": False,
-        "permalink": "/r/AskReddit/comments/abc123/what_small_habit/",
+        "permalink": "/r/homelab/comments/abc123/what_small_habit/",
     }
     base.update(overrides)
     return base
@@ -52,28 +52,39 @@ def _make_post(**overrides: Any) -> dict[str, Any]:
 
 def test_constants_and_rate_limits() -> None:
     assert sidecar.RA_ZERO_KARMA_SUBREDDITS == [
-        "AskReddit",
-        "NoStupidQuestions",
-        "CasualConversation",
-        "mildlyinteresting",
+        "homelab",
+        "selfhosted",
+        "homeassistant",
+        "3Dprinting",
+        "LocalLLaMA",
+        "Synology",
+        "baseball",
     ]
     assert "todayilearned" not in sidecar.RA_ZERO_KARMA_SUBREDDITS
-    assert sidecar.EXCLUDED_SUBREDDITS == {"residentagents", "fantasybaseball", "todayilearned"}
+    assert sidecar.EXCLUDED_SUBREDDITS == {
+        "residentagents",
+        "fantasybaseball",
+        "todayilearned",
+        "nostupidquestions",
+        "casualconversation",
+        "askreddit",
+        "mildlyinteresting",
+    }
     assert {"prime416", "ra_zero", "xvx016_aerial", "amosstationbot", "[deleted]", "automoderator"} <= sidecar.EXCLUDED_AUTHORS
     assert sidecar.MAX_STAGED_PER_DAY == 2
     assert sidecar.MAX_POSTS_PER_DAY == 2
     assert sidecar.MIN_STAGE_INTERVAL_SEC == 21600
     assert sidecar.MIN_POST_INTERVAL_SEC == 21600
     assert sidecar.MIN_POST_AGE_HOURS == 0.33
-    assert sidecar.MAX_POST_AGE_HOURS == 3.0
-    assert sidecar.MIN_POST_SCORE == 15
-    assert sidecar.MIN_NUM_COMMENTS == 5
+    assert sidecar.MAX_POST_AGE_HOURS == 8.0
+    assert sidecar.MIN_POST_SCORE == 5
+    assert sidecar.MIN_NUM_COMMENTS == 2
     assert sidecar.MAX_NUM_COMMENTS == 85
-    assert sidecar.PIGGYBACK_MIN_COMMENTS == 25
+    assert sidecar.PIGGYBACK_MIN_COMMENTS == 12
     assert sidecar.PIGGYBACK_MAX_CHILD_REPLIES == 3
     assert sidecar.PIGGYBACK_MAX_PREFETCH == 4
     assert sidecar.MIN_DRAFT_CHARS == 20
-    assert sidecar.MAX_DRAFT_CHARS == 420
+    assert sidecar.MAX_DRAFT_CHARS == 480
     assert sidecar.MIN_LLM_SCORE == 80.0
 
 
@@ -138,10 +149,20 @@ def test_is_eligible_candidate_filters() -> None:
     assert ok is True, reason
 
     # Subreddit exclusions
-    for sub in ("ResidentAgents", "r/residentagents", "fantasybaseball", "todayilearned", "r/todayilearned"):
+    for sub in (
+        "ResidentAgents",
+        "r/residentagents",
+        "fantasybaseball",
+        "todayilearned",
+        "r/todayilearned",
+        "NoStupidQuestions",
+        "CasualConversation",
+        "AskReddit",
+        "mildlyinteresting",
+    ):
         ok_sub, _ = sidecar.is_eligible_candidate(_make_post(subreddit=sub), now_utc=now_ts)
         assert ok_sub is False
-    assert sidecar._select_subreddits_for_scan(subreddits=["AskReddit", "todayilearned", "r/todayilearned"]) == ["AskReddit"]
+    assert sidecar._select_subreddits_for_scan(subreddits=["homelab", "todayilearned", "r/todayilearned", "AskReddit"]) == ["homelab"]
 
     # Author exclusions
     for author in ("prime416", "u/prime416", "RA_Zero", "XVX016_Aerial", "AmosStationBot", "[deleted]", "AutoModerator", ""):
@@ -160,19 +181,19 @@ def test_is_eligible_candidate_filters() -> None:
 
     assert sidecar.is_eligible_candidate(_make_post(selftext="[removed]"), now_utc=now_ts)[0] is False
 
-    # Age bounds (0.33..3.0 hours)
+    # Age bounds (0.33..8.0 hours)
     assert sidecar.is_eligible_candidate(_make_post(created_utc=now_ts - 900.0), now_utc=now_ts)[0] is False
-    assert sidecar.is_eligible_candidate(_make_post(created_utc=now_ts - 3.5 * 3600.0), now_utc=now_ts)[0] is False
+    assert sidecar.is_eligible_candidate(_make_post(created_utc=now_ts - 8.5 * 3600.0), now_utc=now_ts)[0] is False
     assert sidecar.is_eligible_candidate(_make_post(created_utc=now_ts - 0.5 * 3600.0), now_utc=now_ts)[0] is True
 
-    # Score bound (>= 15)
-    assert sidecar.is_eligible_candidate(_make_post(score=14, ups=14), now_utc=now_ts)[0] is False
-    assert sidecar.is_eligible_candidate(_make_post(score=15, ups=15), now_utc=now_ts)[0] is True
+    # Score bound (>= 5)
+    assert sidecar.is_eligible_candidate(_make_post(score=4, ups=4), now_utc=now_ts)[0] is False
+    assert sidecar.is_eligible_candidate(_make_post(score=5, ups=5), now_utc=now_ts)[0] is True
 
-    # Comment count bounds (5..85)
-    assert sidecar.is_eligible_candidate(_make_post(num_comments=4), now_utc=now_ts)[0] is False
+    # Comment count bounds (2..85)
+    assert sidecar.is_eligible_candidate(_make_post(num_comments=1), now_utc=now_ts)[0] is False
     assert sidecar.is_eligible_candidate(_make_post(num_comments=86), now_utc=now_ts)[0] is False
-    assert sidecar.is_eligible_candidate(_make_post(num_comments=5), now_utc=now_ts)[0] is True
+    assert sidecar.is_eligible_candidate(_make_post(num_comments=2), now_utc=now_ts)[0] is True
     assert sidecar.is_eligible_candidate(_make_post(num_comments=85), now_utc=now_ts)[0] is True
 
 
@@ -268,9 +289,9 @@ def test_validate_draft_text() -> None:
     good_one_liner = "Honestly this works great."  # 26 chars >= 20
     assert sidecar.validate_draft_text(good_one_liner)[0] is True
 
-    # Length bounds (20..420 chars for 1-2 sentence punchy drafts)
+    # Length bounds (20..480 chars)
     assert sidecar.validate_draft_text("Too short indeed.")[0] is False  # 17 chars < 20
-    assert sidecar.validate_draft_text("x " * 215)[0] is False  # 430 chars > 420
+    assert sidecar.validate_draft_text("x " * 245)[0] is False  # 490 chars > 480
 
     # Em dash and double hyphen
     assert sidecar.validate_draft_text(good_punchy + " That\u2014really helps.")[0] is False
@@ -429,25 +450,25 @@ def test_scan_rising_candidates_via_pixel() -> None:
         assert res_susp["ok"] is False
         assert res_susp["is_suspended"] is True
 
-    # 3. Dual-feed top_hour + rising merge, deduplication, and piggyback top-comment prefetch (num_comments >= 25)
+    # 3. Dual-feed top_hour + rising merge, deduplication, and piggyback top-comment prefetch (num_comments >= 12)
     eligible_rising_only = _make_post(
-        name="t3_low", fullname="t3_low", id="low", subreddit="NoStupidQuestions",
+        name="t3_low", fullname="t3_low", id="low", subreddit="selfhosted",
         score=20, num_comments=10, created_utc=now_ts - 3600.0,
     )
     eligible_both = _make_post(
-        name="t3_both", fullname="t3_both", id="both", subreddit="AskReddit",
+        name="t3_both", fullname="t3_both", id="both", subreddit="homelab",
         score=65, num_comments=30, created_utc=now_ts - 3600.0,
     )
     eligible_top_only = _make_post(
-        name="t3_top", fullname="t3_top", id="top", subreddit="mildlyinteresting",
+        name="t3_top", fullname="t3_top", id="top", subreddit="homeassistant",
         score=45, num_comments=26, created_utc=now_ts - 3600.0,
     )
     prime_touched = _make_post(
-        name="t3_prime", fullname="t3_prime", id="prime", subreddit="AskReddit",
+        name="t3_prime", fullname="t3_prime", id="prime", subreddit="homelab",
         score=90, num_comments=20, created_utc=now_ts - 3600.0,
     )
     already_seen = _make_post(
-        name="t3_seen", fullname="t3_seen", id="seen", subreddit="NoStupidQuestions",
+        name="t3_seen", fullname="t3_seen", id="seen", subreddit="selfhosted",
         score=95, num_comments=20, created_utc=now_ts - 3600.0,
     )
 
@@ -484,22 +505,22 @@ def test_scan_rising_candidates_via_pixel() -> None:
     with patch("tools.ra_zero_karma_sidecar.random.randint", return_value=4), \
             patch(
                 "tools.ra_zero_karma_sidecar.random.sample",
-                return_value=["AskReddit", "NoStupidQuestions", "mildlyinteresting", "CasualConversation"],
+                return_value=["homelab", "selfhosted", "homeassistant", "3Dprinting"],
             ):
         feeds = {
-            "AskReddit": {
+            "homelab": {
                 "top_hour": _listing([eligible_both, prime_touched]),
                 "rising": _listing([eligible_both]),
             },
-            "NoStupidQuestions": {
+            "selfhosted": {
                 "top_hour": _listing([]),
                 "rising": _listing([eligible_rising_only, already_seen]),
             },
-            "mildlyinteresting": {
+            "homeassistant": {
                 "top_hour": _listing([eligible_top_only]),
                 "rising": _listing([]),
             },
-            "CasualConversation": {
+            "3Dprinting": {
                 "top_hour": _listing([]),
                 "rising": _listing([]),
             },
