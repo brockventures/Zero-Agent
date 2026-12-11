@@ -624,7 +624,12 @@ INTERNAL_SYSTEM_MAINTENANCE_NAMES = {
     "r/ResidentAgents Daily Tips & Tricks Megathread Rotation",
     "resident_agents_daily_tip",
     "u/RA_Zero Organic Comment Draft Sidecar",
+    "u/Zero-Coffee-Left Organic Comment Sidecar",
     "ra_zero_karma_sidecar",
+    "ra_zero_karma_morning",
+    "ra_zero_karma_evening",
+    "ra_zero_karma_eod_summary",
+    "u/Zero-Coffee-Left Daily Reddit Summary",
     "Kalshi Midday Heating & Euro Pre-Kickoff Sweep",
     "kalshi_midday_heating",
     "Quant US Pre-Game Lineup & Afternoon Peak Sweep",
@@ -660,6 +665,9 @@ INTERNAL_SYSTEM_MAINTENANCE_JOBS = {
     "resident_agents_watcher",
     "resident_agents_daily_tip",
     "ra_zero_karma_sidecar",
+    "ra_zero_karma_morning",
+    "ra_zero_karma_evening",
+    "ra_zero_karma_eod_summary",
     "plex_audiobook_enricher",
     "seerr_card_sync",
     "mealie_todoist_sync",
@@ -1902,26 +1910,60 @@ async def dispatch_scheduled_prompt(
             print(f"[Scheduler] r/ResidentAgents watcher execution error: {e}")
         return
 
-    # u/RA_Zero Organic Comment Draft Sidecar: zero-token background scanner & Decision Card stager
+    # u/Zero-Coffee-Left Daily Reddit Summary: 9:00 PM PT EOD performance report
+    if (
+        job_id == "ra_zero_karma_eod_summary"
+        or "ra_zero_karma_summary" in (prompt or "")
+        or "ra_zero_karma_eod_summary" in (prompt or "")
+        or "Daily Reddit Summary" in (job_name or "")
+    ):
+        try:
+            import importlib
+            import tools.ra_zero_karma_sidecar
+            importlib.reload(tools.ra_zero_karma_sidecar)
+            run_daily_reddit_summary = tools.ra_zero_karma_sidecar.run_daily_reddit_summary
+            ok, out, extra = await _run_sidecar_job_async(
+                "ra_zero_karma_eod_summary",
+                "u/Zero-Coffee-Left Daily Reddit Summary",
+                lambda: run_daily_reddit_summary(
+                    quiet=False,
+                    post_discord=False,
+                    channel_id=channel_id,
+                ),
+            )
+            if out and out.strip() and bot:
+                ch = await get_dest_channel()
+                if ch:
+                    await _send_chunked_content(ch, out)
+            else:
+                print(f"[Scheduler] u/Zero-Coffee-Left daily Reddit summary checked: ok={ok}")
+        except Exception as e:
+            print(f"[Scheduler] u/Zero-Coffee-Left daily Reddit summary error: {e}")
+        return
+
+    # u/Zero-Coffee-Left Organic Comment Sidecar: zero-token background scanner & auto-post / Decision Card stager
     if (
         job_id == "ra_zero_karma_sidecar"
         or (job_id or "").startswith("ra_zero_karma")
         or "ra_zero_karma" in (prompt or "")
         or "RA_Zero Organic Comment" in (job_name or "")
+        or "Zero-Coffee-Left Organic Comment" in (job_name or "")
     ):
         try:
             import importlib
             import tools.ra_zero_karma_sidecar
             importlib.reload(tools.ra_zero_karma_sidecar)
             run_ra_zero_karma_sidecar = tools.ra_zero_karma_sidecar.run_ra_zero_karma_sidecar
+            auto_post = "--auto-post" in (prompt or "")
             ok, out, extra = await _run_sidecar_job_async(
                 "ra_zero_karma_sidecar",
-                "u/RA_Zero Organic Comment Draft Sidecar",
+                "u/Zero-Coffee-Left Organic Comment Sidecar",
                 lambda: run_ra_zero_karma_sidecar(
                     test=False,
                     quiet=True,
                     post_discord=True,
                     channel_id=channel_id,
+                    auto_post=auto_post,
                 ),
             )
             if not ok and out and out.strip() and bot:
@@ -1930,9 +1972,13 @@ async def dispatch_scheduled_prompt(
                     await _send_chunked_content(ch, out)
             else:
                 staged = bool(extra.get("staged")) if isinstance(extra, dict) else False
-                print(f"[Scheduler] u/RA_Zero karma sidecar checked: ok={ok}, staged={staged}")
+                posted = bool(extra.get("posted")) if isinstance(extra, dict) else False
+                print(
+                    f"[Scheduler] u/Zero-Coffee-Left karma sidecar checked: "
+                    f"ok={ok}, auto_post={auto_post}, posted={posted}, staged={staged}"
+                )
         except Exception as e:
-            print(f"[Scheduler] u/RA_Zero karma sidecar execution error: {e}")
+            print(f"[Scheduler] u/Zero-Coffee-Left karma sidecar execution error: {e}")
         return
 
     # Daily birthday reminder: silent execution unless someone has a birthday today

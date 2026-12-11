@@ -2124,13 +2124,19 @@ class TestBridgeScheduler(unittest.IsolatedAsyncioTestCase):
         mock_channel.send.return_value.edit.assert_awaited_once_with(content=digest_md)
 
     def test_ra_zero_karma_sidecar_registered_in_maintenance_sets(self):
-        """Verify ra_zero_karma_sidecar is registered in maintenance job and name sets."""
+        """Verify ra_zero_karma_sidecar and EOD summary are registered in maintenance job and name sets."""
         self.assertIn("ra_zero_karma_sidecar", bshed.INTERNAL_SYSTEM_MAINTENANCE_JOBS)
+        self.assertIn("ra_zero_karma_morning", bshed.INTERNAL_SYSTEM_MAINTENANCE_JOBS)
+        self.assertIn("ra_zero_karma_evening", bshed.INTERNAL_SYSTEM_MAINTENANCE_JOBS)
+        self.assertIn("ra_zero_karma_eod_summary", bshed.INTERNAL_SYSTEM_MAINTENANCE_JOBS)
         self.assertIn("ra_zero_karma_sidecar", bshed.INTERNAL_SYSTEM_MAINTENANCE_NAMES)
         self.assertIn("u/RA_Zero Organic Comment Draft Sidecar", bshed.INTERNAL_SYSTEM_MAINTENANCE_NAMES)
+        self.assertIn("u/Zero-Coffee-Left Organic Comment Sidecar", bshed.INTERNAL_SYSTEM_MAINTENANCE_NAMES)
+        self.assertIn("ra_zero_karma_eod_summary", bshed.INTERNAL_SYSTEM_MAINTENANCE_NAMES)
+        self.assertIn("u/Zero-Coffee-Left Daily Reddit Summary", bshed.INTERNAL_SYSTEM_MAINTENANCE_NAMES)
 
     async def test_ra_zero_karma_sidecar_dispatch_silent_on_success(self):
-        """Verify dispatch_scheduled_prompt runs u/RA_Zero karma sidecar silently without chat chatter on success."""
+        """Verify dispatch_scheduled_prompt runs u/Zero-Coffee-Left karma sidecar silently without chat chatter on success."""
         bshed.LAST_SCHEDULED_DISPATCH.clear()
         mock_bot = MagicMock()
         mock_channel = AsyncMock()
@@ -2159,6 +2165,42 @@ class TestBridgeScheduler(unittest.IsolatedAsyncioTestCase):
             quiet=True,
             post_discord=True,
             channel_id=target_cid,
+            auto_post=False,
+        )
+        mock_channel.send.assert_not_called()
+        mock_turn_queue.put.assert_not_called()
+
+    async def test_ra_zero_karma_sidecar_dispatch_auto_post_flag(self):
+        """Verify --auto-post in prompt passes auto_post=True and remains silent on success."""
+        bshed.LAST_SCHEDULED_DISPATCH.clear()
+        mock_bot = MagicMock()
+        mock_channel = AsyncMock()
+        mock_bot.get_channel.return_value = mock_channel
+        mock_bot.fetch_channel = AsyncMock(return_value=mock_channel)
+        mock_turn_queue = AsyncMock()
+        target_cid = 1542081375287640084
+
+        with patch("importlib.reload", side_effect=lambda mod: mod), \
+             patch(
+                 "tools.ra_zero_karma_sidecar.run_ra_zero_karma_sidecar",
+                 return_value=(True, "", {"posted": True}),
+             ) as mock_ra_zero, \
+             patch("tools.sidecars.log_execution"):
+            await bshed.dispatch_scheduled_prompt(
+                "Run u/Zero-Coffee-Left organic comment sidecar using /workspace/tools/sidecars.py ra_zero_karma --auto-post --quiet",
+                job_name="u/Zero-Coffee-Left Organic Comment Sidecar (Morning)",
+                bot=mock_bot,
+                turn_queue=mock_turn_queue,
+                channel_id=target_cid,
+                job_id="ra_zero_karma_morning",
+            )
+
+        mock_ra_zero.assert_called_once_with(
+            test=False,
+            quiet=True,
+            post_discord=True,
+            channel_id=target_cid,
+            auto_post=True,
         )
         mock_channel.send.assert_not_called()
         mock_turn_queue.put.assert_not_called()
@@ -2194,9 +2236,114 @@ class TestBridgeScheduler(unittest.IsolatedAsyncioTestCase):
             quiet=True,
             post_discord=True,
             channel_id=target_cid,
+            auto_post=False,
         )
         mock_channel.send.assert_awaited_once_with(err_msg)
         mock_turn_queue.put.assert_not_called()
+
+    async def test_ra_zero_karma_eod_summary_dispatch_sends_summary(self):
+        """Verify ra_zero_karma_eod_summary runs run_daily_reddit_summary and sends output to channel."""
+        bshed.LAST_SCHEDULED_DISPATCH.clear()
+        mock_bot = MagicMock()
+        mock_channel = AsyncMock()
+        mock_bot.get_channel.return_value = mock_channel
+        mock_bot.fetch_channel = AsyncMock(return_value=mock_channel)
+        mock_turn_queue = AsyncMock()
+        target_cid = 1542081375287640084
+        summary_msg = (
+            "u/Zero-Coffee-Left Daily Reddit Summary (2026-12-12 PT)\n"
+            "- Account Karma: 12 total (11 comment, 1 post)\n"
+            "- Comments Today: 1"
+        )
+
+        with patch("importlib.reload", side_effect=lambda mod: mod), \
+             patch(
+                 "tools.ra_zero_karma_sidecar.run_daily_reddit_summary",
+                 return_value=(True, summary_msg, {"ok": True}),
+             ) as mock_summary, \
+             patch("tools.ra_zero_karma_sidecar.run_ra_zero_karma_sidecar") as mock_comment, \
+             patch("tools.sidecars.log_execution"):
+            await bshed.dispatch_scheduled_prompt(
+                "Run EOD summary via /workspace/tools/sidecars.py ra_zero_karma_summary",
+                job_name="u/Zero-Coffee-Left Daily Reddit Summary",
+                bot=mock_bot,
+                turn_queue=mock_turn_queue,
+                channel_id=target_cid,
+                job_id="ra_zero_karma_eod_summary",
+            )
+
+        mock_summary.assert_called_once_with(
+            quiet=False,
+            post_discord=False,
+            channel_id=target_cid,
+        )
+        mock_comment.assert_not_called()
+        mock_channel.send.assert_awaited_once_with(summary_msg)
+        mock_turn_queue.put.assert_not_called()
+
+    async def test_ra_zero_karma_eod_summary_dispatch_prompt_match_and_empty_silent(self):
+        """Verify prompt matching with job_id=None routes to EOD summary and skips empty output."""
+        bshed.LAST_SCHEDULED_DISPATCH.clear()
+        mock_bot = MagicMock()
+        mock_channel = AsyncMock()
+        mock_bot.get_channel.return_value = mock_channel
+        mock_bot.fetch_channel = AsyncMock(return_value=mock_channel)
+        mock_turn_queue = AsyncMock()
+        target_cid = 1542081375287640084
+
+        with patch("importlib.reload", side_effect=lambda mod: mod), \
+             patch(
+                 "tools.ra_zero_karma_sidecar.run_daily_reddit_summary",
+                 return_value=(True, "", {"ok": True}),
+             ) as mock_summary, \
+             patch("tools.ra_zero_karma_sidecar.run_ra_zero_karma_sidecar") as mock_comment, \
+             patch("tools.sidecars.log_execution"):
+            await bshed.dispatch_scheduled_prompt(
+                "Run /workspace/tools/sidecars.py ra_zero_karma_summary",
+                job_name="Custom Summary",
+                bot=mock_bot,
+                turn_queue=mock_turn_queue,
+                channel_id=target_cid,
+                job_id=None,
+            )
+
+        mock_summary.assert_called_once_with(
+            quiet=False,
+            post_discord=False,
+            channel_id=target_cid,
+        )
+        mock_comment.assert_not_called()
+        mock_channel.send.assert_not_called()
+        mock_turn_queue.put.assert_not_called()
+
+    def test_ra_zero_karma_default_jobs_configured(self):
+        """Verify DEFAULT_JOBS includes enabled u/Zero-Coffee-Left auto-post/EOD jobs and keeps r/ResidentAgents paused."""
+        import tools.scheduler_tool as st
+
+        jobs = {j["id"]: j for j in st.DEFAULT_JOBS}
+        self.assertFalse(jobs["resident_agents_watcher"]["enabled"])
+        self.assertFalse(jobs["resident_agents_daily_tip"]["enabled"])
+
+        morning = jobs["ra_zero_karma_morning"]
+        self.assertTrue(morning["enabled"])
+        self.assertEqual(morning["hour_pt"], 7)
+        self.assertEqual(morning["minute_pt"], 15)
+        self.assertEqual(morning["jitter_seconds"], 2700)
+        self.assertIn("/workspace/tools/sidecars.py ra_zero_karma --auto-post --quiet", morning["prompt"])
+
+        evening = jobs["ra_zero_karma_evening"]
+        self.assertTrue(evening["enabled"])
+        self.assertEqual(evening["hour_pt"], 13)
+        self.assertEqual(evening["minute_pt"], 30)
+        self.assertEqual(evening["jitter_seconds"], 2700)
+        self.assertIn("/workspace/tools/sidecars.py ra_zero_karma --auto-post --quiet", evening["prompt"])
+
+        summary = jobs["ra_zero_karma_eod_summary"]
+        self.assertTrue(summary["enabled"])
+        self.assertEqual(summary["hour_pt"], 21)
+        self.assertEqual(summary["minute_pt"], 0)
+        self.assertEqual(summary["channel_id"], 1542081375287640084)
+        self.assertIn("/workspace/tools/sidecars.py ra_zero_karma_summary", summary["prompt"])
 
 
 class TestIvyBridgeScheduler(unittest.IsolatedAsyncioTestCase):

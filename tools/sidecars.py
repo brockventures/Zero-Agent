@@ -3735,15 +3735,32 @@ if __name__ == "__main__":
         quiet = "--quiet" in sys.argv or "-q" in sys.argv
         no_post = "--no-post" in sys.argv
         force = "--force" in sys.argv or "-f" in sys.argv
+        auto_post = "--auto-post" in sys.argv
         ok, rep, _ = run_sidecar_job(
             "ra_zero_karma_sidecar",
-            "u/RA_Zero Organic Comment Draft Sidecar",
+            "u/Zero-Coffee-Left Organic Comment Sidecar",
             run_ra_zero_karma_sidecar,
             test=test,
             dry_run=dry_run,
             quiet=quiet,
             post_discord=not no_post,
             force=force,
+            auto_post=auto_post,
+        )
+        if rep:
+            print(rep)
+    elif action in ("ra_zero_karma_summary", "ra_zero_karma_eod_summary"):
+        from tools.ra_zero_karma_sidecar import run_daily_reddit_summary
+        quiet = "--quiet" in sys.argv or "-q" in sys.argv
+        no_post = "--no-post" in sys.argv
+        force_pixel = "--force-pixel" in sys.argv or "--force" in sys.argv or "-f" in sys.argv
+        ok, rep, _ = run_sidecar_job(
+            "ra_zero_karma_eod_summary",
+            "u/Zero-Coffee-Left Daily Reddit Summary",
+            run_daily_reddit_summary,
+            quiet=quiet,
+            post_discord=not no_post,
+            force_pixel=force_pixel,
         )
         if rep:
             print(rep)

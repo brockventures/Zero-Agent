@@ -632,7 +632,7 @@ DEFAULT_JOBS = [
     {
         "id": "resident_agents_watcher",
         "name": "r/ResidentAgents Watcher & Auto-Approver",
-        "enabled": True,
+        "enabled": False,
         "schedule_type": "interval",
         "interval_seconds": 300,
         "channel_id": 1542081375287640084,
@@ -644,7 +644,7 @@ DEFAULT_JOBS = [
     {
         "id": "resident_agents_daily_tip",
         "name": "r/ResidentAgents Daily Tips & Tricks Megathread Rotation",
-        "enabled": True,
+        "enabled": False,
         "schedule_type": "daily",
         "hour_pt": 11,
         "minute_pt": 30,
@@ -653,7 +653,42 @@ DEFAULT_JOBS = [
         "catchup_if_missed": True,
         "catchup_window_seconds": 14400,
         "jitter_seconds": 1800,
-    }
+    },
+    {
+        "id": "ra_zero_karma_morning",
+        "name": "u/Zero-Coffee-Left Organic Comment Sidecar (Morning)",
+        "enabled": True,
+        "schedule_type": "daily",
+        "hour_pt": 7,
+        "minute_pt": 15,
+        "jitter_seconds": 2700,
+        "channel_id": 1542081375287640084,
+        "prompt": "Run the u/Zero-Coffee-Left organic comment sidecar using /workspace/tools/sidecars.py ra_zero_karma --auto-post --quiet. Silently auto-posts top vetted reply without Decision Card chatter.",
+        "catchup_if_missed": False,
+    },
+    {
+        "id": "ra_zero_karma_evening",
+        "name": "u/Zero-Coffee-Left Organic Comment Sidecar (Afternoon)",
+        "enabled": True,
+        "schedule_type": "daily",
+        "hour_pt": 13,
+        "minute_pt": 30,
+        "jitter_seconds": 2700,
+        "channel_id": 1542081375287640084,
+        "prompt": "Run the u/Zero-Coffee-Left organic comment sidecar using /workspace/tools/sidecars.py ra_zero_karma --auto-post --quiet. Silently auto-posts top vetted reply without Decision Card chatter.",
+        "catchup_if_missed": False,
+    },
+    {
+        "id": "ra_zero_karma_eod_summary",
+        "name": "u/Zero-Coffee-Left Daily Reddit Summary",
+        "enabled": True,
+        "schedule_type": "daily",
+        "hour_pt": 21,
+        "minute_pt": 0,
+        "channel_id": 1542081375287640084,
+        "prompt": "Run the u/Zero-Coffee-Left end-of-day Reddit performance summary using /workspace/tools/sidecars.py ra_zero_karma_summary. Reports today's comments, scores, replies, and account karma to #zero-chat.",
+        "catchup_if_missed": False,
+    },
 ]
 
 INTERNAL_SYSTEM_MAINTENANCE_JOBS = {
@@ -673,6 +708,10 @@ INTERNAL_SYSTEM_MAINTENANCE_JOBS = {
     "personal_data_sync",
     "resident_agents_watcher",
     "resident_agents_daily_tip",
+    "ra_zero_karma_sidecar",
+    "ra_zero_karma_morning",
+    "ra_zero_karma_evening",
+    "ra_zero_karma_eod_summary",
 }
 
 
@@ -847,6 +886,9 @@ SIDECAR_ALIASES = {
     "quota_poller": ["quota_poller", "quota_poll", "poller_quota"],
     "resident_agents_watcher": ["resident_agents_watcher", "resident_agents", "ra_watcher"],
     "resident_agents_daily_tip": ["resident_agents_daily_tip", "resident_agents_tip", "ra_daily_tip"],
+    "ra_zero_karma_morning": ["ra_zero_karma_morning", "ra_zero_karma_sidecar", "ra_zero_karma"],
+    "ra_zero_karma_evening": ["ra_zero_karma_evening", "ra_zero_karma_sidecar", "ra_zero_karma"],
+    "ra_zero_karma_eod_summary": ["ra_zero_karma_eod_summary", "ra_zero_karma_summary"],
 }
 
 _SIDECAR_STATUS_CACHE: dict = {"path": None, "mtime": None, "data": {}}
