@@ -95,15 +95,17 @@ def _run_git(
     timeout: int = 30,
 ) -> subprocess.CompletedProcess:
     """Run a git subprocess with stdin=DEVNULL and a bounded timeout."""
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=text,
-        check=check,
-        timeout=timeout,
-    )
+    kwargs: dict = {
+        "cwd": str(cwd),
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": text,
+        "check": check,
+        "timeout": timeout,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return subprocess.run(["git", *args], **kwargs)
 
 
 @contextlib.contextmanager
