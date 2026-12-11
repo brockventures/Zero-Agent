@@ -1153,6 +1153,7 @@ class PersistentChannelWorker:
             is_physical_mention=is_physical_mention,
             timer=timer,
             is_ambient_chime_in=is_ambient_chime_in,
+            source_prompt=prompt,
         )
         return final_text
 

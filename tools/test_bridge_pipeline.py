@@ -1,6 +1,7 @@
 # ruff: noqa
 """Unit tests for tools.bridge_pipeline (TurnTimer, prepare_turn_prompt, deliver_turn_output)."""
 
+import asyncio
 import os
 import sys
 from pathlib import Path
@@ -32,6 +33,8 @@ from tools.bridge_pipeline import (
     deliver_turn_output,
     find_new_artifacts,
     extract_reply_context,
+    _extract_detached_task_id_from_prompt,
+    _extract_briefing_headline,
 )
 
 
@@ -1606,6 +1609,163 @@ class TestHomeUnseenDeltaIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<=6 tool steps", prompt)
         self.assertNotIn("(<90s)", prompt)
         self.assertNotIn("(<45s)", prompt)
+
+
+class TestDetachedJobBriefingWriteback(unittest.IsolatedAsyncioTestCase):
+    def test_extract_detached_task_id_from_prompt(self):
+        complete_prompt = (
+            "[SYSTEM NOTIFICATION: DETACHED TASK COMPLETE]\n"
+            "Task Name: Nightly Index Sync (ID: dt-abc123_XYZ)\n"
+            "Duration: 14.2s | Exit Code: 0\n"
+        )
+        self.assertEqual(_extract_detached_task_id_from_prompt(complete_prompt), "dt-abc123_XYZ")
+
+        # Also works when carry-forward context is prepended
+        wrapped_prompt = (
+            "[PREVIOUS SESSION CARRY-FORWARD CONTEXT]:\nPrior notes.\n\n"
+            f"[CURRENT USER PROMPT]: {complete_prompt}"
+        )
+        self.assertEqual(_extract_detached_task_id_from_prompt(wrapped_prompt), "dt-abc123_XYZ")
+
+        failed_prompt = (
+            "[SYSTEM NOTIFICATION: DETACHED TASK FAILED]\n"
+            "Task Name: Nightly Index Sync (ID: dt-abc123_XYZ)\n"
+        )
+        timed_out_prompt = (
+            "[SYSTEM NOTIFICATION: DETACHED TASK TIMED OUT]\n"
+            "Task Name: Nightly Index Sync (ID: dt-abc123_XYZ)\n"
+        )
+        normal_prompt = "Can you check the status of task (ID: dt-abc123_XYZ)?"
+        self.assertIsNone(_extract_detached_task_id_from_prompt(failed_prompt))
+        self.assertIsNone(_extract_detached_task_id_from_prompt(timed_out_prompt))
+        self.assertIsNone(_extract_detached_task_id_from_prompt(normal_prompt))
+        self.assertIsNone(_extract_detached_task_id_from_prompt(None))
+        self.assertIsNone(_extract_detached_task_id_from_prompt(""))
+
+    def test_extract_briefing_headline_strips_tags_markdown_and_extracts_sentence(self):
+        briefing = (
+            "[REACT: 🎯]\n"
+            "[GIF](https://tenor.com/view/success-123)\n"
+            "## **Nightly Sync** [Completed](<https://example.com/run/42>) in 14.2s. "
+            "All 3 tables matched:\n"
+            "- *Rows:* 1,284\n"
+            "- *Errors:* 0\n"
+            "[CHOICES: Inspect Logs | Dismiss]"
+        )
+        self.assertEqual(
+            _extract_briefing_headline(briefing),
+            "Nightly Sync Completed in 14.2s.",
+        )
+
+        lead_in_briefing = "### *Summary* of the **Deployment**:\n- Container restarted cleanly"
+        self.assertEqual(
+            _extract_briefing_headline(lead_in_briefing),
+            "Summary of the Deployment",
+        )
+
+        question_briefing = "Wait, did the *smoke check* pass? Yes, 12/12 assertions passed."
+        self.assertEqual(
+            _extract_briefing_headline(question_briefing),
+            "Wait, did the smoke check pass?",
+        )
+
+        long_briefing = "A" * 240
+        truncated = _extract_briefing_headline(long_briefing, max_len=200)
+        self.assertEqual(len(truncated), 200)
+        self.assertTrue(truncated.endswith("..."))
+
+    async def test_deliver_turn_output_writes_back_headline_and_jump_url_for_detached_complete(self):
+        source_prompt = (
+            "[SYSTEM NOTIFICATION: DETACHED TASK COMPLETE]\n"
+            "Task Name: Rebuild Search Index (ID: dt-998877)\n"
+            "Duration: 22.0s | Exit Code: 0\n"
+        )
+        output_text = (
+            "[REACT: ✅]\n"
+            "## **Search index rebuild** finished with 412 docs indexed. "
+            "Zero warnings logged:\n"
+            "- Duration: 22.0s\n"
+            "[CHOICES: Inspect | Dismiss]"
+        )
+        sent_msg = MagicMock()
+        sent_msg.id = 777111
+        sent_msg.jump_url = "https://discord.com/channels/100/200/777111"
+
+        channel_target = MagicMock(spec=["send", "id"])
+        channel_target.id = 1542081375287640084
+        channel_target.send = AsyncMock(return_value=sent_msg)
+
+        with patch("tools.forge.update_job_completion_summary") as mock_update:
+            res = await deliver_turn_output(
+                output_text=output_text,
+                status_msg=None,
+                reply_target=channel_target,
+                mode="home",
+                channel_id=1542081375287640084,
+                conv_id="conv-detached-1",
+                turn_start_time=time.time(),
+                source_prompt=source_prompt,
+            )
+            await asyncio.sleep(0.05)
+
+        self.assertEqual(res, [sent_msg])
+        mock_update.assert_called_once_with(
+            "dt-998877",
+            summary="Search index rebuild finished with 412 docs indexed.",
+            summary_url="https://discord.com/channels/100/200/777111",
+        )
+
+    async def test_deliver_turn_output_writes_back_in_external_mode_and_skips_failed_prompt(self):
+        ext_cid = 1548196930788524094
+        sent_msg = MagicMock()
+        sent_msg.id = 888222
+        sent_msg.jump_url = "https://discord.com/channels/100/300/888222"
+
+        channel_target = MagicMock(spec=["send", "id"])
+        channel_target.id = ext_cid
+        channel_target.send = AsyncMock(return_value=sent_msg)
+
+        complete_prompt = (
+            "[SYSTEM NOTIFICATION: DETACHED TASK COMPLETE]\n"
+            "Task Name: Modal Build (ID: dt-ext42)\n"
+        )
+        with patch("tools.forge.update_job_completion_summary") as mock_update:
+            await deliver_turn_output(
+                output_text="Modal build succeeded in 18s! Artifact uploaded.",
+                status_msg=None,
+                reply_target=channel_target,
+                mode="external",
+                channel_id=ext_cid,
+                conv_id="conv-detached-ext",
+                turn_start_time=time.time(),
+                source_prompt=complete_prompt,
+            )
+            await asyncio.sleep(0.05)
+
+        mock_update.assert_called_once_with(
+            "dt-ext42",
+            summary="Modal build succeeded in 18s!",
+            summary_url="https://discord.com/channels/100/300/888222",
+        )
+
+        failed_prompt = (
+            "[SYSTEM NOTIFICATION: DETACHED TASK FAILED]\n"
+            "Task Name: Modal Build (ID: dt-ext42)\n"
+        )
+        with patch("tools.forge.update_job_completion_summary") as mock_update_failed:
+            await deliver_turn_output(
+                output_text="Modal build failed on exit code 1.",
+                status_msg=None,
+                reply_target=channel_target,
+                mode="home",
+                channel_id=1542081375287640084,
+                conv_id="conv-detached-fail",
+                turn_start_time=time.time(),
+                source_prompt=failed_prompt,
+            )
+            await asyncio.sleep(0.05)
+
+        mock_update_failed.assert_not_called()
 
 
 if __name__ == "__main__":

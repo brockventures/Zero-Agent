@@ -964,6 +964,93 @@ def _has_pending_reload_decision(data_dir: Path | None = None) -> bool:
     return False
 
 
+_DETACHED_COMPLETE_BANNER = "[SYSTEM NOTIFICATION: DETACHED TASK COMPLETE]"
+_DETACHED_TASK_ID_RE = re.compile(r"\(ID:\s*(dt-[A-Za-z0-9_-]+)\)")
+_BRIEFING_REACT_RE = re.compile(r"\[(?:REACT|REACTION):\s*[^\[\]]*\]", re.IGNORECASE)
+_BRIEFING_CHOICES_RE = re.compile(
+    r"\[(?:CHOICES|OPTIONS):\s*(?:[^\[\]]|\[[^\]]*\])*\]", re.IGNORECASE
+)
+_BRIEFING_GIF_RE = re.compile(r"\[GIF\]\(\s*<?[^)\s>]+>?\s*\)", re.IGNORECASE)
+_BRIEFING_LINK_RE = re.compile(r"\[([^\[\]]+)\]\(\s*<?[^)\s>]+>?\s*\)")
+_BRIEFING_HEADING_RE = re.compile(r"^[ \t]*#{1,6}[ \t]*", re.MULTILINE)
+_BRIEFING_BULLET_RE = re.compile(r"^[ \t]*[-*•][ \t]+", re.MULTILINE)
+
+
+def _extract_detached_task_id_from_prompt(prompt: str | None) -> str | None:
+    """Return detached task_id only when prompt is a DETACHED TASK COMPLETE notification."""
+    if not prompt or not isinstance(prompt, str):
+        return None
+    if _DETACHED_COMPLETE_BANNER not in prompt:
+        return None
+    match = _DETACHED_TASK_ID_RE.search(prompt)
+    return match.group(1) if match else None
+
+
+def _extract_briefing_headline(text: str, max_len: int = 200) -> str:
+    """Extract a clean single-sentence plain-English headline from a turn briefing."""
+    if not text or not isinstance(text, str):
+        return ""
+    cleaned = _BRIEFING_REACT_RE.sub("", text)
+    cleaned = _BRIEFING_CHOICES_RE.sub("", cleaned)
+    cleaned = _BRIEFING_GIF_RE.sub("", cleaned)
+    cleaned = _BRIEFING_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _BRIEFING_HEADING_RE.sub("", cleaned)
+    cleaned = re.sub(r"\*\*([^\n*]+?)\*\*", r"\1", cleaned).replace("**", "")
+    cleaned = re.sub(r"(?<!\*)\*(?!\*)([^*\n]+?)(?<!\*)\*(?!\*)", r"\1", cleaned)
+    cleaned = _BRIEFING_BULLET_RE.sub("", cleaned)
+
+    first_line = ""
+    for raw_line in cleaned.splitlines():
+        candidate = raw_line.strip()
+        if candidate:
+            first_line = candidate
+            break
+    if not first_line:
+        return ""
+
+    sentence = re.split(r"(?<=[.!?])\s+", first_line, maxsplit=1)[0].strip()
+    if sentence.endswith(":"):
+        sentence = sentence[:-1].strip()
+    headline = " ".join(sentence.split())
+    if max_len > 0 and len(headline) > max_len:
+        if max_len > 3:
+            headline = headline[: max_len - 3].rstrip() + "..."
+        else:
+            headline = headline[:max_len]
+    return headline
+
+
+def _schedule_detached_job_writeback(
+    source_prompt: str | None,
+    output_text: str,
+    sent_messages: list[discord.Message],
+) -> None:
+    """Schedule non-blocking write-back of briefing headline and jump URL to FORGE."""
+    if not sent_messages or not output_text:
+        return
+    detached_task_id = _extract_detached_task_id_from_prompt(source_prompt)
+    if not detached_task_id:
+        return
+    try:
+        headline = _extract_briefing_headline(output_text)
+        raw_jump_url = getattr(sent_messages[0], "jump_url", None)
+        jump_url = raw_jump_url.strip() if isinstance(raw_jump_url, str) and raw_jump_url.strip() else None
+        if not (headline or jump_url):
+            return
+        from tools.forge import update_job_completion_summary
+
+        asyncio.create_task(
+            asyncio.to_thread(
+                update_job_completion_summary,
+                detached_task_id,
+                summary=headline or None,
+                summary_url=jump_url,
+            )
+        )
+    except Exception as err:
+        print(f"[BridgePipeline] Detached job summary write-back notice: {err}")
+
+
 async def deliver_turn_output(
     output_text: str,
     status_msg: discord.Message | None,
@@ -987,6 +1074,7 @@ async def deliver_turn_output(
     existing_messages: list[discord.Message] | None = None,
     bot: Any = None,
     is_ambient_chime_in: bool = False,
+    source_prompt: str | None = None,
 ) -> list[discord.Message]:
     """Unified Discord response delivery engine across persistent daemons and dynamic turns."""
     if timer:
@@ -1473,6 +1561,8 @@ async def deliver_turn_output(
                     f"[BridgePipeline] 📊 No GIF in reply for channel {ext_sess_key}. turns_since_gif incremented to {new_c}."
                 )
 
+        _schedule_detached_job_writeback(source_prompt, output_text, sent_messages)
+
         if timer:
             timer.mark_delivery_end()
             status_label = timer.status if timer.status not in ("SUCCESS", "") else "SUCCESS"
@@ -1742,6 +1832,8 @@ async def deliver_turn_output(
 
         if mode == "home" or is_home:
             _advance_home_seen_watermark(channel_id, reply_target=reply_target, sent_messages=sent_messages)
+
+        _schedule_detached_job_writeback(source_prompt, output_text, sent_messages)
 
         # Post-turn zero-token quota sampling (throttled to max 1 sample per 60s)
         try:

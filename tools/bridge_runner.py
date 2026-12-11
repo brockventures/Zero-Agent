@@ -798,5 +798,6 @@ async def execute_agy_turn(
         is_physical_mention=is_physical_mention,
         timer=timer,
         is_ambient_chime_in=is_ambient_chime_in,
+        source_prompt=prompt,
     )
     channel_active_reply_targets.pop(channel_id, None)
