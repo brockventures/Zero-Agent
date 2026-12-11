@@ -663,7 +663,7 @@ DEFAULT_JOBS = [
         "minute_pt": 15,
         "jitter_seconds": 2700,
         "channel_id": 1542081375287640084,
-        "prompt": "Run the u/Zero-Coffee-Left organic comment sidecar using /workspace/tools/sidecars.py ra_zero_karma --auto-post --quiet. Silently auto-posts top vetted reply without Decision Card chatter.",
+        "prompt": "Run the u/Zero-Coffee-Left organic comment sidecar using /workspace/tools/sidecars.py ra_zero_karma --quiet. Stages an approval-gated HITL Decision Card in #zero-chat if a high-signal rising thread qualifies.",
         "catchup_if_missed": False,
     },
     {
@@ -675,7 +675,7 @@ DEFAULT_JOBS = [
         "minute_pt": 30,
         "jitter_seconds": 2700,
         "channel_id": 1542081375287640084,
-        "prompt": "Run the u/Zero-Coffee-Left organic comment sidecar using /workspace/tools/sidecars.py ra_zero_karma --auto-post --quiet. Silently auto-posts top vetted reply without Decision Card chatter.",
+        "prompt": "Run the u/Zero-Coffee-Left organic comment sidecar using /workspace/tools/sidecars.py ra_zero_karma --quiet. Stages an approval-gated HITL Decision Card in #zero-chat if a high-signal rising thread qualifies.",
         "catchup_if_missed": False,
     },
     {
