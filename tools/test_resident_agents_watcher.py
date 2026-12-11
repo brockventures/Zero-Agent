@@ -703,7 +703,7 @@ def test_post_reddit_comment_human_paced(tmp_path: Path) -> None:
             if "scrollBy" in script:
                 return None
             if "/api/me.json" in script:
-                return active_user_payload or {"ok": True, "active_user": "RA_Zero"}
+                return active_user_payload or {"ok": True, "active_user": "Zero-Coffee-Left"}
             if "querySelectorAll('.thing.comment[data-fullname]')" in script and arg is None:
                 return ["t1_existing1"]
             if "querySelectorAll('.thing.comment[data-fullname]')" in script and arg is not None:
@@ -776,7 +776,7 @@ def test_post_reddit_comment_human_paced(tmp_path: Path) -> None:
 
     assert res["ok"] is True
     assert res["browser"] == "chrome_beta"
-    assert res["account"] == "RA_Zero"
+    assert res["account"] == "Zero-Coffee-Left"
     assert res["comment_id"] == "t1_new999"
     assert res["comment_url"] == "https://www.reddit.com/r/ResidentAgents/comments/1xbzkxr/tips/new999/"
     assert 12.0 <= res["dwell_sec"] <= 25.0
@@ -795,7 +795,8 @@ def test_post_reddit_comment_human_paced(tmp_path: Path) -> None:
     raw_post_calls = [c for c in h1["eval_calls"] if "/api/comment" in c[0] or "/api/vote" in c[0]]
     assert len(scroll_calls) >= 3
     assert len(me_calls) == 1
-    assert "ra_zero" in me_calls[0][0]
+    assert "expectedAccount" in me_calls[0][0]
+    assert me_calls[0][1] == "Zero-Coffee-Left"
     assert raw_post_calls == []
     assert h1["top_textarea"].clicked is True
     assert len(h1["top_textarea"].typed_calls) == 1
@@ -835,7 +836,7 @@ def test_post_reddit_comment_human_paced(tmp_path: Path) -> None:
     # 3. Wrong-account guard aborts without touching any comment form
     h3 = _build_ui_harness(
         active_user_payload={
-            "error": "Active session is not u/RA_Zero (found: prime416)",
+            "error": "Active session is not u/Zero-Coffee-Left (found: prime416)",
             "active_user": "prime416",
         }
     )
@@ -851,7 +852,7 @@ def test_post_reddit_comment_human_paced(tmp_path: Path) -> None:
         )
 
     assert wrong_res["ok"] is False
-    assert "Active session is not u/RA_Zero" in wrong_res["error"]
+    assert "Active session is not u/Zero-Coffee-Left" in wrong_res["error"]
     assert h3["top_textarea"].clicked is False
     assert h3["top_save"].clicked is False
     h3["browser"].close.assert_called_once()

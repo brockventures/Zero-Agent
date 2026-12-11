@@ -844,10 +844,16 @@ def _normalize_comment_url(
     return None
 
 
-def _verify_ra_zero_session(page: Any) -> Tuple[bool, Optional[str], Optional[str]]:
-    """Verify the active Reddit session in the browser is u/RA_Zero via /api/me.json."""
+def _verify_ra_zero_session(
+    page: Any,
+    expected_account: str = "Zero-Coffee-Left",
+) -> Tuple[bool, Optional[str], Optional[str]]:
+    """Verify the active Reddit session in the browser matches expected_account via /api/me.json."""
+    expected = (expected_account or "Zero-Coffee-Left").strip()
     me_res = page.evaluate(
-        """async () => {
+        """async (expectedAccount) => {
+            const targetAccount = String(expectedAccount || 'Zero-Coffee-Left').trim();
+            const targetLower = targetAccount.toLowerCase();
             try {
                 const meRes = await fetch('/api/me.json', {credentials: 'include'});
                 if (!meRes || !meRes.ok) {
@@ -855,9 +861,9 @@ def _verify_ra_zero_session(page: Any) -> Tuple[bool, Optional[str], Optional[st
                 }
                 const meJson = await meRes.json();
                 const activeUser = String(meJson?.data?.name || '').trim();
-                if (activeUser.toLowerCase() !== 'ra_zero') {
+                if (activeUser.toLowerCase() !== targetLower) {
                     return {
-                        error: `Active session is not u/RA_Zero (found: ${activeUser || 'logged_out'})`,
+                        error: `Active session is not u/${targetAccount} (found: ${activeUser || 'logged_out'})`,
                         active_user: activeUser || null
                     };
                 }
@@ -865,18 +871,19 @@ def _verify_ra_zero_session(page: Any) -> Tuple[bool, Optional[str], Optional[st
             } catch (e) {
                 return {error: String(e)};
             }
-        }"""
+        }""",
+        expected,
     )
     if not isinstance(me_res, dict):
         return False, None, "Unexpected non-dict response from Reddit"
     if me_res.get("error"):
         return False, me_res.get("active_user"), str(me_res["error"])
     active_user = str(me_res.get("active_user") or "").strip()
-    if active_user.lower() != "ra_zero":
+    if active_user.lower() != expected.lower():
         return (
             False,
             active_user or None,
-            f"Active session is not u/RA_Zero (found: {active_user or 'logged_out'})",
+            f"Active session is not u/{expected} (found: {active_user or 'logged_out'})",
         )
     return True, active_user, None
 
@@ -1060,13 +1067,17 @@ def _wait_for_comment_submit_result(
     existing_ids: List[str],
     target_url: str,
     captured_api_res: List[Dict[str, Any]],
+    expected_account: str = "Zero-Coffee-Left",
     max_polls: int = 24,
     poll_interval_sec: float = 0.5,
 ) -> Tuple[str, Optional[str], Optional[Dict[str, Any]], Optional[str]]:
     """Poll briefly after clicking Save for a new .thing.comment, .status.error, or /api/comment response."""
+    expected_lower = (expected_account or "Zero-Coffee-Left").strip().lower()
     for _ in range(max_polls):
         dom_hit = page.evaluate(
-            """(existingIds) => {
+            """(params) => {
+                const existingIds = Array.isArray(params) ? params : (params?.existingIds || []);
+                const expectedLower = String((!Array.isArray(params) && params?.expectedLower) || 'zero-coffee-left').toLowerCase();
                 const seen = new Set(existingIds || []);
                 const nodes = Array.from(document.querySelectorAll('.thing.comment[data-fullname]'));
                 const fresh = nodes.filter(el => {
@@ -1074,13 +1085,13 @@ def _wait_for_comment_submit_result(
                     return fn && !seen.has(fn);
                 });
                 if (!fresh.length) return null;
-                const own = fresh.find(el => String(el.getAttribute('data-author') || '').toLowerCase() === 'ra_zero') || fresh[0];
+                const own = fresh.find(el => String(el.getAttribute('data-author') || '').toLowerCase() === expectedLower) || fresh[0];
                 const fullname = own.getAttribute('data-fullname') || '';
                 const bylink = own.querySelector('a.bylink, a[data-event-action="permalink"]');
                 const href = bylink ? (bylink.getAttribute('href') || bylink.href || '') : '';
                 return {comment_id: fullname, permalink: href};
             }""",
-            existing_ids,
+            {"existingIds": existing_ids, "expectedLower": expected_lower},
         )
         if isinstance(dom_hit, dict) and dom_hit.get("comment_id"):
             cid = str(dom_hit["comment_id"]).strip()
@@ -1129,11 +1140,13 @@ def post_reddit_comment_human_paced(
     max_dwell_sec: float = 25.0,
     dry_run: bool = False,
     force_pixel: bool = False,
+    expected_account: str = "Zero-Coffee-Left",
 ) -> Dict[str, Any]:
-    """Load a Reddit thread in Pixel 8 Pro Chrome Beta (u/RA_Zero), scroll/dwell, verify active user, and submit via UI typing + Save click."""
+    """Load a Reddit thread in Pixel 8 Pro Chrome Beta, scroll/dwell, verify expected_account, and submit via UI typing + Save click."""
     target_url = _normalize_old_reddit_url(thread_url)
     target_thing_id = (thing_id or "").strip()
     comment_text = (text or "").strip()
+    expected = (expected_account or "Zero-Coffee-Left").strip()
 
     if not target_url or not target_url.startswith("https://old.reddit.com"):
         return {"ok": False, "error": f"Invalid thread_url: {thread_url!r}"}
@@ -1147,7 +1160,7 @@ def post_reddit_comment_human_paced(
             "ok": True,
             "dry_run": True,
             "browser": "chrome_beta",
-            "expected_account": "RA_Zero",
+            "expected_account": expected,
             "thread_url": target_url,
             "thing_id": target_thing_id,
             "dwell_range_sec": [min_dwell_sec, max_dwell_sec],
@@ -1176,11 +1189,11 @@ def post_reddit_comment_human_paced(
 
                 dwell_sec = _human_scroll_and_dwell(page, min_dwell_sec=min_dwell_sec, max_dwell_sec=max_dwell_sec)
 
-                ok_user, active_user, user_err = _verify_ra_zero_session(page)
+                ok_user, active_user, user_err = _verify_ra_zero_session(page, expected_account=expected)
                 if not ok_user:
                     return {
                         "ok": False,
-                        "error": user_err or "Active session is not u/RA_Zero",
+                        "error": user_err or f"Active session is not u/{expected}",
                         "dwell_sec": round(dwell_sec, 2),
                     }
 
@@ -1248,6 +1261,7 @@ def post_reddit_comment_human_paced(
                         existing_ids=existing_ids,
                         target_url=target_url,
                         captured_api_res=captured_api_res,
+                        expected_account=expected,
                     )
                 finally:
                     if listener_attached and hasattr(page, "remove_listener"):
@@ -1276,7 +1290,7 @@ def post_reddit_comment_human_paced(
     return {
         "ok": True,
         "browser": "chrome_beta",
-        "account": active_user or "RA_Zero",
+        "account": active_user or expected,
         "thread_url": target_url,
         "thing_id": target_thing_id,
         "comment_id": comment_id,

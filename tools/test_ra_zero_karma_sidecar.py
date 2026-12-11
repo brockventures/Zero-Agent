@@ -70,7 +70,9 @@ def test_constants_and_rate_limits() -> None:
         "askreddit",
         "mildlyinteresting",
     }
-    assert {"prime416", "ra_zero", "xvx016_aerial", "amosstationbot", "[deleted]", "automoderator"} <= sidecar.EXCLUDED_AUTHORS
+    assert sidecar.ACTIVE_REDDIT_ACCOUNT == "Zero-Coffee-Left"
+    assert {"prime416", "ra_zero", "zero-coffee-left", "xvx016_aerial", "amosstationbot", "[deleted]", "automoderator"} <= sidecar.EXCLUDED_AUTHORS
+    assert {"prime416", "ra_zero", "zero-coffee-left", "xvx016_aerial", "amosstationbot"} <= sidecar.PEER_AUTHORS
     assert sidecar.MAX_STAGED_PER_DAY == 2
     assert sidecar.MAX_POSTS_PER_DAY == 2
     assert sidecar.MIN_STAGE_INTERVAL_SEC == 21600
@@ -165,7 +167,18 @@ def test_is_eligible_candidate_filters() -> None:
     assert sidecar._select_subreddits_for_scan(subreddits=["homelab", "todayilearned", "r/todayilearned", "AskReddit"]) == ["homelab"]
 
     # Author exclusions
-    for author in ("prime416", "u/prime416", "RA_Zero", "XVX016_Aerial", "AmosStationBot", "[deleted]", "AutoModerator", ""):
+    for author in (
+        "prime416",
+        "u/prime416",
+        "RA_Zero",
+        "Zero-Coffee-Left",
+        "u/zero-coffee-left",
+        "XVX016_Aerial",
+        "AmosStationBot",
+        "[deleted]",
+        "AutoModerator",
+        "",
+    ):
         ok_auth, _ = sidecar.is_eligible_candidate(_make_post(author=author), now_utc=now_ts)
         assert ok_auth is False
 
@@ -354,6 +367,8 @@ def test_evaluate_candidates_llm() -> None:
         call_kwargs = mock_llm.call_args.kwargs
         assert call_kwargs["job_key"] == "ra_zero_karma_draft"
         assert call_kwargs["timeout"] == 45
+        assert "u/Zero-Coffee-Left" in call_kwargs["prompt"]
+        assert "u/RA_Zero" not in call_kwargs["prompt"]
         assert '"index": 11' in call_kwargs["prompt"]
         assert '"index": 12' not in call_kwargs["prompt"]
         assert '"is_top_hour": true' in call_kwargs["prompt"]
@@ -423,9 +438,9 @@ def test_scan_rising_candidates_via_pixel() -> None:
         fake_module = types.SimpleNamespace(sync_playwright=fake_sync_pw)
         return fake_module, mock_context, mock_browser, mock_page
 
-    # 1. Non-RA_Zero account is rejected
+    # 1. Non-Zero-Coffee-Left account is rejected (including retired RA_Zero)
     fake_pw_wrong_user, _ctx1, br1, _ = _build_fake_playwright(
-        [{"ok": True, "name": "prime416", "is_suspended": False}],
+        [{"ok": True, "name": "RA_Zero", "is_suspended": False}],
     )
     with patch.object(sidecar, "check_printer_conflict", return_value=(False, "Clear")), \
             patch.object(sidecar, "pixel_session", side_effect=fake_pixel_session), \
@@ -433,14 +448,14 @@ def test_scan_rising_candidates_via_pixel() -> None:
             patch.dict(sys.modules, {"playwright.sync_api": fake_pw_wrong_user}):
         res_wrong = sidecar.scan_rising_candidates_via_pixel(now_utc=now_ts)
         assert res_wrong["ok"] is False
-        assert "not u/RA_Zero" in res_wrong["error"]
+        assert "not u/Zero-Coffee-Left" in res_wrong["error"]
         assert captured_browser_arg[-1] == "chrome_beta"
         assert mock_close_tabs.call_count >= 2  # pre-clean + finally
         br1.close.assert_called_once()
 
-    # 2. Suspended RA_Zero account is rejected
+    # 2. Suspended Zero-Coffee-Left account is rejected
     fake_pw_susp, _, _, _ = _build_fake_playwright(
-        [{"ok": True, "name": "RA_Zero", "is_suspended": True}],
+        [{"ok": True, "name": "Zero-Coffee-Left", "is_suspended": True}],
     )
     with patch.object(sidecar, "check_printer_conflict", return_value=(False, "Clear")), \
             patch.object(sidecar, "pixel_session", side_effect=fake_pixel_session), \
@@ -527,7 +542,7 @@ def test_scan_rising_candidates_via_pixel() -> None:
         }
         fake_pw_ok, _, br_ok, mock_page_ok = _build_fake_playwright(
             [
-                {"ok": True, "name": "RA_Zero", "is_suspended": False},
+                {"ok": True, "name": "Zero-Coffee-Left", "is_suspended": False},
                 feeds,
                 piggyback_threads,
             ]
@@ -542,7 +557,7 @@ def test_scan_rising_candidates_via_pixel() -> None:
                 now_utc=now_ts,
             )
             assert res_ok["ok"] is True
-            assert res_ok["account"] == "RA_Zero"
+            assert res_ok["account"] == "Zero-Coffee-Left"
             assert len(res_ok["subreddits_scanned"]) == 4
             assert [c["fullname"] for c in res_ok["candidates"]] == ["t3_both", "t3_top", "t3_low"]
 
@@ -614,6 +629,7 @@ def test_stage_ra_zero_comment_decision_and_approve_action_clarity() -> None:
         assert kwargs["handler_type"] == "shell"
         assert kwargs["channel_id"] == 123456789
         assert kwargs["post_to_discord"] is True
+        assert kwargs["title"] == "u/Zero-Coffee-Left Comment Draft in r/AskReddit"
 
         summary = kwargs["summary"]
         assert "[What small habit unexpectedly improved your daily routine?](<https://www.reddit.com/r/AskReddit/comments/xyz789/what_small_habit/>)" in summary
@@ -623,9 +639,11 @@ def test_stage_ra_zero_comment_decision_and_approve_action_clarity() -> None:
         assert "**Replying To:**" not in summary
         assert "**Proposed Draft:**" in summary
         assert f"> {draft}" in summary
-        assert "**Approve Action:** Post comment as u/RA_Zero in r/AskReddit." in summary
+        assert "**Approve Action:** Post comment as u/Zero-Coffee-Left in r/AskReddit." in summary
+        assert "u/RA_Zero" not in summary
 
         payload = kwargs["payload"]
+        assert payload["account"] == "Zero-Coffee-Left"
         cmd = payload["command"]
         assert "python3 /workspace/tools/ra_zero_karma_sidecar.py --post-draft" in cmd
         assert "--thread-url https://www.reddit.com/r/AskReddit/comments/xyz789/what_small_habit/" in cmd
@@ -665,7 +683,8 @@ def test_stage_ra_zero_comment_decision_and_approve_action_clarity() -> None:
         assert "**Why:**" not in pb_summary
         assert "**Replying To:** Leaving my keys on my lunchbox stopped me from forgetting either one." in pb_summary
         assert "**Proposed Draft:**" in pb_summary
-        assert "**Approve Action:** Post comment as u/RA_Zero in r/AskReddit." in pb_summary
+        assert "**Approve Action:** Post comment as u/Zero-Coffee-Left in r/AskReddit." in pb_summary
+        assert "u/RA_Zero" not in pb_summary
 
         pb_payload = pb_kwargs["payload"]
         assert pb_payload["thing_id"] == "t1_top77"
@@ -688,7 +707,7 @@ def test_verify_thread_safe_for_ra_zero_aborts_on_prime416_and_locked() -> None:
         yield "http://127.0.0.1:9223"
 
     def _build_pw(thread_json: Any, me_payload: dict[str, Any] | None = None):
-        me = me_payload or {"ok": True, "name": "RA_Zero", "is_suspended": False}
+        me = me_payload or {"ok": True, "name": "Zero-Coffee-Left", "is_suspended": False}
         mock_page = MagicMock()
         mock_page.url = "https://old.reddit.com/"
         mock_page.evaluate.side_effect = [me, thread_json]
@@ -778,7 +797,7 @@ def test_post_approved_draft_rate_limits_and_delegation(tmp_path: Path) -> None:
                 return_value={
                     "ok": True,
                     "browser": "chrome_beta",
-                    "account": "RA_Zero",
+                    "account": "Zero-Coffee-Left",
                     "comment_id": "t1_new999",
                     "comment_url": "https://www.reddit.com/r/Python/comments/abc123/why_does_asyncio/new999/",
                 },
@@ -791,10 +810,12 @@ def test_post_approved_draft_rate_limits_and_delegation(tmp_path: Path) -> None:
             now_utc=now_ts,
         )
         assert ok is True, msg
+        assert "u/Zero-Coffee-Left" in msg
         assert res["comment_id"] == "t1_new999"
         mock_post.assert_called_once()
         assert mock_post.call_args.kwargs["thread_url"] == "https://old.reddit.com/r/Python/comments/abc123/why_does_asyncio/"
         assert mock_post.call_args.kwargs["thing_id"] == "t3_abc123"
+        assert mock_post.call_args.kwargs["expected_account"] == "Zero-Coffee-Left"
 
         st = sidecar.load_state(state_file=state_path)
         assert "t3_abc123" in st["posted_ids"]
@@ -872,7 +893,7 @@ def test_run_ra_zero_karma_sidecar_staging_and_rate_limits(tmp_path: Path) -> No
     scan_ok = {
         "ok": True,
         "skipped_printer": False,
-        "account": "RA_Zero",
+        "account": "Zero-Coffee-Left",
         "is_suspended": False,
         "subreddits_scanned": ["Python"],
         "raw_count": 1,
@@ -1032,4 +1053,361 @@ def test_cli_main_post_draft_and_scan_flags(tmp_path: Path) -> None:
             subreddits=["Python", "linux"],
             force=True,
             force_pixel=True,
+            auto_post=False,
         )
+
+    # 3. --auto-post --quiet passes auto_post=True
+    with patch.object(sidecar, "run_ra_zero_karma_sidecar", return_value=(True, "", {})) as mock_auto, \
+            patch.object(sys, "argv", ["ra_zero_karma_sidecar.py", "--auto-post", "--quiet"]):
+        try:
+            sidecar.main()
+            raise AssertionError("Expected SystemExit(0)")
+        except SystemExit as exc:
+            assert exc.code == 0
+        mock_auto.assert_called_once_with(
+            test=False,
+            dry_run=False,
+            quiet=True,
+            post_discord=True,
+            channel_id=sidecar.ZERO_CHAT_CHANNEL_ID,
+            subreddits=None,
+            force=False,
+            force_pixel=False,
+            auto_post=True,
+        )
+
+    # 4. --daily-summary --no-post --channel-id delegates to run_daily_reddit_summary
+    with patch.object(sidecar, "run_daily_reddit_summary", return_value=(True, "summary ok", {})) as mock_sum, \
+            patch.object(
+                sys,
+                "argv",
+                ["ra_zero_karma_sidecar.py", "--daily-summary", "--no-post", "--channel-id", "12345", "--force-pixel"],
+            ):
+        try:
+            sidecar.main()
+            raise AssertionError("Expected SystemExit(0)")
+        except SystemExit as exc:
+            assert exc.code == 0
+        mock_sum.assert_called_once_with(
+            quiet=False,
+            post_discord=False,
+            channel_id=12345,
+            force_pixel=True,
+        )
+
+
+def test_run_ra_zero_karma_sidecar_auto_post_silent_and_rate_limits(tmp_path: Path) -> None:
+    state_path = tmp_path / "ra_zero_state.json"
+    now_ts = 1797097627.0
+    today_pt = datetime.fromtimestamp(now_ts, tz=sidecar.PT).strftime("%Y-%m-%d")
+    cand = _make_post(
+        fullname="t3_auto1",
+        name="t3_auto1",
+        id="auto1",
+        subreddit="homelab",
+        title="Proxmox ZFS ARC cap keeps eating swap",
+        url="https://www.reddit.com/r/homelab/comments/auto1/proxmox_zfs/",
+    )
+    valid_draft = (
+        "Setting zfs_arc_max in /etc/modprobe.d/zfs.conf and running update-initramfs -u "
+        "immediately stopped Proxmox from pushing VMs into swap on my host."
+    )
+    scan_ok = {
+        "ok": True,
+        "skipped_printer": False,
+        "account": "Zero-Coffee-Left",
+        "is_suspended": False,
+        "subreddits_scanned": ["homelab"],
+        "raw_count": 1,
+        "candidates": [cand],
+        "error": None,
+    }
+    eval_ok = {
+        "candidate": cand,
+        "draft": valid_draft,
+        "score": 90.0,
+        "rationale": "Concrete ZFS tip.",
+        "reply_to_fullname": "t3_auto1",
+        "reply_target_comment": None,
+    }
+
+    # 1. Silent auto-post skips staging, posts directly, records state['drafts'] & state['draft_history']
+    with patch.object(sidecar, "scan_rising_candidates_via_pixel", return_value=scan_ok), \
+            patch.object(sidecar, "evaluate_candidates_llm", return_value=eval_ok), \
+            patch("tools.forge.stage_decision") as mock_stage, \
+            patch.object(sidecar, "verify_thread_safe_for_ra_zero", return_value=(True, "Safe")), \
+            patch(
+                "tools.resident_agents_watcher.post_reddit_comment_human_paced",
+                return_value={
+                    "ok": True,
+                    "browser": "chrome_beta",
+                    "account": "Zero-Coffee-Left",
+                    "comment_id": "t1_auto_c1",
+                    "comment_url": "https://www.reddit.com/r/homelab/comments/auto1/proxmox_zfs/auto_c1/",
+                },
+            ) as mock_post:
+        ok, msg, extra = sidecar.run_ra_zero_karma_sidecar(
+            quiet=True,
+            auto_post=True,
+            state_file=state_path,
+            now_utc=now_ts,
+        )
+        assert ok is True
+        assert msg == ""
+        assert extra["posted"] is True
+        assert extra["staged"] is False
+        assert extra["comment_id"] == "t1_auto_c1"
+        assert extra["comment_url"] == "https://www.reddit.com/r/homelab/comments/auto1/proxmox_zfs/auto_c1/"
+        mock_stage.assert_not_called()
+        mock_post.assert_called_once()
+        assert mock_post.call_args.kwargs["expected_account"] == "Zero-Coffee-Left"
+
+        st = sidecar.load_state(state_file=state_path)
+        assert "t3_auto1" in st["posted_ids"]
+        assert "t3_auto1" in st["seen_ids"]
+        assert st["posts_by_date"][today_pt] == 1
+        assert st["last_post_ts"] == now_ts
+        assert st["staged_ids"] == []
+
+        draft_entry = st["drafts"]["t3_auto1"]
+        assert draft_entry["status"] == "posted"
+        assert draft_entry["comment_id"] == "t1_auto_c1"
+        assert draft_entry["comment_url"] == "https://www.reddit.com/r/homelab/comments/auto1/proxmox_zfs/auto_c1/"
+        assert draft_entry["subreddit"] == "homelab"
+        assert draft_entry["title"] == "Proxmox ZFS ARC cap keeps eating swap"
+        assert draft_entry["url"] == "https://www.reddit.com/r/homelab/comments/auto1/proxmox_zfs/"
+        assert draft_entry["draft"] == valid_draft
+        assert draft_entry["posted_at"] == now_ts
+        assert draft_entry["date"] == today_pt
+
+        hist_entry = st["draft_history"][-1]
+        assert hist_entry["status"] == "posted"
+        assert hist_entry["comment_id"] == "t1_auto_c1"
+        assert hist_entry["date"] == today_pt
+
+    # 2. Enforces MIN_POST_INTERVAL_SEC before scanning when auto_post=True
+    with patch.object(sidecar, "scan_rising_candidates_via_pixel") as mock_scan_cd:
+        ok_cd, msg_cd, extra_cd = sidecar.run_ra_zero_karma_sidecar(
+            quiet=True,
+            auto_post=True,
+            state_file=state_path,
+            now_utc=now_ts + 3600.0,
+        )
+        assert ok_cd is True
+        assert msg_cd == ""
+        assert extra_cd["skipped_rate_limit"] is True
+        assert extra_cd["reason"] == "cooldown"
+        mock_scan_cd.assert_not_called()
+
+    # 3. Enforces MAX_POSTS_PER_DAY before scanning when auto_post=True
+    st_cap = sidecar.load_state(state_file=state_path)
+    st_cap["posts_by_date"][today_pt] = sidecar.MAX_POSTS_PER_DAY
+    st_cap["last_post_ts"] = now_ts - 30000.0
+    sidecar.save_state(st_cap, state_file=state_path)
+
+    with patch.object(sidecar, "scan_rising_candidates_via_pixel") as mock_scan_cap:
+        ok_cap, _msg_cap, extra_cap = sidecar.run_ra_zero_karma_sidecar(
+            quiet=False,
+            auto_post=True,
+            state_file=state_path,
+            now_utc=now_ts,
+        )
+        assert ok_cap is True
+        assert extra_cap["skipped_rate_limit"] is True
+        assert extra_cap["reason"] == "daily_cap"
+        mock_scan_cap.assert_not_called()
+
+
+def test_run_daily_reddit_summary_formatting_and_dispatch(tmp_path: Path) -> None:
+    state_path = tmp_path / "ra_zero_state.json"
+    # 2026-12-11 21:00 PT = 2026-12-12 05:00 UTC
+    now_ts = datetime(2026, 12, 11, 21, 0, tzinfo=sidecar.PT).timestamp()
+    today_pt = "2026-12-11"
+    yesterday_ts = now_ts - 86400.0
+
+    sidecar.save_state(
+        {
+            "seen_ids": [],
+            "staged_ids": [],
+            "posted_ids": ["t3_p1", "t3_p2"],
+            "draft_history": [
+                {
+                    "thing_id": "t3_p1",
+                    "post_fullname": "t3_p1",
+                    "subreddit": "homelab",
+                    "title": "Synology Docker RAM tuning",
+                    "url": "https://www.reddit.com/r/homelab/comments/p1/synology_docker/",
+                    "comment_id": "t1_live1",
+                    "comment_url": "https://www.reddit.com/r/homelab/comments/p1/synology_docker/live1/",
+                    "status": "posted",
+                    "posted_at": now_ts - 36000.0,
+                    "date": today_pt,
+                },
+                {
+                    "thing_id": "t3_p2",
+                    "post_fullname": "t3_p2",
+                    "subreddit": "selfhosted",
+                    "title": "Immich reverse proxy cache",
+                    "url": "https://www.reddit.com/r/selfhosted/comments/p2/immich_proxy/",
+                    "comment_id": "t1_missing2",
+                    "comment_url": "https://www.reddit.com/r/selfhosted/comments/p2/immich_proxy/missing2/",
+                    "status": "posted",
+                    "posted_at": now_ts - 18000.0,
+                    "date": today_pt,
+                },
+            ],
+            "drafts": {},
+            "staged_by_date": {},
+            "posts_by_date": {today_pt: 2},
+            "last_scan_ts": 0,
+            "last_stage_ts": 0,
+            "last_post_ts": 0,
+            "last_run_at": None,
+        },
+        state_file=state_path,
+    )
+
+    @contextmanager
+    def fake_pixel_session(force: bool = False, browser: str = "chrome"):
+        yield "http://127.0.0.1:9223"
+
+    def _build_pw(eval_results: list[Any]):
+        mock_page = MagicMock()
+        mock_page.url = "https://old.reddit.com/"
+        mock_page.evaluate.side_effect = eval_results
+        mock_context = MagicMock()
+        mock_context.pages = [mock_page]
+        mock_browser = MagicMock()
+        mock_browser.contexts = [mock_context]
+        mock_pw_inst = MagicMock()
+        mock_pw_inst.chromium.connect_over_cdp.return_value = mock_browser
+
+        @contextmanager
+        def fake_sync_pw():
+            yield mock_pw_inst
+
+        return types.SimpleNamespace(sync_playwright=fake_sync_pw), mock_page, mock_browser
+
+    comments_listing = {
+        "kind": "Listing",
+        "data": {
+            "children": [
+                {
+                    "kind": "t1",
+                    "data": {
+                        "name": "t1_live1",
+                        "id": "live1",
+                        "link_id": "t3_p1",
+                        "subreddit": "homelab",
+                        "link_title": "Synology Docker RAM tuning",
+                        "permalink": "/r/homelab/comments/p1/synology_docker/live1/",
+                        "score": 8,
+                        "created_utc": now_ts - 36000.0,
+                        "body": "Pinning container memory limits fixed it for me.",
+                        "replies": {
+                            "kind": "Listing",
+                            "data": {
+                                "children": [
+                                    {"kind": "t1", "data": {"name": "t1_r1", "author": "op_user"}},
+                                    {"kind": "t1", "data": {"name": "t1_r2", "author": "other_user"}},
+                                ]
+                            },
+                        },
+                    },
+                },
+                {
+                    "kind": "t1",
+                    "data": {
+                        "name": "t1_rem3",
+                        "id": "rem3",
+                        "link_id": "t3_p3",
+                        "subreddit": "3Dprinting",
+                        "link_title": "Ender-3 bed adhesion check",
+                        "permalink": "/r/3Dprinting/comments/p3/ender3_bed/rem3/",
+                        "score": 1,
+                        "created_utc": now_ts - 7200.0,
+                        "body": "[removed]",
+                        "removed_by_category": "moderator",
+                        "replies": "",
+                    },
+                },
+                {
+                    "kind": "t1",
+                    "data": {
+                        "name": "t1_old",
+                        "id": "old",
+                        "link_id": "t3_old",
+                        "subreddit": "LocalLLaMA",
+                        "link_title": "Yesterday thread",
+                        "permalink": "/r/LocalLLaMA/comments/old/yesterday/old/",
+                        "score": 50,
+                        "created_utc": yesterday_ts,
+                        "body": "Should not appear in today's summary.",
+                        "replies": "",
+                    },
+                },
+            ]
+        },
+    }
+    me_payload = {
+        "data": {
+            "name": "Zero-Coffee-Left",
+            "total_karma": 42,
+            "comment_karma": 39,
+            "link_karma": 3,
+        }
+    }
+
+    fake_pw, mock_page, mock_br = _build_pw(
+        [
+            {"ok": True, "name": "Zero-Coffee-Left", "is_suspended": False},
+            {"me": me_payload, "comments": comments_listing},
+        ]
+    )
+    with patch.object(sidecar, "check_printer_conflict", return_value=(False, "Clear")), \
+            patch.object(sidecar, "pixel_session", side_effect=fake_pixel_session), \
+            patch.object(sidecar, "close_extra_tabs"), \
+            patch("tools.outbox.queue_outbox_message", return_value={"id": "msg-1"}) as mock_outbox, \
+            patch.dict(sys.modules, {"playwright.sync_api": fake_pw}):
+        ok, report, meta = sidecar.run_daily_reddit_summary(
+            quiet=False,
+            post_discord=True,
+            channel_id=1542081375287640084,
+            state_file=state_path,
+            now_utc=now_ts,
+        )
+        assert ok is True
+        assert meta["total_karma"] == 42
+        assert meta["comment_karma"] == 39
+        assert meta["link_karma"] == 3
+        assert len(meta["comments"]) == 3
+        assert "`" not in report
+        assert "u/Zero-Coffee-Left Daily Reddit Summary (2026-12-11 PT)" in report
+        assert "- Account Karma: 42 total (39 comment, 3 post)" in report
+        assert "- Comments Today: 3" in report
+        assert "- r/homelab: [Synology Docker RAM tuning](<https://www.reddit.com/r/homelab/comments/p1/synology_docker/live1/>) | score 8 | 2 replies | live" in report
+        assert "- r/3Dprinting: [Ender-3 bed adhesion check](<https://www.reddit.com/r/3Dprinting/comments/p3/ender3_bed/rem3/>) | score 1 | 0 replies | removed" in report
+        assert "- r/selfhosted: [Immich reverse proxy cache](<https://www.reddit.com/r/selfhosted/comments/p2/immich_proxy/missing2/>) | score 0 | 0 replies | removed" in report
+        assert "Yesterday thread" not in report
+
+        mock_outbox.assert_called_once_with(
+            channel="1542081375287640084",
+            content=report,
+            source_turn="zero_coffee_left_daily_summary",
+        )
+        assert "https://old.reddit.com/user/Zero-Coffee-Left/comments.json?limit=25" in str(mock_page.evaluate.call_args_list[1])
+        mock_br.close.assert_called_once()
+
+    # Printer conflict skips cleanly
+    with patch.object(sidecar, "check_printer_conflict", return_value=(True, "Printer active")), \
+            patch("tools.outbox.queue_outbox_message") as mock_outbox_skip:
+        ok_skip, msg_skip, meta_skip = sidecar.run_daily_reddit_summary(
+            quiet=True,
+            post_discord=True,
+            state_file=state_path,
+            now_utc=now_ts,
+        )
+        assert ok_skip is True
+        assert msg_skip == ""
+        assert meta_skip["skipped_printer"] is True
+        mock_outbox_skip.assert_not_called()
