@@ -150,6 +150,7 @@ def get_forge_header_message_id(default_id: int = FORGE_HEADER_MESSAGE_ID) -> in
     return int(default_id)
 ZERO_OPS_CHANNEL_ID = 1544953279664889888
 BASEBALL_CHANNEL_ID = 1548196929308065893
+VAULT_CHANNEL_ID = 1550577910757458015
 OWNER_USER_ID = int(os.getenv("DISCORD_OWNER_ID", "179407724335988736"))
 
 DEFAULT_WORKER_MODEL = MODEL_TIER_MEDIUM
@@ -5584,6 +5585,101 @@ def update_chunk_and_build_tokens(
         print(f"[FORGE] Warning: failed updating chunk/build token metadata: {e}", file=sys.stderr)
 
 
+_JOB_TITLE_ACRONYMS: frozenset[str] = frozenset({
+    "API",
+    "CLI",
+    "CPU",
+    "CSS",
+    "DB",
+    "DNS",
+    "FORGE",
+    "GPU",
+    "HA",
+    "HTML",
+    "HTTP",
+    "HTTPS",
+    "ID",
+    "IP",
+    "JSON",
+    "LAN",
+    "LLM",
+    "MCP",
+    "NAS",
+    "OTA",
+    "PC",
+    "PR",
+    "RAM",
+    "RCS",
+    "SMS",
+    "SQL",
+    "SSH",
+    "SSL",
+    "TLS",
+    "UI",
+    "UPS",
+    "URL",
+    "VLAN",
+    "VPN",
+})
+_JOB_VERSION_TOKEN_RE = re.compile(r"^v\d+(?:\.\d+)*$", re.IGNORECASE)
+
+
+def _is_vault_origin(channel_val: Any) -> bool:
+    """Return True if `channel_val` identifies the private #vault channel."""
+    if channel_val is None or isinstance(channel_val, bool):
+        return False
+    if isinstance(channel_val, int):
+        return channel_val == VAULT_CHANNEL_ID
+    s = str(channel_val).strip().lower()
+    if not s:
+        return False
+    if s.startswith("<#") and s.endswith(">"):
+        s = s[2:-1].strip()
+    s = s.lstrip("#").strip()
+    return s in ("vault", str(VAULT_CHANNEL_ID))
+
+
+def _is_vault_job(meta: Any) -> bool:
+    """Return True if a detached job record (`dict`, `Mapping`, or `sqlite3.Row`) originates from #vault."""
+    if meta is None:
+        return False
+    if isinstance(meta, Mapping):
+        return _is_vault_origin(meta.get("channel")) or _is_vault_origin(meta.get("channel_id"))
+    if isinstance(meta, sqlite3.Row) or hasattr(meta, "keys"):
+        try:
+            keys = set(meta.keys())
+        except Exception:
+            return False
+        ch_val = meta["channel"] if "channel" in keys else None
+        cid_val = meta["channel_id"] if "channel_id" in keys else None
+        return _is_vault_origin(ch_val) or _is_vault_origin(cid_val)
+    return False
+
+
+def _humanize_job_name(raw_name: Any) -> str:
+    """Convert raw hyphenated/underscored CLI slugs into readable titles while preserving existing human titles."""
+    cleaned = str(raw_name or "").strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() for ch in cleaned):
+        return cleaned
+    if "-" not in cleaned and "_" not in cleaned:
+        return cleaned
+    parts = [p for p in re.split(r"[-_]+", cleaned) if p]
+    if not parts:
+        return ""
+    formatted: list[str] = []
+    for tok in parts:
+        upper_tok = tok.upper()
+        if upper_tok in _JOB_TITLE_ACRONYMS:
+            formatted.append(upper_tok)
+        elif _JOB_VERSION_TOKEN_RE.fullmatch(tok):
+            formatted.append(tok.lower())
+        else:
+            formatted.append(tok.capitalize())
+    return " ".join(formatted)
+
+
 def _format_channel_mention(channel_val: Any) -> str:
     """Format origin Discord channel as a clickable mention or readable label."""
     s = str(channel_val or "").strip()
@@ -5602,6 +5698,8 @@ def _format_channel_mention(channel_val: Any) -> str:
         return f"<#{ZERO_CHAT_CHANNEL_ID}>"
     if raw == "zero-ops":
         return f"<#{ZERO_OPS_CHANNEL_ID}>"
+    if raw == "vault":
+        return f"<#{VAULT_CHANNEL_ID}>"
     try:
         from tools.outbox import KNOWN_CHANNELS
     except Exception:
@@ -6247,8 +6345,9 @@ def render_job_widget_embed(task_id: str, db_path: Path | str = FORGE_DB_PATH) -
 
     footer_time = meta.get("end_time") or meta.get("start_time") or time.time()
     footer_suffix = " · Auto-clears in 1h" if status in TERMINAL_JOB_STATUSES else ""
+    display_name = _humanize_job_name(meta.get("name")) or "Background Task"
     return {
-        "title": f"{b_emoji} {meta.get('name', 'Background Task')[:220]}",
+        "title": f"{b_emoji} {display_name[:220]}",
         "description": desc[:4000],
         "color": color,
         "footer": {
@@ -6685,7 +6784,8 @@ def render_job_widget_v2_payload(
     raw_summary = meta.get("summary") or meta.get("description")
 
     def _assemble_payload(title_max: int, desc_max: int, summary_max: int, live_max: int, err_max: int) -> dict:
-        safe_title = _v2_truncate_text(meta.get("name") or "Background Task", title_max)
+        display_name = _humanize_job_name(meta.get("name")) or "Background Task"
+        safe_title = _v2_truncate_text(display_name, title_max)
         if is_terminal:
             subtitle = f"-# {state_label} · {dur_str}"
             if status == "completed" and summary_url:
@@ -6797,6 +6897,13 @@ def post_or_update_job_widget(
             if not meta:
                 return None
 
+            try:
+                target_channel_id = int(forge_channel_id)
+            except (TypeError, ValueError):
+                target_channel_id = None
+            if _is_vault_job(meta) and target_channel_id != VAULT_CHANNEL_ID:
+                return None
+
             token = _get_discord_token(for_forge_channel=True)
             wh = _get_vulcan_webhook(db_path=db_path, forge_channel_id=forge_channel_id)
             if not token and not wh:
@@ -6850,7 +6957,7 @@ def post_or_update_job_widget(
                 job_ch_names = {int(raw_job_cid): raw_job_cname}
             job_preview = _build_forge_card_push_preview(
                 "Background Job",
-                str(meta.get("name") or "").strip() or "Background Task",
+                _humanize_job_name(meta.get("name")) or "Background Task",
                 forge_channel_id=forge_channel_id,
                 channel_names=job_ch_names,
             )
@@ -15332,7 +15439,7 @@ def start_job(
                     if not ok_cb:
                         raise RuntimeError(cb_reason)
 
-                name_clean = name.strip() or "Ad-Hoc Background Task"
+                name_clean = _humanize_job_name(name) or "Ad-Hoc Background Task"
                 slug = re.sub(r"[^a-zA-Z0-9_-]", "", name_clean.lower().replace(" ", "-"))[:20] or "job"
                 task_id = f"dt-{int(time.time())}-{slug}"
                 task_dir = _get_job_dir(task_id)
@@ -15397,7 +15504,7 @@ def start_job(
                     updated_meta["worker_pid"] = proc.pid
                     _write_job_meta(task_id, updated_meta, db_path=db_path)
                 is_quiet_probe = not bool(notify_on_success) and not bool(synthesize)
-                if not is_quiet_probe:
+                if not is_quiet_probe and not _is_vault_job(updated_meta):
                     if is_prod and JOB_WIDGET_MIN_DURATION_SECONDS <= 0.0:
                         post_or_update_job_widget(task_id, db_path=db_path)
                     sync_forge_channel_header(db_path=db_path)
@@ -19337,7 +19444,12 @@ def format_queue_digest(
     db_path: Path | str = FORGE_DB_PATH,
 ) -> str:
     """Render the unified /queue summary covering #forge builds, background jobs, and pending decisions."""
-    is_private_channel = (request_channel_id is not None and int(request_channel_id) == ZERO_CHAT_CHANNEL_ID)
+    try:
+        req_ch_id = int(request_channel_id) if request_channel_id is not None else None
+    except (TypeError, ValueError):
+        req_ch_id = None
+    is_private_channel = req_ch_id == ZERO_CHAT_CHANNEL_ID
+    is_vault_channel = req_ch_id == VAULT_CHANNEL_ID
     expire_stale_decisions(db_path=db_path)
 
     builds = _query_unified_rows(
@@ -19359,8 +19471,10 @@ def format_queue_digest(
         db_path=db_path,
         sort_key="start_time",
         reverse=True,
-        limit=10,
     )
+    if not is_vault_channel:
+        jobs = [j for j in jobs if not _is_vault_job(j)]
+    jobs = jobs[:10]
     if is_private_channel:
         decisions = _query_unified_rows(
             "SELECT * FROM forge_decisions WHERE status = 'pending'",
@@ -19393,7 +19507,8 @@ def format_queue_digest(
     else:
         for j in jobs:
             elapsed = int(time.time() - float(j["start_time"]))
-            lines.append(f"- ⚙️ **`{j['id']}` — {j['name']}** (`{j['status']}`, {elapsed}s elapsed)")
+            job_title = _humanize_job_name(j["name"]) or "Background Task"
+            lines.append(f"- ⚙️ **`{j['id']}` — {job_title}** (`{j['status']}`, {elapsed}s elapsed)")
 
     # 3. Pending Decision Cards
     lines.append("\n**Pending Action Approvals (Decisions):**")
@@ -19482,8 +19597,8 @@ def format_forge_channel_header(db_path: Path | str = FORGE_DB_PATH) -> str:
         db_path=db_path,
         sort_key="start_time",
         reverse=True,
-        limit=10,
     )
+    jobs = [j for j in jobs if not _is_vault_job(j)][:10]
     decisions = _query_unified_rows(
         "SELECT * FROM forge_decisions WHERE status = 'pending' AND is_private = 0",
         db_path=db_path,
@@ -19518,7 +19633,8 @@ def format_forge_channel_header(db_path: Path | str = FORGE_DB_PATH) -> str:
         for j in jobs:
             st = str(j["status"] or "running").replace("_", " ").title()
             ch_ref = _format_channel_mention(j["channel"])
-            lines.append(f"- ⚙️ {_truncate_label(j['name'], 56)} · {st} ({ch_ref})")
+            job_title = _humanize_job_name(j["name"]) or "Background Task"
+            lines.append(f"- ⚙️ {_truncate_label(job_title, 56)} · {st} ({ch_ref})")
 
     if not decisions:
         lines.append("**Pending Approvals:** None")
@@ -19605,7 +19721,18 @@ def _merge_remote_active_embeds_into_header(
             if not is_active_build and not is_active_job:
                 continue
 
+            ch_match = re.search(r"(<#\d+>)", first_line)
+            ch_ref = ch_match.group(1) if ch_match else f"<#{FORGE_CHANNEL_ID}>"
+            if (
+                _is_vault_origin(ch_ref)
+                or str(VAULT_CHANNEL_ID) in first_line
+                or bool(re.search(r"(?<!\w)#vault\b", first_line, re.IGNORECASE))
+            ):
+                continue
+
             clean_title = re.sub(r"^[^\w\s]+\s*", "", title).strip()
+            if is_active_job:
+                clean_title = _humanize_job_name(clean_title) or clean_title
             short_title = _truncate_label(clean_title, 56)
             title_key = short_title.lower() if short_title else ""
             if (
@@ -19620,9 +19747,6 @@ def _merge_remote_active_embeds_into_header(
             seen_ids.add(entity_id)
             if title_key:
                 seen_titles.add(title_key)
-
-            ch_match = re.search(r"(<#\d+>)", first_line)
-            ch_ref = ch_match.group(1) if ch_match else f"<#{FORGE_CHANNEL_ID}>"
 
             m_st = re.match(r"^\*\*([^*]+)\*\*", first_line)
             st_label = (m_st.group(1) if m_st else "RUNNING").title()
