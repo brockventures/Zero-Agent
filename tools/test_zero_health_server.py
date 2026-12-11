@@ -967,6 +967,7 @@ class TestZeroHealthServer(unittest.TestCase):
         self.assertTrue(zhealth.ZeroHealthHandler._is_admin_route("/api/gifts/summary", "zero.brock.ventures"))
         self.assertTrue(zhealth.ZeroHealthHandler._is_admin_route("/api/gifts/vote", "zero.brock.ventures"))
         self.assertTrue(zhealth.ZeroHealthHandler._is_admin_route("/api/gifts/recipient", "zero.brock.ventures"))
+        self.assertTrue(zhealth.ZeroHealthHandler._is_admin_route("/api/gifts/request-more", "zero.brock.ventures"))
 
         env_tokens = {
             "ZERO_HEALTH_ADMIN_TOKEN": "gift-admin-tok",
@@ -994,7 +995,7 @@ class TestZeroHealthServer(unittest.TestCase):
                 hh.send_response.assert_called_once_with(401)
                 self.assertEqual(hh.wfile.getvalue(), b"")
 
-                for p_path in ("/api/gifts/vote", "/api/gifts/recipient"):
+                for p_path in ("/api/gifts/vote", "/api/gifts/recipient", "/api/gifts/request-more"):
                     p_hdrs = {**hdrs, "Content-Length": "2"}
                     hp = self._make_handler(p_path, p_hdrs, body=b"{}", command="POST", client_address=remote_addr)
                     hp.do_POST()
@@ -1312,6 +1313,133 @@ class TestZeroHealthServer(unittest.TestCase):
                 )
                 h_ok_post.do_POST()
                 h_ok_post.send_response.assert_called_once_with(200)
+
+    def test_gifts_request_more_endpoint_auth_and_validation(self):
+        gift_file = self.temp_path / "gift_feed.json"
+        env_tokens = {
+            "ZERO_HEALTH_ADMIN_TOKEN": "gift-req-admin-tok",
+            "ZERO_ADMIN_TOKEN": "",
+            "GOTCHI_BEARER_TOKEN": "",
+            "GOTCHI_DEVICE_TOKENS": '{"gotchi-mike-01": "collab-mike-tok"}',
+            "MVG_DEVICE_TOKENS": "",
+            "GIFT_FEED_DATA_PATH": str(gift_file),
+        }
+        lan_proxy_addr = ("192.168.99.82", 54321)
+        lan_headers = {
+            "Host": "zero.brock.ventures",
+            "X-Real-IP": "192.168.99.50",
+            "X-Forwarded-For": "192.168.99.50, 192.168.99.82",
+        }
+        ext_addr = ("198.51.100.44", 51234)
+
+        with patch.dict(os.environ, env_tokens, clear=False), patch(
+            "tools.outbox.queue_outbox_message",
+            side_effect=[
+                {"id": "outbox-mom-http", "status": "queued", "suppressed": False},
+                {"id": "outbox-all-http", "status": "queued", "suppressed": False},
+            ],
+        ) as mock_outbox:
+            # 1. Private LAN POST without Bearer token succeeds (specific recipient)
+            body_mom = json.dumps({"recipient": "Mom", "count": 5, "note": "Tea gear"}).encode("utf-8")
+            h_lan = self._make_handler(
+                "/api/gifts/request-more",
+                {**lan_headers, "Content-Type": "application/json", "Content-Length": str(len(body_mom))},
+                body=body_mom,
+                command="POST",
+                client_address=lan_proxy_addr,
+            )
+            h_lan.do_POST()
+            h_lan.send_response.assert_called_once_with(200)
+            resp_mom = json.loads(h_lan.wfile.getvalue().decode("utf-8"))
+            self.assertTrue(resp_mom["ok"])
+            self.assertFalse(resp_mom["already_pending"])
+            self.assertEqual(resp_mom["outbox_id"], "outbox-mom-http")
+            self.assertIn("Mom", resp_mom["pending_requests"])
+            self.assertEqual(mock_outbox.call_count, 1)
+
+            # 2. Double-click within cooldown returns already_pending without re-queuing
+            h_dup = self._make_handler(
+                "/api/gifts/request-more",
+                {**lan_headers, "Content-Type": "application/json", "Content-Length": str(len(body_mom))},
+                body=body_mom,
+                command="POST",
+                client_address=lan_proxy_addr,
+            )
+            h_dup.do_POST()
+            h_dup.send_response.assert_called_once_with(200)
+            resp_dup = json.loads(h_dup.wfile.getvalue().decode("utf-8"))
+            self.assertTrue(resp_dup["ok"])
+            self.assertTrue(resp_dup["already_pending"])
+            self.assertEqual(mock_outbox.call_count, 1)
+
+            # 3. External CF unauthenticated fails 401; with valid admin Bearer token succeeds 200 (ALL)
+            body_all = json.dumps({}).encode("utf-8")
+            h_unauth = self._make_handler(
+                "/api/gifts/request-more",
+                {"Host": "zero.brock.ventures", "CF-Connecting-IP": "198.51.100.88", "Content-Length": str(len(body_all))},
+                body=body_all,
+                command="POST",
+                client_address=ext_addr,
+            )
+            h_unauth.do_POST()
+            h_unauth.send_response.assert_called_once_with(401)
+
+            h_bearer = self._make_handler(
+                "/api/gifts/request-more",
+                {
+                    "Host": "zero.brock.ventures",
+                    "CF-Connecting-IP": "198.51.100.88",
+                    "Authorization": "Bearer gift-req-admin-tok",
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(body_all)),
+                },
+                body=body_all,
+                command="POST",
+                client_address=ext_addr,
+            )
+            h_bearer.do_POST()
+            h_bearer.send_response.assert_called_once_with(200)
+            resp_all = json.loads(h_bearer.wfile.getvalue().decode("utf-8"))
+            self.assertTrue(resp_all["ok"])
+            self.assertFalse(resp_all["already_pending"])
+            self.assertEqual(resp_all["outbox_id"], "outbox-all-http")
+            self.assertIn("ALL", resp_all["pending_requests"])
+            self.assertEqual(mock_outbox.call_count, 2)
+
+            # 4. Public landing host rejects with 404
+            h_pub = self._make_handler(
+                "/api/gifts/request-more",
+                {"Host": "www.brock.ventures", "CF-Connecting-IP": "198.51.100.88", "Content-Length": str(len(body_all))},
+                body=body_all,
+                command="POST",
+                client_address=ext_addr,
+            )
+            h_pub.do_POST()
+            h_pub.send_response.assert_called_once_with(404)
+
+            # 5. Validation errors return 400
+            bad_payloads = [
+                {"count": True},
+                {"count": 0},
+                {"count": 13},
+                {"count": "4"},
+                {"recipient": 123},
+                {"recipient": "UnknownPerson"},
+                {"note": 42},
+                {"note": "a" * 501},
+            ]
+            for bad in bad_payloads:
+                raw = json.dumps(bad).encode("utf-8")
+                h_bad = self._make_handler(
+                    "/api/gifts/request-more",
+                    {**lan_headers, "Content-Type": "application/json", "Content-Length": str(len(raw))},
+                    body=raw,
+                    command="POST",
+                    client_address=lan_proxy_addr,
+                )
+                h_bad.do_POST()
+                h_bad.send_response.assert_called_once_with(400)
+            self.assertEqual(mock_outbox.call_count, 2)
 
 
 if __name__ == "__main__":

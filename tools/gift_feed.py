@@ -21,6 +21,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 DEFAULT_DATA_PATH = Path("/workspace/data/gift_feed.json")
 DEFAULT_RECIPIENTS: tuple[str, ...] = (
     "Emily",
@@ -60,6 +64,7 @@ def _empty_feed() -> dict[str, Any]:
         "updated_at": _utc_now_iso(),
         "recipients": {name: _default_recipient_entry(name) for name in DEFAULT_RECIPIENTS},
         "items": [],
+        "pending_requests": {},
     }
 
 
@@ -254,6 +259,44 @@ def _normalize_feed(raw_data: Any) -> dict[str, Any]:
             seen_ids[norm["id"]] = len(items)
             items.append(norm)
     feed["items"] = items
+
+    raw_pending = raw_data.get("pending_requests")
+    pending_requests: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_pending, dict):
+        for raw_key, raw_entry in raw_pending.items():
+            if not isinstance(raw_entry, dict):
+                continue
+            key_str = str(raw_key or "").strip()
+            if not key_str:
+                continue
+            if key_str.upper() == "ALL":
+                canon_key = "ALL"
+            else:
+                canon_key = _canonical_recipient_name(key_str, feed["recipients"])
+                if canon_key not in feed["recipients"]:
+                    continue
+            raw_count = raw_entry.get("count", 4)
+            if isinstance(raw_count, bool):
+                req_count = 4
+            elif isinstance(raw_count, int):
+                req_count = raw_count
+            else:
+                try:
+                    req_count = int(raw_count)
+                except (TypeError, ValueError):
+                    req_count = 4
+            req_count = max(1, min(12, req_count))
+            req_at = str(raw_entry.get("requested_at") or "").strip() or _utc_now_iso()
+            req_note = str(raw_entry.get("note") or "").strip()
+            raw_oid = raw_entry.get("outbox_id")
+            outbox_id = str(raw_oid).strip() if raw_oid is not None and str(raw_oid).strip() else None
+            pending_requests[canon_key] = {
+                "requested_at": req_at,
+                "count": req_count,
+                "note": req_note,
+                "outbox_id": outbox_id,
+            }
+    feed["pending_requests"] = pending_requests
     return feed
 
 
@@ -316,6 +359,7 @@ def add_items(items: list[dict[str, Any]], data_path: str | Path | None = None) 
         added = 0
         updated = 0
         processed: list[dict[str, Any]] = []
+        added_recipients: set[str] = set()
         for raw_item in items:
             raw_id = str(raw_item.get("id", "")).strip() if isinstance(raw_item, dict) else ""
             existing = feed["items"][by_id[raw_id]] if raw_id and raw_id in by_id else None
@@ -328,7 +372,14 @@ def add_items(items: list[dict[str, Any]], data_path: str | Path | None = None) 
                 by_id[norm["id"]] = len(feed["items"])
                 feed["items"].append(norm)
                 added += 1
+                added_recipients.add(norm["recipient"])
             processed.append(copy.deepcopy(norm))
+        if added_recipients:
+            pending = feed.get("pending_requests")
+            if isinstance(pending, dict):
+                for rec_name in added_recipients:
+                    pending.pop(rec_name, None)
+                pending.pop("ALL", None)
         _write_feed_unlocked(feed, target)
         return {"added": added, "updated": updated, "items": processed}
 
@@ -392,6 +443,142 @@ def update_recipient(
         feed["recipients"][canon] = entry
         _write_feed_unlocked(feed, target)
         return copy.deepcopy(entry)
+
+
+def _parse_iso_utc(raw_ts: str) -> datetime | None:
+    cleaned = str(raw_ts or "").strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _next_round_for_target(items: list[dict[str, Any]], target_recipient: str | None) -> int:
+    max_round = 0
+    for item in items:
+        if target_recipient is not None and item.get("recipient") != target_recipient:
+            continue
+        raw_r = item.get("round")
+        if isinstance(raw_r, int) and not isinstance(raw_r, bool):
+            max_round = max(max_round, raw_r)
+        elif isinstance(raw_r, str) and raw_r.strip().isdigit():
+            max_round = max(max_round, int(raw_r.strip()))
+    return max_round + 1
+
+
+def request_more_ideas(
+    recipient: str | None = None,
+    count: int = 4,
+    note: str = "",
+    data_path: str | Path | None = None,
+    cooldown_seconds: int = 120,
+) -> dict[str, Any]:
+    """Queue an autonomous Zero synthesis turn in #shopping to source fresh gift ideas."""
+    if isinstance(count, bool) or not isinstance(count, int):
+        raise TypeError("count must be an integer between 1 and 12")
+    if count < 1 or count > 12:
+        raise ValueError("count must be between 1 and 12")
+
+    if note is None:
+        clean_note = ""
+    elif isinstance(note, str):
+        clean_note = note.strip()
+        if len(clean_note) > 500:
+            raise ValueError("note exceeds 500 characters")
+    else:
+        raise TypeError("note must be a string")
+
+    if recipient is not None and not isinstance(recipient, str):
+        raise TypeError("recipient must be a string or None")
+
+    if isinstance(cooldown_seconds, bool) or not isinstance(cooldown_seconds, (int, float)):
+        raise TypeError("cooldown_seconds must be a number")
+    cooldown_sec = max(0, int(cooldown_seconds))
+
+    target = resolve_data_path(data_path)
+    with _FEED_LOCK:
+        feed = _read_feed_unlocked(target)
+
+        if recipient is None or not recipient.strip() or recipient.strip().upper() == "ALL":
+            target_key = "ALL"
+            target_recipient: str | None = None
+        else:
+            raw_rec = recipient.strip()
+            canon = _canonical_recipient_name(raw_rec, feed["recipients"])
+            if canon not in feed["recipients"]:
+                raise ValueError(f"Unknown recipient: {raw_rec}")
+            target_key = canon
+            target_recipient = canon
+
+        pending = feed.setdefault("pending_requests", {})
+        existing = pending.get(target_key)
+        now_dt = datetime.now(UTC).replace(microsecond=0)
+        if isinstance(existing, dict) and cooldown_sec > 0:
+            req_dt = _parse_iso_utc(str(existing.get("requested_at") or ""))
+            if req_dt is not None:
+                elapsed = (now_dt - req_dt).total_seconds()
+                if elapsed < cooldown_sec:
+                    return {
+                        "ok": True,
+                        "already_pending": True,
+                        "request": copy.deepcopy(existing),
+                        "outbox_id": existing.get("outbox_id"),
+                        "pending_requests": copy.deepcopy(pending),
+                    }
+
+        next_round = _next_round_for_target(feed.get("items", []), target_recipient)
+        target_label = target_recipient if target_recipient is not None else "all rated recipients"
+        summary_cmd = (
+            f'python3 /workspace/tools/gift_feed.py summary --recipient "{target_recipient}"'
+            if target_recipient is not None
+            else "python3 /workspace/tools/gift_feed.py summary"
+        )
+        note_clause = f"\nRyan's note: {clean_note}" if clean_note else ""
+        prompt = (
+            f"Ryan clicked 'More Ideas' in https://zero.brock.ventures/gifts for {target_label} "
+            f"(requesting {count} new Round {next_round} picks).{note_clause}\n\n"
+            f"1. Run `{summary_cmd}` (or `python3 /workspace/tools/gift_feed.py summary`) to inspect current votes, preference notes, and budgets.\n"
+            "2. Curate fresh verified gift picks with live prices, product photos (image_url), and direct URLs, "
+            "avoiding existing item titles and URLs already in the feed.\n"
+            f"3. Set `round: {next_round}` on the new picks and add them via "
+            "`python3 /workspace/tools/gift_feed.py add-json <file.json>`.\n"
+            "4. Post a concise confirmation summary in #shopping."
+        )
+
+        import tools.outbox as outbox_mod
+
+        outbox_res = outbox_mod.queue_outbox_message(
+            channel="shopping",
+            content=prompt,
+            source_turn="gift_feed_ui",
+            dedupe_window=cooldown_sec,
+            msg_type="agent_turn",
+            is_agent_turn=True,
+        )
+        outbox_id = outbox_res.get("id") if isinstance(outbox_res, dict) else None
+
+        entry = {
+            "requested_at": now_dt.isoformat(),
+            "count": count,
+            "note": clean_note,
+            "outbox_id": outbox_id,
+        }
+        pending[target_key] = entry
+        saved = _write_feed_unlocked(feed, target)
+        return {
+            "ok": True,
+            "already_pending": False,
+            "request": copy.deepcopy(saved["pending_requests"][target_key]),
+            "outbox_id": outbox_id,
+            "pending_requests": copy.deepcopy(saved["pending_requests"]),
+        }
 
 
 def _format_price_str(price: Any) -> str:
@@ -645,6 +832,7 @@ def render_gift_feed_html(data_path: str | Path | None = None, feed: dict[str, A
       display: flex;
       align-items: center;
       gap: 8px;
+      flex-wrap: wrap;
     }}
     .btn {{
       display: inline-flex;
@@ -674,6 +862,23 @@ def render_gift_feed_html(data_path: str | Path | None = None, feed: dict[str, A
     }}
     .btn-primary:hover {{
       background: color-mix(in srgb, var(--pine) 88%, #000000);
+    }}
+    .btn-accent {{
+      background: var(--accent);
+      color: #ffffff;
+      border-color: var(--accent);
+    }}
+    .btn-accent:hover {{
+      background: color-mix(in srgb, var(--accent) 88%, #000000);
+    }}
+    .btn.is-pending,
+    .btn:disabled {{
+      opacity: 0.72;
+      cursor: not-allowed;
+      background: var(--surface-2);
+      color: var(--muted);
+      border-color: var(--border);
+      transform: none;
     }}
     .btn-icon {{
       width: 38px;
@@ -1136,6 +1341,9 @@ def render_gift_feed_html(data_path: str | Path | None = None, feed: dict[str, A
         </div>
       </div>
       <div class="top-actions">
+        <button id="more-ideas-btn" class="btn btn-accent" type="button" title="Ask Zero to curate fresh gift picks in #shopping">
+          <span>+ More Ideas</span>
+        </button>
         <button id="copy-feedback-btn" class="btn btn-primary" type="button" title="Copy compact markdown summary for Zero">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
@@ -1564,6 +1772,24 @@ def render_gift_feed_html(data_path: str | Path | None = None, feed: dict[str, A
             : "Ask Zero to curate Round 1 gift ideas for the family.";
           empty.appendChild(h3);
           empty.appendChild(p);
+          const recStats = computeStats(activeRecipient);
+          if (recStats.counts.unrated === 0) {{
+            const reqWrap = document.createElement("div");
+            reqWrap.style.marginTop = "14px";
+            const reqBtn = document.createElement("button");
+            reqBtn.type = "button";
+            const pending = getPendingRequest(activeRecipient);
+            reqBtn.className = "btn" + (pending ? " is-pending" : "");
+            reqBtn.disabled = Boolean(pending);
+            reqBtn.textContent = pending
+              ? "Requested · Zero is sourcing..."
+              : (activeRecipient === "ALL"
+                ? "+ Request More Ideas"
+                : ("+ Request More Ideas for " + activeRecipient));
+            reqBtn.addEventListener("click", requestMoreIdeas);
+            reqWrap.appendChild(reqBtn);
+            empty.appendChild(reqWrap);
+          }}
           slot.appendChild(empty);
           return;
         }}
@@ -1745,6 +1971,64 @@ def render_gift_feed_html(data_path: str | Path | None = None, feed: dict[str, A
         }}
       }}
 
+      function getPendingRequest(rec) {{
+        const pending = feed.pending_requests || {{}};
+        if (rec === "ALL") return pending.ALL || null;
+        return pending[rec] || pending.ALL || null;
+      }}
+
+      function renderMoreIdeasButton() {{
+        const btn = document.getElementById("more-ideas-btn");
+        if (!btn) return;
+        const pending = getPendingRequest(activeRecipient);
+        if (pending) {{
+          btn.disabled = true;
+          btn.classList.add("is-pending");
+          btn.classList.remove("btn-accent");
+          btn.textContent = "Requested · Zero is sourcing...";
+        }} else {{
+          btn.disabled = false;
+          btn.classList.remove("is-pending");
+          btn.classList.add("btn-accent");
+          btn.textContent = activeRecipient === "ALL"
+            ? "+ More Ideas"
+            : ("+ More Ideas for " + activeRecipient);
+        }}
+      }}
+
+      async function requestMoreIdeas() {{
+        const btn = document.getElementById("more-ideas-btn");
+        if (btn) btn.disabled = true;
+        try {{
+          const res = await fetch("/api/gifts/request-more", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify({{
+              recipient: activeRecipient === "ALL" ? null : activeRecipient,
+              count: 4
+            }})
+          }});
+          const data = await res.json();
+          if (!res.ok || !data.ok) {{
+            showToast(data.message || "Failed to request more ideas");
+            renderMoreIdeasButton();
+            return;
+          }}
+          if (data.pending_requests) {{
+            feed.pending_requests = data.pending_requests;
+          }}
+          renderAll();
+          if (data.already_pending) {{
+            showToast("Zero is already sourcing new picks in #shopping");
+          }} else {{
+            showToast("Zero notified in #shopping — new picks coming soon");
+          }}
+        }} catch (err) {{
+          showToast("Network error requesting more ideas");
+          renderMoreIdeasButton();
+        }}
+      }}
+
       async function refreshFeed() {{
         try {{
           const res = await fetch("/api/gifts");
@@ -1758,6 +2042,7 @@ def render_gift_feed_html(data_path: str | Path | None = None, feed: dict[str, A
       }}
 
       function renderAll() {{
+        renderMoreIdeasButton();
         renderSummary();
         renderTabs();
         renderStatusPills();
@@ -1766,6 +2051,7 @@ def render_gift_feed_html(data_path: str | Path | None = None, feed: dict[str, A
       }}
 
       document.getElementById("theme-btn").addEventListener("click", toggleTheme);
+      document.getElementById("more-ideas-btn").addEventListener("click", requestMoreIdeas);
       document.getElementById("copy-feedback-btn").addEventListener("click", copyFeedback);
       document.getElementById("refresh-btn").addEventListener("click", refreshFeed);
 

@@ -222,6 +222,9 @@ class TestGiftFeed(unittest.TestCase):
         self.assertIn("GG Dita", html)
         self.assertIn("/api/gifts/vote", html)
         self.assertIn("/api/gifts/recipient", html)
+        self.assertIn("/api/gifts/request-more", html)
+        self.assertIn("more-ideas-btn", html)
+        self.assertIn("+ Request More Ideas", html)
         self.assertIn("Copy Feedback for Zero", html)
         # Zero external CDN dependencies
         for cdn in ("cdn.tailwindcss.com", "fonts.googleapis.com", "unpkg.com", "cdn.jsdelivr.net"):
@@ -268,6 +271,134 @@ class TestGiftFeed(unittest.TestCase):
         self.assertEqual(rc, 0)
         summary = json.loads(buf_sum.getvalue())
         self.assertEqual(summary["counts"]["up"], 1)
+
+    def test_request_more_ideas_and_pending_clearing(self) -> None:
+        initial = gf.load_feed(data_path=self.feed_file)
+        self.assertEqual(initial["pending_requests"], {})
+
+        gf.add_items(
+            [
+                {
+                    "id": "r1-rosie-1",
+                    "recipient": "Rosie",
+                    "title": "Watercolor Sketchbook",
+                    "price": 24,
+                    "round": 1,
+                }
+            ],
+            data_path=self.feed_file,
+        )
+
+        with patch(
+            "tools.outbox.queue_outbox_message",
+            side_effect=[
+                {"id": "outbox-rosie-1", "status": "queued", "suppressed": False},
+                {"id": "outbox-all-1", "status": "queued", "suppressed": False},
+                {"id": "outbox-mom-1", "status": "queued", "suppressed": False},
+            ],
+        ) as mock_outbox:
+            res1 = gf.request_more_ideas(
+                recipient="rosie",
+                count=5,
+                note="More art supplies",
+                data_path=self.feed_file,
+            )
+            self.assertTrue(res1["ok"])
+            self.assertFalse(res1["already_pending"])
+            self.assertEqual(res1["outbox_id"], "outbox-rosie-1")
+            self.assertIn("Rosie", res1["pending_requests"])
+            self.assertEqual(res1["request"]["count"], 5)
+            self.assertEqual(res1["request"]["note"], "More art supplies")
+            self.assertEqual(mock_outbox.call_count, 1)
+
+            kwargs = mock_outbox.call_args.kwargs
+            self.assertEqual(kwargs["channel"], "shopping")
+            self.assertEqual(kwargs["source_turn"], "gift_feed_ui")
+            self.assertEqual(kwargs["dedupe_window"], 120)
+            self.assertEqual(kwargs["msg_type"], "agent_turn")
+            self.assertTrue(kwargs["is_agent_turn"])
+            self.assertIn("Rosie", kwargs["content"])
+            self.assertIn("Round 2", kwargs["content"])
+            self.assertIn("More art supplies", kwargs["content"])
+            self.assertIn("python3 /workspace/tools/gift_feed.py summary", kwargs["content"])
+            self.assertIn("python3 /workspace/tools/gift_feed.py add-json", kwargs["content"])
+            self.assertIn("https://zero.brock.ventures/gifts", kwargs["content"])
+            self.assertIn("#shopping", kwargs["content"])
+
+            # Immediate duplicate within cooldown should not hit outbox
+            res_dup = gf.request_more_ideas(recipient="Rosie", count=4, data_path=self.feed_file)
+            self.assertTrue(res_dup["ok"])
+            self.assertTrue(res_dup["already_pending"])
+            self.assertEqual(res_dup["request"]["outbox_id"], "outbox-rosie-1")
+            self.assertEqual(mock_outbox.call_count, 1)
+
+            # ALL target uses separate key and queues another turn
+            res_all = gf.request_more_ideas(recipient=None, count=4, data_path=self.feed_file)
+            self.assertTrue(res_all["ok"])
+            self.assertFalse(res_all["already_pending"])
+            self.assertEqual(res_all["outbox_id"], "outbox-all-1")
+            self.assertIn("ALL", res_all["pending_requests"])
+            self.assertIn("Rosie", res_all["pending_requests"])
+            self.assertIn("all rated recipients", mock_outbox.call_args.kwargs["content"])
+            self.assertEqual(mock_outbox.call_count, 2)
+
+            # Mom target remains independent
+            res_mom = gf.request_more_ideas(recipient="Mom", count=3, data_path=self.feed_file)
+            self.assertTrue(res_mom["ok"])
+            self.assertFalse(res_mom["already_pending"])
+            self.assertEqual(mock_outbox.call_count, 3)
+
+        loaded = gf.load_feed(data_path=self.feed_file)
+        self.assertEqual(set(loaded["pending_requests"].keys()), {"Rosie", "ALL", "Mom"})
+
+        # Adding a new item for Rosie clears Rosie and ALL, but preserves Mom
+        gf.add_items(
+            [
+                {
+                    "id": "r2-rosie-1",
+                    "recipient": "Rosie",
+                    "title": "Gouache Paint Set",
+                    "price": 34,
+                    "round": 2,
+                }
+            ],
+            data_path=self.feed_file,
+        )
+        after_add = gf.load_feed(data_path=self.feed_file)
+        self.assertNotIn("Rosie", after_add["pending_requests"])
+        self.assertNotIn("ALL", after_add["pending_requests"])
+        self.assertIn("Mom", after_add["pending_requests"])
+
+    def test_request_more_ideas_validation_and_cooldown_expiry(self) -> None:
+        with self.assertRaises(ValueError):
+            gf.request_more_ideas(recipient="NonExistentPerson", data_path=self.feed_file)
+        with self.assertRaises(ValueError):
+            gf.request_more_ideas(recipient="Mom", count=0, data_path=self.feed_file)
+        with self.assertRaises(ValueError):
+            gf.request_more_ideas(recipient="Mom", count=13, data_path=self.feed_file)
+        with self.assertRaises(TypeError):
+            gf.request_more_ideas(recipient="Mom", count=True, data_path=self.feed_file)
+        with self.assertRaises(ValueError):
+            gf.request_more_ideas(recipient="Mom", note="x" * 501, data_path=self.feed_file)
+
+        # Seed a stale pending request (expired cooldown) and verify re-request fires outbox
+        feed = gf.load_feed(data_path=self.feed_file)
+        feed["pending_requests"]["Mom"] = {
+            "requested_at": "2020-01-01T00:00:00+00:00",
+            "count": 4,
+            "note": "",
+            "outbox_id": "old-outbox",
+        }
+        gf.save_feed(feed, data_path=self.feed_file)
+
+        with patch(
+            "tools.outbox.queue_outbox_message",
+            return_value={"id": "new-outbox-mom", "status": "queued", "suppressed": False},
+        ) as mock_outbox:
+            res = gf.request_more_ideas(recipient="Mom", data_path=self.feed_file, cooldown_seconds=120)
+            self.assertFalse(res["already_pending"])
+            self.assertEqual(res["outbox_id"], "new-outbox-mom")
+            self.assertEqual(mock_outbox.call_count, 1)
 
 
 if __name__ == "__main__":

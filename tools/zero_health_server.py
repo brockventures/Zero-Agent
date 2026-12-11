@@ -1709,6 +1709,42 @@ class ZeroHealthHandler(BaseHTTPRequestHandler):
             self._send_json_response(200, {"ok": True, "recipient": updated_rec, "summary": gf.summarize_feedback()})
             return
 
+        if clean_path == "/api/gifts/request-more":
+            raw_recipient = data.get("recipient")
+            if raw_recipient is not None and not isinstance(raw_recipient, str):
+                self._send_json_response(400, {"ok": False, "error": "invalid_recipient", "message": "recipient must be a string or null"})
+                return
+
+            count_arg = 4
+            if "count" in data and data["count"] is not None:
+                raw_count = data["count"]
+                if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+                    self._send_json_response(400, {"ok": False, "error": "invalid_count", "message": "count must be an integer between 1 and 12"})
+                    return
+                if raw_count < 1 or raw_count > 12:
+                    self._send_json_response(400, {"ok": False, "error": "invalid_count", "message": "count must be between 1 and 12"})
+                    return
+                count_arg = raw_count
+
+            note_arg = ""
+            if "note" in data and data["note"] is not None:
+                raw_note = data["note"]
+                if not isinstance(raw_note, str):
+                    self._send_json_response(400, {"ok": False, "error": "invalid_note", "message": "note must be a string"})
+                    return
+                if len(raw_note) > 500:
+                    self._send_json_response(400, {"ok": False, "error": "note_too_long", "message": "note exceeds 500 characters"})
+                    return
+                note_arg = raw_note
+
+            try:
+                result = gf.request_more_ideas(recipient=raw_recipient, count=count_arg, note=note_arg)
+            except (ValueError, TypeError) as exc:
+                self._send_json_response(400, {"ok": False, "error": "bad_request", "message": str(exc)})
+                return
+            self._send_json_response(200, result)
+            return
+
         self._send_json_response(404, {"ok": False, "error": "not_found", "message": "Unknown gift endpoint"})
 
     def do_POST(self):
@@ -1726,7 +1762,7 @@ class ZeroHealthHandler(BaseHTTPRequestHandler):
         ):
             self._proxy_to_gotchi_gateway("POST")
             return
-        if clean_path in ("/api/gifts/vote", "/api/gifts/recipient"):
+        if clean_path in ("/api/gifts/vote", "/api/gifts/recipient", "/api/gifts/request-more"):
             if not self._check_gifts_auth():
                 return
             self._handle_gifts_post(clean_path)
