@@ -519,7 +519,7 @@ def test_render_job_widget_v2_payload_lifecycle_and_log_filtering(tmp_path: Path
     assert not any("pytest tools/test_forge_widget_race.py -q" in t for t in done_texts)
     assert not any("· *25s*" in t for t in done_texts)
     assert not any("**Recent Output:**" in t for t in done_texts)
-    assert done_texts[1] == "✅ Running suite...\n2 passed in 0.5s"
+    assert done_texts[1] == "✅ Finished cleanly."
     assert done_texts[-1] == f"-# <#{forge_mod.ZERO_OPS_CHANNEL_ID}> · Zero-Agent · Done <t:{int(now)}:t> · Clears in 1h"
     assert ":R>" not in done_texts[-1]
     assert forge_mod._count_v2_components(done_payload["components"]) <= 40
@@ -958,7 +958,7 @@ def test_job_outcome_summary_trailing_json_and_non_json_filtering(tmp_path: Path
     assert "null" not in summary
     assert "false" not in summary
 
-    # 3. Trailing JSON containing only null/false/empty falls back to prior clean lines
+    # 3. Trailing JSON containing only null/false/empty does NOT fall back to plain-text log lines
     null_json_log = tmp_path / "null_json.log"
     null_json_log.write_text(
         "[2026-12-06 11:30:00] [INFO] Synced 14 playlists\n"
@@ -971,9 +971,9 @@ def test_job_outcome_summary_trailing_json_and_non_json_filtering(tmp_path: Path
         encoding="utf-8",
     )
     fallback_summary = forge_mod._extract_job_outcome_summary({"log_file": str(null_json_log)})
-    assert fallback_summary == "Synced 14 playlists\nAll checks passed"
+    assert fallback_summary == ""
 
-    # 4. Non-JSON log with bare braces / key: null fragments never leaks raw braces or nulls
+    # 4. Arbitrary plain-text / noisy logs (including SUMMARY skipped lines) never scrape onto cards
     noisy_log = tmp_path / "noisy.log"
     noisy_log.write_text(
         "[2026-12-06 11:30:00] [INFO] Verified backups intact\n"
@@ -984,7 +984,11 @@ def test_job_outcome_summary_trailing_json_and_non_json_filtering(tmp_path: Path
         "]\n",
         encoding="utf-8",
     )
-    assert forge_mod._extract_job_outcome_summary({"log_file": str(noisy_log)}) == "Verified backups intact"
+    assert forge_mod._extract_job_outcome_summary({"log_file": str(noisy_log)}) == ""
+
+    skipped_log = tmp_path / "skipped_summary.log"
+    skipped_log.write_text("SUMMARY skipped: 0 []\n", encoding="utf-8")
+    assert forge_mod._extract_job_outcome_summary({"log_file": str(skipped_log)}) == ""
 
     # 5. Large (>32KB) log still reads bounded tail and extracts trailing JSON
     large_log = tmp_path / "large.log"
@@ -1038,7 +1042,7 @@ def test_job_outcome_summary_filters_raw_data_dumps_and_preserves_prose(tmp_path
         p.write_text(body, encoding="utf-8")
         assert forge_mod._extract_job_outcome_summary({"log_file": str(p)}) == "", f"Failed to filter {fname}"
 
-    # 3. Penultimate clean prose is preserved when only the final line is a raw dump
+    # 3. Plain-text mixed logs and prose log lines are NEVER scraped onto completed cards
     mixed_log = tmp_path / "mixed.log"
     mixed_log.write_text(
         "=== Sync Summary ===\n"
@@ -1046,20 +1050,26 @@ def test_job_outcome_summary_filters_raw_data_dumps_and_preserves_prose(tmp_path
         "Tables: ['events', 'sessions']\n",
         encoding="utf-8",
     )
-    assert forge_mod._extract_job_outcome_summary({"log_file": str(mixed_log)}) == "Synced 14 devices cleanly"
+    assert forge_mod._extract_job_outcome_summary({"log_file": str(mixed_log)}) == ""
 
-    # 4. Version prefixes, bracketed/paren tags, CLI flags, and parenthetical counts are preserved
     prose_cases = [
         "v1.2: Deployed cleanly",
         "[sync] Updated 12 items, 0 failed",
         "(dry-run) Synced 3 files, 0 errors",
         "Result: (3 passed, 0 failed)",
         "--dry-run completed cleanly",
+        "SUMMARY skipped: 0 []",
     ]
     for idx, line in enumerate(prose_cases):
         p = tmp_path / f"prose_{idx}.log"
         p.write_text(line + "\n", encoding="utf-8")
-        assert forge_mod._extract_job_outcome_summary({"log_file": str(p)}) == line
+        assert forge_mod._extract_job_outcome_summary({"log_file": str(p)}) == ""
+        assert forge_mod._extract_job_outcome_summary({"summary": line, "log_file": str(p)}) == line
+
+    # 4. Structured trailing JSON continues to synthesize when valid
+    json_log = tmp_path / "structured_ok.log"
+    json_log.write_text('Running check\n{"status": "ok", "message": "Synced 14 devices", "count": 14}\n', encoding="utf-8")
+    assert forge_mod._extract_job_outcome_summary({"log_file": str(json_log)}) == "Synced 14 devices"
 
 
 def test_render_job_widget_v2_completed_raw_dump_falls_back_to_finished_cleanly(
@@ -1715,3 +1725,220 @@ def test_post_or_update_build_and_job_widgets_pass_explicit_push_preview_text(
     )
     assert forge_mod.post_or_update_job_widget(task_id, db_path=db_path) == 88003
     assert captured[2] == "Background Job: Nightly Sync"
+
+
+def test_render_job_widget_v2_notify_on_success_origin_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "forge_v2_notify_fallback.db"
+    forge_mod.init_forge_db(db_path)
+    tasks_dir = tmp_path / "tasks"
+    monkeypatch.setattr(forge_mod, "TASKS_DIR", tasks_dir)
+    now = 1_760_012_000.0
+
+    # notify_on_success=True with no explicit summary -> mentions origin channel
+    notify_id = "dt-notify-true"
+    notify_dir = tasks_dir / notify_id
+    notify_dir.mkdir(parents=True, exist_ok=True)
+    notify_log = notify_dir / "run.log"
+    notify_log.write_text("SUMMARY skipped: 0 []\nDiagnostic output only\n", encoding="utf-8")
+    forge_mod._write_job_meta(
+        notify_id,
+        {
+            "task_id": notify_id,
+            "name": "Nightly Audit",
+            "command": "python3 tools/audit.py",
+            "channel": "zero-ops",
+            "cwd": "/workspace",
+            "status": "completed",
+            "notify_on_success": True,
+            "start_time": now - 15.0,
+            "end_time": now,
+            "duration_seconds": 15.0,
+            "log_file": str(notify_log),
+        },
+        db_path=db_path,
+    )
+    notify_payload = forge_mod.render_job_widget_v2_payload(notify_id, db_path=db_path, now=now)
+    notify_texts = [c["content"] for c in notify_payload["components"][0]["components"] if c["type"] == 10]
+    assert notify_texts[1] == f"✅ Finished cleanly. Summary posted in <#{forge_mod.ZERO_OPS_CHANNEL_ID}>."
+
+    # notify_on_success=False (or omitted) with no explicit summary -> silent fallback
+    silent_id = "dt-notify-false"
+    forge_mod._write_job_meta(
+        silent_id,
+        {
+            "task_id": silent_id,
+            "name": "Silent Audit",
+            "command": "python3 tools/audit.py",
+            "channel": "zero-ops",
+            "cwd": "/workspace",
+            "status": "completed",
+            "notify_on_success": False,
+            "start_time": now - 10.0,
+            "end_time": now,
+            "duration_seconds": 10.0,
+            "log_file": str(notify_log),
+        },
+        db_path=db_path,
+    )
+    silent_payload = forge_mod.render_job_widget_v2_payload(silent_id, db_path=db_path, now=now)
+    silent_texts = [c["content"] for c in silent_payload["components"][0]["components"] if c["type"] == 10]
+    assert silent_texts[1] == "✅ Finished cleanly."
+
+    omitted_id = "dt-notify-omitted"
+    forge_mod._write_job_meta(
+        omitted_id,
+        {
+            "task_id": omitted_id,
+            "name": "Omitted Notify Audit",
+            "command": "python3 tools/audit.py",
+            "channel": "zero-ops",
+            "cwd": "/workspace",
+            "status": "completed",
+            "start_time": now - 10.0,
+            "end_time": now,
+            "duration_seconds": 10.0,
+            "log_file": str(notify_log),
+        },
+        db_path=db_path,
+    )
+    omitted_payload = forge_mod.render_job_widget_v2_payload(omitted_id, db_path=db_path, now=now)
+    omitted_texts = [c["content"] for c in omitted_payload["components"][0]["components"] if c["type"] == 10]
+    assert omitted_texts[1] == "✅ Finished cleanly."
+
+
+def test_update_job_completion_summary_persistence_and_widget_patching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "forge_completion_writeback.db"
+    forge_mod.init_forge_db(db_path)
+    monkeypatch.setattr(forge_mod, "TASKS_DIR", tmp_path / "tasks")
+    monkeypatch.setattr(forge_mod, "_get_discord_token", lambda for_forge_channel=True: "bot-tok")
+    monkeypatch.setattr(forge_mod, "_get_vulcan_webhook", lambda **kw: None)
+    monkeypatch.setattr(forge_mod, "_resolve_agent_avatar_url", lambda *a, **kw: None)
+
+    now = 1_760_015_000.0
+    patch_calls: list[tuple[int, dict]] = []
+    post_calls: list[dict] = []
+
+    def fake_patch(msg_id: int, payload: dict, **kw: object) -> tuple[bool, int]:
+        patch_calls.append((msg_id, payload))
+        return True, 200
+
+    def fake_post(payload: dict, **kw: object) -> int:
+        post_calls.append(payload)
+        return 999888
+
+    monkeypatch.setattr(forge_mod, "_patch_forge_channel_message", fake_patch)
+    monkeypatch.setattr(forge_mod, "_post_forge_channel_message", fake_post)
+
+    # 1. Missing or non-completed jobs return False without mutating or calling Discord
+    assert forge_mod.update_job_completion_summary("dt-missing", summary="Done", db_path=db_path) is False
+
+    running_id = "dt-running-wb"
+    forge_mod._write_job_meta(
+        running_id,
+        {
+            "task_id": running_id,
+            "name": "Running Job",
+            "command": "sleep 5",
+            "channel": "zero-ops",
+            "cwd": "/workspace",
+            "status": "running",
+            "start_time": now - 5.0,
+            "forge_message_id": 111222,
+        },
+        db_path=db_path,
+    )
+    assert forge_mod.update_job_completion_summary(running_id, summary="Should ignore", db_path=db_path) is False
+    assert len(patch_calls) == 0
+    assert len(post_calls) == 0
+
+    # 2. Empty/whitespace summary and invalid URL return False
+    comp_id = "dt-comp-wb"
+    forge_mod._write_job_meta(
+        comp_id,
+        {
+            "task_id": comp_id,
+            "name": "Storage Audit",
+            "command": "python3 tools/audit.py",
+            "channel": "zero-ops",
+            "cwd": "/workspace",
+            "status": "completed",
+            "notify_on_success": True,
+            "start_time": now - 30.0,
+            "end_time": now,
+            "duration_seconds": 30.0,
+            "forge_message_id": 444555,
+        },
+        db_path=db_path,
+    )
+    assert (
+        forge_mod.update_job_completion_summary(
+            comp_id,
+            summary="   \n  ",
+            summary_url="ftp://invalid.example.com/msg",
+            db_path=db_path,
+        )
+        is False
+    )
+    assert len(patch_calls) == 0
+
+    # 3. Valid summary + summary_url persists, caps/normalizes whitespace, and patches existing card in-place
+    long_headline = "  Completed   nightly   storage   audit   across   " + ("x " * 140)
+    jump_url = "https://discord.com/channels/100/200/300"
+    assert (
+        forge_mod.update_job_completion_summary(
+            comp_id,
+            summary=long_headline,
+            summary_url=f"  {jump_url}  ",
+            db_path=db_path,
+        )
+        is True
+    )
+    updated_meta = forge_mod._read_job_meta(comp_id, db_path=db_path)
+    assert updated_meta is not None
+    assert len(updated_meta["summary"]) <= 260
+    assert updated_meta["summary"].endswith("...")
+    assert "  " not in updated_meta["summary"]
+    assert updated_meta["summary_url"] == jump_url
+    assert len(patch_calls) == 1
+    assert patch_calls[0][0] == 444555
+    assert len(post_calls) == 0
+    patched_texts = [c["content"] for c in patch_calls[0][1]["components"][0]["components"] if c["type"] == 10]
+    assert f"[View Summary](<{jump_url}>)" in patched_texts[0]
+    assert patched_texts[1] == f"✅ {updated_meta['summary']}"
+
+    # 4. Completed job without forge_message_id persists metadata but NEVER posts a new card
+    no_widget_id = "dt-comp-no-widget"
+    forge_mod._write_job_meta(
+        no_widget_id,
+        {
+            "task_id": no_widget_id,
+            "name": "No Widget Job",
+            "command": "true",
+            "channel": "zero-ops",
+            "cwd": "/workspace",
+            "status": "completed",
+            "start_time": now - 5.0,
+            "end_time": now,
+            "duration_seconds": 5.0,
+        },
+        db_path=db_path,
+    )
+    assert (
+        forge_mod.update_job_completion_summary(
+            no_widget_id,
+            summary="  Clean  one-line  briefing  ",
+            summary_url=jump_url,
+            db_path=db_path,
+        )
+        is True
+    )
+    no_widget_meta = forge_mod._read_job_meta(no_widget_id, db_path=db_path)
+    assert no_widget_meta is not None
+    assert no_widget_meta["summary"] == "Clean one-line briefing"
+    assert no_widget_meta["summary_url"] == jump_url
+    assert len(patch_calls) == 1
+    assert len(post_calls) == 0

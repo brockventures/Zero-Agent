@@ -6648,8 +6648,6 @@ def _extract_job_outcome_summary(meta: dict) -> str:
         return ""
 
     joined = "\n".join(content_lines)
-    fallback_text = joined
-
     if joined.rstrip().endswith("}"):
         brace_positions = [i for i, ch in enumerate(joined) if ch == "{"]
         for pos in reversed(brace_positions[-150:]):
@@ -6661,31 +6659,9 @@ def _extract_job_outcome_summary(meta: dict) -> str:
                 synthesized = _format_json_outcome_from_dict(parsed)
                 if synthesized:
                     return synthesized
-                fallback_text = joined[:pos]
                 break
 
-    meaningful: list[str] = []
-    for ln in fallback_text.splitlines():
-        if _is_runner_banner_line(ln):
-            continue
-        s = ln.strip()
-        if _BARE_BRACE_RE.fullmatch(s) or _JSON_NULL_FRAG_RE.match(s) or _KEY_NULL_FRAG_RE.match(s):
-            continue
-        cleaned = s
-        for _ in range(2):
-            cleaned = _LOG_TS_PREFIX_RE.sub("", cleaned).strip()
-            cleaned = _LOG_LEVEL_PREFIX_RE.sub("", cleaned).strip()
-        if not cleaned or _BARE_BRACE_RE.fullmatch(cleaned) or _KEY_NULL_FRAG_RE.match(cleaned):
-            continue
-        meaningful.append(cleaned)
-
-    if not meaningful:
-        return ""
-    trailing = [ln for ln in meaningful[-2:] if not _is_raw_data_dump_line(ln)]
-    if not trailing:
-        return ""
-    out = "\n".join(trailing)
-    return out[:257].rstrip() + "..." if len(out) > 260 else out
+    return ""
 
 
 def render_job_widget_v2_payload(
@@ -6751,7 +6727,12 @@ def render_job_widget_v2_payload(
     summary_url = _v2_normalize_http_url(meta.get("summary_url")) or _v2_normalize_http_url(meta.get("result_url"))
     latest_line = ""
     if status == "completed":
-        outcome_summary = _extract_job_outcome_summary(meta) or "Finished cleanly."
+        outcome_summary = _extract_job_outcome_summary(meta)
+        if not outcome_summary:
+            if meta.get("notify_on_success") or summary_url:
+                outcome_summary = f"Finished cleanly. Summary posted in {origin_ref}."
+            else:
+                outcome_summary = "Finished cleanly."
         recent_out = ""
     else:
         outcome_summary = ""
@@ -6988,6 +6969,37 @@ def post_or_update_job_widget(
             except Exception:
                 pass
     return None
+
+
+def update_job_completion_summary(
+    task_id: str,
+    *,
+    summary: Optional[str] = None,
+    summary_url: Optional[str] = None,
+    db_path: Path | str = FORGE_DB_PATH,
+    forge_channel_id: int = FORGE_CHANNEL_ID,
+) -> bool:
+    """Persist a completion briefing summary and/or URL on a completed job and patch its #forge card in-place."""
+    meta = _read_job_meta(task_id, db_path=db_path)
+    if not meta or str(meta.get("status") or "").strip().lower() != "completed":
+        return False
+
+    norm_summary = " ".join(summary.split()) if isinstance(summary, str) else ""
+    if len(norm_summary) > 260:
+        norm_summary = norm_summary[:257].rstrip() + "..."
+    norm_url = _v2_normalize_http_url(summary_url)
+    if not norm_summary and not norm_url:
+        return False
+
+    if norm_summary:
+        meta["summary"] = norm_summary
+    if norm_url:
+        meta["summary_url"] = norm_url
+    _write_job_meta(task_id, meta, db_path=db_path)
+
+    if meta.get("forge_message_id"):
+        post_or_update_job_widget(task_id, db_path=db_path, forge_channel_id=forge_channel_id)
+    return True
 
 
 _LAST_REMOTE_CHANNEL_SWEEP_TS: float = 0.0
