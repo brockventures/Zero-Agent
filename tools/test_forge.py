@@ -7324,6 +7324,7 @@ def test_unknown_exit_reconcile_forge_on_boot(tmp_path, monkeypatch):
     tasks_dir = tmp_path / "detached_tasks"
     monkeypatch.setattr(forge, "TASKS_DIR", tasks_dir)
     monkeypatch.setattr(forge, "is_ivy_container", lambda: False)
+    monkeypatch.setattr(forge, "is_vulcan_container", lambda: False)
     monkeypatch.setattr(forge, "_is_pid_running", lambda pid: False)
     monkeypatch.setattr(forge, "_get_active_build_worker_ids", lambda *a, **kw: set())
 
@@ -10790,6 +10791,206 @@ def test_land_preserved_branch_ebusy_rejects_escape_and_deleted_mount(tmp_path, 
     assert res_deleted["ok"] is False
     assert "Cannot delete EBUSY bind-mounted file" in res_deleted["error"]
     assert (local_dir / "AGY.md").exists()
+
+
+def test_reconcile_forge_on_boot_cross_container_skips_peer_jobs(tmp_path, monkeypatch):
+    """Verify reconcile_forge_on_boot never reaps peer-container jobs across PID namespaces and respects recent log mtime."""
+    import tools.forge as forge
+
+    db_p = tmp_path / "forge_cross_container.db"
+    forge.init_forge_db(db_p)
+    tasks_dir = tmp_path / "detached_tasks"
+    monkeypatch.setattr(forge, "TASKS_DIR", tasks_dir)
+    monkeypatch.setattr(forge, "_is_pid_running", lambda pid: False)
+    monkeypatch.setattr(forge, "_get_active_build_worker_ids", lambda *a, **kw: set())
+    monkeypatch.setattr(forge, "post_or_update_job_widget", lambda *a, **kw: None)
+
+    now = time.time()
+    old_start = now - 300.0
+
+    def _seed_job(job_id: str, channel: str, created_by: str | None = None, log_age_s: float | None = None) -> None:
+        jdir = tasks_dir / job_id
+        jdir.mkdir(parents=True, exist_ok=True)
+        log_path = ""
+        if log_age_s is not None:
+            lp = jdir / "run.log"
+            lp.write_text("running...\n", encoding="utf-8")
+            os.utime(lp, (now - log_age_s, now - log_age_s))
+            log_path = str(lp)
+        if created_by is not None:
+            meta = {
+                "task_id": job_id,
+                "name": job_id,
+                "command": "sleep 600",
+                "channel": channel,
+                "created_by": created_by,
+                "status": "running",
+                "start_time": old_start,
+                "log_file": log_path,
+            }
+            (jdir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        with forge.get_db_connection(db_p) as conn:
+            conn.execute(
+                """
+                INSERT INTO forge_jobs (id, name, command, channel, cwd, timeout, status, worker_pid, child_pid, log_file, start_time)
+                VALUES (?, ?, 'sleep 600', ?, '/workspace', 600, 'running', 91001, 91002, ?, ?)
+                """,
+                (job_id, job_id, channel, log_path, old_start),
+            )
+
+    # 1. Vulcan booting: must NOT reap Zero's jobs (by meta.json created_by or non-baseball channel) or Ivy's jobs,
+    #    while still reaping Vulcan's own genuinely dead job.
+    _seed_job("dt-cross-zero-explicit", "forge", created_by="zero")
+    _seed_job("dt-cross-zero-nometa", "zero-chat", created_by=None)
+    _seed_job("dt-cross-ivy", "baseball", created_by="ivy")
+    _seed_job("dt-cross-vulcan-dead", "forge", created_by="vulcan")
+
+    monkeypatch.setattr(forge, "is_ivy_container", lambda: False)
+    monkeypatch.setattr(forge, "is_vulcan_container", lambda: True)
+    res_vulcan = forge.reconcile_forge_on_boot(db_path=db_p)
+    assert res_vulcan["pruned_jobs"] == 1
+
+    with forge.get_db_connection(db_p) as conn:
+        statuses_v = {
+            r["id"]: r["status"]
+            for r in conn.execute("SELECT id, status FROM forge_jobs").fetchall()
+        }
+    assert statuses_v["dt-cross-zero-explicit"] == "running"
+    assert statuses_v["dt-cross-zero-nometa"] == "running"
+    assert statuses_v["dt-cross-ivy"] == "running"
+    assert statuses_v["dt-cross-vulcan-dead"] == "unknown_exit"
+
+    # 2. Zero booting: must NOT reap Vulcan's or Ivy's jobs, must NOT reap Zero job with recent log_file (<120s),
+    #    and MUST reap Zero job with stale log_file (>=120s) and dead PIDs.
+    _seed_job("dt-cross-vulcan-live", "forge", created_by="vulcan")
+    _seed_job("dt-cross-zero-freshlog", "zero-chat", created_by="zero", log_age_s=30.0)
+    _seed_job("dt-cross-zero-stalelog", "zero-chat", created_by="zero", log_age_s=180.0)
+
+    monkeypatch.setattr(forge, "is_vulcan_container", lambda: False)
+    monkeypatch.delenv("FORGE_AGENT_ROLE", raising=False)
+    res_zero = forge.reconcile_forge_on_boot(db_path=db_p)
+    assert res_zero["pruned_jobs"] == 3  # dt-cross-zero-explicit + dt-cross-zero-nometa + dt-cross-zero-stalelog
+
+    with forge.get_db_connection(db_p) as conn:
+        statuses_z = {
+            r["id"]: r["status"]
+            for r in conn.execute("SELECT id, status FROM forge_jobs").fetchall()
+        }
+    assert statuses_z["dt-cross-vulcan-live"] == "running"
+    assert statuses_z["dt-cross-ivy"] == "running"
+    assert statuses_z["dt-cross-zero-freshlog"] == "running"
+    assert statuses_z["dt-cross-zero-explicit"] == "unknown_exit"
+    assert statuses_z["dt-cross-zero-nometa"] == "unknown_exit"
+    assert statuses_z["dt-cross-zero-stalelog"] == "unknown_exit"
+
+
+def test_unknown_exit_post_or_update_job_widget_skips_terminal_pruned_cards(tmp_path, monkeypatch):
+    """Verify post_or_update_job_widget and worker heartbeat never re-post new cards for terminal pruned jobs."""
+    import tools.forge as forge
+
+    db_p = tmp_path / "forge_pruned_widget.db"
+    forge.init_forge_db(db_p)
+    tasks_dir = tmp_path / "detached_tasks"
+    monkeypatch.setattr(forge, "TASKS_DIR", tasks_dir)
+    monkeypatch.setattr(forge, "_get_discord_token", lambda **kw: "fake-token")
+    monkeypatch.setattr(forge, "_get_vulcan_webhook", lambda *a, **kw: None)
+
+    post_calls = []
+    patch_calls = []
+
+    class FakeResp:
+        def __init__(self, status_code, data=None):
+            self.status_code = status_code
+            self._data = data or {}
+
+        def json(self):
+            return self._data
+
+    def _fake_post(*a, **kw):
+        post_calls.append((a, kw))
+        return FakeResp(200, {"id": "8888888888"})
+
+    def _fake_patch(*a, **kw):
+        patch_calls.append((a, kw))
+        return FakeResp(404)
+
+    monkeypatch.setattr(forge.requests, "post", _fake_post)
+    monkeypatch.setattr(forge.requests, "patch", _fake_patch)
+
+    now = time.time()
+
+    # Case 1: unknown_exit with forge_message_id=None (already pruned), even if meta.json is stale
+    j1 = "dt-pruned-none"
+    j1_dir = tasks_dir / j1
+    j1_dir.mkdir(parents=True, exist_ok=True)
+    (j1_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "task_id": j1,
+                "name": "Stale Meta Running",
+                "command": "sleep 60",
+                "channel": "zero-chat",
+                "status": "running",
+                "start_time": now - 100.0,
+                "forge_message_id": 1111111111,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with forge.get_db_connection(db_p) as conn:
+        conn.execute(
+            """
+            INSERT INTO forge_jobs (id, name, command, channel, cwd, timeout, status, start_time, end_time, forge_message_id)
+            VALUES (?, 'Stale Meta Running', 'sleep 60', 'zero-chat', '/workspace', 60, 'unknown_exit', ?, ?, NULL)
+            """,
+            (j1, now - 100.0, now - 20.0),
+        )
+
+    assert forge.post_or_update_job_widget(j1, db_path=db_p) is None
+    assert post_calls == []
+    assert patch_calls == []
+
+    # Case 2: unknown_exit with forge_message_id whose Discord message returns 404 (deleted externally)
+    j2 = "dt-pruned-404"
+    j2_dir = tasks_dir / j2
+    j2_dir.mkdir(parents=True, exist_ok=True)
+    j2_meta_file = j2_dir / "meta.json"
+    j2_meta_file.write_text(
+        json.dumps(
+            {
+                "task_id": j2,
+                "name": "Deleted Card 404",
+                "command": "sleep 60",
+                "channel": "zero-chat",
+                "status": "unknown_exit",
+                "start_time": now - 100.0,
+                "end_time": now - 10.0,
+                "forge_message_id": 2222222222,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with forge.get_db_connection(db_p) as conn:
+        conn.execute(
+            """
+            INSERT INTO forge_jobs (id, name, command, channel, cwd, timeout, status, start_time, end_time, forge_message_id)
+            VALUES (?, 'Deleted Card 404', 'sleep 60', 'zero-chat', '/workspace', 60, 'unknown_exit', ?, ?, 2222222222)
+            """,
+            (j2, now - 100.0, now - 10.0),
+        )
+
+    assert forge.post_or_update_job_widget(j2, db_path=db_p) is None
+    assert post_calls == []
+    assert len(patch_calls) == 1
+    with forge.get_db_connection(db_p) as conn:
+        row_j2 = conn.execute("SELECT forge_message_id FROM forge_jobs WHERE id = ?", (j2,)).fetchone()
+    assert row_j2["forge_message_id"] is None
+    assert json.loads(j2_meta_file.read_text(encoding="utf-8"))["forge_message_id"] is None
+
+    # Subsequent heartbeat call does not even attempt PATCH or POST
+    assert forge.post_or_update_job_widget(j2, db_path=db_p) is None
+    assert post_calls == []
+    assert len(patch_calls) == 1
 
 
 if __name__ == "__main__":

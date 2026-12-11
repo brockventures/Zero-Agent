@@ -437,6 +437,47 @@ def is_ivy_container() -> bool:
     )
 
 
+def is_vulcan_container() -> bool:
+    """Return True if executing inside discord-vulcan-agent (#forge)."""
+    for env_var in ("FORGE_AGENT_ROLE", "AGENT_ROLE", "ZERO_AGENT_ROLE", "AGENT_NAME"):
+        val = os.getenv(env_var, "").strip().lower()
+        if val == "vulcan":
+            return True
+        if val in ("zero", "ivy"):
+            return False
+    for env_var in ("CONTAINER_NAME", "HOSTNAME"):
+        val = os.getenv(env_var, "").strip().lower()
+        if "vulcan" in val:
+            return True
+        if "ivy" in val or "antigravity" in val or "zero" in val:
+            return False
+    try:
+        from tools.bridge_state import is_vulcan_agent
+    except ImportError:
+        try:
+            from bridge_state import is_vulcan_agent
+        except ImportError:
+            is_vulcan_agent = None
+    if is_vulcan_agent is not None and is_vulcan_agent():
+        return True
+    return os.getenv("DISCORD_CHANNEL_ID", "").strip() == str(FORGE_CHANNEL_ID)
+
+
+def _get_current_container_role() -> str:
+    """Return the active container role ('zero', 'vulcan', or 'ivy') for PID namespace ownership."""
+    if is_ivy_container():
+        return "ivy"
+    if is_vulcan_container():
+        return "vulcan"
+    for env_var in ("FORGE_AGENT_ROLE", "AGENT_ROLE", "ZERO_AGENT_ROLE", "AGENT_NAME"):
+        val = os.getenv(env_var, "").strip().lower()
+        if val == "ivy":
+            return "ivy"
+        if val in ("zero", "vulcan"):
+            break
+    return "zero"
+
+
 def _get_current_agent_key() -> str:
     """Return the active agent identifier ('vulcan', 'ivy', or 'zero')."""
     agent_name = os.getenv("AGENT_NAME", "").strip().lower()
@@ -6885,20 +6926,35 @@ def post_or_update_job_widget(
             if _is_vault_job(meta) and target_channel_id != VAULT_CHANNEL_ID:
                 return None
 
+            db_status = None
+            db_msg_id = None
+            try:
+                with get_db_connection(db_path) as conn:
+                    row = conn.execute(
+                        "SELECT status, forge_message_id FROM forge_jobs WHERE id = ?",
+                        (task_id,),
+                    ).fetchone()
+                    if row:
+                        db_status = row["status"]
+                        db_msg_id = row["forge_message_id"]
+            except Exception:
+                pass
+
+            status_norm = str(db_status or meta.get("status") or "").strip().lower()
+            is_terminal = status_norm in TERMINAL_JOB_STATUSES
+
+            msg_id = meta.get("forge_message_id")
+            if not msg_id and db_msg_id:
+                msg_id = db_msg_id
+            if db_status is not None and db_msg_id is None and is_terminal:
+                msg_id = None
+            if is_terminal and not msg_id:
+                return None
+
             token = _get_discord_token(for_forge_channel=True)
             wh = _get_vulcan_webhook(db_path=db_path, forge_channel_id=forge_channel_id)
             if not token and not wh:
                 return None
-
-            msg_id = meta.get("forge_message_id")
-            if not msg_id:
-                try:
-                    with get_db_connection(db_path) as conn:
-                        row = conn.execute("SELECT forge_message_id FROM forge_jobs WHERE id = ?", (task_id,)).fetchone()
-                        if row and row["forge_message_id"]:
-                            msg_id = row["forge_message_id"]
-                except Exception:
-                    pass
 
             job_author = _resolve_job_author(meta)
             avatar_url = _resolve_agent_avatar_url(
@@ -6930,6 +6986,26 @@ def post_or_update_job_widget(
                     return int(msg_id)
                 if patch_code != 404:
                     return int(msg_id)
+                if is_terminal:
+                    # Terminal card was already pruned/deleted in Discord; clear stale message_id instead of re-posting.
+                    try:
+                        with get_db_connection(db_path) as conn:
+                            conn.execute(
+                                "UPDATE forge_jobs SET forge_message_id = NULL WHERE id = ?",
+                                (task_id,),
+                            )
+                    except Exception:
+                        pass
+                    meta_file = task_dir / "meta.json"
+                    if meta.get("forge_message_id") is not None and meta_file.exists():
+                        try:
+                            meta["forge_message_id"] = None
+                            temp_file = task_dir / "meta.json.tmp"
+                            temp_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                            temp_file.replace(meta_file)
+                        except Exception:
+                            pass
+                    return None
 
             job_ch_names: dict[int, str] | None = None
             raw_job_cid = meta.get("channel_id")
@@ -11146,24 +11222,48 @@ def reconcile_forge_on_boot(db_path: Path | str = FORGE_DB_PATH) -> dict:
                 "UPDATE forge_builds SET status = 'queued', updated_at = ? WHERE status = 'running'",
                 (time.time(),),
             )
-        # Reconcile stale/dead forge_jobs and remove leaked /tmp test fixtures
-        del_cur = conn.execute("DELETE FROM forge_jobs WHERE log_file LIKE '/tmp/%' OR id LIKE 'dt-test-%'")
-        pruned_jobs += del_cur.rowcount
+        # Reconcile stale/dead forge_jobs and remove leaked /tmp test fixtures in production DB
+        if _is_prod_forge_env(db_path):
+            del_cur = conn.execute("DELETE FROM forge_jobs WHERE log_file LIKE '/tmp/%' OR id LIKE 'dt-test-%'")
+            pruned_jobs += del_cur.rowcount
         active_jobs = conn.execute(
-            "SELECT id, status, channel, worker_pid, child_pid, start_time, forge_message_id FROM forge_jobs WHERE status IN ('starting', 'running')"
+            "SELECT id, status, channel, worker_pid, child_pid, log_file, start_time, forge_message_id FROM forge_jobs WHERE status IN ('starting', 'running')"
         ).fetchall()
         reaped_jobs: list[tuple[str, object, float, Optional[float]]] = []
         now_ts = time.time()
-        in_ivy = is_ivy_container()
+        current_container = _get_current_container_role()
         for j in active_jobs:
-            j_ch = str(j["channel"] or "").strip().lstrip("#")
-            job_belongs_to_ivy = j_ch in ("baseball", str(BASEBALL_CHANNEL_ID))
-            if job_belongs_to_ivy != in_ivy:
-                # PID namespaces are container-local; do not reap the peer container's jobs
+            job_dir = _get_job_dir(j["id"])
+            meta_file = job_dir / "meta.json"
+            job_meta: dict[str, Any] = dict(j)
+            if meta_file.exists():
+                try:
+                    loaded_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded_meta, dict):
+                        for k, v in loaded_meta.items():
+                            if k not in job_meta or job_meta.get(k) in (None, ""):
+                                job_meta[k] = v
+                        for owner_k in ("created_by", "spec_author", "agent", "author"):
+                            if loaded_meta.get(owner_k) not in (None, ""):
+                                job_meta[owner_k] = loaded_meta[owner_k]
+                except Exception:
+                    pass
+            job_owner = _resolve_job_author(job_meta)
+            if job_owner != current_container:
+                # PID namespaces are container-local; do not reap a peer container's jobs
                 continue
             wpid = j["worker_pid"]
             cpid = j["child_pid"]
             alive = _is_pid_running(cpid) or _is_pid_running(wpid)
+            if not alive:
+                raw_log_file = str(job_meta.get("log_file") or "").strip()
+                if raw_log_file:
+                    try:
+                        lp = Path(raw_log_file)
+                        if lp.is_file() and (now_ts - lp.stat().st_mtime) < 120.0:
+                            alive = True
+                    except OSError:
+                        pass
             if not alive and (now_ts - float(j["start_time"] or 0)) > 15.0:
                 dur_s = max(0.0, now_ts - float(j["start_time"])) if j["start_time"] else None
                 conn.execute(
@@ -15657,8 +15757,14 @@ def _run_job_worker_locked(
                                     pass
                             exit_code = -15
                             break
+                        fresh_status = str(fresh.get("status") or "").strip().lower() if fresh else ""
                         elapsed_now = time.time() - start_ts
-                        if _is_prod_forge_env(db_path) and not is_quiet_probe and elapsed_now >= JOB_WIDGET_MIN_DURATION_SECONDS:
+                        if (
+                            _is_prod_forge_env(db_path)
+                            and not is_quiet_probe
+                            and elapsed_now >= JOB_WIDGET_MIN_DURATION_SECONDS
+                            and fresh_status not in TERMINAL_JOB_STATUSES
+                        ):
                             post_or_update_job_widget(task_id, db_path=db_path)
             except subprocess.TimeoutExpired:
                 timed_out = True
