@@ -6,13 +6,14 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from pathlib import Path as _Path
+
 import requests
 
 API_KEY = os.environ.get("TAUTULLI_API_KEY", "")
 WEBHOOK_URL = os.environ.get("DISCORD_PLEX_WEBHOOK_URL", "")
 SONARR_API_KEY = os.environ.get("SONARR_API_KEY", "")
 
-from pathlib import Path as _Path
 _REPO_ROOT = str(_Path(__file__).resolve().parent.parent)
 for _p in [_REPO_ROOT, str(_Path(_REPO_ROOT) / "tools")]:
     if _p not in sys.path:
@@ -38,8 +39,8 @@ if os.path.exists("/secrets/env.json"):
                 WEBHOOK_URL = _env_data.get("DISCORD_PLEX_WEBHOOK_URL", "")
             if not SONARR_API_KEY:
                 SONARR_API_KEY = _env_data.get("SONARR_API_KEY", "")
-    except Exception:
-        pass
+    except (OSError, ValueError) as exc:
+        print(f"[PlexDigest] Warning reading /secrets/env.json: {exc}", file=sys.stderr)
 
 TAUTULLI_API_URL = os.environ.get("TAUTULLI_URL", f"http://{HOST_1_IP}:8181/api/v2")
 SONARR_PORT = 8989
@@ -63,7 +64,7 @@ def _fetch_sonarr_season_completeness() -> dict[tuple[str, int], bool] | None:
         try:
             from tools.arr_queue_watchdog import _get_api_keys
             key, _ = _get_api_keys()
-        except Exception:
+        except (ImportError, OSError, ValueError, RuntimeError):
             key = ""
     if not key:
         return None
@@ -94,7 +95,7 @@ def _fetch_sonarr_season_completeness() -> dict[tuple[str, int], bool] | None:
                     if k:
                         completeness[(k, s_num)] = is_full
         return completeness
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         print(f"[PlexDigest] Warning fetching Sonarr completeness: {exc}", file=sys.stderr)
         return None
 
@@ -132,6 +133,42 @@ def _format_episode_str(s_int: int, e_int: int, e_title: str) -> str:
     if e_title and not e_title.startswith("Episode "):
         ep_str += f' ("{e_title}")'
     return ep_str
+
+
+def _compact_episode_ranges(ep_nums: list[int]) -> list[str]:
+    """Compress sorted unique episode numbers into compact E01-E03 / E05 strings."""
+    ordered = sorted(set(ep_nums))
+    if not ordered:
+        return []
+    ranges: list[str] = []
+    start = prev = ordered[0]
+    for num in ordered[1:]:
+        if num == prev + 1:
+            prev = num
+            continue
+        ranges.append(f"E{start:02d}-E{prev:02d}" if start != prev else f"E{start:02d}")
+        start = prev = num
+    ranges.append(f"E{start:02d}-E{prev:02d}" if start != prev else f"E{start:02d}")
+    return ranges
+
+
+def _format_show_episodes_line(show_name: str, season_episodes: dict[int, dict[int, str]]) -> str:
+    """Format all standalone episodes for one show onto a single digest line."""
+    total_eps = sum(len(ep_map) for ep_map in season_episodes.values())
+    if total_eps == 0:
+        return ""
+    if total_eps == 1:
+        for ep_map in season_episodes.values():
+            if ep_map:
+                return f"{show_name} — {next(iter(ep_map.values()))}"
+    season_parts: list[str] = []
+    for s_int in sorted(season_episodes.keys()):
+        ep_map = season_episodes[s_int]
+        if not ep_map:
+            continue
+        ep_ranges = _compact_episode_ranges(list(ep_map.keys()))
+        season_parts.append(f"S{s_int:02d}{', '.join(ep_ranges)}")
+    return f"{show_name} — {', '.join(season_parts)} ({total_eps} episodes)"
 
 
 def generate_digest(days: int = 7, tag_all: bool = False) -> str:
@@ -228,11 +265,15 @@ def generate_digest(days: int = 7, tag_all: bool = False) -> str:
                     pass
 
     # Suppress individual episode lines if the entire season was imported in full
-    standalone_episodes = []
+    grouped_episodes: dict[str, dict[int, dict[int, str]]] = {}
     for (show_name, s_int), ep_map in episodes_by_show.items():
-        if (show_name, s_int) not in full_season_keys and f"{show_name} — Season {s_int}" not in seasons:
-            for e_int in sorted(ep_map.keys()):
-                standalone_episodes.append(f"{show_name} — {ep_map[e_int]}")
+        if ep_map and (show_name, s_int) not in full_season_keys and f"{show_name} — Season {s_int}" not in seasons:
+            grouped_episodes.setdefault(show_name, {})[s_int] = ep_map
+
+    standalone_episodes = [
+        _format_show_episodes_line(show_name, grouped_episodes[show_name])
+        for show_name in sorted(grouped_episodes.keys())
+    ]
 
     if not movies and not seasons and not standalone_episodes:
         return ""
@@ -251,7 +292,7 @@ def generate_digest(days: int = 7, tag_all: bool = False) -> str:
         lines.append("")
     if standalone_episodes:
         lines.append("**✨ New Episodes Added:**")
-        for e in sorted(standalone_episodes):
+        for e in standalone_episodes:
             lines.append(f"- {e}")
         lines.append("")
 
@@ -279,7 +320,7 @@ def post_digest(tag_all: bool = False):
                 return
             else:
                 print(f"Failed to post digest via webhook: {res.status_code} {res.text}")
-        except Exception as we:
+        except Exception as we:  # noqa: BLE001
             print(f"Webhook request failed: {we}")
 
     # Fallback to outbox queue for #server-updates
@@ -301,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(generate_digest(days=7, tag_all=tag) or "No new media added this week.")
         return 0
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         print(f"Plex weekly digest error: {exc}", file=sys.stderr)
         return 1
 

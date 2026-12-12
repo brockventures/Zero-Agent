@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Unit tests for Weekly Digest dynamic reminders, Personal Sync receipt, and Fantasy Scanner player extraction."""
 
 from __future__ import annotations
@@ -117,9 +116,11 @@ class TestWeeklyDigestPersonalSync:
         status_file.write_text(json.dumps(fake_status), encoding="utf-8")
 
         now = datetime(2026, 11, 1, 20, 0, tzinfo=PT)
-        with patch("tools.weekly_digest.get_week_ahead_events", return_value=["• **Mon Nov 02** — Team Planning"]):
-            with patch("tools.weekly_digest.get_upcoming_reminders_and_renewals", return_value=["• **Nov 06** — Renewals"]):
-                digest = generate_weekly_digest(now)
+        with (
+            patch("tools.weekly_digest.get_week_ahead_events", return_value=["• **Mon Nov 02** — Team Planning"]),
+            patch("tools.weekly_digest.get_upcoming_reminders_and_renewals", return_value=["• **Nov 06** — Renewals"]),
+        ):
+            digest = generate_weekly_digest(now)
 
         assert "📊 **Weekly Household Radar**" in digest
         assert "🎮 **Weekly Profile Sync:**" not in digest
@@ -131,17 +132,19 @@ class TestWeeklyDigestPersonalSync:
         status_file.write_text(json.dumps({}), encoding="utf-8")
 
         now = datetime(2026, 11, 1, 20, 0, tzinfo=PT)
-        with patch("tools.weekly_digest.get_week_ahead_events", return_value=[]):
-            with patch("tools.weekly_digest.get_upcoming_reminders_and_renewals", return_value=[]):
-                with patch("tools.weekly_digest.Path") as mock_path:
-                    def path_side_effect(p):
-                        if "sidecar_status.json" in str(p):
-                            return status_file
-                        return Path(p)
+        with (
+            patch("tools.weekly_digest.get_week_ahead_events", return_value=[]),
+            patch("tools.weekly_digest.get_upcoming_reminders_and_renewals", return_value=[]),
+            patch("tools.weekly_digest.Path") as mock_path,
+        ):
+            def path_side_effect(p):
+                if "sidecar_status.json" in str(p):
+                    return status_file
+                return Path(p)
 
-                    mock_path.side_effect = path_side_effect
+            mock_path.side_effect = path_side_effect
 
-                    digest = generate_weekly_digest(now)
+            digest = generate_weekly_digest(now)
 
         assert "📊 **Weekly Household Radar**" in digest
         assert "🎮 **Weekly Profile Sync:**" not in digest
@@ -411,7 +414,9 @@ class TestDigestErrorSeparation:
 
     def test_lounge_digest_gh_timeout_raises_and_preserves_watermark(self, tmp_path: Path):
         import subprocess
+
         import pytest
+
         import tools.lounge_digest as ld
 
         state_file = tmp_path / "lounge_digest_state.json"
@@ -471,7 +476,9 @@ class TestDigestErrorSeparation:
 
     def test_plex_tautulli_failure_propagates_with_nonzero_exit(self):
         import urllib.error
+
         import pytest
+
         import tools.plex_weekly_digest as pwd
 
         with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("connection refused")):
@@ -492,19 +499,88 @@ class TestDigestErrorSeparation:
             assert pwd.generate_digest(days=7) == ""
             assert pwd.main(["post"]) == 0
 
+    def test_plex_digest_condenses_multi_episode_shows(self):
+        import time
+
+        import tools.plex_weekly_digest as pwd
+
+        now = time.time()
+        recently_added = [
+            {
+                "media_type": "episode",
+                "added_at": now - 60,
+                "grandparent_title": "Abbott Elementary",
+                "parent_media_index": 6,
+                "media_index": 8,
+                "title": "Parents",
+            },
+        ]
+        # Intentionally insert 3-digit episodes before 2-digit ones to verify numeric sorting
+        for ep_num in list(range(100, 137)) + list(range(91, 100)):
+            recently_added.append({
+                "media_type": "episode",
+                "added_at": now - 60,
+                "grandparent_title": "Pokémon",
+                "parent_media_index": 19,
+                "media_index": ep_num,
+                "title": f"Episode {ep_num}",
+            })
+        for ep_num in (9, 5, 2, 8, 1, 3):
+            recently_added.append({
+                "media_type": "episode",
+                "added_at": now - 60,
+                "grandparent_title": "Bluey",
+                "parent_media_index": 3,
+                "media_index": ep_num,
+                "title": f"Bluey Ep {ep_num}",
+            })
+        for s_num, ep_num in ((2, 2), (1, 9), (2, 1)):
+            recently_added.append({
+                "media_type": "episode",
+                "added_at": now - 60,
+                "grandparent_title": "Severance",
+                "parent_media_index": s_num,
+                "media_index": ep_num,
+                "title": f"Severance S{s_num}E{ep_num}",
+            })
+
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = json.dumps({"response": {"result": "success", "data": {"recently_added": recently_added}}}).encode()
+        mock_resp.__enter__.return_value = mock_resp
+
+        with patch("urllib.request.urlopen", return_value=mock_resp), \
+             patch.object(pwd, "_fetch_sonarr_season_completeness", return_value={}):
+            digest = pwd.generate_digest(days=7)
+
+        lines = digest.splitlines()
+        assert '- Abbott Elementary — S06E08 ("Parents")' in lines
+        assert "- Pokémon — S19E91-E136 (46 episodes)" in lines
+        assert "- Bluey — S03E01-E03, E05, E08-E09 (6 episodes)" in lines
+        assert "- Severance — S01E09, S02E01-E02 (3 episodes)" in lines
+        # Confirm multi-episode shows occupy exactly one line each
+        assert sum(1 for line in lines if line.startswith("- Pokémon —")) == 1
+        assert sum(1 for line in lines if line.startswith("- Bluey —")) == 1
+        assert sum(1 for line in lines if line.startswith("- Severance —")) == 1
+
     def test_gemini_context_digest_git_error_vs_empty(self):
         import subprocess
+
         import pytest
+
         import tools.gemini_context_digest as gcd
 
         err_res = MagicMock(returncode=128, stdout="", stderr="fatal: not a git repository")
-        with patch("subprocess.run", return_value=err_res):
-            with pytest.raises(RuntimeError, match="git log failed"):
-                gcd.gather_git_commits(hours_back=24)
+        with (
+            patch("subprocess.run", return_value=err_res),
+            pytest.raises(RuntimeError, match="git log failed"),
+        ):
+            gcd.gather_git_commits(hours_back=24)
 
-        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=["git"], timeout=10)):
-            with pytest.raises(RuntimeError, match="git log subprocess failed"):
-                gcd.gather_git_commits(hours_back=24)
+        with (
+            patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=["git"], timeout=10)),
+            pytest.raises(RuntimeError, match="git log subprocess failed"),
+        ):
+            gcd.gather_git_commits(hours_back=24)
 
         with patch.object(gcd, "gather_channel_activity", return_value={"zero": [], "ivy": [], "crab_cavern": [], "threads": []}), \
              patch.object(gcd, "gather_git_commits", side_effect=RuntimeError("git log failed (128): bad repo")), \
