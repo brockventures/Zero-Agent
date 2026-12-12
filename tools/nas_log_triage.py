@@ -195,9 +195,9 @@ SERVARR_TRANSIENT_LINE_THRESHOLD = 80
 SERVARR_CONTAINERS = {'radarr', 'prowlarr', 'sonarr', 'lidarr', 'readarr'}
 servarr_52x_re = re.compile(
     r'(?:'
-    r'https?://[a-z0-9-]+\.servarr\.com/v1/.*\b(?:520|521|522|525|526|404)\b'
-    r'|HTTP request failed:\s*\[(?:52[01256]|404):[^\]]+\].*servarr\.com/v1/'
-    r'|error code:\s*52[01256]\b'
+    r'https?://[a-z0-9-]+\.servarr\.com/v1/.*\b(?:502|520|521|522|525|526|404)\b'
+    r'|HTTP request failed:\s*\[(?:502|52[01256]|404):[^\]]+\].*servarr\.com/v1/'
+    r'|error code:\s*(?:502|52[01256])\b'
     r')',
     re.IGNORECASE,
 )

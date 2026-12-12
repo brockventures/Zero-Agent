@@ -1249,6 +1249,43 @@ class TestNasLogTriage(unittest.TestCase):
         self.assertTrue(any("error code: 521" in s for s in by_name["nginx"]["sample_errors"]))
         self.assertTrue(any("error code: 525" in s for s in by_name["nginx"]["sample_errors"]))
 
+    def test_servarr_502_bad_gateway_transient_for_servarr_only(self):
+        now = time.time()
+        ts_active = datetime.fromtimestamp(now - 120, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        prowlarr_lines = [
+            f"{ts_active} [Warn] HttpClient: HTTP Error - Res: HTTP/2.0 [GET] https://prowlarr.servarr.com/v1/update/master?version=1.32.2.4987: 502.BadGateway (504 bytes)",
+            f"{ts_active} [Warn] ApplicationUpdateCheck: NzbDrone.Common.Http.HttpException: HTTP request failed: [502:BadGateway] [GET] at [https://prowlarr.servarr.com/v1/update/master?version=1.32.2.4987]",
+            f"{ts_active} error code: 502",
+        ]
+        prowlarr_mixed_lines = prowlarr_lines + [
+            f"{ts_active} [Error] IndexerSearchService: HTTP request failed: [502:BadGateway] [GET] at [https://indexer.example.com/api]",
+        ]
+        nginx_lines = [
+            f"{ts_active} [error] upstream returned error code: 502",
+            f"{ts_active} [error] connect() failed (111: Connection refused) while connecting to upstream, status: 502 Bad Gateway",
+        ]
+
+        # Pure Servarr 502 blips within transient thresholds are suppressed
+        nominal_out = self._run_remote_scanner_with_logs({
+            "prowlarr": prowlarr_lines,
+        })
+        self.assertEqual(nominal_out["scanned"], 1)
+        self.assertEqual(nominal_out["flagged"], [])
+        self.assertEqual(nominal_out["muted_storms"], [])
+
+        # Non-Servarr 502 errors and non-servarr.com URLs inside Servarr remain actionable
+        mixed_out = self._run_remote_scanner_with_logs({
+            "prowlarr": prowlarr_mixed_lines,
+            "nginx": nginx_lines,
+        })
+        by_name = {f["container"]: f for f in mixed_out["flagged"]}
+        self.assertEqual(set(by_name), {"prowlarr", "nginx"})
+        self.assertEqual(by_name["prowlarr"]["total_errors"], 1)
+        self.assertIn("indexer.example.com", by_name["prowlarr"]["sample_errors"][0])
+        self.assertEqual(by_name["nginx"]["total_errors"], 2)
+        self.assertTrue(any("error code: 502" in s for s in by_name["nginx"]["sample_errors"]))
+        self.assertTrue(any("502 Bad Gateway" in s for s in by_name["nginx"]["sample_errors"]))
+
 
 if __name__ == "__main__":
     unittest.main()
