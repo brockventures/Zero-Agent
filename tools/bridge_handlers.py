@@ -33,6 +33,7 @@ from tools.bridge_ambient import (
 )
 from tools.bridge_commands import (
     ChoiceButton,  # noqa: F401
+    ON_DEMAND_TRIGGERS,
     QuickChoiceView,
     execute_bridge_reload,
     execute_container_restart,  # noqa: F401
@@ -116,6 +117,13 @@ channel_soft_steer_tasks: set[asyncio.Task] = set()
 _unconsumed_on_turn_exit: set[str] = set()
 
 FAST_LANE_CHANNEL_IDS = {1561509863018856468, 1562246590943461429, 1544953279664889888}
+
+SEERR_ON_DEMAND_TRIGGERS: dict[str, str] = {
+    "/seerr_metadata_healer": "Run the Seerr metadata self-healer using /workspace/tools/sidecars.py seerr_metadata_healer. Report healed collisions or new un-healable TVDB gaps cleanly.",
+    "/seerr_heal": "Run the Seerr metadata self-healer using /workspace/tools/sidecars.py seerr_metadata_healer. Report healed collisions or new un-healable TVDB gaps cleanly.",
+    "!seerr_metadata_healer": "Run the Seerr metadata self-healer using /workspace/tools/sidecars.py seerr_metadata_healer. Report healed collisions or new un-healable TVDB gaps cleanly.",
+}
+ON_DEMAND_TRIGGERS.update(SEERR_ON_DEMAND_TRIGGERS)
 
 
 def is_fast_lane_channel(channel_id: int | str) -> bool:

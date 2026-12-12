@@ -343,6 +343,8 @@ def run_sidecar_job(job_id: str, name: str, func: callable, *args, **kwargs) -> 
             status = "ok" if ok else "warning"
         elif job_id == "plex":
             status = "ok" if ok else "warning"
+        elif job_id == "seerr_metadata_healer":
+            status = "ok" if ok else "warning"
         elif job_id in ("host1_backup", "host2_backup", "hearth_daily_weather_art"):
             status = "ok" if ok else "error"
         else:
@@ -2063,6 +2065,17 @@ def run_seerr_request_watchdog(force: bool = False, dry_run: bool = False) -> tu
     except Exception as e:
         return False, f"⚠️ Seerr request watchdog failed: {e}"
 
+
+def run_seerr_metadata_healer(dry_run: bool = False) -> tuple[bool, str, dict]:
+    """Audit and self-heal stale zero-request TVDB/TMDB collisions in Seerr."""
+    try:
+        import importlib
+        import tools.seerr_metadata_healer as smh
+        importlib.reload(smh)
+        return smh.run_seerr_metadata_healer(dry_run=dry_run)
+    except Exception as e:
+        return False, f"⚠️ Seerr metadata healer failed: {e}", {"ok": False, "has_activity": True, "error": str(e)}
+
 def run_ha_reauth_watchdog(force: bool = False) -> tuple[bool, str]:
     """Audit Home Assistant integrations for re-auth and setup failures."""
     try:
@@ -3307,6 +3320,18 @@ if __name__ == "__main__":
             dry_run=dry_run,
         )
         if rep:
+            print(rep)
+    elif action in ("seerr_metadata_healer", "seerr_heal", "seerr_healer"):
+        dry_run = "--dry-run" in sys.argv
+        quiet = "--quiet" in sys.argv or "-q" in sys.argv
+        ok, rep, extra = run_sidecar_job(
+            "seerr_metadata_healer",
+            "Seerr Metadata Self-Healer",
+            run_seerr_metadata_healer,
+            dry_run=dry_run,
+        )
+        has_activity = bool(isinstance(extra, dict) and extra.get("has_activity"))
+        if rep and (not quiet or has_activity or not ok):
             print(rep)
     elif action in ("ha_reauth", "reauth"):
         force = "--force" in sys.argv or "-f" in sys.argv

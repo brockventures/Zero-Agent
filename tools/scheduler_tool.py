@@ -559,6 +559,17 @@ DEFAULT_JOBS = [
         "catchup_if_missed": False
     },
     {
+        "id": "seerr_metadata_healer",
+        "name": "Seerr Metadata Self-Healer",
+        "enabled": True,
+        "schedule_type": "daily",
+        "hour_pt": 5,
+        "minute_pt": 15,
+        "channel_id": 1544955535722545253,
+        "prompt": "Run the daily Seerr metadata self-healer using /workspace/tools/sidecars.py seerr_metadata_healer --quiet. Silent background execution: if 0 rows were healed and 0 new un-healable issues occurred (no output or nominal), emit ONLY [NO_REPLY].",
+        "catchup_if_missed": False,
+    },
+    {
         "id": "prowlarr_watchdog",
         "name": "Prowlarr Indexer Watchdog",
         "enabled": True,
@@ -877,6 +888,7 @@ SIDECAR_ALIASES = {
     "token_budget_watchdog": ["token_budget_watchdog", "token_budget"],
     "arr_queue_watchdog": ["arr_queue_watchdog", "arr_queue", "arr"],
     "seerr_request_watchdog": ["seerr_request_watchdog", "seerr_requests", "seerr_watchdog"],
+    "seerr_metadata_healer": ["seerr_metadata_healer", "seerr_heal", "seerr_healer"],
     "prowlarr_watchdog": ["prowlarr_watchdog", "prowlarr", "indexers"],
     "sabnzbd_watchdog": ["sabnzbd_watchdog", "sabnzbd", "sab"],
     "nest_lock_watchdog": ["nest_lock_watchdog", "nest_lock", "lock_watchdog", "lock_heal"],
