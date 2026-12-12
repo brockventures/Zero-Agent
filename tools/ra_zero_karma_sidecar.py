@@ -1260,6 +1260,7 @@ def post_approved_draft(
         if isinstance(state.get("drafts"), dict):
             for draft_key in (target_thing, url_thing):
                 if draft_key and draft_key in state["drafts"]:
+                    state["drafts"][draft_key]["account"] = ACTIVE_REDDIT_ACCOUNT
                     state["drafts"][draft_key]["status"] = "posted"
                     state["drafts"][draft_key]["posted_at"] = now_ts
                     state["drafts"][draft_key]["comment_id"] = post_res.get("comment_id")
@@ -1495,6 +1496,7 @@ def run_ra_zero_karma_sidecar(
         comment_id = post_res.get("comment_id")
         comment_url = post_res.get("comment_url")
         posted_record = {
+            "account": ACTIVE_REDDIT_ACCOUNT,
             "thing_id": reply_to_fullname,
             "post_fullname": fullname,
             "reply_to_fullname": reply_to_fullname,
@@ -1561,6 +1563,7 @@ def run_ra_zero_karma_sidecar(
     state["last_stage_ts"] = now_ts
     state["draft_history"].append(
         {
+            "account": ACTIVE_REDDIT_ACCOUNT,
             "thing_id": reply_to_fullname,
             "post_fullname": fullname,
             "reply_to_fullname": reply_to_fullname,
@@ -1576,6 +1579,7 @@ def run_ra_zero_karma_sidecar(
     )
     if fullname:
         state["drafts"][fullname] = {
+            "account": ACTIVE_REDDIT_ACCOUNT,
             "thing_id": reply_to_fullname,
             "post_fullname": fullname,
             "reply_to_fullname": reply_to_fullname,
@@ -1736,6 +1740,9 @@ def run_daily_reddit_summary(
 
     for entry in raw_history:
         if not isinstance(entry, dict):
+            continue
+        entry_account = str(entry.get("account") or "").strip()
+        if entry_account and entry_account.lower() != ACTIVE_REDDIT_ACCOUNT.lower():
             continue
         entry_date = str(entry.get("date") or "").strip()
         posted_at = entry.get("posted_at")

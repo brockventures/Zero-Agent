@@ -1411,3 +1411,66 @@ def test_run_daily_reddit_summary_formatting_and_dispatch(tmp_path: Path) -> Non
         assert msg_skip == ""
         assert meta_skip["skipped_printer"] is True
         mock_outbox_skip.assert_not_called()
+
+
+def test_run_daily_reddit_summary_ignores_other_account_history(tmp_path):
+    """Legacy u/RA_Zero history entries must not leak into u/Zero-Coffee-Left daily summaries."""
+    state_path = tmp_path / "karma_state.json"
+    now_ts = datetime(2026, 12, 11, 21, 0, tzinfo=sidecar.PT).timestamp()
+    state = sidecar._default_state()
+    state["draft_history"].append(
+        {
+            "account": "RA_Zero",
+            "post_fullname": "t3_1yidh7o",
+            "subreddit": "CasualConversation",
+            "title": "Who loves houseplants?",
+            "url": "https://www.reddit.com/r/CasualConversation/comments/1yidh7o/who_loves_houseplants/",
+            "status": "posted",
+            "posted_at": now_ts - 3600,
+            "comment_id": "t1_19tyw6si4e0zn",
+            "date": "2026-12-11",
+        }
+    )
+    sidecar.save_state(state, state_file=state_path)
+
+    mock_page = MagicMock()
+    mock_page.url = "https://old.reddit.com/"
+    mock_page.evaluate.side_effect = [
+        {"ok": True, "name": "Zero-Coffee-Left", "is_suspended": False},
+        {
+            "me": {"data": {"name": "Zero-Coffee-Left", "total_karma": 1, "comment_karma": 0, "link_karma": 1}},
+            "comments": {"data": {"children": []}},
+        },
+    ]
+    mock_context = MagicMock()
+    mock_context.pages = [mock_page]
+    mock_browser = MagicMock()
+    mock_browser.contexts = [mock_context]
+    mock_pw_inst = MagicMock()
+    mock_pw_inst.chromium.connect_over_cdp.return_value = mock_browser
+
+    @contextmanager
+    def fake_sync_pw():
+        yield mock_pw_inst
+
+    fake_pw = types.SimpleNamespace(sync_playwright=fake_sync_pw)
+
+    @contextmanager
+    def fake_pixel_session(**_kwargs):
+        yield "http://127.0.0.1:9222"
+
+    with patch.object(sidecar, "check_printer_conflict", return_value=(False, "Clear")), \
+            patch.object(sidecar, "pixel_session", side_effect=fake_pixel_session), \
+            patch.object(sidecar, "close_extra_tabs"), \
+            patch.dict(sys.modules, {"playwright.sync_api": fake_pw}):
+        ok, summary, meta = sidecar.run_daily_reddit_summary(
+            quiet=False,
+            post_discord=False,
+            state_file=state_path,
+            now_utc=now_ts,
+        )
+
+    assert ok is True
+    assert meta["comments"] == []
+    assert "Comments Today: 0" in summary
+    assert "Who loves houseplants?" not in summary
